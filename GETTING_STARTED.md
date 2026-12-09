@@ -11,8 +11,10 @@ Build real-time voice and multimodal AI agents in Rust. This guide takes you fro
 
 ## Prerequisites
 
-- Rust 1.70+ (2021 edition)
-- An API key for at least one AI service (OpenAI, Deepgram, Cartesia, etc.)
+- A current stable Rust toolchain with Cargo
+- The Protocol Buffers compiler (`protoc`) on your path
+- On Linux, `pkg-config` and the OpenSSL development headers for native TLS
+- Provider credentials for examples that call AI services. The text pipeline and default test suite run without keys.
 
 ## Installation
 
@@ -23,13 +25,16 @@ cargo init my-agent
 cd my-agent
 ```
 
-Add the dependency to `Cargo.toml`:
+Add these dependencies to `Cargo.toml`, adjusting the path to your local Pipecat checkout.
 
 ```toml
 [dependencies]
-pipecat = { path = "../pipecat-rs" }  # Or from crates.io when published
+pipecat = { path = "../pipecat-ai-upstream" }
 tokio = { version = "1", features = ["full"] }
-async-trait = "0.1"
+serde_json = "1"  # Used in the LLM example
+
+[dev-dependencies]
+tokio-util = "0.7"  # Used in the processor unit test
 ```
 
 ## Core Concepts
@@ -57,7 +62,6 @@ Frames flow **downstream** (left to right) carrying content. Errors and acknowle
 The simplest possible pipeline — send a `TextFrame` through a custom processor:
 
 ```rust
-use async_trait::async_trait;
 use pipecat::prelude::*;
 
 /// A processor that converts text to uppercase.
@@ -112,8 +116,9 @@ async fn main() {
     pipeline.send(FrameEnum::Text(TextFrame::new("pipecat is great"))).await;
 
     // 3. Read output
-    while let Some(directed) = output.recv().await {
-        if let FrameEnum::Text(text) = &directed.frame {
+    for _ in 0..2 {
+        let directed = output.recv().await.expect("pipeline closed");
+        if let FrameEnum::Text(text) = directed.frame {
             println!("Got: {}", text.text);
         }
     }
@@ -150,6 +155,7 @@ Send text to a TTS service and get audio frames back:
 ```rust
 use pipecat::prelude::*;
 use pipecat::services::cartesia::CartesiaTTSService;
+use tokio::time::{timeout, Duration};
 
 #[tokio::main]
 async fn main() {
@@ -160,15 +166,18 @@ async fn main() {
     let mut pipeline = ChannelPipeline::new(vec![Box::new(tts)]);
     let mut output = pipeline.take_output().unwrap();
 
-    pipeline.send(FrameEnum::Start(StartFrame::new())).await;
+    pipeline.send(FrameEnum::Start(StartFrame::default())).await;
     pipeline.send(FrameEnum::Text(TextFrame::new("Hello from pipecat!"))).await;
 
     // Audio frames arrive as OutputAudioRawFrame
-    while let Some(directed) = output.recv().await {
+    while let Some(directed) = timeout(Duration::from_secs(30), output.recv())
+        .await.expect("timed out waiting for Cartesia")
+    {
         match &directed.frame {
             FrameEnum::OutputAudioRaw(audio) => {
                 println!("Got {} bytes of audio", audio.audio.audio.len());
             }
+            FrameEnum::TTSStopped(_) => break,
             _ => {}
         }
     }
@@ -186,6 +195,7 @@ use pipecat::prelude::*;
 use pipecat::services::openai::OpenAILLMService;
 use pipecat::services::cartesia::CartesiaTTSService;
 use serde_json::json;
+use tokio::time::{timeout, Duration};
 
 #[tokio::main]
 async fn main() {
@@ -207,7 +217,7 @@ async fn main() {
     let mut output = pipeline.take_output().unwrap();
 
     // Send start frame and LLM context
-    pipeline.send(FrameEnum::Start(StartFrame::new())).await;
+    pipeline.send(FrameEnum::Start(StartFrame::default())).await;
 
     let messages = vec![json!({
         "role": "user",
@@ -215,15 +225,18 @@ async fn main() {
     })];
     let context = LLMContext::with_messages(messages);
     pipeline.send(FrameEnum::LLMMessagesAppend(
-        LLMMessagesAppendFrame::new(context.get_messages_for_completion())
+        LLMMessagesAppendFrame::new(context.get_messages_for_api())
     )).await;
 
     // Read output frames
-    while let Some(directed) = output.recv().await {
+    while let Some(directed) = timeout(Duration::from_secs(30), output.recv())
+        .await.expect("timed out waiting for the voice pipeline")
+    {
         match &directed.frame {
             FrameEnum::OutputAudioRaw(audio) => {
                 println!("Audio chunk: {} bytes", audio.audio.audio.len());
             }
+            FrameEnum::TTSStopped(_) => break,
             _ => {}
         }
     }
@@ -328,7 +341,6 @@ impl Processor for MyHeavyProcessor {
 | Service | Type | Constructor |
 |---------|------|-------------|
 | **OpenAI GPT** | LLM | `OpenAILLMService::new(api_key, model)` |
-| **OpenAI TTS** | TTS | `OpenAITTSService::new(api_key, model)` |
 | **Deepgram** | STT | `DeepgramSTTService::new(api_key)` |
 | **Cartesia** (WebSocket) | TTS | `CartesiaTTSService::new(api_key, voice_id)` |
 | **Cartesia** (HTTP) | TTS | `CartesiaHttpTTSService::new(api_key, voice_id)` |
@@ -403,16 +415,16 @@ async fn test_pipeline() {
 | `InputAudioRawFrame` | System | `InputAudioRawFrame::new(bytes, sr, ch)` | Audio input (PCM16 LE) |
 | `OutputAudioRawFrame` | Data | `OutputAudioRawFrame::new(bytes, sr, ch)` | Audio output |
 | `TTSAudioRawFrame` | Data | `TTSAudioRawFrame::new(bytes, sr, ch)` | Audio from TTS |
-| `StartFrame` | System | `StartFrame::new()` | Initialize pipeline |
+| `StartFrame` | System | `StartFrame::default()` | Initialize pipeline |
 | `EndFrame` | Control | `EndFrame::new()` | Graceful shutdown |
-| `CancelFrame` | System | `CancelFrame::new()` | Immediate cancellation |
+| `CancelFrame` | System | `CancelFrame::new(None)` | Immediate cancellation |
 | `ErrorFrame` | System | `ErrorFrame::new("msg", fatal)` | Error notification |
 | `InterruptionFrame` | System | `InterruptionFrame::new()` | User interrupted the bot |
 | `LLMMessagesAppendFrame` | Data | `LLMMessagesAppendFrame::new(msgs)` | Append to LLM context |
 | `LLMFullResponseStartFrame` | Control | `LLMFullResponseStartFrame::new()` | LLM response began |
 | `LLMFullResponseEndFrame` | Control | `LLMFullResponseEndFrame::new()` | LLM response ended |
-| `TTSStartedFrame` | Control | `TTSStartedFrame::new()` | TTS synthesis began |
-| `TTSStoppedFrame` | Control | `TTSStoppedFrame::new()` | TTS synthesis ended |
+| `TTSStartedFrame` | Control | `TTSStartedFrame::new(None)` | TTS synthesis began |
+| `TTSStoppedFrame` | Control | `TTSStoppedFrame::new(None)` | TTS synthesis ended |
 | `UserStartedSpeakingFrame` | System | `UserStartedSpeakingFrame::new()` | VAD: user speaking |
 | `UserStoppedSpeakingFrame` | System | `UserStoppedSpeakingFrame::new()` | VAD: user stopped |
 | `MetricsFrame` | System | `MetricsFrame::new(data)` | Telemetry data |
@@ -453,7 +465,7 @@ pipecat-rs/
 │   ├── processors/         # Processor trait + aggregators
 │   ├── pipeline/           # ChannelPipeline orchestration
 │   ├── services/           # AI service integrations
-│   │   ├── openai.rs       #   OpenAI LLM + TTS
+│   │   ├── openai.rs       #   OpenAI LLM
 │   │   ├── deepgram.rs     #   Deepgram STT
 │   │   ├── cartesia.rs     #   Cartesia TTS
 │   │   └── elevenlabs.rs   #   ElevenLabs TTS

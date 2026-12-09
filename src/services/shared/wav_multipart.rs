@@ -11,41 +11,9 @@
 // WAV encoding
 // ---------------------------------------------------------------------------
 
-/// Encode raw PCM data (16-bit signed little-endian) into a WAV container.
-///
-/// The resulting `Vec<u8>` contains a valid WAV file that can be sent directly
-/// to an STT API endpoint.
+/// Encode PCM16 audio into a WAV container.
 pub fn encode_pcm_to_wav(pcm: &[u8], sample_rate: u32, num_channels: u16) -> Vec<u8> {
-    let bits_per_sample: u16 = 16;
-    let byte_rate = sample_rate * u32::from(num_channels) * u32::from(bits_per_sample) / 8;
-    let block_align = num_channels * bits_per_sample / 8;
-    let data_size = pcm.len().min(u32::MAX as usize) as u32;
-    // RIFF header (12 bytes) + fmt chunk (24 bytes) + data header (8 bytes) = 44 bytes header.
-    let file_size = 36u32.saturating_add(data_size);
-
-    let mut wav = Vec::with_capacity(44 + pcm.len());
-
-    // RIFF header
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&file_size.to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-
-    // fmt sub-chunk
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes()); // Sub-chunk size (16 for PCM)
-    wav.extend_from_slice(&1u16.to_le_bytes()); // Audio format: 1 = PCM
-    wav.extend_from_slice(&num_channels.to_le_bytes());
-    wav.extend_from_slice(&sample_rate.to_le_bytes());
-    wav.extend_from_slice(&byte_rate.to_le_bytes());
-    wav.extend_from_slice(&block_align.to_le_bytes());
-    wav.extend_from_slice(&bits_per_sample.to_le_bytes());
-
-    // data sub-chunk
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_size.to_le_bytes());
-    wav.extend_from_slice(pcm);
-
-    wav
+    crate::audio::utils::pcm_to_wav(pcm, sample_rate, num_channels).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

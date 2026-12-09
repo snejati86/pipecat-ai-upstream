@@ -116,8 +116,8 @@ fn mulaw_to_pcm(mulaw_data: &[u8]) -> Vec<u8> {
 /// Encode 16-bit linear PCM bytes (little-endian) to mu-law bytes.
 fn pcm_to_mulaw(pcm_data: &[u8]) -> Vec<u8> {
     let mut mulaw = Vec::with_capacity(pcm_data.len() / 2);
-    for chunk in pcm_data.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for &bytes in pcm_data.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(bytes);
         mulaw.push(linear_to_mulaw(sample));
     }
     mulaw
@@ -138,8 +138,11 @@ fn resample_linear(pcm_data: &[u8], from_rate: u32, to_rate: u32) -> Vec<u8> {
 
     // Parse input samples
     let input_samples: Vec<i16> = pcm_data
-        .chunks_exact(2)
-        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
         .collect();
 
     let input_len = input_samples.len();

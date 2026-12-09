@@ -95,9 +95,11 @@ fn ulaw_to_pcm_sample(u_val: u8) -> i16 {
 
 /// Encode PCM audio bytes (16-bit LE) to mu-law bytes.
 fn pcm_to_ulaw(pcm: &[u8]) -> Vec<u8> {
-    pcm.chunks_exact(2)
-        .map(|chunk| {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&bytes| {
+            let sample = i16::from_le_bytes(bytes);
             pcm_to_ulaw_sample(sample)
         })
         .collect()
@@ -129,8 +131,11 @@ fn resample_linear(pcm: &[u8], from_rate: u32, to_rate: u32) -> Vec<u8> {
 
     // Parse input samples.
     let samples: Vec<i16> = pcm
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
         .collect();
 
     if samples.is_empty() {
@@ -450,8 +455,11 @@ mod tests {
 
         // Check each sample roundtrips within tolerance.
         let decoded_samples: Vec<i16> = decoded_pcm
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
             .collect();
 
         for (orig, decoded) in samples.iter().zip(decoded_samples.iter()) {
@@ -497,8 +505,11 @@ mod tests {
 
         let output = resample_linear(&input, 8000, 16000);
         let out_samples: Vec<i16> = output
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
             .collect();
 
         assert_eq!(out_samples.len(), 4);
@@ -518,8 +529,11 @@ mod tests {
 
         let output = resample_linear(&input, 16000, 8000);
         let out_samples: Vec<i16> = output
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
             .collect();
 
         assert_eq!(out_samples.len(), 2);
@@ -807,8 +821,11 @@ mod tests {
         let decoded_samples: Vec<i16> = audio
             .audio
             .audio
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
             .collect();
 
         assert_eq!(decoded_samples.len(), original_samples.len());

@@ -15,11 +15,11 @@ cargo build
 # Run all tests
 cargo test
 
-# Run a single test file
-cargo test --test test_pipeline
+# Run the resampler integration tests
+cargo test --test test_rubato_stability
 
-# Run a specific test
-cargo test test_wake_check_with_wake_word
+# Exercise a two-processor pipeline
+cargo test --lib pipeline::channel::tests::test_two_processor_chain -- --exact
 
 # Check compilation without building
 cargo check
@@ -50,9 +50,9 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 
 - **ChannelPipeline** (`src/pipeline/channel.rs`): Chains processors together with priority channels. Each processor runs in its own tokio task. `ChannelPipeline::new(vec![box1, box2, ...])`.
 
-- **Services** (`src/services/`): AI provider integrations (OpenAI LLM/TTS, Deepgram STT, Cartesia TTS). Service traits return `Vec<FrameEnum>` (`STTService`, `TTSService`) or `Option<String>` (`LLMService`). All use builder pattern: `.with_model()`, `.with_language()`, etc.
+- **Services** in `src/services/` include OpenAI LLM, Deepgram STT, and Cartesia TTS. Service traits return `Vec<FrameEnum>` (`STTService`, `TTSService`) or `Option<String>` (`LLMService`). Services expose builder methods such as `.with_model()` and `.with_language()`.
 
-- **Transports** (`src/transports/`): WebSocket transport for external I/O. `WebSocketTransport::new(params, serializer)`.
+- **Telephony** (`src/session/telephony/`): The `telephony` feature enables WebSocket sessions for Twilio and Telnyx.
 
 - **Serializers** (`src/serializers/`): Convert frames to/from wire formats. `FrameSerializer::deserialize()` returns `Option<FrameEnum>`. `JsonFrameSerializer` for JSON-over-WebSocket.
 
@@ -73,13 +73,13 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 | Directory | Purpose |
 |-----------|---------|
 | `src/frames/` | Frame definitions (70+ types) |
-| `src/processors/` | Processor trait + aggregators, filters |
+| `src/processors/` | Processor trait, aggregators, audio processors |
 | `src/pipeline/` | Pipeline orchestration |
 | `src/services/` | AI service integrations (OpenAI, Deepgram, Cartesia) |
-| `src/transports/` | Transport layer (WebSocket) |
+| `src/session/telephony/` | Twilio and Telnyx WebSocket sessions |
 | `src/serializers/` | Frame serialization (JSON) |
 | `src/observers/` | Pipeline observers |
-| `src/audio/` | VAD, filters, mixers, turn detection |
+| `src/audio/` | VAD, codecs, resampling, turn detection |
 | `src/turns/` | User turn management |
 | `src/metrics/` | Telemetry data models |
 | `src/utils/` | BaseObject, shared helpers |

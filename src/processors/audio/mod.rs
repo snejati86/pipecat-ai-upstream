@@ -3,6 +3,8 @@
 
 //! Audio processing frame processors.
 
+pub mod audio_buffer;
+pub mod filter;
 pub mod input_mute;
 
 #[cfg(feature = "silero-vad")]

@@ -23,3 +23,4 @@ pub mod context_aggregator_pair;
 pub mod llm_context;
 pub mod llm_response;
 pub mod sentence;
+pub mod summary;

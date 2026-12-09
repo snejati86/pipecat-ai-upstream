@@ -30,12 +30,60 @@ use tokio::sync::Mutex;
 use tracing;
 
 use crate::frames::frame_enum::FrameEnum;
-use crate::frames::LLMMessagesAppendFrame;
+use crate::frames::{LLMMessagesAppendFrame, LLMMessagesTransformFrame, LLMMessagesUpdateFrame};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
 use crate::utils::base_object::obj_id;
 
 use super::llm_context::LLMContext;
+use super::summary::{LLMAutoContextSummarizationConfig, Summarizer, Trigger};
+
+/// Accumulate the assistant text that reaches the pipeline after extension
+/// filtering. An immediate marker is an independent context message.
+pub(crate) fn collect_assistant_text(
+    aggregation: &mut String,
+    frame: &FrameEnum,
+) -> Option<String> {
+    let (text, include_spaces) = match frame {
+        FrameEnum::Text(f) if f.append_to_context => {
+            (f.text.as_str(), f.includes_inter_frame_spaces)
+        }
+        FrameEnum::LLMText(f) if f.append_to_context => {
+            (f.text.as_str(), f.includes_inter_frame_spaces)
+        }
+        FrameEnum::LLMMarker(f) if f.append_to_context_immediately => {
+            return Some(f.marker.clone())
+        }
+        FrameEnum::LLMMarker(f) => {
+            if !aggregation.is_empty() && !aggregation.ends_with(char::is_whitespace) {
+                aggregation.push(' ');
+            }
+            aggregation.push_str(&f.marker);
+            aggregation.push(' ');
+            return None;
+        }
+        FrameEnum::LLMMarkerResponse(f) if f.kind.as_deref() == Some("silent") => {
+            aggregation.clear();
+            return None;
+        }
+        _ => return None,
+    };
+    if !include_spaces && !aggregation.is_empty() && !aggregation.ends_with(char::is_whitespace) {
+        aggregation.push(' ');
+    }
+    aggregation.push_str(text);
+    None
+}
+
+async fn transform_context(
+    context: &Mutex<LLMContext>,
+    transform: LLMMessagesTransformFrame,
+) -> LLMMessagesUpdateFrame {
+    let mut context = context.lock().await;
+    let update = transform.apply(context.get_messages().to_vec());
+    context.set_messages(update.messages.clone());
+    update
+}
 
 // ---------------------------------------------------------------------------
 // LLMResponseAggregator
@@ -198,6 +246,11 @@ impl Processor for LLMResponseAggregator {
 /// - [`LLMMessagesUpdateFrame`](crate::frames::LLMMessagesUpdateFrame): replaces all messages in the shared context.
 /// - [`LLMSetToolsFrame`](crate::frames::LLMSetToolsFrame): updates tool definitions on the shared context.
 pub struct LLMUserContextAggregator {
+    eager: Option<crate::turns::EagerTurnConfig>,
+    eager_finalized: bool,
+    // Connection and last withdrawn frame ID for this native input turn.
+    native_turn: Option<(u64, u64)>,
+    prediction: Option<crate::turns::eager::Prediction>,
     id: u64,
     name: String,
     /// Shared LLM context.
@@ -206,6 +259,7 @@ pub struct LLMUserContextAggregator {
     aggregation: String,
     /// Whether the user is currently speaking.
     user_speaking: bool,
+    wait_for_finalized_transcription: bool,
 }
 
 impl LLMUserContextAggregator {
@@ -216,12 +270,39 @@ impl LLMUserContextAggregator {
     /// * `context` - Shared LLM context (typically also used by the assistant aggregator).
     pub fn new(context: Arc<Mutex<LLMContext>>) -> Self {
         Self {
+            eager: None,
+            eager_finalized: false,
+            native_turn: None,
+            prediction: None,
             id: obj_id(),
             name: "LLMUserContextAggregator".to_string(),
             context,
             aggregation: String::new(),
             user_speaking: false,
+            wait_for_finalized_transcription: false,
         }
+    }
+
+    /// Enable early inference on eager STT transcripts inside a user turn.
+    /// The user-stop signal and a matching committed transcript release the
+    /// response. OpenAI-compatible services opt in through their LLM protocol.
+    /// Hosted tools and active LLM extensions use ordinary committed inference.
+    pub fn with_eager_turns(mut self, config: crate::turns::EagerTurnConfig) -> Self {
+        self.eager = Some(config);
+        self
+    }
+
+    fn withdraw(&mut self, ctx: &ProcessorContext) {
+        if let Some(p) = self.prediction.take() {
+            p.cancel_and_notify(ctx);
+        }
+    }
+
+    /// Use the STT provider's transcription-finalization signal as the turn
+    /// boundary. This lets the final transcript arrive after the VAD stop event.
+    pub fn with_external_turn_completion(mut self, enabled: bool) -> Self {
+        self.wait_for_finalized_transcription = enabled;
+        self
     }
 
     /// Get a reference to the shared context.
@@ -237,6 +318,18 @@ impl LLMUserContextAggregator {
         }
 
         let text = std::mem::take(&mut self.aggregation);
+        self.eager_finalized = false;
+        let mut ticket = None;
+        if let Some(p) = self.prediction.take() {
+            if p.config.match_policy.matches(&p.text, &text)
+                && tokio::time::Instant::now() < p.deadline
+                && p.confirm()
+            {
+                ticket = Some(p.id);
+            } else {
+                p.cancel_and_notify(ctx);
+            }
+        }
         let message = json!({
             "role": "user",
             "content": text,
@@ -249,9 +342,15 @@ impl LLMUserContextAggregator {
         }
 
         // Push append frame downstream
-        ctx.send_downstream(FrameEnum::LLMMessagesAppend(LLMMessagesAppendFrame::new(
-            vec![message],
-        )));
+        let mut append = LLMMessagesAppendFrame::new(vec![message]);
+        if let Some(id) = ticket {
+            append
+                .fields
+                .metadata
+                .get_or_insert_with(Default::default)
+                .insert(crate::turns::eager::META.into(), id.into());
+        }
+        ctx.send_downstream(append.into());
     }
 }
 
@@ -292,7 +391,136 @@ impl Processor for LLMUserContextAggregator {
         direction: FrameDirection,
         ctx: &ProcessorContext,
     ) {
+        if direction == FrameDirection::Upstream
+            && self.prediction.is_some()
+            && matches!(
+                &frame,
+                FrameEnum::UserStartedSpeaking(_)
+                    | FrameEnum::UserStoppedSpeaking(_)
+                    | FrameEnum::Transcription(_)
+                    | FrameEnum::TranscriptionFinalized(_)
+                    | FrameEnum::Interruption(_)
+            )
+        {
+            // Upstream copies do not settle the downstream input turn.
+            ctx.send_upstream(frame);
+            return;
+        }
+        if let Some(config) = self
+            .eager
+            .filter(|_| direction == FrameDirection::Downstream)
+        {
+            match &frame {
+                FrameEnum::EagerTranscription(e)
+                    if self.user_speaking && !e.text.trim().is_empty() =>
+                {
+                    let stale = self.native_turn.is_some_and(|(stream, withdrawn)| {
+                        crate::turns::eager::stt_stream(&e.fields) == Some(stream)
+                            && e.fields.id <= withdrawn
+                    });
+                    if stale && self.prediction.is_some() {
+                        // A delayed data frame cannot replace a newer open prediction.
+                        ctx.send(frame, direction);
+                        return;
+                    }
+                    self.withdraw(ctx);
+                    self.eager_finalized = false;
+                    let text = if self.aggregation.is_empty() {
+                        e.text.trim().to_owned()
+                    } else {
+                        format!("{} {}", self.aggregation, e.text.trim())
+                    };
+                    let p = crate::turns::eager::Prediction::new(e.fields.id, text, config);
+                    if stale {
+                        // Retain the turn barrier, without starting withdrawn inference.
+                        p.withdraw();
+                    } else {
+                        ctx.send_downstream(
+                            crate::frames::ExtensionFrame::new(
+                                Box::new(p.clone()),
+                                "EagerUserTurn",
+                            )
+                            .into(),
+                        );
+                    }
+                    self.prediction = Some(p);
+                }
+                FrameEnum::Interruption(_) | FrameEnum::Cancel(_) | FrameEnum::End(_) => {
+                    self.native_turn = None;
+                    self.withdraw(ctx)
+                }
+                FrameEnum::UserStartedSpeaking(_) | FrameEnum::VADUserStartedSpeaking(_) => {
+                    if let FrameEnum::UserStartedSpeaking(start) = &frame {
+                        self.native_turn = crate::turns::eager::stt_stream(&start.fields)
+                            .map(|stream| (stream, start.fields.id));
+                    }
+                    if let Some(p) = &self.prediction {
+                        p.cancel_and_notify(ctx);
+                    }
+                }
+                FrameEnum::UserTurnResponseCancel(f) => {
+                    if let (Some((stream, withdrawn)), Some(id)) =
+                        (&mut self.native_turn, f.prediction_id)
+                    {
+                        if crate::turns::eager::stt_stream(&f.fields) == Some(*stream)
+                            && id < f.fields.id
+                        {
+                            *withdrawn = (*withdrawn).max(id);
+                        }
+                    }
+                    // A system-priority cancellation may precede its eager
+                    // data frame. Existing observed predictions still match
+                    // by exact ID, including provider-neutral cancellations.
+                    if let Some(p) = self
+                        .prediction
+                        .as_ref()
+                        .filter(|p| f.prediction_id.is_none_or(|id| id == p.id))
+                    {
+                        p.withdraw();
+                    }
+                }
+                FrameEnum::UserStoppedSpeaking(_) if self.prediction.is_some() => {
+                    self.user_speaking = false;
+                    let ready = !self.aggregation.is_empty()
+                        && (!self.wait_for_finalized_transcription || self.eager_finalized);
+                    if ready
+                        && self.prediction.as_ref().is_some_and(|p| {
+                            !p.config.match_policy.matches(&p.text, &self.aggregation)
+                        })
+                    {
+                        self.withdraw(ctx);
+                    }
+                    ctx.send(frame, direction);
+                    if ready {
+                        self.push_aggregation(ctx).await;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match frame {
+            FrameEnum::Start(_) if direction == FrameDirection::Downstream => {
+                ctx.send_downstream(frame);
+                let context = self.context.lock().await;
+                if let Some(tools) = context.tools() {
+                    ctx.send_downstream(
+                        crate::frames::LLMSetToolsFrame::new(tools.to_vec()).into(),
+                    );
+                }
+                if let Some(choice) = context.tool_choice() {
+                    ctx.send_downstream(
+                        crate::frames::LLMSetToolChoiceFrame::new(choice.clone()).into(),
+                    );
+                }
+                let messages = context.get_messages_for_api();
+                if !messages.is_empty() {
+                    let mut seed = LLMMessagesUpdateFrame::new(messages);
+                    seed.run_llm = Some(false);
+                    ctx.send_downstream(seed.into());
+                }
+            }
+
             // InterruptionFrame -- clear aggregation state and pass through
             FrameEnum::Interruption(_) => {
                 self.aggregation.clear();
@@ -309,7 +537,7 @@ impl Processor for LLMUserContextAggregator {
             // UserStoppedSpeakingFrame -- push aggregation
             FrameEnum::UserStoppedSpeaking(_) => {
                 self.user_speaking = false;
-                if !self.aggregation.is_empty() {
+                if !self.wait_for_finalized_transcription && !self.aggregation.is_empty() {
                     tracing::debug!(text = %self.aggregation, "UserContext: pushing user message");
                     self.push_aggregation(ctx).await;
                 }
@@ -326,8 +554,48 @@ impl Processor for LLMUserContextAggregator {
                     self.aggregation.push_str(text);
                     tracing::debug!(text = %text, total = %self.aggregation, "UserContext: transcription received");
                 }
-                // Transcription frames are consumed (not pushed downstream),
-                // matching the Python behavior.
+                if transcription.finalized {
+                    if self.user_speaking && self.prediction.is_some() {
+                        self.eager_finalized = true;
+                    } else {
+                        self.user_speaking = false;
+                        self.push_aggregation(ctx).await;
+                    }
+                }
+            }
+
+            FrameEnum::TranscriptionFinalized(_) => {
+                if self.user_speaking && self.prediction.is_some() {
+                    self.eager_finalized = true;
+                } else {
+                    self.user_speaking = false;
+                    self.push_aggregation(ctx).await;
+                }
+            }
+
+            // Encoded image attachments already have a MIME type. Camera
+            // frames in raw pixel formats retain their capture/request path.
+            FrameEnum::UserImageRaw(ref image)
+                if image.append_to_context == Some(true)
+                    && image.request.is_none()
+                    && image
+                        .image
+                        .format
+                        .as_deref()
+                        .is_some_and(|mime| mime.starts_with("image/")) =>
+            {
+                let mut content = Vec::new();
+                if let Some(text) = image.text.as_ref().filter(|text| !text.is_empty()) {
+                    content.push(json!({"type":"text","text":text}));
+                }
+                let mime = image.image.format.as_deref().expect("encoded image MIME");
+                let data = crate::utils::helpers::encode_base64(&image.image.image);
+                content.push(json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{data}")}}));
+                let message = json!({"role":"user","content":content});
+                self.context.lock().await.add_message_value(message.clone());
+                let mut append = LLMMessagesAppendFrame::new(vec![message]);
+                append.run_llm = image.run_llm;
+                ctx.send_downstream(append.into());
             }
 
             // LLMMessagesAppendFrame -- append messages to shared context
@@ -343,6 +611,11 @@ impl Processor for LLMUserContextAggregator {
                 }
             }
 
+            FrameEnum::LLMMessagesTransform(transform) => {
+                let update = transform_context(&self.context, transform).await;
+                ctx.send_downstream(update.into());
+            }
+
             // LLMMessagesUpdateFrame -- replace all messages in shared context
             FrameEnum::LLMMessagesUpdate(ref update) => {
                 {
@@ -353,6 +626,14 @@ impl Processor for LLMUserContextAggregator {
                     FrameDirection::Downstream => ctx.send_downstream(frame),
                     FrameDirection::Upstream => ctx.send_upstream(frame),
                 }
+            }
+
+            FrameEnum::LLMSetToolChoice(ref choice) => {
+                self.context
+                    .lock()
+                    .await
+                    .set_tool_choice(Some(choice.tool_choice.clone()));
+                ctx.send(frame, direction);
             }
 
             // LLMSetToolsFrame -- update tools on shared context
@@ -398,6 +679,7 @@ impl Processor for LLMUserContextAggregator {
 /// - [`LLMSetToolsFrame`](crate::frames::LLMSetToolsFrame): updates tool definitions on the shared context.
 pub struct LLMAssistantContextAggregator {
     id: u64,
+    tool_context: crate::services::shared::tool_context::ToolContext,
     name: String,
     /// Shared LLM context.
     context: Arc<Mutex<LLMContext>>,
@@ -407,6 +689,7 @@ pub struct LLMAssistantContextAggregator {
     /// Incremented on start, decremented on end. We only push aggregation
     /// when this returns to zero.
     response_depth: u32,
+    summarizer: Summarizer,
 }
 
 impl LLMAssistantContextAggregator {
@@ -418,10 +701,59 @@ impl LLMAssistantContextAggregator {
     pub fn new(context: Arc<Mutex<LLMContext>>) -> Self {
         Self {
             id: obj_id(),
+            tool_context: Default::default(),
             name: "LLMAssistantContextAggregator".to_string(),
             context,
             aggregation: String::new(),
             response_depth: 0,
+            summarizer: Summarizer::default(),
+        }
+    }
+
+    /// Automatically request summaries on response start when either configured
+    /// threshold is reached. Manual summary requests work with either mode.
+    pub fn with_auto_summarization(
+        mut self,
+        mut config: LLMAutoContextSummarizationConfig,
+    ) -> Self {
+        if let Some(limit) = config.max_context_tokens {
+            if config.summary_config.target_context_tokens > limit {
+                config.summary_config.target_context_tokens = (limit.saturating_mul(4) / 5).max(1);
+            }
+        }
+        self.summarizer.auto = Some(config);
+        self
+    }
+
+    /// Observe each committed summary after the shared conversation has been updated.
+    pub fn on_summary_applied(
+        mut self,
+        callback: impl Fn(super::summary::SummaryAppliedEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.summarizer.on_applied = Some(Arc::new(callback));
+        self
+    }
+
+    async fn request_summary(&mut self, trigger: Trigger, ctx: &ProcessorContext) {
+        let job = self
+            .summarizer
+            .request(&*self.context.lock().await, trigger);
+        if let Some((request, model)) = job {
+            if let Some(model) = model {
+                let inference = super::summary::generate(model.as_ref(), request);
+                let context = self.context.clone();
+                let summarizer = self.summarizer.clone();
+                let upstream = ctx.upstream_sender();
+                let cancel = ctx.cancel_token().clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        result = inference => summarizer.finish(&context, result, &upstream).await,
+                    }
+                });
+            } else {
+                ctx.send_upstream(request.into());
+            }
         }
     }
 
@@ -499,6 +831,10 @@ impl Processor for LLMAssistantContextAggregator {
         ProcessorWeight::Light
     }
 
+    async fn cleanup(&mut self) {
+        self.summarizer.clear_pending();
+    }
+
     async fn process(
         &mut self,
         frame: FrameEnum,
@@ -506,10 +842,54 @@ impl Processor for LLMAssistantContextAggregator {
         ctx: &ProcessorContext,
     ) {
         match frame {
+            FrameEnum::FunctionCallsStarted(ref batch) => {
+                self.tool_context.announce(
+                    self.context.lock().await.messages_mut(),
+                    &batch.function_calls,
+                    batch.group_id.clone(),
+                );
+                ctx.send(frame, direction);
+            }
+            FrameEnum::FunctionCallInProgress(ref progress) if !progress.cancel_on_interruption => {
+                self.tool_context.mark_async(
+                    self.context.lock().await.messages_mut(),
+                    &progress.tool_call_id,
+                );
+                ctx.send(frame, direction);
+            }
+            FrameEnum::FunctionCallResult(ref result) => {
+                self.tool_context.result(
+                    &crate::services::openai::OpenAiProtocol,
+                    self.context.lock().await.messages_mut(),
+                    result.clone(),
+                );
+                ctx.send(frame, direction);
+            }
+            FrameEnum::FunctionCallCancel(ref cancel) => {
+                self.tool_context.cancel(
+                    self.context.lock().await.messages_mut(),
+                    &cancel.tool_call_id,
+                    cancel.run_llm,
+                );
+                ctx.send(frame, direction);
+            }
             // LLMFullResponseStartFrame -- increment depth, forward downstream.
             FrameEnum::LLMFullResponseStart(_) => {
+                if self.summarizer.auto.is_some() {
+                    self.request_summary(Trigger::Automatic, ctx).await;
+                }
                 self.response_depth += 1;
                 ctx.send(frame, direction);
+            }
+
+            FrameEnum::LLMSummarizeContext(manual) => {
+                self.request_summary(Trigger::Manual(manual.config), ctx)
+                    .await;
+            }
+            FrameEnum::LLMContextSummaryResult(result) => {
+                self.summarizer
+                    .finish(&self.context, result, &ctx.upstream_sender())
+                    .await;
             }
 
             // LLMFullResponseEndFrame -- decrement depth; if 0 → push aggregation; forward downstream.
@@ -523,28 +903,47 @@ impl Processor for LLMAssistantContextAggregator {
                 ctx.send(frame, direction);
             }
 
-            // TextFrame / LLMTextFrame -- accumulate when inside a response; always pass through
-            FrameEnum::Text(ref text_frame) => {
-                if self.response_depth > 0 && text_frame.append_to_context {
-                    if !self.aggregation.is_empty() && !text_frame.includes_inter_frame_spaces {
-                        self.aggregation.push(' ');
-                    }
-                    self.aggregation.push_str(&text_frame.text);
-                }
+            FrameEnum::AggregatedText(ref segment)
+                if segment.text_type == "backchannel"
+                    && segment.will_be_spoken
+                    && segment.append_to_context =>
+            {
+                self.context
+                    .lock()
+                    .await
+                    .add_assistant_message(&segment.text);
+                let mut update = LLMMessagesAppendFrame::new(vec![
+                    json!({"role":"assistant","content":segment.text}),
+                ]);
+                update.run_llm = Some(false);
+                ctx.send_upstream(update.into());
                 ctx.send(frame, direction);
             }
-            FrameEnum::LLMText(ref llm_text) => {
-                if self.response_depth > 0 && llm_text.append_to_context {
-                    if !self.aggregation.is_empty() && !llm_text.includes_inter_frame_spaces {
-                        self.aggregation.push(' ');
+            FrameEnum::Text(_)
+            | FrameEnum::LLMText(_)
+            | FrameEnum::LLMMarker(_)
+            | FrameEnum::LLMMarkerResponse(_) => {
+                if self.response_depth > 0
+                    || matches!(
+                        &frame,
+                        FrameEnum::LLMMarker(_) | FrameEnum::LLMMarkerResponse(_)
+                    )
+                {
+                    if let Some(marker) = collect_assistant_text(&mut self.aggregation, &frame) {
+                        self.context.lock().await.add_assistant_message(&marker);
+                        let mut appended = LLMMessagesAppendFrame::new(vec![
+                            json!({"role":"assistant","content":marker}),
+                        ]);
+                        appended.run_llm = Some(false);
+                        ctx.send_downstream(appended.into());
                     }
-                    self.aggregation.push_str(&llm_text.text);
                 }
                 ctx.send(frame, direction);
             }
 
             // InterruptionFrame -- flush aggregation, reset state, pass through
             FrameEnum::Interruption(_) => {
+                self.summarizer.interrupt();
                 self.push_aggregation(ctx).await;
                 self.response_depth = 0;
                 self.reset();
@@ -553,6 +952,18 @@ impl Processor for LLMAssistantContextAggregator {
 
             // LLMMessagesAppendFrame -- append messages to shared context
             FrameEnum::LLMMessagesAppend(ref append) => {
+                // An attachment arriving during a reply closes the current text
+                // fragment. The remainder of the reply still belongs to this turn.
+                if !self.aggregation.is_empty()
+                    && append.messages.iter().any(|message| {
+                        message["role"] == "user"
+                            && message["content"].as_array().is_some_and(|parts| {
+                                parts.iter().any(|part| part["type"] == "file_base64")
+                            })
+                    })
+                {
+                    self.push_aggregation(ctx).await;
+                }
                 {
                     let mut c = self.context.lock().await;
                     c.add_messages(append.messages.clone());
@@ -561,6 +972,11 @@ impl Processor for LLMAssistantContextAggregator {
                     FrameDirection::Downstream => ctx.send_downstream(frame),
                     FrameDirection::Upstream => ctx.send_upstream(frame),
                 }
+            }
+
+            FrameEnum::LLMMessagesTransform(transform) => {
+                let update = transform_context(&self.context, transform).await;
+                ctx.send_upstream(update.into());
             }
 
             // LLMMessagesUpdateFrame -- replace all messages in shared context
@@ -573,6 +989,14 @@ impl Processor for LLMAssistantContextAggregator {
                     FrameDirection::Downstream => ctx.send_downstream(frame),
                     FrameDirection::Upstream => ctx.send_upstream(frame),
                 }
+            }
+
+            FrameEnum::LLMSetToolChoice(ref choice) => {
+                self.context
+                    .lock()
+                    .await
+                    .set_tool_choice(Some(choice.tool_choice.clone()));
+                ctx.send(frame, direction);
             }
 
             // LLMSetToolsFrame -- update tools on shared context
@@ -699,6 +1123,72 @@ mod tests {
         assert!(matches!(end, FrameEnum::LLMFullResponseEnd(_)));
     }
 
+    #[tokio::test]
+    async fn markers_record_immediate_spoken_and_silent_turns() {
+        use crate::frames::{LLMMarkerFrame, LLMMarkerResponseFrame, LLMTextFrame};
+
+        let context = Arc::new(Mutex::new(LLMContext::new()));
+        let mut agg = LLMAssistantContextAggregator::new(context.clone());
+        let (ctx, _down, _up) = make_ctx();
+        let dir = FrameDirection::Downstream;
+        for f in [
+            FrameEnum::from(LLMFullResponseStartFrame::new()),
+            LLMMarkerFrame::new("wait".into(), true).into(),
+            LLMFullResponseEndFrame::new().into(),
+            LLMFullResponseStartFrame::new().into(),
+            LLMMarkerFrame::new("complete".into(), false).into(),
+            LLMTextFrame::new("answer".into()).into(),
+            LLMFullResponseEndFrame::new().into(),
+            LLMFullResponseStartFrame::new().into(),
+            LLMMarkerFrame::new("complete".into(), false).into(),
+            LLMMarkerResponseFrame::new(String::new(), None, Some("silent".into()), vec![]).into(),
+            LLMFullResponseEndFrame::new().into(),
+        ] {
+            agg.process(f, dir, &ctx).await;
+        }
+        assert_eq!(
+            context.lock().await.get_messages(),
+            &[
+                json!({"role":"assistant","content":"wait"}),
+                json!({"role":"assistant","content":"complete answer"})
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn user_context_seeds_messages_tools_and_choice_without_running() {
+        let mut initial = LLMContext::with_all(
+            vec![json!({"role":"user","content":"earlier"})],
+            Some(vec![json!({"type":"function"})]),
+            Some("persona".into()),
+        );
+        initial.set_tool_choice(Some(json!("required")));
+        let mut agg = LLMUserContextAggregator::new(Arc::new(Mutex::new(initial)));
+        let (ctx, mut down, _) = make_ctx();
+        agg.process(
+            crate::frames::StartFrame::default().into(),
+            FrameDirection::Downstream,
+            &ctx,
+        )
+        .await;
+        assert!(matches!(down.try_recv(), Ok(FrameEnum::Start(_))));
+        assert!(matches!(down.try_recv(),Ok(FrameEnum::LLMSetTools(f)) if f.tools.len()==1));
+        assert!(
+            matches!(down.try_recv(),Ok(FrameEnum::LLMSetToolChoice(f)) if f.tool_choice=="required")
+        );
+        let FrameEnum::LLMMessagesUpdate(update) = down.try_recv().unwrap() else {
+            panic!("missing seed history");
+        };
+        assert_eq!(
+            update.messages,
+            vec![
+                json!({"role":"system","content":"persona"}),
+                json!({"role":"user","content":"earlier"})
+            ]
+        );
+        assert_eq!(update.run_llm, Some(false));
+    }
+
     // -- LLMUserContextAggregator tests ---------------------------------------
 
     #[tokio::test]
@@ -757,7 +1247,107 @@ mod tests {
         assert_eq!(c.get_messages()[0]["content"], "Hello world");
     }
 
+    #[tokio::test]
+    async fn finalization_with_or_without_text_completes_only_one_turn() {
+        let context = Arc::new(Mutex::new(LLMContext::new()));
+        let mut agg = LLMUserContextAggregator::new(context.clone());
+        let (ctx, mut drx, _) = make_ctx();
+        let direction = FrameDirection::Downstream;
+        for (text, inline) in [("first", false), ("second", true)] {
+            let mut transcript = crate::frames::TranscriptionFrame::new(text, "user", "");
+            transcript.finalized = inline;
+            agg.process(transcript.into(), direction, &ctx).await;
+            if !inline {
+                assert!(drx.try_recv().is_err());
+                agg.process(
+                    crate::frames::TranscriptionFinalizedFrame::new("user", "").into(),
+                    direction,
+                    &ctx,
+                )
+                .await;
+            }
+            let FrameEnum::LLMMessagesAppend(message) = drx.try_recv().unwrap() else {
+                panic!("expected a committed user turn");
+            };
+            assert_eq!(message.messages[0]["content"], text);
+            agg.process(
+                crate::frames::UserStoppedSpeakingFrame::new().into(),
+                direction,
+                &ctx,
+            )
+            .await;
+            assert!(matches!(
+                drx.try_recv().unwrap(),
+                FrameEnum::UserStoppedSpeaking(_)
+            ));
+            assert!(drx.try_recv().is_err());
+        }
+        assert_eq!(context.lock().await.message_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn external_turn_completion_waits_for_text_after_vad_stop() {
+        let context = Arc::new(Mutex::new(LLMContext::new()));
+        let mut agg = LLMUserContextAggregator::new(context).with_external_turn_completion(true);
+        let (ctx, mut drx, _) = make_ctx();
+        let direction = FrameDirection::Downstream;
+        agg.process(
+            crate::frames::TranscriptionFrame::new("first", "user", "").into(),
+            direction,
+            &ctx,
+        )
+        .await;
+        agg.process(
+            crate::frames::UserStoppedSpeakingFrame::new().into(),
+            direction,
+            &ctx,
+        )
+        .await;
+        assert!(matches!(
+            drx.try_recv().unwrap(),
+            FrameEnum::UserStoppedSpeaking(_)
+        ));
+        assert!(drx.try_recv().is_err());
+
+        let mut final_text = crate::frames::TranscriptionFrame::new("part", "user", "");
+        final_text.finalized = true;
+        agg.process(final_text.into(), direction, &ctx).await;
+        let FrameEnum::LLMMessagesAppend(message) = drx.try_recv().unwrap() else {
+            panic!("expected the complete user turn");
+        };
+        assert_eq!(message.messages[0]["content"], "first part");
+    }
+
     // -- LLMAssistantContextAggregator tests ----------------------------------
+
+    #[tokio::test]
+    async fn inline_pdf_separates_text_fragments_without_ending_the_assistant_turn() {
+        let context = Arc::new(Mutex::new(LLMContext::new()));
+        let mut agg = LLMAssistantContextAggregator::new(context.clone());
+        let (ctx, _drx, _urx) = make_ctx();
+        let attachment = json!({"role":"user","content":[{"type":"file_base64","file":{
+            "file_data":"data:application/pdf;base64,JVBERg==","filename":"","mime_type":"application/pdf"
+        }}]});
+        let mut append = LLMMessagesAppendFrame::new(vec![attachment.clone()]);
+        append.run_llm = Some(false);
+        for frame in [
+            LLMFullResponseStartFrame::new().into(),
+            TextFrame::new("Before").into(),
+            append.into(),
+            TextFrame::new("After").into(),
+            LLMFullResponseEndFrame::new().into(),
+        ] {
+            agg.process(frame, FrameDirection::Downstream, &ctx).await;
+        }
+        assert_eq!(
+            context.lock().await.get_messages(),
+            [
+                json!({"role":"assistant","content":"Before"}),
+                attachment,
+                json!({"role":"assistant","content":"After"})
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn assistant_aggregator_tracks_response() {

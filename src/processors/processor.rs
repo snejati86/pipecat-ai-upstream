@@ -77,6 +77,7 @@ pub struct ProcessorContext {
     /// Generation ID — incremented on pipeline reconfiguration.
     /// Processors can use this to invalidate cached state.
     generation_id: u64,
+    pub(crate) tracing_context: Option<crate::observers::TracingContext>,
 }
 
 impl ProcessorContext {
@@ -93,6 +94,7 @@ impl ProcessorContext {
             cancel_token,
             interruption_token: CancellationToken::new(),
             generation_id,
+            tracing_context: None,
         }
     }
 

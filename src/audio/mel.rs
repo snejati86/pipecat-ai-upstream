@@ -21,74 +21,63 @@ const HOP_LENGTH: usize = 160;
 /// Number of mel filterbank bins.
 const N_MELS: usize = 80;
 /// Expected sample rate.
-const SAMPLE_RATE: f32 = 16000.0;
+const SAMPLE_RATE: f64 = 16000.0;
 /// Maximum number of frames for Smart Turn (8 seconds at 16kHz).
 pub const MAX_FRAMES: usize = 800;
 
 /// Compute a Hann window of the given size.
-fn hann_window(size: usize) -> Vec<f32> {
+fn hann_window(size: usize) -> Vec<f64> {
     (0..size)
         .map(|i| {
-            let x = std::f32::consts::PI * 2.0 * i as f32 / size as f32;
+            let x = std::f64::consts::TAU * i as f64 / size as f64;
             0.5 * (1.0 - x.cos())
         })
         .collect()
 }
 
-/// Convert frequency in Hz to mel scale (HTK formula).
-fn hz_to_mel(hz: f32) -> f32 {
-    2595.0 * (1.0 + hz / 700.0).log10()
-}
-
-/// Convert mel scale to frequency in Hz (HTK formula).
-fn mel_to_hz(mel: f32) -> f32 {
-    700.0 * (10.0_f32.powf(mel / 2595.0) - 1.0)
-}
-
-/// Build a mel filterbank matrix [n_mels, n_fft/2+1].
-fn mel_filterbank() -> Vec<Vec<f32>> {
-    let n_freqs = N_FFT / 2 + 1; // 201
-    let mel_low = hz_to_mel(0.0);
-    let mel_high = hz_to_mel(SAMPLE_RATE / 2.0);
-
-    // n_mels + 2 equally spaced points in mel scale
-    let n_points = N_MELS + 2;
-    let mel_points: Vec<f32> = (0..n_points)
-        .map(|i| mel_low + (mel_high - mel_low) * i as f32 / (n_points - 1) as f32)
-        .collect();
-
-    // Convert back to Hz and then to FFT bin indices
-    let hz_points: Vec<f32> = mel_points.iter().map(|&m| mel_to_hz(m)).collect();
-    let bin_points: Vec<f32> = hz_points
-        .iter()
-        .map(|&hz| hz * N_FFT as f32 / SAMPLE_RATE)
-        .collect();
-
-    let mut filters = vec![vec![0.0f32; n_freqs]; N_MELS];
-
-    for i in 0..N_MELS {
-        let left = bin_points[i];
-        let center = bin_points[i + 1];
-        let right = bin_points[i + 2];
-
-        for (j, bin) in filters[i].iter_mut().enumerate() {
-            let freq = j as f32;
-            if freq >= left && freq <= center && center > left {
-                *bin = (freq - left) / (center - left);
-            } else if freq > center && freq <= right && right > center {
-                *bin = (right - freq) / (right - center);
-            }
-        }
+/// Slaney mel scale, linear below 1 kHz and logarithmic above it.
+fn hz_to_mel(hz: f64) -> f64 {
+    if hz < 1000.0 {
+        hz * 3.0 / 200.0
+    } else {
+        15.0 + (hz / 1000.0).ln() * 27.0 / 6.4_f64.ln()
     }
+}
 
-    filters
+fn mel_to_hz(mel: f64) -> f64 {
+    if mel < 15.0 {
+        mel * 200.0 / 3.0
+    } else {
+        1000.0 * ((mel - 15.0) * 6.4_f64.ln() / 27.0).exp()
+    }
+}
+
+/// Nonzero FFT-bin weights for each area-normalized triangular mel filter.
+fn mel_filterbank() -> Vec<Vec<(usize, f64)>> {
+    let mel_max = hz_to_mel(SAMPLE_RATE / 2.0);
+    let edges: Vec<_> = (0..N_MELS + 2)
+        .map(|i| mel_to_hz(mel_max * i as f64 / (N_MELS + 1) as f64))
+        .collect();
+    edges
+        .windows(3)
+        .map(|edges| {
+            let (low, center, high) = (edges[0], edges[1], edges[2]);
+            (0..=N_FFT / 2)
+                .filter_map(|bin| {
+                    let hz = bin as f64 * SAMPLE_RATE / N_FFT as f64;
+                    let triangle = ((hz - low) / (center - low)).min((high - hz) / (high - center));
+                    (triangle > 0.0).then_some((bin, triangle * 2.0 / (high - low)))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Mel spectrogram computation engine.
 pub struct MelSpectrogram {
-    fft_planner: FftPlanner<f32>,
-    hann: Vec<f32>,
-    filterbank: Vec<Vec<f32>>,
+    fft_planner: FftPlanner<f64>,
+    hann: Vec<f64>,
+    filterbank: Vec<Vec<(usize, f64)>>,
 }
 
 impl MelSpectrogram {
@@ -110,77 +99,72 @@ impl MelSpectrogram {
             return Array2::zeros((N_MELS, 0));
         }
 
-        let fft = self.fft_planner.plan_fft_forward(N_FFT);
-        let n_freqs = N_FFT / 2 + 1;
-
-        // Number of frames from STFT
-        let num_frames = if audio.len() >= N_FFT {
-            (audio.len() - N_FFT) / HOP_LENGTH + 1
-        } else {
-            1
-        };
-
-        let mut mel_spec = Array2::zeros((N_MELS, num_frames));
-
-        for frame_idx in 0..num_frames {
-            let start = frame_idx * HOP_LENGTH;
-
-            // Apply Hann window and zero-pad
-            let mut fft_buffer: Vec<Complex<f32>> = (0..N_FFT)
-                .map(|i| {
-                    let sample = if start + i < audio.len() {
-                        audio[start + i]
-                    } else {
-                        0.0
-                    };
-                    Complex::new(sample * self.hann[i], 0.0)
-                })
-                .collect();
-
-            // FFT in-place
-            fft.process(&mut fft_buffer);
-
-            // Power spectrum: |STFT|^2
-            let power: Vec<f32> = fft_buffer[..n_freqs].iter().map(|c| c.norm_sqr()).collect();
-
-            // Apply mel filterbank
-            for (mel_idx, filter) in self.filterbank.iter().enumerate() {
-                let mut sum = 0.0f32;
-                for (j, &p) in power.iter().enumerate() {
-                    sum += filter[j] * p;
-                }
-                mel_spec[[mel_idx, frame_idx]] = sum;
-            }
-        }
-
-        // Log scale
-        let max_val = mel_spec.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let log_offset = (max_val - 8.0).max(f32::NEG_INFINITY);
-
-        mel_spec.mapv_inplace(|v| {
-            let log_v = (v.max(1e-10)).log10();
-            let clamped = log_v.max(log_offset);
-            (clamped + 4.0) / 4.0
-        });
-
-        mel_spec
+        let num_frames = audio.len().saturating_sub(N_FFT) / HOP_LENGTH + 1;
+        self.features(audio, num_frames)
     }
 
-    /// Compute log-mel spectrogram padded/truncated to `[80, MAX_FRAMES]` for Smart Turn.
+    /// Compute the Whisper features used by Pipecat Smart Turn v3.2.
+    /// Keep the last eight seconds and left-pad shorter clips with silence.
     pub fn compute_padded(&mut self, audio: &[f32]) -> Array2<f32> {
-        let mel = self.compute(audio);
-        let (n_mels, n_frames) = mel.dim();
+        const WINDOW_SAMPLES: usize = MAX_FRAMES * HOP_LENGTH;
+        if audio.len() >= WINDOW_SAMPLES {
+            return self.features(&audio[audio.len() - WINDOW_SAMPLES..], MAX_FRAMES);
+        }
+        let mut padded = vec![0.0; WINDOW_SAMPLES];
+        padded[WINDOW_SAMPLES - audio.len()..].copy_from_slice(audio);
+        self.features(&padded, MAX_FRAMES)
+    }
 
-        let mut padded = Array2::zeros((n_mels, MAX_FRAMES));
+    fn features(&mut self, audio: &[f32], num_frames: usize) -> Array2<f32> {
+        let count = audio.len() as f64;
+        let mean = (audio.iter().map(|&x| f64::from(x)).sum::<f64>() / count) as f32;
+        let variance = (audio
+            .iter()
+            .map(|&x| f64::from((x - mean).powi(2)))
+            .sum::<f64>()
+            / count) as f32;
+        let scale = (variance + 1e-7).sqrt();
+        let normalized: Vec<_> = audio
+            .iter()
+            .map(|x| f64::from((x - mean) / scale))
+            .collect();
 
-        let copy_frames = n_frames.min(MAX_FRAMES);
-        for m in 0..n_mels {
-            for f in 0..copy_frames {
-                padded[[m, f]] = mel[[m, f]];
+        // Center each FFT window on a hop boundary. Reflect padding excludes the
+        // endpoints, just like NumPy's reflect mode, including for short clips.
+        let last = normalized.len() - 1;
+        let period = 2 * last.max(1);
+        let padded: Vec<_> = (0..normalized.len() + N_FFT)
+            .map(|i| {
+                let distance = i.abs_diff(N_FFT / 2) % period;
+                normalized[distance.min(period - distance).min(last)]
+            })
+            .collect();
+
+        let fft = self.fft_planner.plan_fft_forward(N_FFT);
+        let mut window = vec![Complex::default(); N_FFT];
+        let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
+        let mut power = [0.0; N_FFT / 2 + 1];
+        let mut log_mel = Array2::zeros((N_MELS, num_frames));
+        let mut peak = f32::NEG_INFINITY;
+        for frame in 0..num_frames {
+            let start = frame * HOP_LENGTH;
+            for ((bin, &weight), &sample) in window.iter_mut().zip(&self.hann).zip(&padded[start..])
+            {
+                *bin = Complex::new(sample * weight, 0.0);
+            }
+            fft.process_with_scratch(&mut window, &mut scratch);
+            for (p, bin) in power.iter_mut().zip(&window) {
+                *p = bin.norm_sqr();
+            }
+            for (mel, weights) in self.filterbank.iter().enumerate() {
+                let energy: f64 = weights.iter().map(|&(i, w)| power[i] * w).sum();
+                let value = energy.max(1e-10).log10() as f32;
+                peak = peak.max(value);
+                log_mel[[mel, frame]] = value;
             }
         }
-
-        padded
+        log_mel.mapv_inplace(|value| (value.max(peak - 8.0) + 4.0) / 4.0);
+        log_mel
     }
 }
 
@@ -208,14 +192,15 @@ mod tests {
     fn test_mel_filterbank_shape() {
         let fb = mel_filterbank();
         assert_eq!(fb.len(), N_MELS);
-        assert_eq!(fb[0].len(), N_FFT / 2 + 1);
+        assert!(fb.iter().all(|filter| !filter.is_empty()));
     }
 
     #[test]
     fn test_mel_filterbank_non_negative() {
         let fb = mel_filterbank();
         for filter in &fb {
-            for &val in filter {
+            for &(bin, val) in filter {
+                assert!(bin <= N_FFT / 2);
                 assert!(val >= 0.0, "Mel filter values must be non-negative");
             }
         }
@@ -266,9 +251,37 @@ mod tests {
         let audio = vec![0.0f32; 1600]; // 100ms
         let result = mel.compute_padded(&audio);
         assert_eq!(result.dim(), (N_MELS, MAX_FRAMES));
-        // Later frames should be zero (padding)
-        // Padded region — later frames should be near zero but exact values
-        // depend on FFT windowing, so we just check it didn't panic above.
+        assert!(result.iter().all(|&v| v == -1.5));
+    }
+
+    #[test]
+    fn smart_turn_matches_pipecat_1_18_whisper_features() {
+        let audio: Vec<_> = (0..2400).map(|i| ((i % 41) as f32 - 17.0) / 32.0).collect();
+        let mut extractor = MelSpectrogram::new();
+        let features = extractor.compute_padded(&audio);
+        // Produced with 1.18.0's compute_whisper_log_mel_features on the same
+        // waveform left-padded to 128000 samples. Check silence, onset and end.
+        for (mel, frame, expected) in [
+            (0, 0, 0.856562),
+            (15, 400, 0.01649147),
+            (6, 784, 1.0127838),
+            (0, 785, 1.6298434),
+            (9, 785, 1.8847617),
+            (14, 786, 0.9369245),
+            (24, 795, 0.81478727),
+            (49, 794, 1.387512),
+            (79, 799, 1.2755911),
+        ] {
+            let actual = features[[mel, frame]];
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "mel {mel}, frame {frame}: {actual}"
+            );
+        }
+        let mut extended = vec![1.0; 123];
+        extended.resize(123 + 128000 - audio.len(), 0.0);
+        extended.extend(audio);
+        assert_eq!(extractor.compute_padded(&extended), features);
     }
 
     #[test]

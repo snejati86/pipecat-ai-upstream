@@ -35,6 +35,8 @@ use async_trait::async_trait;
 use crate::frames::FrameKind;
 use crate::processors::FrameDirection;
 
+use super::FrameSignal;
+
 /// Event data for frame processing in the pipeline.
 ///
 /// Represents an event where a frame is being processed by a processor. This
@@ -95,12 +97,18 @@ pub struct FramePushed {
 /// - Analytics and telemetry
 /// - Testing and verification
 ///
-/// Observers are passed to a `PipelineTask` via the `observers` parameter.
+/// Register observers using `ChannelPipeline::with_options`.
 ///
-/// Both methods have default no-op implementations, so observers only need to
+/// Methods have default no-op implementations, so observers only need to
 /// implement the callbacks they care about.
 #[async_trait]
 pub trait Observer: Send + Sync {
+    /// Supply the conversation context for automatic service tracing.
+    /// The pipeline uses the first observer that supplies a context.
+    fn tracing_context(&self) -> Option<super::TracingContext> {
+        None
+    }
+
     /// Called when a frame is being processed by a processor.
     ///
     /// This method is invoked before a processor handles the frame. Implement
@@ -112,6 +120,12 @@ pub trait Observer: Send + Sync {
     /// * `data` - Event data containing details about the frame processing,
     ///   including the processor identity, frame identity, direction, and timestamp.
     async fn on_process_frame(&self, _data: &FrameProcessed) {}
+
+    /// Report the duration of a processor's successful setup.
+    async fn on_processor_setup(&self, _data: &crate::pipeline::ProcessorSetup) {}
+
+    /// Report the completed pipeline setup and its component timings.
+    async fn on_pipeline_setup(&self, _data: &crate::pipeline::PipelineSetup) {}
 
     /// Called when a frame is pushed from one processor to another.
     ///
@@ -126,6 +140,12 @@ pub trait Observer: Send + Sync {
     ///   including source and destination processors, frame identity, direction,
     ///   timestamp, and the frame kind.
     async fn on_push_frame(&self, _data: &FramePushed) {}
+
+    /// Report a typed speech, error, metrics or tool event on its first observed transfer.
+    async fn on_signal(&self, _transfer: &FramePushed, _signal: &FrameSignal) {}
+
+    /// Release observer resources when observation ends. This callback must return promptly.
+    fn on_pipeline_shutdown(&self) {}
 }
 
 #[cfg(test)]

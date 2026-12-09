@@ -108,6 +108,8 @@ pub struct UsageInfo {
 pub struct PromptTokensDetails {
     #[serde(default)]
     pub cached_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,11 +143,104 @@ pub struct CompletionMessage {
 // LlmProtocol trait
 // ---------------------------------------------------------------------------
 
+/// Validate a direct canonical PDF attachment without retaining its decoded bytes.
+pub(crate) fn validate_inline_pdf_data_url(url: &str) -> Result<(), &'static str> {
+    let encoded = crate::utils::helpers::data_url_base64(url, "application/pdf")?;
+    let mut reader = base64::read::DecoderReader::new(
+        encoded.as_bytes(),
+        &base64::engine::general_purpose::STANDARD,
+    );
+    std::io::copy(&mut reader, &mut std::io::sink())
+        .map(|_| ())
+        .map_err(|_| "Invalid base64 PDF data")
+}
+
+/// Convert canonical Pipecat attachment parts in the private provider request.
+fn adapt_file_parts(body: &mut serde_json::Value, inline_pdf: bool) -> Result<(), &'static str> {
+    let Some(messages) = body
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for message in messages {
+        let Some(parts) = message
+            .get_mut("content")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for part in parts {
+            match part.get("type").and_then(serde_json::Value::as_str) {
+                Some("file_url") => {
+                    return Err("URL-backed file attachments require a file resolver")
+                }
+                Some("file_base64") if !inline_pdf => {
+                    return Err("This LLM protocol does not support inline files")
+                }
+                Some("file_base64") => {}
+                _ => continue,
+            }
+            let file = part
+                .get_mut("file")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or("Missing inline file descriptor")?;
+            if !file
+                .get("mime_type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case("application/pdf"))
+            {
+                return Err("The inline file adapter supports application/pdf");
+            }
+            let data_url = file
+                .get("file_data")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Inline PDF file_data must be a PDF base64 data URL")?;
+            validate_inline_pdf_data_url(data_url)?;
+            if !file
+                .entry("filename")
+                .or_insert_with(|| "".into())
+                .is_string()
+            {
+                return Err("Inline PDF filename must be a string");
+            }
+            // Retain the already-owned data URL without copying its base64 payload.
+            file.retain(|k, _| k == "filename" || k == "file_data");
+            let object = part.as_object_mut().expect("validated file part");
+            object.retain(|k, _| k == "type" || k == "file");
+            object.insert("type".into(), "file".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn finalize_request<P: LlmProtocol>(
+    protocol: &P,
+    base_url: &str,
+    body: &mut serde_json::Value,
+) -> Result<(), &'static str> {
+    adapt_file_parts(body, protocol.supports_inline_pdf())?;
+    protocol.adapt_request(base_url, body);
+    Ok(())
+}
+
 /// Trait capturing behavioral variation between LLM providers.
 ///
 /// All methods have default implementations for OpenAI-compatible behavior.
 /// Override specific methods for providers with different APIs (e.g., Azure).
 pub trait LlmProtocol: Send + Sync + 'static {
+    /// Opt in when provisional requests are side-effect-free and the stream
+    /// uses canonical OpenAI chat-completion text and function-call deltas.
+    fn supports_eager_streaming(&self) -> bool {
+        false
+    }
+
+    /// Accept inline PDF attachments encoded as OpenAI Chat Completions file parts.
+    /// Other OpenAI-compatible endpoints must opt in explicitly.
+    fn supports_inline_pdf(&self) -> bool {
+        false
+    }
+
     /// Human-readable provider name (e.g., "OpenAI", "Groq").
     fn service_name(&self) -> &'static str;
 
@@ -160,7 +255,7 @@ pub trait LlmProtocol: Send + Sync + 'static {
     /// Default appends `/chat/completions` to the base URL. Providers should
     /// include any path prefix (e.g., `/v1`) in their [`default_base_url`].
     fn streaming_url(&self, base_url: &str, _model: &str) -> String {
-        format!("{}/chat/completions", base_url)
+        format!("{}/chat/completions", base_url.trim_end_matches('/'))
     }
 
     /// Build the non-streaming endpoint URL (for `run_inference`).
@@ -180,6 +275,18 @@ pub trait LlmProtocol: Send + Sync + 'static {
     /// The default returns an empty map.
     fn extra_body_fields(&self) -> serde_json::Map<String, serde_json::Value> {
         serde_json::Map::new()
+    }
+
+    /// Whether requests can include messages with the OpenAI developer role.
+    fn supports_developer_role(&self) -> bool {
+        true
+    }
+
+    /// Finalize a streaming or one-shot request before the client sends it.
+    fn adapt_request(&self, _base_url: &str, body: &mut serde_json::Value) {
+        if !self.supports_developer_role() {
+            convert_developer_messages(body);
+        }
     }
 
     /// Build the streaming request body.
@@ -288,5 +395,72 @@ pub trait LlmProtocol: Send + Sync + 'static {
             "tool_call_id": tool_call_id,
             "content": result,
         })
+    }
+}
+
+/// Providers that predate the developer role receive these messages as user messages.
+pub(crate) fn convert_developer_messages(body: &mut serde_json::Value) {
+    if let Some(messages) = body
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for message in messages {
+            if message["role"] == "developer" {
+                message["role"] = "user".into();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use crate::services::{deepgram_llm::DeepgramLlmProtocol, openai::OpenAiProtocol};
+    use serde_json::json;
+
+    #[test]
+    fn validates_inline_pdf_headers_and_base64_without_fetching() {
+        assert!(
+            validate_inline_pdf_data_url("data:Application/PDF;charset=utf-8;BASE64,JVBERg==")
+                .is_ok()
+        );
+        for malformed in [
+            "https://example.invalid/report.pdf",
+            "data:image/png;base64,JVBERg==",
+            "data:application/pdf;charset=;base64,JVBERg==",
+            "data:application/pdf,JVBERg==",
+            "data:application/pdf;base64,!invalid",
+            "data:application/pdf;base64,JVBERg==c3VyYQ==",
+        ] {
+            assert!(
+                validate_inline_pdf_data_url(malformed).is_err(),
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_pdf_is_adapted_only_by_an_opted_in_protocol() {
+        let data = "data:application/pdf;base64,JVBERg==";
+        let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,eA=="}});
+        let source = json!([{"role":"user","content":[image,{"type":"text","text":"Read this"},
+            {"type":"file_base64","file":{"mime_type":"application/pdf","file_data":data,"filename":"report.pdf"}}]}]);
+        let messages = source.as_array().unwrap();
+        let openai = OpenAiProtocol;
+        let mut body = openai.build_streaming_body("model", messages, &None, &None, None, None);
+        finalize_request(&openai, "", &mut body).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([image,{"type":"text","text":"Read this"},
+            {"type":"file","file":{"filename":"report.pdf","file_data":data}}])
+        );
+        assert_eq!(source[0]["content"][2]["type"], "file_base64");
+
+        let other = DeepgramLlmProtocol::default();
+        let mut unsupported =
+            other.build_inference_body("model", messages, &None, &None, None, None);
+        assert!(finalize_request(&other, "", &mut unsupported).is_err());
+        let mut remote = json!({"messages":[{"role":"user","content":[{"type":"file_url","file":{"mime_type":"application/pdf","url":"https://example.invalid/report"}}]}]});
+        assert!(finalize_request(&openai, "", &mut remote).is_err());
     }
 }

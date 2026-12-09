@@ -36,16 +36,14 @@ pub struct SmartTurn {
 impl SmartTurn {
     /// Create a Smart Turn instance from a model file path.
     ///
-    /// Unlike Silero VAD, Smart Turn doesn't have a standard download URL yet,
-    /// so the model path must be provided explicitly.
+    /// Expects a Smart Turn v3 model with a probability output, such as
+    /// `smart-turn-v3.2-cpu.onnx` shipped with Python Pipecat 1.18.
     pub fn from_path(model_path: &Path) -> Result<Self, SmartTurnError> {
         if !model_path.exists() {
             return Err(SmartTurnError::ModelNotFound(model_path.to_path_buf()));
         }
 
-        let session = Session::builder()?
-            .with_intra_threads(1)?
-            .commit_from_file(model_path)?;
+        let session = crate::audio::models::load_onnx_session(model_path)?;
 
         Ok(Self {
             session,
@@ -89,13 +87,13 @@ impl SmartTurn {
             .session
             .run(ort::inputs!["input_features" => input_value])?;
 
-        // Extract probability
-        let output = outputs[0].try_extract_array::<f32>()?;
-        let raw = output.iter().next().copied().unwrap_or(0.0);
-
-        // Apply sigmoid if the model outputs logits
-        let probability = 1.0 / (1.0 + (-raw).exp());
-
+        // The Smart Turn v3 graph already applies the sigmoid.
+        let probability = outputs[0].try_extract_scalar::<f32>()?;
+        if !(0.0..=1.0).contains(&probability) {
+            return Err(SmartTurnError::InvalidInput(format!(
+                "Model returned an invalid probability: {probability}"
+            )));
+        }
         Ok(probability)
     }
 }

@@ -5,6 +5,30 @@
 
 #![cfg(feature = "smart-turn")]
 
+/// Compare both ONNX sessions in one process with the models distributed in
+/// pipecat-ai==1.18.0. The reference values come from that release's Python
+/// Whisper feature extractor and ONNX Runtime CPU inference.
+#[test]
+#[ignore = "set PIPECAT_118_AUDIO_DIR to the installed pipecat/audio directory"]
+fn test_pipecat_118_model_predictions() {
+    use pipecat::audio::{smart_turn::SmartTurn, vad::silero::SileroVAD};
+    use std::path::PathBuf;
+
+    let root =
+        PathBuf::from(std::env::var_os("PIPECAT_118_AUDIO_DIR").expect("PIPECAT_118_AUDIO_DIR"));
+    let mut vad = SileroVAD::from_path(&root.join("vad/data/silero_vad.onnx")).unwrap();
+    let mut turn =
+        SmartTurn::from_path(&root.join("turn/smart_turn/data/smart-turn-v3.2-cpu.onnx")).unwrap();
+
+    let speech = vad.process(&[0.0; 512]).unwrap();
+    assert!((speech - 0.001_669_794_3).abs() < 1e-5, "{speech}");
+    let silence = turn.predict(&[0.0; 1600]).unwrap();
+    assert!((silence - 0.987_036_7).abs() < 0.002, "{silence}");
+    let audio: Vec<f32> = (0..4000).map(|i| (i % 523 - 261) as f32 / 300.0).collect();
+    let probability = turn.predict(&audio).unwrap();
+    assert!((probability - 0.982_991_4).abs() < 0.002, "{probability}");
+}
+
 // ---------------------------------------------------------------------------
 // Mel spectrogram tests
 // ---------------------------------------------------------------------------

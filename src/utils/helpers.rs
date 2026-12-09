@@ -3,16 +3,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-/// Generate a formatted ISO8601-like timestamp string.
-///
-/// Returns a string in the format "SECONDS.MILLISZ" using SystemTime.
+/// Generate a UTC timestamp formatted as RFC 3339.
 pub fn now_iso8601() -> String {
-    let duration = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = duration.as_secs();
-    let millis = duration.subsec_millis();
-    format!("{}.{:03}Z", secs, millis)
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .expect("current UTC time fits RFC 3339")
 }
 
 /// Generate a unique ID string with an optional prefix.
@@ -35,6 +32,36 @@ pub fn encode_base64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
+/// Borrow the encoded body of an inline file after matching its declared MIME.
+pub(crate) fn data_url_base64<'a>(url: &'a str, mime: &str) -> Result<&'a str, &'static str> {
+    let (header, payload) = url
+        .strip_prefix("data:")
+        .and_then(|s| s.split_once(','))
+        .ok_or("Invalid base64 data URL")?;
+    let (content_type, encoding) = header.rsplit_once(';').ok_or("Invalid base64 data URL")?;
+    let mut fields = content_type.split(';');
+    let matches_mime = fields
+        .next()
+        .is_some_and(|field| field.eq_ignore_ascii_case(mime));
+    let valid_parameters = fields.all(|param| {
+        param.split_once('=').is_some_and(|(key, value)| {
+            mime_token(key) && !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic())
+        })
+    });
+    if matches_mime && valid_parameters && encoding.eq_ignore_ascii_case("base64") {
+        Ok(payload)
+    } else {
+        Err("Data URL does not match the file MIME type or base64 encoding")
+    }
+}
+
+pub(crate) fn mime_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 /// Decode a base64 string to bytes using the standard alphabet.
 ///
 /// Returns `None` if the input is not valid base64.
@@ -51,7 +78,8 @@ mod tests {
     fn test_now_iso8601_format() {
         let ts = now_iso8601();
         assert!(ts.ends_with('Z'));
-        assert!(ts.contains('.'));
+        assert!(ts.contains('T'));
+        assert_eq!(ts.as_bytes()[4], b'-');
     }
 
     #[test]

@@ -239,8 +239,11 @@ impl PlivoFrameSerializer {
     fn resample_and_encode(&self, pcm_bytes: &[u8]) -> Vec<u8> {
         // 1. LE bytes -> i16 samples
         let samples: Vec<i16> = pcm_bytes
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
             .collect();
 
         // 2. Resample from pipeline rate to Plivo rate

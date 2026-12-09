@@ -6,6 +6,9 @@
 //! Provides `AudioResampler` which wraps rubato's `SincFixedIn<f32>` with
 //! a residual input buffer, and `pcm16_to_f32` for PCM16 LE to f32 conversion.
 
+mod sinc;
+pub use sinc::{ResampleError, SincAudioResampler, SincStreamAudioResampler};
+
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };

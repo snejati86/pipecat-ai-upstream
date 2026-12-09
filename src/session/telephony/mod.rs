@@ -127,6 +127,9 @@ impl TelephonySession {
         let (pipeline, output_rx, bot_speaking_tx) =
             super::prepare_session(processors, &params).await;
 
+        pipeline
+            .send(crate::frames::ClientConnectedFrame::new().into())
+            .await;
         let pipeline_input = pipeline.input().clone();
 
         let (ws_sender, ws_receiver) = self.socket.split();
@@ -143,6 +146,7 @@ impl TelephonySession {
             output_rx,
             bot_speaking_tx,
             silence_timeout,
+            params.audio_out_volume,
         ));
 
         // Wait for reader to finish (call ended), then shut down
@@ -257,8 +261,10 @@ async fn writer_task(
     mut output_rx: crate::pipeline::channel::PriorityReceiver,
     bot_speaking_tx: tokio::sync::watch::Sender<bool>,
     silence_timeout: Duration,
+    audio_out_volume: f32,
 ) {
     let mut bot_speaking = false;
+    let mut volume = super::volume::OutputVolume::new(audio_out_volume);
     let mut silence_deadline: Option<tokio::time::Instant> = None;
 
     loop {
@@ -283,9 +289,10 @@ async fn writer_task(
             // Frame from pipeline
             directed = output_rx.recv() => {
                 let Some(directed) = directed else { break };
+                let Some(frame) = volume.process(directed.frame) else { continue; };
 
                 // Detect bot speaking from OutputAudioRaw frames
-                if matches!(&directed.frame, FrameEnum::OutputAudioRaw(_)) {
+                if matches!(&frame, FrameEnum::OutputAudioRaw(_)) {
                     silence_deadline = Some(
                         tokio::time::Instant::now() + silence_timeout
                     );
@@ -297,7 +304,7 @@ async fn writer_task(
                 }
 
                 // Serialize and send to WebSocket
-                if let Some(serialized) = serializer.serialize(&directed.frame) {
+                if let Some(serialized) = serializer.serialize(&frame) {
                     let msg = match serialized {
                         SerializedFrame::Text(t) => WsMsg::Text(t.into()),
                         SerializedFrame::Binary(b) => WsMsg::Binary(b.into()),

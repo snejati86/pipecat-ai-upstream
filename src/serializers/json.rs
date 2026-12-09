@@ -153,6 +153,8 @@ struct WireCancelIn {
 struct WireErrorIn {
     error: String,
     fatal: bool,
+    #[serde(default)]
+    category: crate::frames::ErrorCategory,
 }
 
 // ---------------------------------------------------------------------------
@@ -277,11 +279,14 @@ fn serialize_frame_to_json(frame: &FrameEnum) -> Option<String> {
         }
         // ErrorFrame -- simple, use json! macro.
         FrameEnum::Error(f) => {
-            let json = serde_json::json!({
+            let mut json = serde_json::json!({
                 "type": "error",
                 "error": &f.error,
                 "fatal": f.fatal,
             });
+            if f.category != crate::frames::ErrorCategory::Unknown {
+                json["category"] = serde_json::to_value(f.category).ok()?;
+            }
             serde_json::to_string(&json).ok()
         }
         _ => {
@@ -358,7 +363,11 @@ fn deserialize_frame_from_json(text: &str) -> Option<FrameEnum> {
         }
         "error" => {
             let w: WireErrorIn = serde_json::from_value(wire.payload).ok()?;
-            Some(FrameEnum::Error(ErrorFrame::new(w.error, w.fatal)))
+            Some(
+                ErrorFrame::new(w.error, w.fatal)
+                    .with_category(w.category)
+                    .into(),
+            )
         }
         other => {
             warn!("JsonFrameSerializer: unknown frame type '{}'", other);

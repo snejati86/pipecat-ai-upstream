@@ -10,6 +10,7 @@ pub mod plivo;
 pub mod protobuf;
 pub mod telnyx;
 pub mod twilio;
+pub mod upstream_protobuf;
 pub mod vonage;
 
 use crate::frames::FrameEnum;

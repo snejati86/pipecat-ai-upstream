@@ -7,4 +7,13 @@
 //! each processor runs on its own tokio task with priority channels.
 
 pub mod channel;
-pub use channel::{ChannelPipeline, DirectedFrame, PriorityReceiver, PrioritySender};
+mod observe;
+mod output_pump;
+pub mod parallel;
+pub mod service_switcher;
+pub use channel::{
+    ChannelPipeline, DirectedFrame, FlushError, PipelineOptions, PriorityReceiver, PrioritySender,
+};
+
+mod startup;
+pub use startup::{PipelineSetup, PipelineSetupError, ProcessorSetup};

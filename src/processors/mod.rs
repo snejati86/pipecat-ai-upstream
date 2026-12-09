@@ -10,6 +10,7 @@ pub mod aggregators;
 pub mod audio;
 pub mod metrics;
 pub mod processor;
+pub mod tools;
 pub use processor::{Processor, ProcessorContext, ProcessorWeight};
 
 /// Implement `Debug` and `Display` for a processor struct with `id: u64` and `name: String` fields.

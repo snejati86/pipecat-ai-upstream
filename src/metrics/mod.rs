@@ -115,6 +115,40 @@ pub struct TurnMetricsData {
     pub e2e_processing_time_ms: f64,
 }
 
+/// Time spent accumulating text before the first speech segment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextAggregationMetricsData {
+    pub processor: String,
+    pub model: Option<String>,
+    /// Elapsed time in seconds.
+    pub value: f64,
+}
+
+/// The value and service identity for an individual metrics record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MetricRecord {
+    Ttfb(TTFBMetricsData),
+    Processing(ProcessingMetricsData),
+    LlmUsage(LLMUsageMetricsData),
+    TtsUsage(TTSUsageMetricsData),
+    Turn(TurnMetricsData),
+    TextAggregation(TextAggregationMetricsData),
+}
+
+impl MetricRecord {
+    /// Return the processor name and optional model shared by all records.
+    pub fn identity(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::Ttfb(value) => (&value.processor, value.model.as_deref()),
+            Self::Processing(value) => (&value.processor, value.model.as_deref()),
+            Self::LlmUsage(value) => (&value.processor, value.model.as_deref()),
+            Self::TtsUsage(value) => (&value.processor, value.model.as_deref()),
+            Self::Turn(value) => (&value.processor, value.model.as_deref()),
+            Self::TextAggregation(value) => (&value.processor, value.model.as_deref()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

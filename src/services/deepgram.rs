@@ -8,17 +8,14 @@
 //! transcription results are emitted as [`TranscriptionFrame`] (final) or
 //! [`InterimTranscriptionFrame`] (partial) frames.
 //!
-//! # Required dependencies (add to Cargo.toml)
-//!
-//! ```toml
-//! tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
-//! futures-util = "0.3"
-//! url = "2"
-//! chrono = "0.4"
-//! ```
+//! Register ordered final/interim rewrites using
+//! [`DeepgramSTTService::with_transcription_transforms`].
+
+mod flux;
+
+pub use super::deepgram_llm::{DeepgramLLMService, DeepgramLlmProtocol, DeepgramReasoningEffort};
 
 use std::fmt;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -32,15 +29,17 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_util::sync::CancellationToken;
 use tracing;
 
 use crate::frames::frame_enum::FrameEnum;
 use crate::frames::{
-    ErrorFrame, InterimTranscriptionFrame, TranscriptionFrame, UserStartedSpeakingFrame,
-    UserStoppedSpeakingFrame,
+    ErrorFrame, InterimTranscriptionFrame, TranscriptionFinalizedFrame, TranscriptionFrame,
+    UserStartedSpeakingFrame, UserStoppedSpeakingFrame,
 };
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
+use crate::services::shared::transcription::TranscriptionTransforms;
 use crate::services::AIService;
 
 // ---------------------------------------------------------------------------
@@ -143,9 +142,15 @@ type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 // DeepgramSTTService
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum Protocol {
+    Nova,
+    Flux { eager: bool },
+}
+
 /// Deepgram real-time speech-to-text service.
 ///
-/// Connects to `wss://api.deepgram.com/v1/listen` and streams audio over a
+/// The default Nova client connects to `wss://api.deepgram.com/v1/listen` and streams audio over a
 /// WebSocket. Transcription results arrive asynchronously; final results are
 /// pushed as [`TranscriptionFrame`] and interim results as
 /// [`InterimTranscriptionFrame`].
@@ -166,10 +171,14 @@ pub struct DeepgramSTTService {
     // -- Configuration -------------------------------------------------------
     /// Deepgram API key.
     api_key: String,
+    protocol: Protocol,
     /// Deepgram model identifier (e.g. `"nova-2"`).
     model: String,
     /// Optional language code (e.g. `"en"`, `"es"`).
     language: Option<String>,
+    language_hints: Vec<String>,
+    transforms: TranscriptionTransforms,
+    redact_usage: Option<bool>,
     /// Audio sample rate in Hz.
     sample_rate: u32,
     /// Audio encoding string sent to Deepgram (e.g. `"linear16"`).
@@ -199,10 +208,7 @@ pub struct DeepgramSTTService {
     ws_sender: Option<Arc<Mutex<WsSink>>>,
     /// Handle for the background task that reads WebSocket messages.
     ws_reader_task: Option<JoinHandle<()>>,
-    /// Channel used by the reader task to push frames back into the processor.
-    frame_tx: tokio::sync::mpsc::Sender<FrameEnum>,
-    /// Receiving end -- drained in `process` to push frames downstream.
-    frame_rx: tokio::sync::mpsc::Receiver<FrameEnum>,
+    reader_stop: CancellationToken,
 }
 
 impl DeepgramSTTService {
@@ -216,13 +222,16 @@ impl DeepgramSTTService {
     /// - interim_results: `true`
     /// - punctuate: `true`
     pub fn new(api_key: impl Into<String>) -> Self {
-        let (frame_tx, frame_rx) = tokio::sync::mpsc::channel(256);
         Self {
             id: crate::utils::base_object::obj_id(),
             name: "DeepgramSTTService".to_string(),
             api_key: api_key.into(),
+            protocol: Protocol::Nova,
             model: "nova-2".to_string(),
             language: Some("en".to_string()),
+            language_hints: Vec::new(),
+            transforms: TranscriptionTransforms::default(),
+            redact_usage: None,
             sample_rate: 16000,
             encoding: "linear16".to_string(),
             channels: 1,
@@ -236,9 +245,46 @@ impl DeepgramSTTService {
             base_url: None,
             ws_sender: None,
             ws_reader_task: None,
-            frame_tx,
-            frame_rx,
+            reader_stop: CancellationToken::new(),
         }
+    }
+
+    /// Stream mono signed 16-bit PCM through Deepgram's Flux v2 listen endpoint.
+    /// The server owns turn detection. Its start/stop events are emitted as
+    /// effective user-speaking frames and its committed transcript is finalized.
+    /// This adapter handles the normal WebSocket turn protocol, using settings
+    /// fixed when the connection opens. A dropped connection reports an error.
+    pub fn flux(api_key: impl Into<String>) -> Self {
+        Self {
+            name: "DeepgramFluxSTTService".into(),
+            protocol: Protocol::Flux { eager: false },
+            model: "flux-general-en".into(),
+            language: None,
+            profanity_filter: false,
+            ..Self::new(api_key)
+        }
+    }
+
+    /// Request Flux predictions at the Pipecat 1.18 eager threshold of 0.5.
+    /// Pair with `LLMUserContextAggregator::with_eager_turns` and
+    /// `with_external_turn_completion(true)` to resolve the predicted response
+    /// against the finalized transcript. This setting is specific to Flux.
+    pub fn with_eager_end_of_turn(mut self, enabled: bool) -> Self {
+        if let Protocol::Flux { eager } = &mut self.protocol {
+            *eager = enabled;
+        }
+        self
+    }
+
+    /// Apply these transforms in registration order to downstream transcripts.
+    pub fn with_transcription_transforms(mut self, transforms: TranscriptionTransforms) -> Self {
+        self.transforms = transforms;
+        self
+    }
+
+    /// A handle for adding or removing transforms while the reader is active.
+    pub fn transcription_transforms(&self) -> TranscriptionTransforms {
+        self.transforms.clone()
     }
 
     /// Builder method: set the Deepgram model.
@@ -250,6 +296,21 @@ impl DeepgramSTTService {
     /// Builder method: set the language.
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
         self.language = Some(language.into());
+        self
+    }
+
+    /// Bias automatic language detection towards one or more BCP-47 tags.
+    pub fn with_language_hints(
+        mut self,
+        languages: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.language_hints = languages.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Redact request vocabulary and other supported fields from Deepgram usage records.
+    pub fn with_redact_usage(mut self, enabled: bool) -> Self {
+        self.redact_usage = Some(enabled);
         self
     }
 
@@ -324,45 +385,53 @@ impl DeepgramSTTService {
     // -----------------------------------------------------------------------
 
     /// Build the Deepgram WebSocket URL with query parameters.
-    fn build_ws_url(&self) -> String {
+    fn build_ws_url(&self) -> Result<reqwest::Url, String> {
         let host = self.base_url.as_deref().unwrap_or("wss://api.deepgram.com");
-
-        // Strip trailing slash from host.
-        let host = host.trim_end_matches('/');
-
-        let mut url = format!(
-            "{}/v1/listen?model={}&encoding={}&sample_rate={}&channels={}",
-            host, self.model, self.encoding, self.sample_rate, self.channels,
-        );
-
-        if let Some(ref lang) = self.language {
-            let _ = write!(url, "&language={}", lang);
+        let mut url = reqwest::Url::parse(host).map_err(|error| error.to_string())?;
+        if let Protocol::Flux { eager } = self.protocol {
+            return flux::listen_url(self, url, eager);
         }
-        if self.interim_results {
-            url.push_str("&interim_results=true");
+        url.path_segments_mut()
+            .map_err(|_| "invalid Deepgram base URL")?
+            .pop_if_empty()
+            .extend(["v1", "listen"]);
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("model", &self.model)
+                .append_pair("encoding", &self.encoding)
+                .append_pair("sample_rate", &self.sample_rate.to_string())
+                .append_pair("channels", &self.channels.to_string());
+            if let Some(language) = &self.language {
+                query.append_pair("language", language);
+            }
+            for hint in &self.language_hints {
+                query.append_pair("language_hint", hint);
+            }
+            if let Some(enabled) = self.redact_usage {
+                query.append_pair("redact_usage", if enabled { "true" } else { "false" });
+            }
+            for (name, enabled) in [
+                ("interim_results", self.interim_results),
+                ("punctuate", self.punctuate),
+                ("vad_events", self.vad_events),
+                ("smart_format", self.smart_format),
+                ("profanity_filter", self.profanity_filter),
+            ] {
+                if enabled {
+                    query.append_pair(name, "true");
+                }
+            }
+            if let Some(ms) = self.utterance_end_ms {
+                query.append_pair("utterance_end_ms", &ms.to_string());
+            }
         }
-        if self.punctuate {
-            url.push_str("&punctuate=true");
-        }
-        if self.vad_events {
-            url.push_str("&vad_events=true");
-        }
-        if let Some(ms) = self.utterance_end_ms {
-            let _ = write!(url, "&utterance_end_ms={}", ms);
-        }
-        if self.smart_format {
-            url.push_str("&smart_format=true");
-        }
-        if self.profanity_filter {
-            url.push_str("&profanity_filter=true");
-        }
-
-        url
+        Ok(url)
     }
 
     /// Establish the WebSocket connection and spawn the reader task.
-    async fn connect(&mut self) -> Result<(), String> {
-        let url_str = self.build_ws_url();
+    async fn connect(&mut self, ctx: &ProcessorContext) -> Result<(), String> {
+        let url_str = self.build_ws_url()?.to_string();
         tracing::debug!("DeepgramSTTService: connecting to {}", url_str);
 
         // Build a request with the Authorization header.
@@ -390,17 +459,37 @@ impl DeepgramSTTService {
 
         tracing::debug!("DeepgramSTTService: WebSocket connection established");
 
-        let (sink, stream) = ws_stream.split();
+        let (sink, mut stream) = ws_stream.split();
+        let flux = if let Protocol::Flux { eager } = self.protocol {
+            flux::wait_for_connected(&mut stream, ctx.cancel_token()).await?;
+            Some(flux::Turns::new(eager, &self.model))
+        } else {
+            None
+        };
         let sender = Arc::new(Mutex::new(sink));
-        self.ws_sender = Some(sender.clone());
+        self.ws_sender = Some(sender);
 
         // Spawn the background reader task.
-        let frame_tx = self.frame_tx.clone();
+        let downstream = ctx.downstream_sender();
+        let upstream = ctx.upstream_sender();
         let user_id = self.user_id.clone();
         let vad_events = self.vad_events;
+        let transforms = self.transforms.clone();
 
+        self.reader_stop = CancellationToken::new();
+        let stop = self.reader_stop.clone();
         let reader_handle = tokio::spawn(async move {
-            Self::ws_reader_loop(stream, frame_tx, user_id, vad_events).await;
+            if let Some(turns) = flux {
+                flux::read(
+                    stream, downstream, upstream, user_id, transforms, turns, stop,
+                )
+                .await;
+            } else {
+                Self::ws_reader_loop(
+                    stream, downstream, upstream, user_id, vad_events, transforms,
+                )
+                .await;
+            }
         });
 
         self.ws_reader_task = Some(reader_handle);
@@ -408,12 +497,14 @@ impl DeepgramSTTService {
     }
 
     /// Background task that reads messages from the Deepgram WebSocket and
-    /// converts them into pipeline frames sent via `frame_tx`.
+    /// publishes rewritten transcripts as soon as the provider sends them.
     async fn ws_reader_loop(
         mut stream: WsStream,
-        frame_tx: tokio::sync::mpsc::Sender<FrameEnum>,
+        downstream: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
+        upstream: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
         user_id: String,
         vad_events: bool,
+        transforms: TranscriptionTransforms,
     ) {
         while let Some(msg_result) = stream.next().await {
             let msg = match msg_result {
@@ -426,7 +517,17 @@ impl DeepgramSTTService {
 
             match msg {
                 Message::Text(text) => {
-                    Self::handle_ws_text_message(&text, &frame_tx, &user_id, vad_events);
+                    if let Some(mut frame) = Self::parse_message(&text, &user_id, vad_events) {
+                        transforms.apply(&mut frame).await;
+                        let destination = if matches!(frame, FrameEnum::Error(_)) {
+                            &upstream
+                        } else {
+                            &downstream
+                        };
+                        if destination.send(frame).is_err() {
+                            break;
+                        }
+                    }
                 }
                 Message::Close(close_frame) => {
                     tracing::debug!(
@@ -446,165 +547,64 @@ impl DeepgramSTTService {
         tracing::debug!("DeepgramSTTService: WebSocket reader loop ended");
     }
 
-    /// Parse a text message from Deepgram and push the appropriate frame(s).
-    fn handle_ws_text_message(
-        text: &str,
-        frame_tx: &tokio::sync::mpsc::Sender<FrameEnum>,
-        user_id: &str,
-        vad_events: bool,
-    ) {
-        // Extract just the message type with a minimal single-field struct
-        // (avoids allocating a full serde_json::Value tree). For the hot path
-        // ("Results") we then parse the full DgResult struct — 2 parses total.
-        let envelope: DgTypeOnly = match serde_json::from_str(text) {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::warn!(
-                    "DeepgramSTTService: failed to parse message: {}: {}",
-                    e,
-                    text,
-                );
-                return;
-            }
+    fn parse_message(text: &str, user_id: &str, vad_events: bool) -> Option<FrameEnum> {
+        // Report locations rather than provider payloads, which can contain raw speech.
+        let log_error = |e: serde_json::Error| {
+            tracing::warn!(
+                line = e.line(),
+                column = e.column(),
+                "Deepgram: malformed response"
+            );
         };
-
-        let msg_type = envelope.msg_type.as_deref().unwrap_or("");
-
-        match msg_type {
-            "Results" => match serde_json::from_str::<DgResult>(text) {
-                Ok(result) => {
-                    Self::handle_transcription_result(result, text, frame_tx, user_id);
+        let envelope: DgTypeOnly = serde_json::from_str(text).map_err(log_error).ok()?;
+        match envelope.msg_type.as_deref()? {
+            "Results" => {
+                let result: DgResult = serde_json::from_str(text).map_err(log_error).ok()?;
+                let alternative = result.channel?.alternatives.into_iter().next()?;
+                let finalized = vad_events
+                    && result.speech_final == Some(true)
+                    && result.is_final == Some(true);
+                if alternative.transcript.is_empty() {
+                    return finalized
+                        .then(|| TranscriptionFinalizedFrame::new(user_id, now_iso8601()).into());
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "DeepgramSTTService: failed to parse Results message: {}: {}",
-                        e,
-                        text,
+                let language = alternative.languages.into_iter().next();
+                let raw = serde_json::from_str(text).ok();
+                if result.is_final == Some(true) {
+                    let mut frame =
+                        TranscriptionFrame::new(alternative.transcript, user_id, now_iso8601());
+                    frame.language = language;
+                    frame.finalized = finalized;
+                    frame.result = raw;
+                    Some(frame.into())
+                } else {
+                    let mut frame = InterimTranscriptionFrame::new(
+                        alternative.transcript,
+                        user_id,
+                        now_iso8601(),
                     );
-                }
-            },
-            "SpeechStarted" => {
-                if vad_events {
-                    tracing::debug!("DeepgramSTTService: speech started event");
-                    let frame = FrameEnum::UserStartedSpeaking(UserStartedSpeakingFrame::new());
-                    if let Err(e) = frame_tx.try_send(frame) {
-                        tracing::warn!(
-                            "DeepgramSTTService: failed to send SpeechStarted frame: {}",
-                            e
-                        );
-                    }
+                    frame.language = language;
+                    frame.result = raw;
+                    Some(frame.into())
                 }
             }
-            "UtteranceEnd" => {
-                if vad_events {
-                    tracing::debug!("DeepgramSTTService: utterance end event");
-                    let frame = FrameEnum::UserStoppedSpeaking(UserStoppedSpeakingFrame::new());
-                    if let Err(e) = frame_tx.try_send(frame) {
-                        tracing::warn!(
-                            "DeepgramSTTService: failed to send UtteranceEnd frame: {}",
-                            e
-                        );
-                    }
-                }
-            }
-            "Metadata" => {
-                tracing::debug!("DeepgramSTTService: received metadata message");
-            }
+            "SpeechStarted" if vad_events => Some(UserStartedSpeakingFrame::new().into()),
+            "UtteranceEnd" if vad_events => Some(UserStoppedSpeakingFrame::new().into()),
             "Error" => {
-                match serde_json::from_str::<DgError>(text) {
-                    Ok(error) => {
-                        let description = error
-                            .description
-                            .or(error.message)
-                            .unwrap_or_else(|| "Unknown Deepgram error".to_string());
-                        tracing::error!("DeepgramSTTService: error from server: {}", description);
-                        // Push an ErrorFrame upstream.
-                        let error_frame = FrameEnum::Error(crate::frames::ErrorFrame::new(
-                            format!("Deepgram error: {}", description),
-                            false,
-                        ));
-                        if let Err(e) = frame_tx.try_send(error_frame) {
-                            tracing::warn!("DeepgramSTTService: failed to send error frame: {}", e);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            "DeepgramSTTService: failed to parse error response: {}: {}",
-                            e,
-                            text,
-                        );
-                    }
-                }
+                let error: DgError = serde_json::from_str(text).map_err(log_error).ok()?;
+                let description = error
+                    .description
+                    .or(error.message)
+                    .unwrap_or_else(|| "Unknown Deepgram error".to_owned());
+                Some(ErrorFrame::new(format!("Deepgram error: {description}"), false).into())
             }
-            other => {
-                tracing::trace!("DeepgramSTTService: unhandled message type: {}", other);
-            }
-        }
-    }
-
-    /// Handle a pre-parsed `Results` transcription message.
-    fn handle_transcription_result(
-        result: DgResult,
-        original_text: &str,
-        frame_tx: &tokio::sync::mpsc::Sender<FrameEnum>,
-        user_id: &str,
-    ) {
-        let channel = match &result.channel {
-            Some(ch) => ch,
-            None => return,
-        };
-
-        if channel.alternatives.is_empty() {
-            return;
-        }
-
-        let alternative = &channel.alternatives[0];
-        let transcript = &alternative.transcript;
-
-        if transcript.is_empty() {
-            tracing::trace!("Deepgram: empty transcript, skipping");
-            return;
-        }
-
-        let is_final = result.is_final.unwrap_or(false);
-        let timestamp = now_iso8601();
-
-        // Extract language if present.
-        let language = alternative.languages.first().cloned();
-
-        // Parse the original text as a raw Value for the frame's raw_result field.
-        // This reuses the original text rather than round-tripping through Serialize.
-        let raw_result: Option<serde_json::Value> = serde_json::from_str(original_text).ok();
-
-        if is_final {
-            tracing::debug!(text = %transcript, "Deepgram: final transcription");
-            let mut frame =
-                TranscriptionFrame::new(transcript.clone(), user_id.to_string(), timestamp);
-            frame.language = language;
-            frame.result = raw_result;
-            if let Err(e) = frame_tx.try_send(FrameEnum::Transcription(frame)) {
-                tracing::warn!(
-                    "DeepgramSTTService: failed to send transcription frame: {}",
-                    e
-                );
-            }
-        } else {
-            tracing::trace!(text = %transcript, "Deepgram: interim transcription");
-            let mut frame =
-                InterimTranscriptionFrame::new(transcript.clone(), user_id.to_string(), timestamp);
-            frame.language = language;
-            frame.result = raw_result;
-            if let Err(e) = frame_tx.try_send(FrameEnum::InterimTranscription(frame)) {
-                tracing::warn!(
-                    "DeepgramSTTService: failed to send interim transcription frame: {}",
-                    e
-                );
-            }
+            _ => None,
         }
     }
 
     /// Send a close message over the WebSocket and tear down the connection.
     async fn disconnect(&mut self) {
+        self.reader_stop.cancel();
         // Signal the WebSocket to close gracefully.
         if let Some(sender) = self.ws_sender.take() {
             let mut sink = sender.lock().await;
@@ -640,18 +640,6 @@ impl DeepgramSTTService {
         }
 
         tracing::debug!("DeepgramSTTService: disconnected");
-    }
-
-    /// Drain any frames that the background reader has produced and send them
-    /// via the processor context. This is called from `process` so that frames
-    /// are integrated into the normal pipeline flow.
-    fn drain_reader_frames(&mut self, ctx: &ProcessorContext) {
-        while let Ok(frame) = self.frame_rx.try_recv() {
-            match &frame {
-                FrameEnum::Error(_) => ctx.send_upstream(frame),
-                _ => ctx.send_downstream(frame),
-            }
-        }
     }
 }
 
@@ -715,7 +703,8 @@ impl Processor for DeepgramSTTService {
                     self.sample_rate = sf.audio_in_sample_rate;
                 }
 
-                match self.connect().await {
+                ctx.send_downstream(frame);
+                match self.connect(ctx).await {
                     Ok(()) => {
                         tracing::info!("DeepgramSTTService: connected successfully");
                     }
@@ -723,21 +712,28 @@ impl Processor for DeepgramSTTService {
                         tracing::error!("DeepgramSTTService: connection failed: {}", e);
                         let error_frame = FrameEnum::Error(ErrorFrame::new(
                             format!("Deepgram connection failed: {}", e),
-                            false,
+                            matches!(self.protocol, Protocol::Flux { .. }),
                         ));
                         ctx.send_upstream(error_frame);
                     }
                 }
-
-                // Pass the StartFrame downstream so other processors see it.
-                ctx.send_downstream(frame);
             }
 
             // -- InputAudioRawFrame: forward audio to Deepgram ---------------
             FrameEnum::InputAudioRaw(audio_frame) => {
-                // Drain any frames produced by the WebSocket reader task.
-                self.drain_reader_frames(ctx);
-
+                if matches!(self.protocol, Protocol::Flux { .. })
+                    && (audio_frame.audio.num_channels != 1
+                        || audio_frame.audio.sample_rate != self.sample_rate
+                        || !audio_frame.audio.audio.len().is_multiple_of(2))
+                {
+                    ctx.send_upstream(
+                        ErrorFrame::non_fatal(
+                            "Deepgram Flux requires mono 16-bit PCM at the negotiated sample rate",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
                 if let Some(ref sender) = self.ws_sender {
                     let mut sink = sender.lock().await;
                     // Take ownership of the audio bytes — no clone needed since
@@ -764,8 +760,6 @@ impl Processor for DeepgramSTTService {
             // -- EndFrame: graceful shutdown ----------------------------------
             FrameEnum::End(_) => {
                 self.disconnect().await;
-                // Drain any final frames that arrived during disconnect.
-                self.drain_reader_frames(ctx);
                 // Pass EndFrame downstream.
                 ctx.send_downstream(frame);
             }
@@ -773,14 +767,14 @@ impl Processor for DeepgramSTTService {
             // -- CancelFrame: immediate shutdown -----------------------------
             FrameEnum::Cancel(_) => {
                 self.disconnect().await;
-                // Drain any final frames that arrived during disconnect.
-                self.drain_reader_frames(ctx);
                 ctx.send_downstream(frame);
             }
 
-            // -- All other frames: drain reader and pass through -------------
-            other => {
-                self.drain_reader_frames(ctx);
+            // Apply the same outbound policy to transcripts sent through the service.
+            mut other => {
+                if direction == FrameDirection::Downstream {
+                    self.transforms.apply(&mut other).await;
+                }
                 match direction {
                     FrameDirection::Downstream => ctx.send_downstream(other),
                     FrameDirection::Upstream => ctx.send_upstream(other),
@@ -820,7 +814,7 @@ mod tests {
     #[test]
     fn test_build_ws_url_defaults() {
         let stt = DeepgramSTTService::new("test-key".to_string());
-        let url = stt.build_ws_url();
+        let url = stt.build_ws_url().unwrap().to_string();
         assert!(url.starts_with("wss://api.deepgram.com/v1/listen?"));
         assert!(url.contains("model=nova-2"));
         assert!(url.contains("encoding=linear16"));
@@ -840,16 +834,19 @@ mod tests {
             .with_model("nova-3")
             .with_sample_rate(48000)
             .with_language("es")
+            .with_language_hints(["es-MX", "en-US"])
+            .with_redact_usage(true)
             .with_vad_events(true)
             .with_utterance_end_ms(1000)
             .with_smart_format(true)
             .with_base_url("wss://custom.deepgram.example.com");
 
-        let url = stt.build_ws_url();
+        let url = stt.build_ws_url().unwrap().to_string();
         assert!(url.starts_with("wss://custom.deepgram.example.com/v1/listen?"));
         assert!(url.contains("model=nova-3"));
         assert!(url.contains("sample_rate=48000"));
         assert!(url.contains("language=es"));
+        assert!(url.contains("language_hint=es-MX&language_hint=en-US&redact_usage=true"));
         assert!(url.contains("vad_events=true"));
         assert!(url.contains("utterance_end_ms=1000"));
         assert!(url.contains("smart_format=true"));
@@ -953,7 +950,6 @@ mod tests {
 
     #[test]
     fn test_handle_ws_text_message_final_transcription() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let json = r#"{
             "type": "Results",
             "channel": {
@@ -970,9 +966,9 @@ mod tests {
             "start": 0.0
         }"#;
 
-        DeepgramSTTService::handle_ws_text_message(json, &tx, "user-1", false);
+        let parsed = DeepgramSTTService::parse_message(json, "user-1", false);
 
-        let frame = rx.try_recv().unwrap();
+        let frame = parsed.unwrap();
         let transcription = match &frame {
             FrameEnum::Transcription(f) => f,
             _ => panic!("Expected TranscriptionFrame"),
@@ -984,7 +980,6 @@ mod tests {
 
     #[test]
     fn test_handle_ws_text_message_interim_transcription() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let json = r#"{
             "type": "Results",
             "channel": {
@@ -1000,9 +995,9 @@ mod tests {
             "start": 0.0
         }"#;
 
-        DeepgramSTTService::handle_ws_text_message(json, &tx, "user-2", false);
+        let parsed = DeepgramSTTService::parse_message(json, "user-2", false);
 
-        let frame = rx.try_recv().unwrap();
+        let frame = parsed.unwrap();
         let interim = match &frame {
             FrameEnum::InterimTranscription(f) => f,
             _ => panic!("Expected InterimTranscriptionFrame"),
@@ -1013,29 +1008,26 @@ mod tests {
 
     #[test]
     fn test_handle_ws_text_message_speech_started_vad_enabled() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let json = r#"{"type": "SpeechStarted", "channel": [0], "timestamp": 1.0}"#;
 
-        DeepgramSTTService::handle_ws_text_message(json, &tx, "user", true);
+        let parsed = DeepgramSTTService::parse_message(json, "user", true);
 
-        let frame = rx.try_recv().unwrap();
+        let frame = parsed.unwrap();
         assert!(matches!(&frame, FrameEnum::UserStartedSpeaking(_)));
     }
 
     #[test]
     fn test_handle_ws_text_message_speech_started_vad_disabled() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let json = r#"{"type": "SpeechStarted", "channel": [0], "timestamp": 1.0}"#;
 
         // When VAD events are disabled, SpeechStarted should not produce a frame.
-        DeepgramSTTService::handle_ws_text_message(json, &tx, "user", false);
+        let parsed = DeepgramSTTService::parse_message(json, "user", false);
 
-        assert!(rx.try_recv().is_err());
+        assert!(parsed.is_none());
     }
 
     #[test]
     fn test_handle_ws_text_message_empty_transcript_ignored() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let json = r#"{
             "type": "Results",
             "channel": {
@@ -1051,24 +1043,23 @@ mod tests {
             "start": 0.0
         }"#;
 
-        DeepgramSTTService::handle_ws_text_message(json, &tx, "user", false);
+        let parsed = DeepgramSTTService::parse_message(json, "user", false);
 
         // Empty transcripts should not produce frames.
-        assert!(rx.try_recv().is_err());
+        assert!(parsed.is_none());
     }
 
     #[test]
     fn test_handle_ws_text_message_error() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let json = r#"{
             "type": "Error",
             "description": "Rate limit exceeded",
             "message": "Too many requests"
         }"#;
 
-        DeepgramSTTService::handle_ws_text_message(json, &tx, "user", false);
+        let parsed = DeepgramSTTService::parse_message(json, "user", false);
 
-        let frame = rx.try_recv().unwrap();
+        let frame = parsed.unwrap();
         let error = match &frame {
             FrameEnum::Error(f) => f,
             _ => panic!("Expected ErrorFrame"),
@@ -1091,5 +1082,56 @@ mod tests {
     fn test_model_trait() {
         let stt = DeepgramSTTService::new("key".to_string()).with_model("nova-3");
         assert_eq!(AIService::model(&stt), Some("nova-3"));
+    }
+}
+
+#[cfg(test)]
+mod transforms_test {
+    use super::*;
+    use crate::frames::{EndFrame, StartFrame};
+    use crate::services::shared::transcription::TranscriptionType;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn live_reader_rewrites_before_any_transcript_leaves_the_service() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            for final_result in [false, true] {
+                let message = serde_json::json!({"type":"Results", "is_final":final_result,"speech_final":final_result,
+                    "channel":{"alternatives":[{"transcript":"private name","confidence":0.99,"languages":["en"]}]}});
+                ws.send(Message::Text(message.to_string())).await.unwrap();
+            }
+            let _ = ws.next().await;
+        });
+        let transforms = TranscriptionTransforms::default();
+        transforms.add(None, |s, _| async move { s.replace("private", "public") });
+        transforms.add(Some(TranscriptionType::Final), |s, _| async move {
+            s.to_uppercase()
+        });
+        let mut stt = DeepgramSTTService::new("fake")
+            .with_user_id("u")
+            .with_vad_events(true)
+            .with_transcription_transforms(transforms)
+            .with_base_url(format!("ws://{address}"));
+        let (down, mut out) = mpsc::unbounded_channel();
+        let (up, mut errors) = mpsc::unbounded_channel();
+        let ctx = ProcessorContext::for_test(down, up);
+        timeout(Duration::from_secs(3), async {
+            stt.process(StartFrame::default().into(),FrameDirection::Downstream,&ctx).await;
+            assert!(matches!(out.recv().await.unwrap(),FrameEnum::Start(_)));
+            assert!(matches!(out.recv().await.unwrap(),FrameEnum::InterimTranscription(f)
+                if f.text=="public name" && f.result.is_none() && f.user_id=="u" && f.language.as_deref()==Some("en")));
+            assert!(matches!(out.recv().await.unwrap(),FrameEnum::Transcription(f)
+                if f.text=="PUBLIC NAME" && f.result.is_none() && f.finalized && !f.timestamp.is_empty()));
+            stt.process(EndFrame::new().into(),FrameDirection::Downstream,&ctx).await;
+            server.await.unwrap();
+        }).await.unwrap();
+        assert!(errors.try_recv().is_err());
     }
 }

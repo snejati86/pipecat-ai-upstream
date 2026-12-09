@@ -89,6 +89,8 @@ pub enum FrameEnum {
     // ===================== SYSTEM FRAMES =====================
     /// Initial frame to start pipeline processing.
     Start(StartFrame),
+    BotConnected(BotConnectedFrame),
+    ClientConnected(ClientConnectedFrame),
     /// Pipeline cancellation request.
     Cancel(CancelFrame),
     /// Error notification (may be fatal).
@@ -97,6 +99,7 @@ pub enum FrameEnum {
     FatalError(FatalErrorFrame),
     /// Interruption signal (user started speaking over bot).
     Interruption(InterruptionFrame),
+    UserTurnResponseCancel(UserTurnResponseCancelFrame),
     /// User turn started.
     UserStartedSpeaking(UserStartedSpeakingFrame),
     /// User turn ended.
@@ -121,6 +124,8 @@ pub enum FrameEnum {
     InputAudioRaw(InputAudioRawFrame),
     /// Raw image input from transport.
     InputImageRaw(InputImageRawFrame),
+    UserImageRaw(UserImageRawFrame),
+    UserFileRaw(UserFileRawFrame),
     /// Raw text input from transport.
     InputTextRaw(InputTextRawFrame),
     /// VAD detected speech start.
@@ -133,6 +138,10 @@ pub enum FrameEnum {
     FunctionCallCancel(FunctionCallCancelFrame),
     /// Transport message received.
     InputTransportMessage(InputTransportMessageFrame),
+    RtviUiEvent(RtviUiEventFrame),
+    RtviUiSnapshot(RtviUiSnapshotFrame),
+    RtviUiCancelJobGroup(RtviUiCancelJobGroupFrame),
+    RtviFlowNodeEntered(RtviFlowNodeEnteredFrame),
     /// Urgent transport message for immediate sending.
     OutputTransportMessageUrgent(OutputTransportMessageUrgentFrame),
     /// Request image from user.
@@ -167,8 +176,10 @@ pub enum FrameEnum {
     OutputImageRaw(OutputImageRawFrame),
     /// Final STT transcription.
     Transcription(TranscriptionFrame),
+    TranscriptionFinalized(TranscriptionFinalizedFrame),
     /// Interim (partial) STT transcription.
     InterimTranscription(InterimTranscriptionFrame),
+    EagerTranscription(EagerTranscriptionFrame),
     /// Function call result (uninterruptible).
     FunctionCallResult(FunctionCallResultFrame),
     /// Text to be spoken by TTS.
@@ -179,8 +190,11 @@ pub enum FrameEnum {
     LLMMessagesAppend(LLMMessagesAppendFrame),
     /// Messages to replace LLM context.
     LLMMessagesUpdate(LLMMessagesUpdateFrame),
+    /// Transform conversation messages once.
+    LLMMessagesTransform(LLMMessagesTransformFrame),
     /// Tools for LLM function calling.
     LLMSetTools(LLMSetToolsFrame),
+    LLMSetToolChoice(LLMSetToolChoiceFrame),
     /// Trigger LLM processing.
     LLMRun(LLMRunFrame),
     /// Configure LLM output.
@@ -195,6 +209,10 @@ pub enum FrameEnum {
     // ===================== CONTROL FRAMES =====================
     /// Graceful pipeline shutdown (uninterruptible).
     End(EndFrame),
+    /// An ordered flush probe.
+    PipelineFlush(PipelineFlushFrame),
+    VolumeGain(VolumeGainFrame),
+    Volume(VolumeFrame),
     /// Stop pipeline, keep processors running (uninterruptible).
     Stop(StopFrame),
     /// Pipeline health heartbeat.
@@ -225,6 +243,8 @@ pub enum FrameEnum {
     MixerEnable(MixerEnableFrame),
     /// Output transport is ready.
     OutputTransportReady(OutputTransportReadyFrame),
+    /// Explicitly request context compression.
+    LLMSummarizeContext(LLMSummarizeContextFrame),
     /// Request context summarization.
     LLMContextSummaryRequest(LLMContextSummaryRequestFrame),
     /// Context summarization result (uninterruptible).
@@ -233,6 +253,36 @@ pub enum FrameEnum {
     FunctionCallInProgress(FunctionCallInProgressFrame),
     /// Service switcher control.
     ServiceSwitcher(ServiceSwitcherFrame),
+
+    InputDTMF(InputDTMFFrame),
+
+    AggregatedText(AggregatedTextFrame),
+    AggregatedTextProgress(AggregatedTextProgressFrame),
+
+    AudioBufferStartRecording(AudioBufferStartRecordingFrame),
+
+    AudioBufferStopRecording(AudioBufferStopRecordingFrame),
+
+    BackgroundWorkStarted(BackgroundWorkStartedFrame),
+
+    BackgroundWorkFinished(BackgroundWorkFinishedFrame),
+
+    UserIdleTimeoutUpdate(UserIdleTimeoutUpdateFrame),
+
+    UserWaitingTimeoutUpdate(UserWaitingTimeoutUpdateFrame),
+
+    UserTurnCompletion(UserTurnCompletionFrame),
+    UserWaiting(UserWaitingFrame),
+    UserTurnIdle(UserTurnIdleFrame),
+    BotBackchannel(BotBackchannelFrame),
+    UserBackchannel(UserBackchannelFrame),
+    LLMMarker(LLMMarkerFrame),
+    LLMMarkerResponse(LLMMarkerResponseFrame),
+    FilterUpdateSettings(FilterUpdateSettingsFrame),
+
+    ManuallySwitchService(ManuallySwitchServiceFrame),
+
+    ServiceSwitched(ServiceSwitchedFrame),
 
     // ===================== TEST FRAMES =====================
     /// Test-only: insert delay between frames.
@@ -255,10 +305,13 @@ macro_rules! frame_enum_dispatch {
         match $self {
             // System frames
             Self::Start($f) => $body,
+            Self::BotConnected($f) => $body,
+            Self::ClientConnected($f) => $body,
             Self::Cancel($f) => $body,
             Self::Error($f) => $body,
             Self::FatalError($f) => $body,
             Self::Interruption($f) => $body,
+            Self::UserTurnResponseCancel($f) => $body,
             Self::UserStartedSpeaking($f) => $body,
             Self::UserStoppedSpeaking($f) => $body,
             Self::UserSpeaking($f) => $body,
@@ -271,12 +324,18 @@ macro_rules! frame_enum_dispatch {
             Self::STTMute($f) => $body,
             Self::InputAudioRaw($f) => $body,
             Self::InputImageRaw($f) => $body,
+            Self::UserImageRaw($f) => $body,
+            Self::UserFileRaw($f) => $body,
             Self::InputTextRaw($f) => $body,
             Self::VADUserStartedSpeaking($f) => $body,
             Self::VADUserStoppedSpeaking($f) => $body,
             Self::FunctionCallsStarted($f) => $body,
             Self::FunctionCallCancel($f) => $body,
             Self::InputTransportMessage($f) => $body,
+            Self::RtviUiEvent($f) => $body,
+            Self::RtviUiSnapshot($f) => $body,
+            Self::RtviUiCancelJobGroup($f) => $body,
+            Self::RtviFlowNodeEntered($f) => $body,
             Self::OutputTransportMessageUrgent($f) => $body,
             Self::UserImageRequest($f) => $body,
             Self::ServiceMetadata($f) => $body,
@@ -294,13 +353,17 @@ macro_rules! frame_enum_dispatch {
             Self::TTSAudioRaw($f) => $body,
             Self::OutputImageRaw($f) => $body,
             Self::Transcription($f) => $body,
+            Self::TranscriptionFinalized($f) => $body,
             Self::InterimTranscription($f) => $body,
+            Self::EagerTranscription($f) => $body,
             Self::FunctionCallResult($f) => $body,
             Self::TTSSpeak($f) => $body,
             Self::OutputTransportMessage($f) => $body,
             Self::LLMMessagesAppend($f) => $body,
             Self::LLMMessagesUpdate($f) => $body,
+            Self::LLMMessagesTransform($f) => $body,
             Self::LLMSetTools($f) => $body,
+            Self::LLMSetToolChoice($f) => $body,
             Self::LLMRun($f) => $body,
             Self::LLMConfigureOutput($f) => $body,
             Self::LLMEnablePromptCaching($f) => $body,
@@ -308,6 +371,9 @@ macro_rules! frame_enum_dispatch {
             Self::Sprite($f) => $body,
             // Control frames
             Self::End($f) => $body,
+            Self::PipelineFlush($f) => $body,
+            Self::VolumeGain($f) => $body,
+            Self::Volume($f) => $body,
             Self::Stop($f) => $body,
             Self::Heartbeat($f) => $body,
             Self::LLMFullResponseStart($f) => $body,
@@ -323,10 +389,30 @@ macro_rules! frame_enum_dispatch {
             Self::MixerControl($f) => $body,
             Self::MixerEnable($f) => $body,
             Self::OutputTransportReady($f) => $body,
+            Self::LLMSummarizeContext($f) => $body,
             Self::LLMContextSummaryRequest($f) => $body,
             Self::LLMContextSummaryResult($f) => $body,
             Self::FunctionCallInProgress($f) => $body,
             Self::ServiceSwitcher($f) => $body,
+            Self::InputDTMF($f) => $body,
+            Self::AggregatedText($f) => $body,
+            Self::AggregatedTextProgress($f) => $body,
+            Self::AudioBufferStartRecording($f) => $body,
+            Self::AudioBufferStopRecording($f) => $body,
+            Self::BackgroundWorkStarted($f) => $body,
+            Self::BackgroundWorkFinished($f) => $body,
+            Self::UserIdleTimeoutUpdate($f) => $body,
+            Self::UserWaitingTimeoutUpdate($f) => $body,
+            Self::UserTurnCompletion($f) => $body,
+            Self::UserWaiting($f) => $body,
+            Self::UserTurnIdle($f) => $body,
+            Self::BotBackchannel($f) => $body,
+            Self::UserBackchannel($f) => $body,
+            Self::LLMMarker($f) => $body,
+            Self::LLMMarkerResponse($f) => $body,
+            Self::FilterUpdateSettings($f) => $body,
+            Self::ManuallySwitchService($f) => $body,
+            Self::ServiceSwitched($f) => $body,
             // Test frames
             Self::Sleep($f) => $body,
             // Extension
@@ -335,7 +421,42 @@ macro_rules! frame_enum_dispatch {
     };
 }
 
+trait DuplicatePayload {
+    fn duplicate(&self) -> Option<FrameEnum>;
+}
+
+impl<T: Clone + Into<FrameEnum>> DuplicatePayload for T {
+    fn duplicate(&self) -> Option<FrameEnum> {
+        Some(self.clone().into())
+    }
+}
+
+impl DuplicatePayload for LLMMessagesTransformFrame {
+    fn duplicate(&self) -> Option<FrameEnum> {
+        None
+    }
+}
+
+impl DuplicatePayload for PipelineFlushFrame {
+    fn duplicate(&self) -> Option<FrameEnum> {
+        None
+    }
+}
+
+impl DuplicatePayload for ExtensionFrame {
+    fn duplicate(&self) -> Option<FrameEnum> {
+        None
+    }
+}
+
 impl FrameEnum {
+    /// Copy a frame for a second branch, preserving its identity.
+    /// Work owned by a one-shot callback, flush probe or arbitrary extension
+    /// cannot be duplicated.
+    pub fn try_clone(&self) -> Option<Self> {
+        frame_enum_dispatch!(self, payload => payload.duplicate())
+    }
+
     /// Returns a `&dyn Frame` reference to the inner concrete frame struct.
     ///
     /// This enables `downcast_ref` on the concrete type (e.g. `TextFrame`),
@@ -361,10 +482,13 @@ impl FrameEnum {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Start(_) => "StartFrame",
+            Self::BotConnected(_) => "BotConnectedFrame",
+            Self::ClientConnected(_) => "ClientConnectedFrame",
             Self::Cancel(_) => "CancelFrame",
             Self::Error(_) => "ErrorFrame",
             Self::FatalError(_) => "FatalErrorFrame",
             Self::Interruption(_) => "InterruptionFrame",
+            Self::UserTurnResponseCancel(_) => "UserTurnResponseCancelFrame",
             Self::UserStartedSpeaking(_) => "UserStartedSpeakingFrame",
             Self::UserStoppedSpeaking(_) => "UserStoppedSpeakingFrame",
             Self::UserSpeaking(_) => "UserSpeakingFrame",
@@ -377,12 +501,18 @@ impl FrameEnum {
             Self::STTMute(_) => "STTMuteFrame",
             Self::InputAudioRaw(_) => "InputAudioRawFrame",
             Self::InputImageRaw(_) => "InputImageRawFrame",
+            Self::UserImageRaw(_) => "UserImageRawFrame",
+            Self::UserFileRaw(_) => "UserFileRawFrame",
             Self::InputTextRaw(_) => "InputTextRawFrame",
             Self::VADUserStartedSpeaking(_) => "VADUserStartedSpeakingFrame",
             Self::VADUserStoppedSpeaking(_) => "VADUserStoppedSpeakingFrame",
             Self::FunctionCallsStarted(_) => "FunctionCallsStartedFrame",
             Self::FunctionCallCancel(_) => "FunctionCallCancelFrame",
             Self::InputTransportMessage(_) => "InputTransportMessageFrame",
+            Self::RtviUiEvent(_) => "RtviUiEventFrame",
+            Self::RtviUiSnapshot(_) => "RtviUiSnapshotFrame",
+            Self::RtviUiCancelJobGroup(_) => "RtviUiCancelJobGroupFrame",
+            Self::RtviFlowNodeEntered(_) => "RtviFlowNodeEnteredFrame",
             Self::OutputTransportMessageUrgent(_) => "OutputTransportMessageUrgentFrame",
             Self::UserImageRequest(_) => "UserImageRequestFrame",
             Self::ServiceMetadata(_) => "ServiceMetadataFrame",
@@ -399,19 +529,26 @@ impl FrameEnum {
             Self::TTSAudioRaw(_) => "TTSAudioRawFrame",
             Self::OutputImageRaw(_) => "OutputImageRawFrame",
             Self::Transcription(_) => "TranscriptionFrame",
+            Self::TranscriptionFinalized(_) => "TranscriptionFinalizedFrame",
             Self::InterimTranscription(_) => "InterimTranscriptionFrame",
+            Self::EagerTranscription(_) => "EagerTranscriptionFrame",
             Self::FunctionCallResult(_) => "FunctionCallResultFrame",
             Self::TTSSpeak(_) => "TTSSpeakFrame",
             Self::OutputTransportMessage(_) => "OutputTransportMessageFrame",
             Self::LLMMessagesAppend(_) => "LLMMessagesAppendFrame",
             Self::LLMMessagesUpdate(_) => "LLMMessagesUpdateFrame",
+            Self::LLMMessagesTransform(_) => "LLMMessagesTransformFrame",
             Self::LLMSetTools(_) => "LLMSetToolsFrame",
+            Self::LLMSetToolChoice(_) => "LLMSetToolChoiceFrame",
             Self::LLMRun(_) => "LLMRunFrame",
             Self::LLMConfigureOutput(_) => "LLMConfigureOutputFrame",
             Self::LLMEnablePromptCaching(_) => "LLMEnablePromptCachingFrame",
             Self::OutputDTMF(_) => "OutputDTMFFrame",
             Self::Sprite(_) => "SpriteFrame",
             Self::End(_) => "EndFrame",
+            Self::PipelineFlush(_) => "PipelineFlushFrame",
+            Self::VolumeGain(_) => "VolumeGainFrame",
+            Self::Volume(_) => "VolumeFrame",
             Self::Stop(_) => "StopFrame",
             Self::Heartbeat(_) => "HeartbeatFrame",
             Self::LLMFullResponseStart(_) => "LLMFullResponseStartFrame",
@@ -427,10 +564,30 @@ impl FrameEnum {
             Self::MixerControl(_) => "MixerControlFrame",
             Self::MixerEnable(_) => "MixerEnableFrame",
             Self::OutputTransportReady(_) => "OutputTransportReadyFrame",
+            Self::LLMSummarizeContext(_) => "LLMSummarizeContextFrame",
             Self::LLMContextSummaryRequest(_) => "LLMContextSummaryRequestFrame",
             Self::LLMContextSummaryResult(_) => "LLMContextSummaryResultFrame",
             Self::FunctionCallInProgress(_) => "FunctionCallInProgressFrame",
             Self::ServiceSwitcher(_) => "ServiceSwitcherFrame",
+            Self::InputDTMF(_) => "InputDTMFFrame",
+            Self::AggregatedText(_) => "AggregatedTextFrame",
+            Self::AggregatedTextProgress(_) => "AggregatedTextProgressFrame",
+            Self::AudioBufferStartRecording(_) => "AudioBufferStartRecordingFrame",
+            Self::AudioBufferStopRecording(_) => "AudioBufferStopRecordingFrame",
+            Self::BackgroundWorkStarted(_) => "BackgroundWorkStartedFrame",
+            Self::BackgroundWorkFinished(_) => "BackgroundWorkFinishedFrame",
+            Self::UserIdleTimeoutUpdate(_) => "UserIdleTimeoutUpdateFrame",
+            Self::UserWaitingTimeoutUpdate(_) => "UserWaitingTimeoutUpdateFrame",
+            Self::UserTurnCompletion(_) => "UserTurnCompletionFrame",
+            Self::UserWaiting(_) => "UserWaitingFrame",
+            Self::UserTurnIdle(_) => "UserTurnIdleFrame",
+            Self::BotBackchannel(_) => "BotBackchannelFrame",
+            Self::UserBackchannel(_) => "UserBackchannelFrame",
+            Self::LLMMarker(_) => "LLMMarkerFrame",
+            Self::LLMMarkerResponse(_) => "LLMMarkerResponseFrame",
+            Self::FilterUpdateSettings(_) => "FilterUpdateSettingsFrame",
+            Self::ManuallySwitchService(_) => "ManuallySwitchServiceFrame",
+            Self::ServiceSwitched(_) => "ServiceSwitchedFrame",
             Self::Sleep(_) => "SleepFrame",
             Self::Extension(f) => f.type_name,
         }
@@ -440,8 +597,8 @@ impl FrameEnum {
     pub fn kind(&self) -> FrameKind {
         match self {
             // System frames
-            Self::Start(_) | Self::Cancel(_) | Self::Error(_) | Self::FatalError(_)
-            | Self::Interruption(_) | Self::UserStartedSpeaking(_)
+            Self::Start(_) | Self::BotConnected(_) | Self::ClientConnected(_) | Self::Cancel(_) | Self::Error(_) | Self::FatalError(_)
+            | Self::Interruption(_) | Self::UserTurnResponseCancel(_) | Self::UserStartedSpeaking(_)
             | Self::UserStoppedSpeaking(_) | Self::UserSpeaking(_)
             | Self::BotStartedSpeaking(_) | Self::BotStoppedSpeaking(_)
             | Self::BotSpeaking(_) | Self::UserMuteStarted(_) | Self::UserMuteStopped(_)
@@ -449,16 +606,19 @@ impl FrameEnum {
             | Self::VADUserStartedSpeaking(_) | Self::VADUserStoppedSpeaking(_)
             | Self::FunctionCallsStarted(_) | Self::FunctionCallCancel(_)
             | Self::InputTransportMessage(_) | Self::OutputTransportMessageUrgent(_)
+            | Self::RtviUiEvent(_) | Self::RtviUiSnapshot(_) | Self::RtviUiCancelJobGroup(_)
+            | Self::RtviFlowNodeEntered(_)
             | Self::UserImageRequest(_) | Self::ServiceMetadata(_) | Self::STTMetadata(_)
             | Self::SpeechControlParams(_) | Self::Task(_) | Self::EndTask(_)
             | Self::CancelTask(_) | Self::StopTask(_) | Self::InterruptionTask(_)
-            | Self::Sleep(_) => FrameKind::System,
+            | Self::Sleep(_) | Self::UserFileRaw(_) => FrameKind::System,
 
             // Data frames
-            Self::InputAudioRaw(_) | Self::InputImageRaw(_) | Self::InputTextRaw(_)
+            Self::InputAudioRaw(_) | Self::InputImageRaw(_) | Self::UserImageRaw(_) | Self::InputTextRaw(_)
             | Self::Text(_) | Self::LLMText(_) | Self::OutputAudioRaw(_)
-            | Self::TTSAudioRaw(_) | Self::OutputImageRaw(_) | Self::Transcription(_)
+            | Self::TTSAudioRaw(_) | Self::OutputImageRaw(_) | Self::Transcription(_) | Self::TranscriptionFinalized(_)
             | Self::InterimTranscription(_) | Self::FunctionCallResult(_)
+            | Self::EagerTranscription(_)
             | Self::TTSSpeak(_) | Self::OutputTransportMessage(_)
             | Self::OutputDTMF(_)
             | Self::Sprite(_)
@@ -469,20 +629,50 @@ impl FrameEnum {
             // LLM context frames -- must maintain FIFO ordering with data frames.
             // Classified as Data (not Control) so they flow through the bounded
             // data channel and preserve ordering with TranscriptionFrame, etc.
-            | Self::LLMMessagesAppend(_) | Self::LLMMessagesUpdate(_)
-            | Self::LLMSetTools(_) | Self::LLMRun(_) | Self::LLMConfigureOutput(_)
+            | Self::LLMMessagesAppend(_) | Self::LLMMessagesUpdate(_) | Self::LLMMessagesTransform(_)
+            | Self::LLMSetTools(_) | Self::LLMSetToolChoice(_) | Self::LLMRun(_) | Self::LLMConfigureOutput(_)
             | Self::LLMEnablePromptCaching(_) => FrameKind::Data,
 
             // Control frames — lifecycle, configuration, and trigger signals.
-            // Routed to the unbounded priority channel to bypass data backpressure.
-            Self::End(_) | Self::Stop(_) | Self::Heartbeat(_)
+            // Control frames share the ordered channel with data frames.
+            Self::End(_) | Self::Volume(_) | Self::VolumeGain(_) | Self::PipelineFlush(_) | Self::Stop(_) | Self::Heartbeat(_)
             | Self::LLMUpdateSettings(_)
             | Self::TTSUpdateSettings(_) | Self::STTUpdateSettings(_)
             | Self::VADParamsUpdate(_) | Self::FilterControl(_) | Self::FilterEnable(_)
             | Self::MixerControl(_) | Self::MixerEnable(_)
+            | Self::LLMSummarizeContext(_)
             | Self::OutputTransportReady(_) | Self::LLMContextSummaryRequest(_)
             | Self::LLMContextSummaryResult(_) | Self::FunctionCallInProgress(_)
             | Self::ServiceSwitcher(_) => FrameKind::Control,
+
+            Self::InputDTMF(_) => FrameKind::System,
+
+            Self::AggregatedText(_) | Self::AggregatedTextProgress(_) => FrameKind::Data,
+
+            Self::AudioBufferStartRecording(_) => FrameKind::Control,
+
+            Self::AudioBufferStopRecording(_) => FrameKind::Control,
+
+            Self::BackgroundWorkStarted(_) => FrameKind::System,
+
+            Self::BackgroundWorkFinished(_) => FrameKind::System,
+
+            Self::UserIdleTimeoutUpdate(_) => FrameKind::System,
+
+            Self::UserWaitingTimeoutUpdate(_) => FrameKind::System,
+
+            Self::UserTurnCompletion(_) => FrameKind::System,
+            Self::UserWaiting(_) => FrameKind::System,
+            Self::UserTurnIdle(_) => FrameKind::System,
+            Self::BotBackchannel(_) => FrameKind::Data,
+            Self::UserBackchannel(_) => FrameKind::Data,
+            Self::LLMMarker(_) => FrameKind::Data,
+            Self::LLMMarkerResponse(_) => FrameKind::Data,
+            Self::FilterUpdateSettings(_) => FrameKind::Control,
+
+            Self::ManuallySwitchService(_) => FrameKind::Control,
+
+            Self::ServiceSwitched(_) => FrameKind::System,
 
             // Extension uses its own kind field
             Self::Extension(f) => f.kind,
@@ -493,7 +683,13 @@ impl FrameEnum {
     pub fn is_uninterruptible(&self) -> bool {
         match self {
             Self::Start(_)
+            | Self::AudioBufferStartRecording(_)
+            | Self::AudioBufferStopRecording(_)
+            | Self::ManuallySwitchService(_)
             | Self::End(_)
+            | Self::PipelineFlush(_)
+            | Self::VolumeGain(_)
+            | Self::Volume(_)
             | Self::Stop(_)
             | Self::Error(_)
             | Self::FatalError(_)
@@ -503,6 +699,12 @@ impl FrameEnum {
             | Self::STTUpdateSettings(_)
             | Self::LLMContextSummaryResult(_)
             | Self::FunctionCallInProgress(_) => true,
+            Self::BotBackchannel(f) => !f.interruptible,
+            Self::OutputAudioRaw(f) => !f.interruptible,
+            Self::TTSAudioRaw(f) => !f.interruptible,
+            Self::AggregatedText(f) => !f.interruptible,
+            Self::TTSStarted(f) => !f.interruptible,
+            Self::TTSStopped(f) => !f.interruptible,
             Self::Extension(f) => f.uninterruptible,
             _ => false,
         }
@@ -641,10 +843,13 @@ macro_rules! impl_from_frame {
 }
 
 impl_from_frame!(Start, StartFrame);
+impl_from_frame!(BotConnected, BotConnectedFrame);
+impl_from_frame!(ClientConnected, ClientConnectedFrame);
 impl_from_frame!(Cancel, CancelFrame);
 impl_from_frame!(Error, ErrorFrame);
 impl_from_frame!(FatalError, FatalErrorFrame);
 impl_from_frame!(Interruption, InterruptionFrame);
+impl_from_frame!(UserTurnResponseCancel, UserTurnResponseCancelFrame);
 impl_from_frame!(UserStartedSpeaking, UserStartedSpeakingFrame);
 impl_from_frame!(UserStoppedSpeaking, UserStoppedSpeakingFrame);
 impl_from_frame!(UserSpeaking, UserSpeakingFrame);
@@ -657,12 +862,18 @@ impl_from_frame!(Metrics, MetricsFrame);
 impl_from_frame!(STTMute, STTMuteFrame);
 impl_from_frame!(InputAudioRaw, InputAudioRawFrame);
 impl_from_frame!(InputImageRaw, InputImageRawFrame);
+impl_from_frame!(UserImageRaw, UserImageRawFrame);
+impl_from_frame!(UserFileRaw, UserFileRawFrame);
 impl_from_frame!(InputTextRaw, InputTextRawFrame);
 impl_from_frame!(VADUserStartedSpeaking, VADUserStartedSpeakingFrame);
 impl_from_frame!(VADUserStoppedSpeaking, VADUserStoppedSpeakingFrame);
 impl_from_frame!(FunctionCallsStarted, FunctionCallsStartedFrame);
 impl_from_frame!(FunctionCallCancel, FunctionCallCancelFrame);
 impl_from_frame!(InputTransportMessage, InputTransportMessageFrame);
+impl_from_frame!(RtviUiEvent, RtviUiEventFrame);
+impl_from_frame!(RtviUiSnapshot, RtviUiSnapshotFrame);
+impl_from_frame!(RtviUiCancelJobGroup, RtviUiCancelJobGroupFrame);
+impl_from_frame!(RtviFlowNodeEntered, RtviFlowNodeEnteredFrame);
 impl_from_frame!(
     OutputTransportMessageUrgent,
     OutputTransportMessageUrgentFrame
@@ -682,19 +893,26 @@ impl_from_frame!(OutputAudioRaw, OutputAudioRawFrame);
 impl_from_frame!(TTSAudioRaw, TTSAudioRawFrame);
 impl_from_frame!(OutputImageRaw, OutputImageRawFrame);
 impl_from_frame!(Transcription, TranscriptionFrame);
+impl_from_frame!(TranscriptionFinalized, TranscriptionFinalizedFrame);
 impl_from_frame!(InterimTranscription, InterimTranscriptionFrame);
+impl_from_frame!(EagerTranscription, EagerTranscriptionFrame);
 impl_from_frame!(FunctionCallResult, FunctionCallResultFrame);
 impl_from_frame!(TTSSpeak, TTSSpeakFrame);
 impl_from_frame!(OutputTransportMessage, OutputTransportMessageFrame);
 impl_from_frame!(LLMMessagesAppend, LLMMessagesAppendFrame);
 impl_from_frame!(LLMMessagesUpdate, LLMMessagesUpdateFrame);
+impl_from_frame!(LLMMessagesTransform, LLMMessagesTransformFrame);
 impl_from_frame!(LLMSetTools, LLMSetToolsFrame);
+impl_from_frame!(LLMSetToolChoice, LLMSetToolChoiceFrame);
 impl_from_frame!(LLMRun, LLMRunFrame);
 impl_from_frame!(LLMConfigureOutput, LLMConfigureOutputFrame);
 impl_from_frame!(LLMEnablePromptCaching, LLMEnablePromptCachingFrame);
 impl_from_frame!(OutputDTMF, OutputDTMFFrame);
 impl_from_frame!(Sprite, SpriteFrame);
 impl_from_frame!(End, EndFrame);
+impl_from_frame!(PipelineFlush, PipelineFlushFrame);
+impl_from_frame!(VolumeGain, VolumeGainFrame);
+impl_from_frame!(Volume, VolumeFrame);
 impl_from_frame!(Stop, StopFrame);
 impl_from_frame!(Heartbeat, HeartbeatFrame);
 impl_from_frame!(LLMFullResponseStart, LLMFullResponseStartFrame);
@@ -710,10 +928,30 @@ impl_from_frame!(FilterEnable, FilterEnableFrame);
 impl_from_frame!(MixerControl, MixerControlFrame);
 impl_from_frame!(MixerEnable, MixerEnableFrame);
 impl_from_frame!(OutputTransportReady, OutputTransportReadyFrame);
+impl_from_frame!(LLMSummarizeContext, LLMSummarizeContextFrame);
 impl_from_frame!(LLMContextSummaryRequest, LLMContextSummaryRequestFrame);
 impl_from_frame!(LLMContextSummaryResult, LLMContextSummaryResultFrame);
 impl_from_frame!(FunctionCallInProgress, FunctionCallInProgressFrame);
 impl_from_frame!(ServiceSwitcher, ServiceSwitcherFrame);
+impl_from_frame!(InputDTMF, InputDTMFFrame);
+impl_from_frame!(AggregatedText, AggregatedTextFrame);
+impl_from_frame!(AggregatedTextProgress, AggregatedTextProgressFrame);
+impl_from_frame!(AudioBufferStartRecording, AudioBufferStartRecordingFrame);
+impl_from_frame!(AudioBufferStopRecording, AudioBufferStopRecordingFrame);
+impl_from_frame!(BackgroundWorkStarted, BackgroundWorkStartedFrame);
+impl_from_frame!(BackgroundWorkFinished, BackgroundWorkFinishedFrame);
+impl_from_frame!(UserIdleTimeoutUpdate, UserIdleTimeoutUpdateFrame);
+impl_from_frame!(UserWaitingTimeoutUpdate, UserWaitingTimeoutUpdateFrame);
+impl_from_frame!(UserTurnCompletion, UserTurnCompletionFrame);
+impl_from_frame!(UserWaiting, UserWaitingFrame);
+impl_from_frame!(UserTurnIdle, UserTurnIdleFrame);
+impl_from_frame!(BotBackchannel, BotBackchannelFrame);
+impl_from_frame!(UserBackchannel, UserBackchannelFrame);
+impl_from_frame!(LLMMarker, LLMMarkerFrame);
+impl_from_frame!(LLMMarkerResponse, LLMMarkerResponseFrame);
+impl_from_frame!(FilterUpdateSettings, FilterUpdateSettingsFrame);
+impl_from_frame!(ManuallySwitchService, ManuallySwitchServiceFrame);
+impl_from_frame!(ServiceSwitched, ServiceSwitchedFrame);
 impl_from_frame!(Sleep, SleepFrame);
 impl_from_frame!(Extension, ExtensionFrame);
 

@@ -17,10 +17,15 @@
 
 pub mod frame_enum;
 pub use frame_enum::{ExtensionFrame, FrameEnum};
+pub use rtvi::{
+    RtviA11yNode, RtviA11ySelection, RtviA11ySnapshot, RtviFlowNode, RtviFlowNodeEnteredFrame,
+    RtviUiCancelJobGroupFrame, RtviUiEventFrame, RtviUiSnapshotFrame,
+};
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use downcast_rs::{impl_downcast, DowncastSync};
 use serde::{Deserialize, Serialize};
@@ -78,16 +83,12 @@ pub struct AudioRawData {
 impl AudioRawData {
     /// Create new audio data, computing `num_frames` automatically.
     pub fn new(audio: Vec<u8>, sample_rate: u32, num_channels: u32) -> Self {
-        let num_frames = if num_channels > 0 {
-            let bytes_per_frame = (num_channels as usize).saturating_mul(2);
-            if bytes_per_frame > 0 {
-                (audio.len() / bytes_per_frame).min(u32::MAX as usize) as u32
-            } else {
-                0
-            }
-        } else {
-            0
-        };
+        let bytes_per_frame = (num_channels as usize).saturating_mul(2);
+        let num_frames = audio
+            .len()
+            .checked_div(bytes_per_frame)
+            .unwrap_or(0)
+            .min(u32::MAX as usize) as u32;
         Self {
             audio,
             sample_rate,
@@ -192,6 +193,17 @@ pub struct FunctionCallFromLLM {
 pub struct FunctionCallResultProperties {
     /// Whether to run the LLM after receiving this result.
     pub run_llm: Option<bool>,
+    /// Intermediate results leave the call open.
+    pub is_final: bool,
+}
+
+impl Default for FunctionCallResultProperties {
+    fn default() -> Self {
+        Self {
+            run_llm: None,
+            is_final: true,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -429,9 +441,10 @@ macro_rules! impl_system_frame {
 
 /// Implements Frame + marker traits for a data frame.
 macro_rules! impl_data_frame {
-    ($name:ident) => {
+    ($name:ident $(, $interruptible:ident)?) => {
         impl Frame for $name {
             impl_frame_trait!($name);
+            $(fn is_uninterruptible(&self) -> bool { !self.$interruptible })?
             fn is_data_frame(&self) -> bool {
                 true
             }
@@ -442,9 +455,10 @@ macro_rules! impl_data_frame {
 
 /// Implements Frame + marker traits for a control frame.
 macro_rules! impl_control_frame {
-    ($name:ident) => {
+    ($name:ident $(, $interruptible:ident)?) => {
         impl Frame for $name {
             impl_frame_trait!($name);
+            $(fn is_uninterruptible(&self) -> bool { !self.$interruptible })?
             fn is_control_frame(&self) -> bool {
                 true
             }
@@ -498,11 +512,13 @@ macro_rules! impl_frame_display_simple {
     };
 }
 
+mod rtvi;
+
 /// Declares a simple frame struct with only `fields`, plus new()/Default.
 macro_rules! declare_simple_frame {
     ($(#[$meta:meta])* $name:ident, system) => {
         $(#[$meta])*
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct $name {
             pub fields: FrameFields,
         }
@@ -519,7 +535,7 @@ macro_rules! declare_simple_frame {
     };
     ($(#[$meta:meta])* $name:ident, data) => {
         $(#[$meta])*
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct $name {
             pub fields: FrameFields,
         }
@@ -536,7 +552,7 @@ macro_rules! declare_simple_frame {
     };
     ($(#[$meta:meta])* $name:ident, control) => {
         $(#[$meta])*
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct $name {
             pub fields: FrameFields,
         }
@@ -553,7 +569,7 @@ macro_rules! declare_simple_frame {
     };
     ($(#[$meta:meta])* $name:ident, control_uninterruptible) => {
         $(#[$meta])*
-        #[derive(Debug)]
+        #[derive(Debug, Clone)]
         pub struct $name {
             pub fields: FrameFields,
         }
@@ -578,7 +594,7 @@ macro_rules! declare_simple_frame {
 ///
 /// This is the first frame pushed down a pipeline to initialize all
 /// processors with their configuration parameters.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StartFrame {
     pub fields: FrameFields,
     /// Input audio sample rate in Hz.
@@ -639,7 +655,7 @@ impl SystemFrameMarker for StartFrame {}
 impl UninterruptibleFrameMarker for StartFrame {}
 
 /// Frame requesting immediate pipeline cancellation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CancelFrame {
     pub fields: FrameFields,
     /// Optional reason for the cancellation.
@@ -669,17 +685,21 @@ impl fmt::Display for CancelFrame {
 
 impl_system_frame!(CancelFrame);
 
+pub use crate::utils::errors::ErrorCategory;
+
 /// Error notification frame.
 ///
 /// Notifies upstream that an error has occurred downstream.
 /// A fatal error indicates the error is unrecoverable.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ErrorFrame {
     pub fields: FrameFields,
     /// Description of the error.
     pub error: String,
     /// Whether the error is fatal and requires shutdown.
     pub fatal: bool,
+    /// Provider-independent cause, when the source can classify it.
+    pub category: ErrorCategory,
 }
 
 impl ErrorFrame {
@@ -688,7 +708,13 @@ impl ErrorFrame {
             fields: FrameFields::new(),
             error: error.into(),
             fatal,
+            category: ErrorCategory::Unknown,
         }
+    }
+
+    pub fn with_category(mut self, category: ErrorCategory) -> Self {
+        self.category = category;
+        self
     }
 
     /// Convenience constructor for non-fatal errors.
@@ -712,7 +738,7 @@ impl fmt::Display for ErrorFrame {
 impl_system_frame!(ErrorFrame);
 
 /// Fatal error frame -- always fatal, causes bot shutdown.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FatalErrorFrame {
     pub fields: FrameFields,
     /// Description of the fatal error.
@@ -741,7 +767,7 @@ impl_system_frame!(FatalErrorFrame);
 /// Pushed to interrupt the pipeline (e.g. when a user starts speaking to
 /// cancel in-progress bot output). Carries an optional `Notify` that is
 /// signalled when the frame has fully traversed the pipeline.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InterruptionFrame {
     pub fields: FrameFields,
     /// Optional notifier signalled when the interruption has fully traversed the pipeline.
@@ -780,8 +806,28 @@ impl Default for InterruptionFrame {
 impl_frame_display_simple!(InterruptionFrame);
 impl_system_frame!(InterruptionFrame);
 
+/// Withdraw an eager user-turn prediction without interrupting ordinary speech.
+#[derive(Debug, Default, Clone)]
+pub struct UserTurnResponseCancelFrame {
+    pub fields: FrameFields,
+    pub prediction_id: Option<u64>,
+}
+impl UserTurnResponseCancelFrame {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn for_prediction(id: u64) -> Self {
+        Self {
+            prediction_id: Some(id),
+            ..Self::default()
+        }
+    }
+}
+impl_frame_display_simple!(UserTurnResponseCancelFrame);
+impl_system_frame!(UserTurnResponseCancelFrame);
+
 /// Frame indicating the user turn has started.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UserStartedSpeakingFrame {
     pub fields: FrameFields,
     /// Whether this event was emulated rather than detected by VAD.
@@ -807,7 +853,7 @@ impl_frame_display_simple!(UserStartedSpeakingFrame);
 impl_system_frame!(UserStartedSpeakingFrame);
 
 /// Frame indicating the user turn has ended.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UserStoppedSpeakingFrame {
     pub fields: FrameFields,
     /// Whether this event was emulated rather than detected by VAD.
@@ -834,40 +880,48 @@ impl_system_frame!(UserStoppedSpeakingFrame);
 
 declare_simple_frame!(
     /// Frame indicating the user is currently speaking (emitted by VAD).
-    UserSpeakingFrame, system
+    UserSpeakingFrame,
+    system
 );
 
 declare_simple_frame!(
     /// Frame indicating the bot started speaking.
-    BotStartedSpeakingFrame, system
+    BotStartedSpeakingFrame,
+    system
 );
 
 declare_simple_frame!(
     /// Frame indicating the bot stopped speaking.
-    BotStoppedSpeakingFrame, system
+    BotStoppedSpeakingFrame,
+    system
 );
 
 declare_simple_frame!(
     /// Frame indicating the bot is currently speaking.
-    BotSpeakingFrame, system
+    BotSpeakingFrame,
+    system
 );
 
 declare_simple_frame!(
     /// Frame indicating the user has been muted.
-    UserMuteStartedFrame, system
+    UserMuteStartedFrame,
+    system
 );
 
 declare_simple_frame!(
     /// Frame indicating the user has been unmuted.
-    UserMuteStoppedFrame, system
+    UserMuteStoppedFrame,
+    system
 );
 
 /// Performance metrics frame.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MetricsFrame {
     pub fields: FrameFields,
-    /// List of metrics data collected by processors.
+    /// Identities of the processors and models that reported metrics.
     pub data: Vec<crate::metrics::MetricsData>,
+    /// The measured values, when supplied by the reporting processor.
+    pub records: Vec<crate::metrics::MetricRecord>,
 }
 
 impl MetricsFrame {
@@ -875,6 +929,25 @@ impl MetricsFrame {
         Self {
             fields: FrameFields::new(),
             data,
+            records: Vec::new(),
+        }
+    }
+
+    pub fn from_records(records: Vec<crate::metrics::MetricRecord>) -> Self {
+        let data = records
+            .iter()
+            .map(|record| {
+                let (processor, model) = record.identity();
+                crate::metrics::MetricsData {
+                    processor: processor.to_owned(),
+                    model: model.map(str::to_owned),
+                }
+            })
+            .collect();
+        Self {
+            fields: FrameFields::new(),
+            data,
+            records,
         }
     }
 }
@@ -883,7 +956,7 @@ impl_frame_display_simple!(MetricsFrame);
 impl_system_frame!(MetricsFrame);
 
 /// Frame to mute/unmute the Speech-to-Text service.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct STTMuteFrame {
     pub fields: FrameFields,
     /// Whether to mute (true) or unmute (false) the STT service.
@@ -903,7 +976,7 @@ impl_frame_display_simple!(STTMuteFrame);
 impl_system_frame!(STTMuteFrame);
 
 /// Raw audio input from transport.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InputAudioRawFrame {
     pub fields: FrameFields,
     /// Raw audio data.
@@ -938,7 +1011,7 @@ impl fmt::Display for InputAudioRawFrame {
 impl_data_frame!(InputAudioRawFrame);
 
 /// Raw image input from transport.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InputImageRawFrame {
     pub fields: FrameFields,
     /// Raw image data.
@@ -974,8 +1047,113 @@ impl fmt::Display for InputImageRawFrame {
 
 impl_data_frame!(InputImageRawFrame);
 
+/// Raw image associated with a particular camera user and optional capture request.
+#[derive(Debug, Clone)]
+pub struct UserImageRawFrame {
+    pub fields: FrameFields,
+    pub image: ImageRawData,
+    pub user_id: String,
+    pub text: Option<String>,
+    pub append_to_context: Option<bool>,
+    pub request: Option<Box<UserImageRequestFrame>>,
+    pub run_llm: Option<bool>,
+}
+
+impl UserImageRawFrame {
+    pub fn new(image: ImageRawData, user_id: String) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            image,
+            user_id,
+            text: None,
+            append_to_context: None,
+            request: None,
+            run_llm: None,
+        }
+    }
+}
+
+impl fmt::Display for UserImageRawFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}(user: {}, size: {:?}, format: {:?})",
+            self.name(),
+            self.user_id,
+            self.image.size,
+            self.image.format
+        )
+    }
+}
+
+impl_data_frame!(UserImageRawFrame);
+
+/// Inline file contents as a base64 data URL, or an unresolved client URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileSource {
+    Bytes(String),
+    Url(String),
+}
+
+/// A user-supplied file with its original source and provider options.
+#[derive(Debug, Clone)]
+pub struct UserFileRawFrame {
+    pub fields: FrameFields,
+    pub source: FileSource,
+    pub format: String,
+    pub filename: Option<String>,
+    pub user_id: String,
+    pub text: String,
+    pub append_to_context: Option<bool>,
+    pub run_llm: Option<bool>,
+    pub custom_options: Option<Box<serde_json::Map<String, serde_json::Value>>>,
+}
+
+impl UserFileRawFrame {
+    pub fn new(format: String, source: FileSource) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            source,
+            format,
+            filename: None,
+            user_id: String::new(),
+            text: String::new(),
+            append_to_context: None,
+            run_llm: None,
+            custom_options: None,
+        }
+    }
+
+    /// Inline PDF input selected for shared LLM context, before provider conversion.
+    pub(crate) fn context_pdf(&self) -> Option<&str> {
+        if self.append_to_context != Some(true)
+            || !self.format.eq_ignore_ascii_case("application/pdf")
+        {
+            return None;
+        }
+        match &self.source {
+            FileSource::Bytes(url) => Some(url),
+            FileSource::Url(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for UserFileRawFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}(format: {}, user: {})",
+            self.name(),
+            self.format,
+            self.user_id
+        )
+    }
+}
+
+impl_system_frame!(UserFileRawFrame);
+
 /// Raw text input from transport.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InputTextRawFrame {
     pub fields: FrameFields,
     /// The text content.
@@ -1007,7 +1185,7 @@ impl fmt::Display for InputTextRawFrame {
 impl_data_frame!(InputTextRawFrame);
 
 /// VAD detected user started speaking.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VADUserStartedSpeakingFrame {
     pub fields: FrameFields,
     /// The VAD start_secs duration used to confirm speech began.
@@ -1030,7 +1208,7 @@ impl_frame_display_simple!(VADUserStartedSpeakingFrame);
 impl_system_frame!(VADUserStartedSpeakingFrame);
 
 /// VAD detected user stopped speaking.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VADUserStoppedSpeakingFrame {
     pub fields: FrameFields,
     /// The VAD stop_secs duration used to confirm speech ended.
@@ -1052,12 +1230,47 @@ impl VADUserStoppedSpeakingFrame {
 impl_frame_display_simple!(VADUserStoppedSpeakingFrame);
 impl_system_frame!(VADUserStoppedSpeakingFrame);
 
+macro_rules! connection_frame {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Default)]
+        pub struct $name {
+            pub fields: FrameFields,
+            /// Elapsed time from transport session entry, when supplied by the transport.
+            pub elapsed: Option<Duration>,
+        }
+
+        impl $name {
+            pub fn new() -> Self { Self::default() }
+
+            pub fn with_elapsed(elapsed: Duration) -> Self {
+                Self { elapsed: Some(elapsed), ..Self::default() }
+            }
+        }
+
+        impl_frame_display_simple!($name);
+        impl_system_frame!($name);
+    };
+}
+
+connection_frame!(
+    /// The bot joined its transport, possibly before another participant arrived.
+    BotConnectedFrame
+);
+
+connection_frame!(
+    /// A client established its transport connection.
+    ClientConnectedFrame
+);
+
 /// Frame signaling that function call execution is starting.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FunctionCallsStartedFrame {
     pub fields: FrameFields,
     /// Sequence of function calls that will be executed.
     pub function_calls: Vec<FunctionCallFromLLM>,
+    /// Shared by calls that should resume inference as one group.
+    pub group_id: Option<String>,
 }
 
 impl FunctionCallsStartedFrame {
@@ -1065,6 +1278,7 @@ impl FunctionCallsStartedFrame {
         Self {
             fields: FrameFields::new(),
             function_calls,
+            group_id: None,
         }
     }
 }
@@ -1073,13 +1287,15 @@ impl_frame_display_simple!(FunctionCallsStartedFrame);
 impl_system_frame!(FunctionCallsStartedFrame);
 
 /// Frame signaling that a function call has been cancelled.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FunctionCallCancelFrame {
     pub fields: FrameFields,
     /// Name of the cancelled function.
     pub function_name: String,
     /// Unique identifier for the cancelled function call.
     pub tool_call_id: String,
+    /// Whether the model should run again once the cancellation is recorded.
+    pub run_llm: bool,
 }
 
 impl FunctionCallCancelFrame {
@@ -1088,6 +1304,7 @@ impl FunctionCallCancelFrame {
             fields: FrameFields::new(),
             function_name,
             tool_call_id,
+            run_llm: false,
         }
     }
 }
@@ -1096,7 +1313,7 @@ impl_frame_display_simple!(FunctionCallCancelFrame);
 impl_system_frame!(FunctionCallCancelFrame);
 
 /// Frame for transport messages received from external sources.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InputTransportMessageFrame {
     pub fields: FrameFields,
     /// The transport message payload.
@@ -1121,7 +1338,7 @@ impl fmt::Display for InputTransportMessageFrame {
 impl_system_frame!(InputTransportMessageFrame);
 
 /// Frame for urgent transport messages that need to be sent immediately.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OutputTransportMessageUrgentFrame {
     pub fields: FrameFields,
     /// The urgent transport message payload.
@@ -1146,7 +1363,7 @@ impl fmt::Display for OutputTransportMessageUrgentFrame {
 impl_system_frame!(OutputTransportMessageUrgentFrame);
 
 /// Frame requesting an image from a specific user.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UserImageRequestFrame {
     pub fields: FrameFields,
     /// Identifier of the user to request image from.
@@ -1194,7 +1411,7 @@ impl fmt::Display for UserImageRequestFrame {
 impl_system_frame!(UserImageRequestFrame);
 
 /// Base metadata frame for services.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ServiceMetadataFrame {
     pub fields: FrameFields,
     /// The name of the service broadcasting this metadata.
@@ -1214,7 +1431,7 @@ impl_frame_display_simple!(ServiceMetadataFrame);
 impl_system_frame!(ServiceMetadataFrame);
 
 /// Metadata from STT service.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct STTMetadataFrame {
     pub fields: FrameFields,
     /// The name of the service broadcasting this metadata.
@@ -1237,7 +1454,7 @@ impl_frame_display_simple!(STTMetadataFrame);
 impl_system_frame!(STTMetadataFrame);
 
 /// Frame for notifying processors of speech control parameter changes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SpeechControlParamsFrame {
     pub fields: FrameFields,
     /// Current VAD parameters (serialized as JSON).
@@ -1271,11 +1488,12 @@ impl_system_frame!(SpeechControlParamsFrame);
 
 declare_simple_frame!(
     /// Base task frame -- system frame pushed upstream to the pipeline task.
-    TaskFrame, system
+    TaskFrame,
+    system
 );
 
 /// Frame to request graceful pipeline task closure.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EndTaskFrame {
     pub fields: FrameFields,
     /// Optional reason for ending.
@@ -1306,7 +1524,7 @@ impl fmt::Display for EndTaskFrame {
 impl_system_frame!(EndTaskFrame);
 
 /// Frame to request immediate pipeline task cancellation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CancelTaskFrame {
     pub fields: FrameFields,
     /// Optional reason for cancellation.
@@ -1338,11 +1556,12 @@ impl_system_frame!(CancelTaskFrame);
 
 declare_simple_frame!(
     /// Frame to request pipeline task stop while keeping processors running.
-    StopTaskFrame, system
+    StopTaskFrame,
+    system
 );
 
 /// Task-level interruption frame (pushed upstream to the pipeline task).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InterruptionTaskFrame {
     pub fields: FrameFields,
     /// Optional notifier passed to the corresponding InterruptionFrame.
@@ -1475,9 +1694,11 @@ impl fmt::Display for LLMTextFrame {
 impl_data_frame!(LLMTextFrame);
 
 /// Audio data frame for output to transport.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OutputAudioRawFrame {
     pub fields: FrameFields,
+    /// Whether a pipeline interruption may discard this output.
+    pub interruptible: bool,
     /// Raw audio data.
     pub audio: AudioRawData,
 }
@@ -1486,6 +1707,7 @@ impl OutputAudioRawFrame {
     pub fn new(audio: Vec<u8>, sample_rate: u32, num_channels: u32) -> Self {
         Self {
             fields: FrameFields::new(),
+            interruptible: true,
             audio: AudioRawData::new(audio, sample_rate, num_channels),
         }
     }
@@ -1507,12 +1729,14 @@ impl fmt::Display for OutputAudioRawFrame {
     }
 }
 
-impl_data_frame!(OutputAudioRawFrame);
+impl_data_frame!(OutputAudioRawFrame, interruptible);
 
 /// Audio data frame generated by Text-to-Speech services.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TTSAudioRawFrame {
     pub fields: FrameFields,
+    /// Whether a pipeline interruption may discard this output.
+    pub interruptible: bool,
     /// Raw audio data.
     pub audio: AudioRawData,
     /// Unique identifier for the TTS context that generated this audio.
@@ -1523,6 +1747,7 @@ impl TTSAudioRawFrame {
     pub fn new(audio: Vec<u8>, sample_rate: u32, num_channels: u32) -> Self {
         Self {
             fields: FrameFields::new(),
+            interruptible: true,
             audio: AudioRawData::new(audio, sample_rate, num_channels),
             context_id: None,
         }
@@ -1545,10 +1770,10 @@ impl fmt::Display for TTSAudioRawFrame {
     }
 }
 
-impl_data_frame!(TTSAudioRawFrame);
+impl_data_frame!(TTSAudioRawFrame, interruptible);
 
 /// Image data frame for output to transport.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OutputImageRawFrame {
     pub fields: FrameFields,
     /// Raw image data.
@@ -1636,6 +1861,27 @@ impl fmt::Display for TranscriptionFrame {
 
 impl_data_frame!(TranscriptionFrame);
 
+/// Confirmation that an STT service has finished an utterance without more text.
+#[derive(Debug, Clone)]
+pub struct TranscriptionFinalizedFrame {
+    pub fields: FrameFields,
+    pub user_id: String,
+    pub timestamp: String,
+}
+
+impl TranscriptionFinalizedFrame {
+    pub fn new(user_id: impl Into<String>, timestamp: impl Into<String>) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            user_id: user_id.into(),
+            timestamp: timestamp.into(),
+        }
+    }
+}
+
+impl_frame_display_simple!(TranscriptionFinalizedFrame);
+impl_data_frame!(TranscriptionFinalizedFrame);
+
 /// Interim (partial) transcription from STT.
 #[derive(Debug, Clone)]
 pub struct InterimTranscriptionFrame {
@@ -1686,7 +1932,7 @@ impl fmt::Display for InterimTranscriptionFrame {
 impl_data_frame!(InterimTranscriptionFrame);
 
 /// Result of an LLM function call (uninterruptible).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FunctionCallResultFrame {
     pub fields: FrameFields,
     /// Name of the function that was executed.
@@ -1726,7 +1972,7 @@ impl_frame_display_simple!(FunctionCallResultFrame);
 impl_data_uninterruptible_frame!(FunctionCallResultFrame);
 
 /// Frame containing text that should be spoken by TTS.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TTSSpeakFrame {
     pub fields: FrameFields,
     /// The text to be spoken.
@@ -1749,7 +1995,7 @@ impl_frame_display_simple!(TTSSpeakFrame);
 impl_data_frame!(TTSSpeakFrame);
 
 /// Frame containing transport-specific message data.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OutputTransportMessageFrame {
     pub fields: FrameFields,
     /// The transport message payload.
@@ -1774,7 +2020,7 @@ impl fmt::Display for OutputTransportMessageFrame {
 impl_data_frame!(OutputTransportMessageFrame);
 
 /// Frame containing LLM messages to append to current context.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMMessagesAppendFrame {
     pub fields: FrameFields,
     /// List of message dictionaries to append.
@@ -1797,7 +2043,7 @@ impl_frame_display_simple!(LLMMessagesAppendFrame);
 impl_control_frame!(LLMMessagesAppendFrame);
 
 /// Frame containing LLM messages to replace current context.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMMessagesUpdateFrame {
     pub fields: FrameFields,
     /// List of message dictionaries to replace current context.
@@ -1819,8 +2065,50 @@ impl LLMMessagesUpdateFrame {
 impl_frame_display_simple!(LLMMessagesUpdateFrame);
 impl_control_frame!(LLMMessagesUpdateFrame);
 
+type MessageTransform = dyn FnOnce(Vec<serde_json::Value>) -> Vec<serde_json::Value> + Send + Sync;
+
+/// Apply a one-shot transform to the messages in an LLM context.
+pub struct LLMMessagesTransformFrame {
+    pub fields: FrameFields,
+    pub run_llm: bool,
+    transform: Box<MessageTransform>,
+}
+
+impl LLMMessagesTransformFrame {
+    pub fn new(
+        transform: impl FnOnce(Vec<serde_json::Value>) -> Vec<serde_json::Value> + Send + Sync + 'static,
+        run_llm: bool,
+    ) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            run_llm,
+            transform: Box::new(transform),
+        }
+    }
+
+    pub fn apply(self, messages: Vec<serde_json::Value>) -> LLMMessagesUpdateFrame {
+        LLMMessagesUpdateFrame {
+            fields: self.fields,
+            messages: (self.transform)(messages),
+            run_llm: Some(self.run_llm),
+        }
+    }
+}
+
+impl fmt::Debug for LLMMessagesTransformFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LLMMessagesTransformFrame")
+            .field("fields", &self.fields)
+            .field("run_llm", &self.run_llm)
+            .finish_non_exhaustive()
+    }
+}
+
+impl_frame_display_simple!(LLMMessagesTransformFrame);
+impl_data_frame!(LLMMessagesTransformFrame);
+
 /// Frame containing tools for LLM function calling.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMSetToolsFrame {
     pub fields: FrameFields,
     /// List of tool/function definitions for the LLM.
@@ -1839,13 +2127,34 @@ impl LLMSetToolsFrame {
 impl_frame_display_simple!(LLMSetToolsFrame);
 impl_control_frame!(LLMSetToolsFrame);
 
+/// Changes the tool selection policy for subsequent model requests. A null
+/// choice clears the override and restores the provider default.
+#[derive(Debug, Clone)]
+pub struct LLMSetToolChoiceFrame {
+    pub fields: FrameFields,
+    pub tool_choice: serde_json::Value,
+}
+
+impl LLMSetToolChoiceFrame {
+    pub fn new(tool_choice: serde_json::Value) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            tool_choice,
+        }
+    }
+}
+
+impl_frame_display_simple!(LLMSetToolChoiceFrame);
+impl_data_frame!(LLMSetToolChoiceFrame);
+
 declare_simple_frame!(
     /// Frame to trigger LLM processing with current context.
-    LLMRunFrame, control
+    LLMRunFrame,
+    control
 );
 
 /// Frame to configure LLM output.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMConfigureOutputFrame {
     pub fields: FrameFields,
     /// Whether LLM tokens should skip the TTS service.
@@ -1865,7 +2174,7 @@ impl_frame_display_simple!(LLMConfigureOutputFrame);
 impl_control_frame!(LLMConfigureOutputFrame);
 
 /// Frame to enable/disable prompt caching in LLMs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMEnablePromptCachingFrame {
     pub fields: FrameFields,
     /// Whether to enable prompt caching.
@@ -1885,7 +2194,7 @@ impl_frame_display_simple!(LLMEnablePromptCachingFrame);
 impl_control_frame!(LLMEnablePromptCachingFrame);
 
 /// DTMF keypress output frame for transport queuing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OutputDTMFFrame {
     pub fields: FrameFields,
     /// The DTMF keypad entry that was pressed.
@@ -1910,7 +2219,7 @@ impl fmt::Display for OutputDTMFFrame {
 impl_data_frame!(OutputDTMFFrame);
 
 /// Animated sprite frame containing multiple images.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SpriteFrame {
     pub fields: FrameFields,
     /// List of images that make up the sprite animation.
@@ -1944,11 +2253,76 @@ impl_data_frame!(SpriteFrame);
 // CONTROL FRAMES
 // =========================================================================
 
+/// Ordered probe sent by `ChannelPipeline::flush_pipeline`.
+///
+/// Processors should forward the probe in its original direction so it can
+/// cross the pipeline downstream, upstream, and downstream again.
+#[derive(Debug)]
+pub struct PipelineFlushFrame {
+    pub fields: FrameFields,
+    pub flush_id: u64,
+    pub(crate) returning: bool,
+    pub(crate) completion: tokio::sync::oneshot::Sender<()>,
+}
+
+impl PipelineFlushFrame {
+    pub(crate) fn new(completion: tokio::sync::oneshot::Sender<()>) -> Self {
+        let fields = FrameFields::new();
+        Self {
+            flush_id: fields.id,
+            fields,
+            returning: false,
+            completion,
+        }
+    }
+}
+
+impl_frame_display_simple!(PipelineFlushFrame);
+impl_control_uninterruptible_frame!(PipelineFlushFrame);
+
+/// Set the output transport’s base volume multiplier.
+#[derive(Debug, Clone)]
+pub struct VolumeFrame {
+    pub fields: FrameFields,
+    pub volume: f32,
+}
+
+impl VolumeFrame {
+    pub fn new(volume: f32) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            volume,
+        }
+    }
+}
+
+impl_frame_display_simple!(VolumeFrame);
+impl_control_uninterruptible_frame!(VolumeFrame);
+
+/// Set an additional multiplier applied to output audio.
+#[derive(Debug, Clone)]
+pub struct VolumeGainFrame {
+    pub fields: FrameFields,
+    pub gain: f32,
+}
+
+impl VolumeGainFrame {
+    pub fn new(gain: f32) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            gain,
+        }
+    }
+}
+
+impl_frame_display_simple!(VolumeGainFrame);
+impl_control_uninterruptible_frame!(VolumeGainFrame);
+
 /// End frame -- signals graceful pipeline shutdown (uninterruptible).
 ///
 /// Indicates the pipeline has ended and frame processors should shut down.
 /// Marked as `UninterruptibleFrame` so it is never lost during interruptions.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EndFrame {
     pub fields: FrameFields,
     /// Optional reason for ending.
@@ -1988,7 +2362,7 @@ impl_control_uninterruptible_frame!(EndFrame);
 /// Stop frame -- stops pipeline but keeps processors running (uninterruptible).
 ///
 /// Marked as `UninterruptibleFrame` so it is never lost during interruptions.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StopFrame {
     pub fields: FrameFields,
 }
@@ -2011,7 +2385,7 @@ impl_frame_display_simple!(StopFrame);
 impl_control_uninterruptible_frame!(StopFrame);
 
 /// Heartbeat frame for pipeline health monitoring.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HeartbeatFrame {
     pub fields: FrameFields,
     /// Timestamp when the heartbeat was generated.
@@ -2031,7 +2405,7 @@ impl_frame_display_simple!(HeartbeatFrame);
 impl_control_frame!(HeartbeatFrame);
 
 /// Frame indicating the beginning of an LLM response.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMFullResponseStartFrame {
     pub fields: FrameFields,
     /// Whether this response's text should be skipped by TTS.
@@ -2057,7 +2431,7 @@ impl_frame_display_simple!(LLMFullResponseStartFrame);
 impl_control_frame!(LLMFullResponseStartFrame);
 
 /// Frame indicating the end of an LLM response.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMFullResponseEndFrame {
     pub fields: FrameFields,
     /// Whether this response's text should be skipped by TTS.
@@ -2083,9 +2457,11 @@ impl_frame_display_simple!(LLMFullResponseEndFrame);
 impl_control_frame!(LLMFullResponseEndFrame);
 
 /// Frame indicating the beginning of a TTS response.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TTSStartedFrame {
     pub fields: FrameFields,
+    /// Whether a pipeline interruption may discard this output.
+    pub interruptible: bool,
     /// Unique identifier for this TTS context.
     pub context_id: Option<String>,
 }
@@ -2094,18 +2470,21 @@ impl TTSStartedFrame {
     pub fn new(context_id: Option<String>) -> Self {
         Self {
             fields: FrameFields::new(),
+            interruptible: true,
             context_id,
         }
     }
 }
 
 impl_frame_display_simple!(TTSStartedFrame);
-impl_control_frame!(TTSStartedFrame);
+impl_control_frame!(TTSStartedFrame, interruptible);
 
 /// Frame indicating the end of a TTS response.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TTSStoppedFrame {
     pub fields: FrameFields,
+    /// Whether a pipeline interruption may discard this output.
+    pub interruptible: bool,
     /// Unique identifier for this TTS context.
     pub context_id: Option<String>,
 }
@@ -2114,20 +2493,25 @@ impl TTSStoppedFrame {
     pub fn new(context_id: Option<String>) -> Self {
         Self {
             fields: FrameFields::new(),
+            interruptible: true,
             context_id,
         }
     }
 }
 
 impl_frame_display_simple!(TTSStoppedFrame);
-impl_control_frame!(TTSStoppedFrame);
+impl_control_frame!(TTSStoppedFrame, interruptible);
 
 /// Frame for updating LLM service settings (uninterruptible).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMUpdateSettingsFrame {
     pub fields: FrameFields,
     /// Dictionary of setting name to value mappings.
     pub settings: HashMap<String, serde_json::Value>,
+    /// Address a particular member of a service switcher.
+    pub service_id: Option<u64>,
+    /// Allow this update to reach standby services.
+    pub reach_inactive_services: bool,
 }
 
 impl LLMUpdateSettingsFrame {
@@ -2135,7 +2519,18 @@ impl LLMUpdateSettingsFrame {
         Self {
             fields: FrameFields::new(),
             settings,
+            service_id: None,
+            reach_inactive_services: false,
         }
+    }
+    pub fn for_service(mut self, service_id: u64) -> Self {
+        self.service_id = Some(service_id);
+        self
+    }
+
+    pub fn including_inactive(mut self) -> Self {
+        self.reach_inactive_services = true;
+        self
     }
 }
 
@@ -2143,11 +2538,15 @@ impl_frame_display_simple!(LLMUpdateSettingsFrame);
 impl_control_uninterruptible_frame!(LLMUpdateSettingsFrame);
 
 /// Frame for updating TTS service settings (uninterruptible).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TTSUpdateSettingsFrame {
     pub fields: FrameFields,
     /// Dictionary of setting name to value mappings.
     pub settings: HashMap<String, serde_json::Value>,
+    /// Address a particular member of a service switcher.
+    pub service_id: Option<u64>,
+    /// Allow this update to reach standby services.
+    pub reach_inactive_services: bool,
 }
 
 impl TTSUpdateSettingsFrame {
@@ -2155,7 +2554,18 @@ impl TTSUpdateSettingsFrame {
         Self {
             fields: FrameFields::new(),
             settings,
+            service_id: None,
+            reach_inactive_services: false,
         }
+    }
+    pub fn for_service(mut self, service_id: u64) -> Self {
+        self.service_id = Some(service_id);
+        self
+    }
+
+    pub fn including_inactive(mut self) -> Self {
+        self.reach_inactive_services = true;
+        self
     }
 }
 
@@ -2163,11 +2573,15 @@ impl_frame_display_simple!(TTSUpdateSettingsFrame);
 impl_control_uninterruptible_frame!(TTSUpdateSettingsFrame);
 
 /// Frame for updating STT service settings (uninterruptible).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct STTUpdateSettingsFrame {
     pub fields: FrameFields,
     /// Dictionary of setting name to value mappings.
     pub settings: HashMap<String, serde_json::Value>,
+    /// Address a particular member of a service switcher.
+    pub service_id: Option<u64>,
+    /// Allow this update to reach standby services.
+    pub reach_inactive_services: bool,
 }
 
 impl STTUpdateSettingsFrame {
@@ -2175,7 +2589,18 @@ impl STTUpdateSettingsFrame {
         Self {
             fields: FrameFields::new(),
             settings,
+            service_id: None,
+            reach_inactive_services: false,
         }
+    }
+    pub fn for_service(mut self, service_id: u64) -> Self {
+        self.service_id = Some(service_id);
+        self
+    }
+
+    pub fn including_inactive(mut self) -> Self {
+        self.reach_inactive_services = true;
+        self
     }
 }
 
@@ -2186,7 +2611,7 @@ impl_control_uninterruptible_frame!(STTUpdateSettingsFrame);
 ///
 /// A control frame containing a request to update VAD params. Intended
 /// to be pushed upstream from RTVI processor or other control sources.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VADParamsUpdateFrame {
     pub fields: FrameFields,
     /// New VAD parameters to apply.
@@ -2207,11 +2632,12 @@ impl_control_frame!(VADParamsUpdateFrame);
 
 declare_simple_frame!(
     /// Base control frame for audio filter operations.
-    FilterControlFrame, control
+    FilterControlFrame,
+    control
 );
 
 /// Frame for enabling/disabling audio filters at runtime.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FilterEnableFrame {
     pub fields: FrameFields,
     /// Whether to enable (true) or disable (false) the filter.
@@ -2232,11 +2658,12 @@ impl_control_frame!(FilterEnableFrame);
 
 declare_simple_frame!(
     /// Base control frame for audio mixer operations.
-    MixerControlFrame, control
+    MixerControlFrame,
+    control
 );
 
 /// Frame for enabling/disabling audio mixer at runtime.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MixerEnableFrame {
     pub fields: FrameFields,
     /// Whether to enable (true) or disable (false) the mixer.
@@ -2257,11 +2684,29 @@ impl_control_frame!(MixerEnableFrame);
 
 declare_simple_frame!(
     /// Indicates that the output transport is ready and able to receive frames.
-    OutputTransportReadyFrame, control
+    OutputTransportReadyFrame,
+    control
 );
 
+/// Ask the assistant context aggregator to summarize the conversation now.
+#[derive(Debug, Clone, Default)]
+pub struct LLMSummarizeContextFrame {
+    pub fields: FrameFields,
+    /// Override the default summary generation settings for this request.
+    pub config: Option<crate::processors::aggregators::summary::LLMContextSummaryConfig>,
+}
+
+impl LLMSummarizeContextFrame {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl_frame_display_simple!(LLMSummarizeContextFrame);
+impl_control_frame!(LLMSummarizeContextFrame);
+
 /// Frame requesting context summarization from an LLM service.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMContextSummaryRequestFrame {
     pub fields: FrameFields,
     /// Unique identifier to match this request with its response.
@@ -2274,6 +2719,8 @@ pub struct LLMContextSummaryRequestFrame {
     pub target_context_tokens: usize,
     /// System prompt instructing the LLM how to summarize.
     pub summarization_prompt: String,
+    /// Maximum duration of the isolated summary inference.
+    pub summarization_timeout: std::time::Duration,
 }
 
 impl LLMContextSummaryRequestFrame {
@@ -2291,6 +2738,7 @@ impl LLMContextSummaryRequestFrame {
             min_messages_to_keep,
             target_context_tokens,
             summarization_prompt,
+            summarization_timeout: std::time::Duration::from_secs(120),
         }
     }
 }
@@ -2299,7 +2747,7 @@ impl_frame_display_simple!(LLMContextSummaryRequestFrame);
 impl_control_frame!(LLMContextSummaryRequestFrame);
 
 /// Frame containing the result of context summarization (uninterruptible).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LLMContextSummaryResultFrame {
     pub fields: FrameFields,
     /// Identifier matching the original request.
@@ -2328,7 +2776,7 @@ impl_frame_display_simple!(LLMContextSummaryResultFrame);
 impl_control_uninterruptible_frame!(LLMContextSummaryResultFrame);
 
 /// Frame signaling that a function call is currently executing (uninterruptible).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FunctionCallInProgressFrame {
     pub fields: FrameFields,
     /// Name of the function being executed.
@@ -2339,6 +2787,8 @@ pub struct FunctionCallInProgressFrame {
     pub arguments: serde_json::Value,
     /// Whether to cancel this call if interrupted.
     pub cancel_on_interruption: bool,
+    /// Identifies the batch of tool calls from the same model response.
+    pub group_id: Option<String>,
 }
 
 impl FunctionCallInProgressFrame {
@@ -2349,6 +2799,7 @@ impl FunctionCallInProgressFrame {
             tool_call_id,
             arguments,
             cancel_on_interruption: false,
+            group_id: None,
         }
     }
 }
@@ -2358,15 +2809,443 @@ impl_control_uninterruptible_frame!(FunctionCallInProgressFrame);
 
 declare_simple_frame!(
     /// A base control frame that affects ServiceSwitcher behavior.
-    ServiceSwitcherFrame, control
+    ServiceSwitcherFrame,
+    control
 );
+
+/// The LLM's decision about whether more user speech is expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserTurnCompletionKind {
+    Complete,
+    Short,
+    Long,
+}
+
+/// A DTMF keypad entry received by the transport.
+#[derive(Debug, Clone)]
+pub struct InputDTMFFrame {
+    pub fields: FrameFields,
+    pub button: KeypadEntry,
+}
+
+impl InputDTMFFrame {
+    pub fn new(button: KeypadEntry) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            button,
+        }
+    }
+}
+
+impl_frame_display_simple!(InputDTMFFrame);
+impl_system_frame!(InputDTMFFrame);
+
+/// A typed segment of output text.
+#[derive(Debug, Clone)]
+pub struct AggregatedTextFrame {
+    pub fields: FrameFields,
+    /// Whether a pipeline interruption may discard this output.
+    pub interruptible: bool,
+    pub text: String,
+    pub text_type: String,
+    pub will_be_spoken: bool,
+    pub append_to_context: bool,
+}
+
+impl AggregatedTextFrame {
+    pub fn new(text: String, text_type: String, will_be_spoken: bool) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            interruptible: true,
+            text,
+            text_type,
+            will_be_spoken,
+            append_to_context: true,
+        }
+    }
+}
+
+impl_frame_display_simple!(AggregatedTextFrame);
+impl_data_frame!(AggregatedTextFrame, interruptible);
+
+/// Progress reported for an existing spoken output segment.
+#[derive(Debug, Clone)]
+pub struct AggregatedTextProgressFrame {
+    pub fields: FrameFields,
+    /// ID of the source [`AggregatedTextFrame`].
+    pub segment_id: u64,
+    pub context_id: Option<String>,
+    pub text: String,
+    pub text_type: String,
+    pub accumulated_text: String,
+    pub remaining_text: String,
+    pub delivery: Option<Vec<String>>,
+}
+
+impl AggregatedTextProgressFrame {
+    pub fn new(
+        segment: &AggregatedTextFrame,
+        accumulated_text: impl Into<String>,
+        remaining_text: impl Into<String>,
+    ) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            segment_id: segment.id(),
+            context_id: None,
+            text: segment.text.clone(),
+            text_type: segment.text_type.clone(),
+            accumulated_text: accumulated_text.into(),
+            remaining_text: remaining_text.into(),
+            delivery: None,
+        }
+    }
+}
+
+impl_frame_display_simple!(AggregatedTextProgressFrame);
+impl_data_frame!(AggregatedTextProgressFrame);
+
+declare_simple_frame!(
+    /// Start collecting input and output audio.
+    AudioBufferStartRecordingFrame,
+    control_uninterruptible
+);
+
+declare_simple_frame!(
+    /// Stop recording and publish the remaining buffered audio.
+    AudioBufferStopRecordingFrame,
+    control_uninterruptible
+);
+
+/// A non-blocking job or tool has started.
+#[derive(Debug, Clone)]
+pub struct BackgroundWorkStartedFrame {
+    pub fields: FrameFields,
+    pub work_id: String,
+}
+
+impl BackgroundWorkStartedFrame {
+    pub fn new(work_id: String) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            work_id,
+        }
+    }
+}
+
+impl_frame_display_simple!(BackgroundWorkStartedFrame);
+impl_system_frame!(BackgroundWorkStartedFrame);
+
+/// A non-blocking job or tool has settled.
+#[derive(Debug, Clone)]
+pub struct BackgroundWorkFinishedFrame {
+    pub fields: FrameFields,
+    pub work_id: String,
+}
+
+impl BackgroundWorkFinishedFrame {
+    pub fn new(work_id: String) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            work_id,
+        }
+    }
+}
+
+impl_frame_display_simple!(BackgroundWorkFinishedFrame);
+impl_system_frame!(BackgroundWorkFinishedFrame);
+
+/// Set the idle timeout. Zero disables the idle timer.
+#[derive(Debug, Clone)]
+pub struct UserIdleTimeoutUpdateFrame {
+    pub fields: FrameFields,
+    pub timeout: std::time::Duration,
+}
+
+impl UserIdleTimeoutUpdateFrame {
+    pub fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            timeout,
+        }
+    }
+}
+
+impl_frame_display_simple!(UserIdleTimeoutUpdateFrame);
+impl_system_frame!(UserIdleTimeoutUpdateFrame);
+
+/// Set the waiting timeout. Zero disables the waiting timer.
+#[derive(Debug, Clone)]
+pub struct UserWaitingTimeoutUpdateFrame {
+    pub fields: FrameFields,
+    pub timeout: std::time::Duration,
+}
+
+impl UserWaitingTimeoutUpdateFrame {
+    pub fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            timeout,
+        }
+    }
+}
+
+impl_frame_display_simple!(UserWaitingTimeoutUpdateFrame);
+impl_system_frame!(UserWaitingTimeoutUpdateFrame);
+
+/// An optional semantic LLM verdict for the user turn.
+#[derive(Debug, Clone)]
+pub struct UserTurnCompletionFrame {
+    pub fields: FrameFields,
+    pub kind: Option<UserTurnCompletionKind>,
+    pub marker: Option<String>,
+    pub context_frame_id: Option<u64>,
+}
+
+impl UserTurnCompletionFrame {
+    pub fn new(
+        kind: Option<UserTurnCompletionKind>,
+        marker: Option<String>,
+        context_frame_id: Option<u64>,
+    ) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            kind,
+            marker,
+            context_frame_id,
+        }
+    }
+}
+
+impl_frame_display_simple!(UserTurnCompletionFrame);
+impl_system_frame!(UserTurnCompletionFrame);
+
+/// An acknowledgment from the user while the bot is speaking. It carries
+/// attribution for observers without entering conversational context.
+#[derive(Debug, Clone)]
+pub struct UserBackchannelFrame {
+    pub fields: FrameFields,
+    pub text: String,
+    pub user_id: String,
+    pub timestamp: String,
+}
+impl UserBackchannelFrame {
+    pub fn new(
+        text: impl Into<String>,
+        user_id: impl Into<String>,
+        timestamp: impl Into<String>,
+    ) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            text: text.into(),
+            user_id: user_id.into(),
+            timestamp: timestamp.into(),
+        }
+    }
+}
+impl_frame_display_simple!(UserBackchannelFrame);
+impl_data_frame!(UserBackchannelFrame);
+
+/// Ask TTS to speak a brief acknowledgment without taking the conversational turn.
+#[derive(Debug, Clone)]
+pub struct BotBackchannelFrame {
+    pub fields: FrameFields,
+    pub text: String,
+    pub append_to_context: bool,
+    pub interruptible: bool,
+}
+impl BotBackchannelFrame {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            text: text.into(),
+            append_to_context: false,
+            interruptible: false,
+        }
+    }
+}
+impl_frame_display_simple!(BotBackchannelFrame);
+impl_data_frame!(BotBackchannelFrame, interruptible);
+
+/// Provisional STT end-of-turn prediction. A transform treats this text as
+/// final, but context aggregators can only commit a confirmed transcription.
+#[derive(Debug, Clone)]
+pub struct EagerTranscriptionFrame {
+    pub fields: FrameFields,
+    pub text: String,
+    pub user_id: String,
+    pub timestamp: String,
+    pub language: Option<String>,
+    pub result: Option<serde_json::Value>,
+}
+
+impl EagerTranscriptionFrame {
+    pub fn new(
+        text: impl Into<String>,
+        user_id: impl Into<String>,
+        timestamp: impl Into<String>,
+    ) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            text: text.into(),
+            user_id: user_id.into(),
+            timestamp: timestamp.into(),
+            language: None,
+            result: None,
+        }
+    }
+}
+impl_frame_display_simple!(EagerTranscriptionFrame);
+impl_data_frame!(EagerTranscriptionFrame);
+
+/// The user has been quiet while background work is in progress.
+#[derive(Debug, Clone)]
+pub struct UserWaitingFrame {
+    pub fields: FrameFields,
+    pub quiet_secs: f64,
+}
+
+impl UserWaitingFrame {
+    pub fn new(quiet_secs: f64) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            quiet_secs,
+        }
+    }
+}
+impl_frame_display_simple!(UserWaitingFrame);
+impl_system_frame!(UserWaitingFrame);
+
+/// The conversation is waiting for user input.
+#[derive(Debug, Clone)]
+pub struct UserTurnIdleFrame {
+    pub fields: FrameFields,
+    pub quiet_secs: f64,
+}
+
+impl UserTurnIdleFrame {
+    pub fn new(quiet_secs: f64) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            quiet_secs,
+        }
+    }
+}
+impl_frame_display_simple!(UserTurnIdleFrame);
+impl_system_frame!(UserTurnIdleFrame);
+
+/// An assistant-context marker that is never spoken.
+#[derive(Debug, Clone)]
+pub struct LLMMarkerFrame {
+    pub fields: FrameFields,
+    pub marker: String,
+    pub append_to_context_immediately: bool,
+}
+
+impl LLMMarkerFrame {
+    pub fn new(marker: String, append_to_context_immediately: bool) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            marker,
+            append_to_context_immediately,
+        }
+    }
+}
+impl_frame_display_simple!(LLMMarkerFrame);
+impl_data_frame!(LLMMarkerFrame);
+
+/// The raw model response and the markers recognized by a text filter.
+#[derive(Debug, Clone)]
+pub struct LLMMarkerResponseFrame {
+    pub fields: FrameFields,
+    pub raw: String,
+    pub marker: Option<String>,
+    pub kind: Option<String>,
+    pub markers: Vec<String>,
+}
+
+impl LLMMarkerResponseFrame {
+    pub fn new(
+        raw: String,
+        marker: Option<String>,
+        kind: Option<String>,
+        markers: Vec<String>,
+    ) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            raw,
+            marker,
+            kind,
+            markers,
+        }
+    }
+}
+impl_frame_display_simple!(LLMMarkerResponseFrame);
+impl_data_frame!(LLMMarkerResponseFrame);
+
+/// Apply settings to the input audio filter.
+#[derive(Debug, Clone)]
+pub struct FilterUpdateSettingsFrame {
+    pub fields: FrameFields,
+    pub settings: serde_json::Map<String, serde_json::Value>,
+}
+
+impl FilterUpdateSettingsFrame {
+    pub fn new(settings: serde_json::Map<String, serde_json::Value>) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            settings,
+        }
+    }
+}
+impl_frame_display_simple!(FilterUpdateSettingsFrame);
+impl_control_frame!(FilterUpdateSettingsFrame);
+
+/// Select the service with the given processor ID.
+#[derive(Debug, Clone)]
+pub struct ManuallySwitchServiceFrame {
+    pub fields: FrameFields,
+    pub service_id: u64,
+}
+
+impl ManuallySwitchServiceFrame {
+    pub fn new(service_id: u64) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            service_id,
+        }
+    }
+}
+
+impl_frame_display_simple!(ManuallySwitchServiceFrame);
+impl_control_uninterruptible_frame!(ManuallySwitchServiceFrame);
+
+/// A service switcher selected a different service.
+#[derive(Debug, Clone)]
+pub struct ServiceSwitchedFrame {
+    pub fields: FrameFields,
+    pub previous_service_id: u64,
+    pub active_service_id: u64,
+}
+
+impl ServiceSwitchedFrame {
+    pub fn new(previous_service_id: u64, active_service_id: u64) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            previous_service_id,
+            active_service_id,
+        }
+    }
+}
+
+impl_frame_display_simple!(ServiceSwitchedFrame);
+impl_system_frame!(ServiceSwitchedFrame);
 
 // =========================================================================
 // TEST UTILITY FRAMES
 // =========================================================================
 
 /// Test-only sleep frame for inserting delays between frames in tests.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SleepFrame {
     pub fields: FrameFields,
     /// Duration to sleep in seconds.

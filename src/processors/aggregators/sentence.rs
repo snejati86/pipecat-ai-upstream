@@ -31,11 +31,13 @@
 //! ```
 
 use std::fmt;
+use std::time::Instant;
 
 use async_trait::async_trait;
 
 use crate::frames::frame_enum::FrameEnum;
-use crate::frames::{LLMFullResponseEndFrame, TextFrame};
+use crate::frames::{MetricsFrame, TextFrame};
+use crate::metrics::{MetricRecord, TextAggregationMetricsData};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
 use crate::utils::base_object::obj_id;
@@ -124,6 +126,8 @@ pub struct SentenceAggregator {
     /// Whether we've already emitted the first chunk for this response.
     /// `false` = phase 1 (clause-level), `true` = phase 2 (sentence-level).
     first_chunk_sent: bool,
+    measure_latency: bool,
+    first_text_at: Option<Instant>,
 }
 
 impl SentenceAggregator {
@@ -134,6 +138,8 @@ impl SentenceAggregator {
             name: "SentenceAggregator".to_string(),
             aggregation: String::with_capacity(256),
             first_chunk_sent: false,
+            measure_latency: false,
+            first_text_at: None,
         }
     }
 
@@ -142,13 +148,25 @@ impl SentenceAggregator {
         &self.aggregation
     }
 
+    fn emit(&mut self, text: String, ctx: &ProcessorContext) {
+        if let Some(start) = self.first_text_at.take() {
+            let metric = MetricRecord::TextAggregation(TextAggregationMetricsData {
+                processor: self.name.clone(),
+                model: None,
+                value: start.elapsed().as_secs_f64(),
+            });
+            ctx.send_downstream(MetricsFrame::from_records(vec![metric]).into());
+        }
+        self.first_chunk_sent = true;
+        ctx.send_downstream(TextFrame::new(text).into());
+    }
+
     /// Flush the buffer as a TextFrame if non-empty.
     fn flush(&mut self, ctx: &ProcessorContext) {
         if !self.aggregation.is_empty() {
             let text = std::mem::take(&mut self.aggregation);
             tracing::debug!(text = %text, phase = if self.first_chunk_sent { 2 } else { 1 }, "Sentence: flushing");
-            self.first_chunk_sent = true;
-            ctx.send_downstream(FrameEnum::Text(TextFrame::new(text)));
+            self.emit(text, ctx);
         }
     }
 
@@ -178,14 +196,16 @@ impl SentenceAggregator {
 
     /// Buffer text and emit if a boundary is reached.
     fn buffer_and_check(&mut self, text: &str, ctx: &ProcessorContext) {
+        if self.measure_latency && !self.first_chunk_sent && !text.is_empty() {
+            self.first_text_at.get_or_insert_with(Instant::now);
+        }
         self.aggregation.push_str(text);
 
         if self.should_emit() {
             let chunk = std::mem::take(&mut self.aggregation);
             let phase = if self.first_chunk_sent { 2 } else { 1 };
             tracing::debug!(chunk = %chunk, phase, words = word_count(&chunk), "Sentence: emitting");
-            self.first_chunk_sent = true;
-            ctx.send_downstream(FrameEnum::Text(TextFrame::new(chunk)));
+            self.emit(chunk, ctx);
         }
     }
 }
@@ -234,6 +254,10 @@ impl Processor for SentenceAggregator {
         ctx: &ProcessorContext,
     ) {
         match frame {
+            FrameEnum::Start(ref start) => {
+                self.measure_latency = start.enable_metrics;
+                ctx.send(frame, direction);
+            }
             // Ignore interim transcription frames (consumed)
             FrameEnum::InterimTranscription(_) => {
                 return;
@@ -243,8 +267,14 @@ impl Processor for SentenceAggregator {
             FrameEnum::Interruption(_) => {
                 self.aggregation.clear();
                 self.first_chunk_sent = false;
+                self.first_text_at = None;
                 tracing::debug!("Sentence: cleared on interruption, reset to phase 1");
                 ctx.send_downstream(frame);
+            }
+
+            FrameEnum::Text(ref text) if text.skip_tts == Some(true) => ctx.send(frame, direction),
+            FrameEnum::LLMText(ref text) if text.skip_tts == Some(true) => {
+                ctx.send(frame, direction)
             }
 
             // TextFrame — accumulate and check for boundary
@@ -261,7 +291,7 @@ impl Processor for SentenceAggregator {
             FrameEnum::LLMFullResponseEnd(_) => {
                 self.flush(ctx);
                 self.first_chunk_sent = false;
-                ctx.send_downstream(FrameEnum::LLMFullResponseEnd(LLMFullResponseEndFrame::new()));
+                ctx.send(frame, direction);
             }
 
             // All other frames pass through

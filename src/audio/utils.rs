@@ -144,6 +144,78 @@ pub fn is_silence(pcm_bytes: &[u8]) -> bool {
     max_abs <= SPEAKING_THRESHOLD
 }
 
+/// Average interleaved PCM16 little-endian channels into mono.
+/// A trailing partial frame is discarded. Zero channels yield empty output.
+pub fn mix_channels(audio: &[u8], num_channels: usize) -> Vec<u8> {
+    let Some(bytes_per_frame) = num_channels.checked_mul(2).filter(|&size| size > 0) else {
+        return Vec::new();
+    };
+    audio
+        .chunks_exact(bytes_per_frame)
+        .flat_map(|frame| {
+            let sum: i64 = frame
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&bytes| i64::from(i16::from_le_bytes(bytes)))
+                .sum();
+            ((sum / num_channels as i64) as i16).to_le_bytes()
+        })
+        .collect()
+}
+
+/// Repeat each mono PCM16 little-endian sample across interleaved channels.
+/// Discards an incomplete final sample. Zero channels yield empty output.
+pub fn repeat_channels(audio: &[u8], num_channels: usize) -> Vec<u8> {
+    let mut output = Vec::new();
+    let samples = audio.as_chunks::<2>().0;
+    let Some(capacity) = samples
+        .len()
+        .checked_mul(num_channels)
+        .and_then(|n| n.checked_mul(2))
+    else {
+        return output;
+    };
+    if capacity == 0 || output.try_reserve_exact(capacity).is_err() {
+        return output;
+    }
+    for &sample in samples {
+        for _ in 0..num_channels {
+            output.extend_from_slice(&sample);
+        }
+    }
+    output
+}
+
+/// Wrap raw PCM16 little-endian samples in a RIFF/WAVE container.
+/// Drops any trailing partial sample frame and returns `None` when the
+/// channel count, sample rate or data size cannot fit in the WAV header.
+pub fn pcm_to_wav(pcm: &[u8], sample_rate: u32, num_channels: u16) -> Option<Vec<u8>> {
+    let block_align = num_channels.checked_mul(2).filter(|&size| size > 0)?;
+    let byte_rate = sample_rate
+        .checked_mul(u32::from(block_align))
+        .filter(|&rate| rate > 0)?;
+    let length = pcm.len() - pcm.len() % usize::from(block_align);
+    let data_size = u32::try_from(length).ok()?;
+    let file_size = 36u32.checked_add(data_size)?;
+
+    let mut wav = Vec::with_capacity(44 + length);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&file_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&num_channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_size.to_le_bytes());
+    wav.extend_from_slice(&pcm[..length]);
+    Some(wav)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +227,31 @@ mod tests {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn channel_transforms_drop_partial_pcm_frames() {
+        let mut stereo = samples_to_bytes(&[10, -3, -5, 2, 400]);
+        stereo.push(1);
+        assert_eq!(mix_channels(&stereo, 2), samples_to_bytes(&[3, -1]));
+        assert_eq!(mix_channels(&stereo, 1), stereo[..10]);
+        assert_eq!(
+            repeat_channels(&[1, 0, 2, 0, 3], 2),
+            [1, 0, 1, 0, 2, 0, 2, 0]
+        );
+    }
+
+    #[test]
+    fn pcm_wav_header_only_counts_complete_frames() {
+        let stereo = [1, 0, 2, 0, 3, 0, 4];
+        let wav = pcm_to_wav(&stereo, 16_000, 2).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[4..8], &40u32.to_le_bytes());
+        assert_eq!(&wav[22..24], &2u16.to_le_bytes());
+        assert_eq!(&wav[28..32], &64_000u32.to_le_bytes());
+        assert_eq!(&wav[40..44], &4u32.to_le_bytes());
+        assert_eq!(&wav[44..], &stereo[..4]);
+        assert_eq!(pcm_to_wav(&stereo, 16_000, 0), None);
     }
 
     #[test]

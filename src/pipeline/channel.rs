@@ -6,9 +6,9 @@
 //! This replaces the mutex-chain approach with mpsc channels between processors.
 //! Key features:
 //!
-//! - **Priority channels**: System and control frames use unbounded channels
+//! - **Priority channels**: System frames use unbounded channels
 //!   (checked first via `select! { biased; ... }`), ensuring interruptions and
-//!   lifecycle signals are never blocked by backpressure. Data frames use bounded
+//!   lifecycle signals are never blocked by backpressure. Control and data frames share bounded
 //!   channels to preserve FIFO ordering (e.g., LLM tokens must arrive before
 //!   LLMFullResponseEnd).
 //! - **Bounded data channels**: Data frames use bounded channels sized by
@@ -23,16 +23,23 @@ use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::FutureExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::instrument::WithSubscriber;
 
 use crate::frames::frame_enum::FrameEnum;
-use crate::frames::FrameKind;
+use crate::frames::{FrameKind, PipelineFlushFrame};
+use crate::observers::Observer;
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
+
+use super::observe::{self, Event, Identity, ObservedEdge, ObservedProcessor, ObserverQueue};
+use super::startup::{PipelineSetup, PipelineSetupError, ProcessorSetup, SetupProgress};
 
 // ---------------------------------------------------------------------------
 // Priority channel
@@ -55,34 +62,72 @@ pub struct DirectedFrame {
 
 /// Sender half of a priority channel pair.
 ///
-/// System and control frames go to the unbounded priority channel;
-/// data frames go to the bounded data channel.
+/// System frames use the priority channel. Control and data frames share
+/// the bounded channel so in-band control frames maintain FIFO order.
 ///
 /// The `flushing` flag enables pipeline-wide interruption support: when set,
-/// data frames are silently dropped while system/control frames still pass
-/// through. This prevents stale data from being sent downstream while an
-/// interruption is being processed.
+/// interruptible control and data frames are discarded. System frames and
+/// uninterruptible frames still pass through.
 #[derive(Clone)]
 pub struct PrioritySender {
     priority_tx: mpsc::UnboundedSender<DirectedFrame>,
     data_tx: mpsc::Sender<DirectedFrame>,
     flushing: Arc<AtomicBool>,
+    flush_boundary: Option<FlushBoundary>,
+    observation: Option<ObservedEdge>,
+}
+
+#[derive(Clone)]
+enum FlushBoundary {
+    Empty,
+    Source(mpsc::Sender<DirectedFrame>),
+    Sink(mpsc::Sender<DirectedFrame>),
 }
 
 impl PrioritySender {
     /// Send a frame, routing to priority or data channel based on frame kind.
     ///
-    /// System and control frames always pass through, even during a flush.
-    /// Data frames are silently dropped when the flush flag is set, UNLESS
-    /// they are uninterruptible (e.g., `FunctionCallResultFrame`, `ErrorFrame`).
+    /// System and uninterruptible frames pass through during interruption.
     pub async fn send(&self, frame: FrameEnum, direction: FrameDirection) {
+        let frame = match (&self.flush_boundary, frame) {
+            (Some(boundary), FrameEnum::PipelineFlush(mut probe)) => {
+                let route = match boundary {
+                    FlushBoundary::Source(target) => {
+                        probe.returning = true;
+                        (target, FrameDirection::Downstream)
+                    }
+                    FlushBoundary::Sink(target) if !probe.returning => {
+                        (target, FrameDirection::Upstream)
+                    }
+                    FlushBoundary::Sink(_) | FlushBoundary::Empty => {
+                        let _ = probe.completion.send(());
+                        return;
+                    }
+                };
+                let directed = DirectedFrame {
+                    frame: probe.into(),
+                    direction: route.1,
+                };
+                // The processor at this boundary also drains the target queue.
+                // If it is full, complete the enqueue outside the processor task.
+                if let Err(mpsc::error::TrySendError::Full(directed)) = route.0.try_send(directed) {
+                    let target = route.0.clone();
+                    tokio::spawn(async move {
+                        let _ = target.send(directed).await;
+                    });
+                }
+                return;
+            }
+            (_, frame) => frame,
+        };
         let directed = DirectedFrame { frame, direction };
-        if matches!(
-            directed.frame.kind(),
-            FrameKind::System | FrameKind::Control
-        ) {
-            if self.priority_tx.send(directed).is_err() {
+        let delivered = if directed.frame.kind() == FrameKind::System {
+            let event = self.observation.as_ref().map(|edge| edge.pushed(&directed));
+            if self.priority_tx.send(directed).is_ok() {
+                event
+            } else {
                 tracing::warn!("PrioritySender: priority receiver dropped, frame lost");
+                None
             }
         } else {
             // Single-writer invariant: only the processor task loop calls
@@ -94,15 +139,22 @@ impl PrioritySender {
                 );
                 return;
             }
-            if self.data_tx.send(directed).await.is_err() {
+            let event = self.observation.as_ref().map(|edge| edge.pushed(&directed));
+            if self.data_tx.send(directed).await.is_ok() {
+                event
+            } else {
                 tracing::warn!("PrioritySender: data receiver dropped, frame lost");
+                None
             }
+        };
+        if let (Some(edge), Some(event)) = (&self.observation, delivered) {
+            edge.queue.emit(event);
         }
     }
 
-    /// Begin flushing: interruptible data frames sent via `send()` will be silently dropped.
+    /// Drop interruptible control and data frames sent during interruption.
     ///
-    /// System/control frames and uninterruptible data frames always pass through.
+    /// System and uninterruptible frames always pass through.
     /// Calling this while already flushing is a no-op (idempotent).
     pub fn start_flush(&self) {
         self.flushing.store(true, Ordering::Release);
@@ -136,6 +188,14 @@ impl PriorityReceiver {
         }
     }
 
+    /// Receive a queued frame without waiting.
+    pub fn try_recv(&mut self) -> Option<DirectedFrame> {
+        self.priority_rx
+            .try_recv()
+            .ok()
+            .or_else(|| self.data_rx.try_recv().ok())
+    }
+
     /// Receive the next priority frame only.
     ///
     /// This is an async blocking receive on the priority channel only.
@@ -164,7 +224,7 @@ impl PriorityReceiver {
 
         // Also drain priority channel — all priority frames are preserved
         // unconditionally. They were routed to the priority channel because
-        // they are system/control frames that should not be lost.
+        // they are system frames that should not be lost.
         while let Ok(directed) = self.priority_rx.try_recv() {
             preserved.push(directed);
         }
@@ -182,6 +242,8 @@ fn priority_channel(data_capacity: usize) -> (PrioritySender, PriorityReceiver) 
             priority_tx,
             data_tx,
             flushing: Arc::new(AtomicBool::new(false)),
+            flush_boundary: None,
+            observation: None,
         },
         PriorityReceiver {
             priority_rx,
@@ -196,6 +258,34 @@ fn priority_channel(data_capacity: usize) -> (PrioritySender, PriorityReceiver) 
 
 /// Generation counter for pipeline reconfiguration.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Why a pipeline flush could not complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushError {
+    /// The pipeline closed or a processor discarded the probe.
+    Closed,
+    /// The probe did not complete within the caller's deadline.
+    TimedOut,
+}
+
+impl std::fmt::Display for FlushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => write!(f, "the pipeline closed or did not forward the flush probe"),
+            Self::TimedOut => write!(f, "the pipeline flush timed out"),
+        }
+    }
+}
+
+impl std::error::Error for FlushError {}
+
+#[derive(Clone, Default)]
+pub struct PipelineOptions {
+    /// Optional deadline for each processor's setup call.
+    pub setup_timeout: Option<Duration>,
+    /// Observers share a bounded queue so their work is off the pipeline path.
+    pub observers: Vec<Arc<dyn Observer>>,
+}
 
 /// A channel-based pipeline where each processor runs on its own tokio task.
 ///
@@ -215,6 +305,8 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 pub struct ChannelPipeline {
     /// Input sender: frames sent here enter the first processor.
     input_tx: PrioritySender,
+    /// Input sender for frames injected at the downstream end.
+    upstream_input_tx: PrioritySender,
     /// Output receiver: frames exiting the last processor (downstream) appear here.
     output_rx: Option<PriorityReceiver>,
     /// Upstream receiver: frames sent upstream by the first processor appear here.
@@ -225,6 +317,7 @@ pub struct ChannelPipeline {
     cancel_token: CancellationToken,
     /// Generation ID for this pipeline instance.
     generation_id: u64,
+    setup_progress: watch::Receiver<SetupProgress>,
 }
 
 impl ChannelPipeline {
@@ -234,21 +327,93 @@ impl ChannelPipeline {
     /// between adjacent processors. The returned pipeline provides an input
     /// sender and output receiver for the pipeline endpoints.
     pub fn new(processors: Vec<Box<dyn Processor>>) -> Self {
+        Self::with_setup_timeout(processors, None)
+    }
+
+    /// Create a pipeline with an optional deadline for each processor's setup.
+    pub fn with_setup_timeout(
+        processors: Vec<Box<dyn Processor>>,
+        setup_timeout: Option<Duration>,
+    ) -> Self {
+        Self::with_options(
+            processors,
+            PipelineOptions {
+                setup_timeout,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Build a pipeline with explicit setup and observation options.
+    pub fn with_options(mut processors: Vec<Box<dyn Processor>>, options: PipelineOptions) -> Self {
+        let PipelineOptions {
+            setup_timeout,
+            observers,
+        } = options;
         let cancel_token = CancellationToken::new();
+        let setup_complete = CancellationToken::new();
         let generation_id = GENERATION.fetch_add(1, Ordering::Relaxed);
         let mut join_set = JoinSet::new();
         let n = processors.len();
+        let time_origin = Instant::now();
+        let tracing_context = observers
+            .iter()
+            .find_map(|observer| observer.tracing_context())
+            .map(|context| context.with_current_dispatcher());
+        let observer_queue = if observers.is_empty() {
+            None
+        } else {
+            let (queue, events) = ObserverQueue::new(time_origin);
+            join_set.spawn(
+                observe::dispatch(events, observers, cancel_token.clone())
+                    .with_current_subscriber(),
+            );
+            Some(queue)
+        };
+        let (progress, setup_progress) = watch::channel(SetupProgress {
+            remaining: n,
+            timings: Vec::with_capacity(n),
+            failure: None,
+        });
 
         if n == 0 {
             // Empty pipeline: connect input directly to output
-            let (input_tx, output_rx) = priority_channel(64);
+            let (mut input_tx, output_rx) = priority_channel(64);
+            let (mut upstream_input_tx, upstream_rx) = priority_channel(32);
+            input_tx.flush_boundary = Some(FlushBoundary::Empty);
+            if let Some(queue) = observer_queue {
+                let source = Identity {
+                    id: 0,
+                    name: "pipeline source".into(),
+                };
+                let sink = Identity {
+                    id: 0,
+                    name: "pipeline sink".into(),
+                };
+                input_tx.observation = Some(ObservedEdge {
+                    queue: queue.clone(),
+                    source: source.clone(),
+                    destination: sink.clone(),
+                });
+                upstream_input_tx.observation = Some(ObservedEdge {
+                    queue: queue.clone(),
+                    source: sink,
+                    destination: source,
+                });
+                queue.emit(Event::PipelineSetup(PipelineSetup {
+                    elapsed: time_origin.elapsed(),
+                    processors: Vec::new(),
+                }));
+            }
             return Self {
                 input_tx,
+                upstream_input_tx,
                 output_rx: Some(output_rx),
-                upstream_rx: None,
+                upstream_rx: Some(upstream_rx),
                 join_set,
                 cancel_token,
                 generation_id,
+                setup_progress,
             };
         }
 
@@ -276,13 +441,46 @@ impl ChannelPipeline {
             up_rxs.push(Some(rx));
         }
 
+        if let Some(queue) = &observer_queue {
+            let mut addresses = Vec::with_capacity(n + 2);
+            addresses.push(Identity {
+                id: 0,
+                name: "pipeline source".into(),
+            });
+            addresses.extend(processors.iter().map(|p| Identity {
+                id: p.id(),
+                name: p.name().into(),
+            }));
+            addresses.push(Identity {
+                id: 0,
+                name: "pipeline sink".into(),
+            });
+            for (i, pair) in addresses.windows(2).enumerate() {
+                down_txs[i].observation = Some(ObservedEdge {
+                    queue: queue.clone(),
+                    source: pair[0].clone(),
+                    destination: pair[1].clone(),
+                });
+                up_txs[i].observation = Some(ObservedEdge {
+                    queue: queue.clone(),
+                    source: pair[1].clone(),
+                    destination: pair[0].clone(),
+                });
+            }
+        }
+
+        // Turn flush probes around at each pipeline boundary before they reach
+        // the caller's output receiver. The bounded channels preserve probe order.
+        down_txs[n].flush_boundary = Some(FlushBoundary::Sink(up_txs[n].data_tx.clone()));
+        up_txs[0].flush_boundary = Some(FlushBoundary::Source(down_txs[0].data_tx.clone()));
+
         // Pipeline endpoints
         let pipeline_input_tx = down_txs[0].clone();
         let pipeline_output_rx = down_rxs[n].take();
+        let pipeline_output_tx = down_txs[n].clone();
         let pipeline_upstream_rx = up_rxs[0].take();
 
         // Replace processors with NoopProcessor placeholders so we can take ownership
-        let mut processors = processors;
         for i in 0..n {
             let processor = std::mem::replace(
                 &mut processors[i],
@@ -306,10 +504,88 @@ impl ChannelPipeline {
             let ctx = ProcessorContext::new(ctx_down_tx, ctx_up_tx, token.clone(), generation_id);
 
             let is_heavy = processor.weight() == ProcessorWeight::Heavy;
-            let mut processor = processor;
+            let observer = observer_queue.clone();
+            let mut processor: Box<dyn Processor> = match &observer {
+                Some(queue) => Box::new(ObservedProcessor {
+                    inner: processor,
+                    queue: queue.clone(),
+                }),
+                None => processor,
+            };
             let mut ctx = ctx;
+            ctx.tracing_context = tracing_context.clone();
+            let progress = progress.clone();
+            let setup_complete = setup_complete.clone();
+            let output = pipeline_output_tx.clone();
             join_set.spawn(async move {
-                processor.setup().await;
+                let started_at = time_origin.elapsed();
+                let setup = async {
+                    let setup = AssertUnwindSafe(processor.setup()).catch_unwind();
+                    match setup_timeout {
+                        Some(timeout) => tokio::time::timeout(timeout, setup).await.map_err(|_| ()),
+                        None => Ok(setup.await),
+                    }
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => None,
+                    result = setup => Some(result),
+                };
+                let failure = match result {
+                    Some(Ok(Ok(()))) => None,
+                    Some(Ok(Err(_))) => Some(PipelineSetupError::Panicked { processor: processor.name().into() }),
+                    Some(Err(())) => Some(PipelineSetupError::TimedOut { processor: processor.name().into() }),
+                    None => {
+                        processor.cleanup().await;
+                        return;
+                    }
+                };
+
+                if let Some(error) = failure {
+                    progress.send_if_modified(|state| {
+                        if state.failure.is_some() {
+                            return false;
+                        }
+                        state.failure = Some(error.clone());
+                        true
+                    });
+                    output.send(crate::frames::ErrorFrame::new(error.to_string(), true).into(), FrameDirection::Downstream).await;
+                    token.cancel();
+                    processor.cleanup().await;
+                    return;
+                }
+
+                let timing = ProcessorSetup {
+                    processor_id: processor.id(),
+                    processor_name: processor.name().into(),
+                    started_at,
+                    finished_at: time_origin.elapsed(),
+                };
+                if let Some(queue) = &observer {
+                    queue.emit(Event::Setup(timing.clone()));
+                }
+                progress.send_modify(|state| {
+                    state.remaining -= 1;
+                    state.timings.push(timing);
+                    if state.remaining == 0 {
+                        if let Some(queue) = &observer {
+                            let mut processors = state.timings.clone();
+                            processors.sort_by_key(|timing| timing.started_at);
+                            queue.emit(Event::PipelineSetup(PipelineSetup {
+                                elapsed: time_origin.elapsed(), processors,
+                            }));
+                        }
+                        setup_complete.cancel();
+                    }
+                });
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        processor.cleanup().await;
+                        return;
+                    }
+                    _ = setup_complete.cancelled() => {}
+                }
                 tracing::debug!(
                     processor = %processor.name(),
                     weight = %if is_heavy { "Heavy" } else { "Light/Standard" },
@@ -607,11 +883,36 @@ impl ChannelPipeline {
 
         Self {
             input_tx: pipeline_input_tx,
+            upstream_input_tx: up_txs[n].clone(),
             output_rx: pipeline_output_rx,
             upstream_rx: pipeline_upstream_rx,
             join_set,
             cancel_token,
             generation_id,
+            setup_progress,
+        }
+    }
+
+    /// Wait for all processors to finish setup and return their startup timings.
+    pub async fn wait_for_setup(&self) -> Result<Vec<ProcessorSetup>, PipelineSetupError> {
+        let mut progress = self.setup_progress.clone();
+        loop {
+            {
+                let state = progress.borrow_and_update();
+                if let Some(error) = &state.failure {
+                    return Err(error.clone());
+                }
+                if state.remaining == 0 {
+                    return Ok(state.timings.clone());
+                }
+            }
+            tokio::select! {
+                biased;
+                result = progress.changed() => {
+                    result.map_err(|_| PipelineSetupError::Cancelled)?;
+                }
+                _ = self.cancel_token.cancelled() => return Err(PipelineSetupError::Cancelled),
+            }
         }
     }
 
@@ -643,13 +944,52 @@ impl ChannelPipeline {
 
     /// Send a frame into the pipeline.
     pub async fn send(&self, frame: FrameEnum) {
-        self.input_tx.send(frame, FrameDirection::Downstream).await;
+        self.queue_frame(frame, FrameDirection::Downstream).await;
+    }
+
+    /// Inject a frame at the pipeline end selected by its direction.
+    pub async fn queue_frame(&self, frame: FrameEnum, direction: FrameDirection) {
+        let sender = match direction {
+            FrameDirection::Downstream => &self.input_tx,
+            FrameDirection::Upstream => &self.upstream_input_tx,
+        };
+        sender.send(frame, direction).await;
+    }
+
+    /// Wait for ordered work ahead of the flush to cross the pipeline in both
+    /// directions. Keep draining output during the flush if it can fill the
+    /// bounded output channel.
+    pub async fn flush_pipeline(&self, timeout: Duration) -> Result<(), FlushError> {
+        self.flush_with_timeout(Some(timeout)).await
+    }
+
+    pub(super) async fn flush_with_timeout(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Result<(), FlushError> {
+        let (completion, reached_sink) = oneshot::channel();
+        let flush = async {
+            self.send(PipelineFlushFrame::new(completion).into()).await;
+            reached_sink.await.map_err(|_| FlushError::Closed)
+        };
+        tokio::select! {
+            _ = self.cancel_token.cancelled() => Err(FlushError::Closed),
+            result = async {
+                match timeout {
+                    Some(timeout) => tokio::time::timeout(timeout, flush).await.map_err(|_| FlushError::TimedOut)?,
+                    None => flush.await,
+                }
+            } => result,
+        }
     }
 
     /// Cancel the pipeline and wait for all tasks to finish.
     pub async fn shutdown(mut self) {
         // Drop input sender to prevent new frames from entering
         drop(self.input_tx);
+        drop(self.upstream_input_tx);
+        drop(self.output_rx.take());
+        drop(self.upstream_rx.take());
         self.cancel_token.cancel();
         while let Some(result) = self.join_set.join_next().await {
             if let Err(e) = result {
@@ -786,6 +1126,223 @@ mod tests {
         }
     }
 
+    struct SetupProcessor {
+        id: u64,
+        name: &'static str,
+        stall: bool,
+    }
+
+    crate::impl_processor!(SetupProcessor);
+
+    #[async_trait::async_trait]
+    impl Processor for SetupProcessor {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn id(&self) -> u64 {
+            self.id
+        }
+        async fn setup(&mut self) {
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+        }
+        async fn process(
+            &mut self,
+            frame: FrameEnum,
+            direction: FrameDirection,
+            ctx: &ProcessorContext,
+        ) {
+            ctx.send(frame, direction);
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_returns_timings_and_reports_timeout() {
+        let ready = ChannelPipeline::new(vec![Box::new(SetupProcessor {
+            id: 1,
+            name: "ready",
+            stall: false,
+        })]);
+        let timings = ready.wait_for_setup().await.unwrap();
+        assert_eq!(timings.len(), 1);
+        assert_eq!(timings[0].processor_name, "ready");
+        assert!(timings[0].finished_at >= timings[0].started_at);
+        ready.shutdown().await;
+
+        let mut stalled = ChannelPipeline::with_setup_timeout(
+            vec![Box::new(SetupProcessor {
+                id: 2,
+                name: "stalled",
+                stall: true,
+            })],
+            Some(Duration::from_millis(10)),
+        );
+        assert_eq!(
+            stalled.wait_for_setup().await,
+            Err(PipelineSetupError::TimedOut {
+                processor: "stalled".into()
+            })
+        );
+        let mut output = stalled.take_output().unwrap();
+        let error = output.recv().await.unwrap();
+        assert!(matches!(error.frame, FrameEnum::Error(e) if e.fatal));
+        stalled.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn upstream_injection_starts_at_the_tail() {
+        let mut pipeline = ChannelPipeline::new(vec![
+            Box::new(SetupProcessor {
+                id: 1,
+                name: "head",
+                stall: false,
+            }),
+            Box::new(SetupProcessor {
+                id: 2,
+                name: "tail",
+                stall: false,
+            }),
+        ]);
+        let mut upstream = pipeline.take_upstream().unwrap();
+        pipeline
+            .queue_frame(TextFrame::new("upstream").into(), FrameDirection::Upstream)
+            .await;
+        let directed = tokio::time::timeout(Duration::from_secs(1), upstream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(directed.direction, FrameDirection::Upstream);
+        assert!(matches!(directed.frame, FrameEnum::Text(text) if text.text == "upstream"));
+        pipeline.shutdown().await;
+    }
+
+    struct PipelineEventRecorder(mpsc::UnboundedSender<&'static str>);
+
+    #[async_trait::async_trait]
+    impl Observer for PipelineEventRecorder {
+        async fn on_processor_setup(&self, data: &ProcessorSetup) {
+            assert_eq!(data.processor_name, "observed");
+            self.0.send("setup").unwrap();
+        }
+
+        async fn on_pipeline_setup(&self, data: &PipelineSetup) {
+            assert_eq!(data.processors.len(), 1);
+            assert!(data.elapsed >= data.processors[0].finished_at);
+            self.0.send("ready").unwrap();
+        }
+
+        async fn on_process_frame(&self, data: &crate::observers::FrameProcessed) {
+            assert_eq!(data.processor_name, "observed");
+            assert_eq!(data.frame_name, "TextFrame");
+            self.0.send("processed").unwrap();
+        }
+
+        async fn on_push_frame(&self, data: &crate::observers::FramePushed) {
+            let event = match data.source_name.as_str() {
+                "pipeline source" => "input",
+                "observed" => "output",
+                other => panic!("unexpected source {other}"),
+            };
+            self.0.send(event).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn observers_receive_setup_process_and_push_events() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let options = PipelineOptions {
+            observers: vec![Arc::new(PipelineEventRecorder(tx))],
+            ..Default::default()
+        };
+        let mut pipeline = ChannelPipeline::with_options(
+            vec![Box::new(PassthroughProc::new(1, "observed"))],
+            options,
+        );
+        let mut output = pipeline.take_output().unwrap();
+        pipeline.wait_for_setup().await.unwrap();
+        pipeline.send(TextFrame::new("observed text").into()).await;
+        let mut events = tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(matches!(
+                output.recv().await.unwrap().frame,
+                FrameEnum::Text(_)
+            ));
+            let mut events = Vec::new();
+            for _ in 0..5 {
+                events.push(rx.recv().await.unwrap());
+            }
+            events
+        })
+        .await
+        .unwrap();
+        events.sort_unstable();
+        assert_eq!(events, ["input", "output", "processed", "ready", "setup"]);
+        pipeline.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn signals_report_typed_values_once_across_pipeline_hops() {
+        use crate::frames::{BotStartedSpeakingFrame, MetricsFrame};
+        use crate::metrics::{MetricRecord, TTFBMetricsData};
+        use crate::observers::{FramePushed, FrameSignal, SpeechEvent};
+
+        struct SignalRecorder(mpsc::UnboundedSender<Option<FrameSignal>>);
+
+        #[async_trait::async_trait]
+        impl Observer for SignalRecorder {
+            async fn on_push_frame(&self, transfer: &FramePushed) {
+                if transfer.frame_name == "TextFrame"
+                    && transfer.destination_name == "pipeline sink"
+                {
+                    self.0.send(None).unwrap();
+                }
+            }
+
+            async fn on_signal(&self, _transfer: &FramePushed, signal: &FrameSignal) {
+                self.0.send(Some(signal.clone())).unwrap();
+            }
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pipeline = ChannelPipeline::with_options(
+            vec![
+                Box::new(PassthroughProc::new(1, "first")),
+                Box::new(PassthroughProc::new(2, "second")),
+            ],
+            PipelineOptions {
+                observers: vec![Arc::new(SignalRecorder(tx))],
+                ..Default::default()
+            },
+        );
+        let record = MetricRecord::Ttfb(TTFBMetricsData {
+            processor: "service".into(),
+            model: Some("model".into()),
+            value: 0.25,
+        });
+        pipeline
+            .send(MetricsFrame::from_records(vec![record]).into())
+            .await;
+        pipeline.send(BotStartedSpeakingFrame::new().into()).await;
+        pipeline
+            .send(TextFrame::new("end of observed traffic").into())
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let Some(FrameSignal::Metrics(records)) = rx.recv().await.unwrap() else {
+                panic!("expected service metrics");
+            };
+            assert!(matches!(&records[..], [MetricRecord::Ttfb(data)] if data.value == 0.25));
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                Some(FrameSignal::Speech(SpeechEvent::BotStarted))
+            ));
+            assert!(rx.recv().await.unwrap().is_none());
+        })
+        .await
+        .unwrap();
+        pipeline.shutdown().await;
+    }
+
     #[tokio::test]
     async fn test_empty_pipeline() {
         let mut pipeline = ChannelPipeline::new(vec![]);
@@ -880,16 +1437,113 @@ mod tests {
         let mut pipeline = ChannelPipeline::new(procs);
         let mut output = pipeline.take_output().unwrap();
 
-        // End frame is a control frame (routed through unbounded priority channel)
-        pipeline.send(FrameEnum::End(EndFrame::new())).await;
+        pipeline
+            .send(crate::frames::StartFrame::default().into())
+            .await;
 
         let received = tokio::time::timeout(std::time::Duration::from_millis(100), output.recv())
             .await
             .expect("timeout")
             .expect("channel closed");
 
-        assert!(matches!(received.frame, FrameEnum::End(_)));
+        assert!(matches!(received.frame, FrameEnum::Start(_)));
 
+        pipeline.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ordered_end_follows_data_across_pipeline() {
+        let mut pipeline = ChannelPipeline::new(vec![Box::new(PassthroughProc::new(1, "PT"))]);
+        pipeline.send(TextFrame::new("before end").into()).await;
+        pipeline.send(EndFrame::new().into()).await;
+        let mut output = pipeline.take_output().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(matches!(
+                output.recv().await.unwrap().frame,
+                FrameEnum::Text(_)
+            ));
+            assert!(matches!(
+                output.recv().await.unwrap().frame,
+                FrameEnum::End(_)
+            ));
+        })
+        .await
+        .unwrap();
+        pipeline.shutdown().await;
+    }
+
+    struct EchoTurnaround {
+        id: u64,
+        name: &'static str,
+        tail: bool,
+    }
+
+    crate::impl_processor!(EchoTurnaround);
+
+    #[async_trait::async_trait]
+    impl Processor for EchoTurnaround {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        async fn process(
+            &mut self,
+            frame: FrameEnum,
+            direction: FrameDirection,
+            ctx: &ProcessorContext,
+        ) {
+            match (&frame, direction, self.tail) {
+                (FrameEnum::Text(text), FrameDirection::Downstream, true)
+                    if text.text == "request" =>
+                {
+                    ctx.send_upstream(frame);
+                }
+                (FrameEnum::Text(text), FrameDirection::Upstream, false)
+                    if text.text == "request" =>
+                {
+                    ctx.send_downstream(TextFrame::new("reply").into());
+                }
+                _ => ctx.send(frame, direction),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_flushes_wait_for_upstream_work_to_return() {
+        let mut pipeline = ChannelPipeline::new(vec![
+            Box::new(EchoTurnaround {
+                id: 1,
+                name: "head",
+                tail: false,
+            }),
+            Box::new(EchoTurnaround {
+                id: 2,
+                name: "tail",
+                tail: true,
+            }),
+        ]);
+        let mut output = pipeline.take_output().unwrap();
+        pipeline.send(TextFrame::new("request").into()).await;
+        let timeout = Duration::from_secs(1);
+        let (first, second) = tokio::join!(
+            pipeline.flush_pipeline(timeout),
+            pipeline.flush_pipeline(timeout)
+        );
+        assert_eq!(first, Ok(()));
+        assert_eq!(second, Ok(()));
+        let ready = output
+            .data_rx
+            .try_recv()
+            .expect("reply already reached the sink");
+        assert!(matches!(ready.frame, FrameEnum::Text(text) if text.text == "reply"));
+        assert!(
+            output.data_rx.try_recv().is_err(),
+            "probes must stay inside the pipeline"
+        );
         pipeline.shutdown().await;
     }
 

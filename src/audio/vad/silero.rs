@@ -64,9 +64,7 @@ impl SileroVAD {
 
     /// Create from a local ONNX model path.
     pub fn from_path(model_path: &std::path::Path) -> Result<Self, SileroError> {
-        let session = Session::builder()?
-            .with_intra_threads(1)?
-            .commit_from_file(model_path)?;
+        let session = crate::audio::models::load_onnx_session(model_path)?;
 
         Ok(Self {
             session,

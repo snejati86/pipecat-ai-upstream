@@ -21,6 +21,14 @@ use crate::services::shared::llm_protocol::LlmProtocol;
 pub struct OpenAiProtocol;
 
 impl LlmProtocol for OpenAiProtocol {
+    fn supports_inline_pdf(&self) -> bool {
+        true
+    }
+
+    fn supports_eager_streaming(&self) -> bool {
+        true
+    }
+
     fn service_name(&self) -> &'static str {
         "OpenAI"
     }
@@ -35,6 +43,11 @@ impl LlmProtocol for OpenAiProtocol {
 /// OpenAI chat-completion LLM service with streaming SSE support.
 ///
 /// Type alias for [`GenericLlmService`] with [`OpenAiProtocol`].
+/// A downstream [`UserFileRawFrame`](crate::frames::UserFileRawFrame) with inline
+/// PDF data and `append_to_context = Some(true)` adds the document to the service
+/// history and to a following assistant context aggregator. Set `run_llm` to
+/// `Some(false)` to defer inference. URL references pass through to application
+/// processors.
 pub type OpenAILLMService = GenericLlmService<OpenAiProtocol>;
 
 // ============================================================================

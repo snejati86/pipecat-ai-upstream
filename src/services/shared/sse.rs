@@ -37,7 +37,7 @@ pub enum SseEvent {
 /// assert!(matches!(&events[1], SseEvent::Done));
 /// ```
 pub struct SseParser {
-    line_buffer: String,
+    line_buffer: Vec<u8>,
     current_event_type: Option<String>,
 }
 
@@ -45,7 +45,7 @@ impl SseParser {
     /// Create a new SSE parser.
     pub fn new() -> Self {
         Self {
-            line_buffer: String::with_capacity(256),
+            line_buffer: Vec::with_capacity(256),
             current_event_type: None,
         }
     }
@@ -59,46 +59,38 @@ impl SseParser {
     /// - SSE comments (`:` prefix) → ignored
     /// - Empty lines → reset event type (per SSE spec)
     pub fn feed(&mut self, chunk: &str) -> Vec<SseEvent> {
-        self.line_buffer.push_str(chunk);
+        self.feed_bytes(chunk.as_bytes())
+    }
+
+    /// Feed network bytes, preserving a UTF-8 character split across reads.
+    pub fn feed_bytes(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
         let mut events = Vec::new();
-
-        while let Some(newline_pos) = self.line_buffer.find('\n') {
-            let line: String = self.line_buffer[..newline_pos].to_string();
-            self.line_buffer.drain(..=newline_pos);
-
-            let line = line.trim();
-
-            // Empty line signals end of an SSE event block — reset event type.
-            if line.is_empty() {
-                self.current_event_type = None;
+        for bytes in chunk.split_inclusive(|&byte| byte == b'\n') {
+            self.line_buffer.extend_from_slice(bytes);
+            if bytes.last() != Some(&b'\n') {
                 continue;
             }
 
-            // SSE comments start with ':'.
-            if line.starts_with(':') {
-                continue;
-            }
-
-            // Capture event type (used by Anthropic).
-            if let Some(event_type) = line.strip_prefix("event:") {
-                self.current_event_type = Some(event_type.trim().to_string());
-                continue;
-            }
-
-            // Extract data payload.
-            if let Some(data) = line.strip_prefix("data:") {
-                let data = data.trim();
-
-                if data == "[DONE]" {
-                    events.push(SseEvent::Done);
-                    continue;
+            match std::str::from_utf8(&self.line_buffer).map(str::trim) {
+                Ok("") => self.current_event_type = None,
+                Ok(line) => {
+                    if let Some(event_type) = line.strip_prefix("event:") {
+                        self.current_event_type = Some(event_type.trim().to_owned());
+                    }
+                    if let Some(data) = line.strip_prefix("data:").map(str::trim) {
+                        events.push(if data == "[DONE]" {
+                            SseEvent::Done
+                        } else {
+                            SseEvent::Data {
+                                event_type: self.current_event_type.clone(),
+                                data: data.to_owned(),
+                            }
+                        });
+                    }
                 }
-
-                events.push(SseEvent::Data {
-                    event_type: self.current_event_type.clone(),
-                    data: data.to_string(),
-                });
+                Err(error) => tracing::warn!(%error, "Invalid UTF-8 SSE line"),
             }
+            self.line_buffer.clear();
         }
 
         events
@@ -114,6 +106,20 @@ impl Default for SseParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_reads_may_split_utf8_codepoints() {
+        let mut parser = SseParser::new();
+        assert!(parser.feed_bytes(b"data: \xe2\x98").is_empty());
+        assert!(parser.feed_bytes(b"\x83").is_empty());
+        assert_eq!(
+            parser.feed_bytes(b"\n\n"),
+            [SseEvent::Data {
+                event_type: None,
+                data: "☃".into()
+            }]
+        );
+    }
 
     #[test]
     fn test_simple_data_event() {

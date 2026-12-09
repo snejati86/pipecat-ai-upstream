@@ -6,18 +6,26 @@
 pub mod shared;
 
 // Active services (native Processor or clean GenericLlmService wrappers):
+pub mod baseten;
 pub mod cartesia;
 pub mod cerebras;
+pub mod crusoe;
 pub mod deepgram;
+mod deepgram_llm;
 pub mod fireworks;
 pub mod grok;
 pub mod groq;
+pub mod inception;
 pub mod mistral;
+pub mod novita;
 pub mod openai;
 pub mod openrouter;
 pub mod perplexity;
+pub mod plivo;
 pub mod qwen;
 pub mod sambanova;
+pub mod sarvam;
+pub mod smallest;
 pub mod together;
 
 pub mod elevenlabs;
@@ -63,6 +71,11 @@ pub trait STTService: AIService {
 pub trait TTSService: AIService {
     /// Convert text to audio and return audio frames.
     async fn run_tts(&mut self, text: &str) -> Vec<FrameEnum>;
+
+    /// Synthesize text with its pipeline type, such as `sentence` or `backchannel`.
+    async fn run_tts_with_text_type(&mut self, text: &str, _text_type: &str) -> Vec<FrameEnum> {
+        self.run_tts(text).await
+    }
 }
 
 /// Trait for Vision services.

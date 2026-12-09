@@ -4,6 +4,10 @@
 //! Shared utilities for AI service implementations.
 
 pub mod generic_llm;
+pub mod llm_extension;
 pub mod llm_protocol;
 pub mod sse;
+pub(crate) mod tool_context;
+pub mod transcription;
+pub mod tts_text;
 pub mod wav_multipart;

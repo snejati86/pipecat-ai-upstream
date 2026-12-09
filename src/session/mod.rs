@@ -13,8 +13,25 @@
 //! use this infrastructure to provide complete session management for their
 //! respective transport protocols.
 
+#[cfg(feature = "livekit")]
+pub mod livekit;
+
+#[cfg(feature = "moq")]
+pub mod moq;
+
+#[cfg(feature = "runner")]
+pub mod runner;
+
+#[cfg(feature = "sip")]
+pub mod sip;
+
+#[cfg(feature = "smallwebrtc")]
+pub mod smallwebrtc;
+
 #[cfg(feature = "telephony")]
 pub mod telephony;
+
+pub mod websocket;
 
 use std::time::Duration;
 
@@ -23,7 +40,13 @@ use tokio::sync::watch;
 
 use crate::frames::frame_enum::FrameEnum;
 use crate::frames::{LLMMessagesAppendFrame, StartFrame};
-use crate::pipeline::channel::{ChannelPipeline, PriorityReceiver};
+
+mod driver;
+mod rtvi;
+#[cfg(any(feature = "livekit", feature = "smallwebrtc-video"))]
+mod video_sampling;
+mod volume;
+use crate::pipeline::channel::{ChannelPipeline, PipelineOptions, PriorityReceiver};
 use crate::processors::audio::input_mute::UserInputMuteProcessor;
 use crate::processors::processor::Processor;
 
@@ -37,6 +60,15 @@ pub struct SessionParams {
 
     /// Whether to allow interruptions during bot speech. Default: `true`.
     pub allow_interruptions: bool,
+
+    /// Enable per-service metrics for this session. Default: false.
+    pub enable_metrics: bool,
+
+    /// Enable provider usage measurements (e.g. LLM tokens). Default: false.
+    pub enable_usage_metrics: bool,
+
+    /// Setup deadlines and observers for this session's pipeline.
+    pub pipeline_options: PipelineOptions,
 
     /// Initial LLM messages to trigger a greeting. If `Some`, the session
     /// sends an [`LLMMessagesAppendFrame`] after `greeting_delay_ms`.
@@ -54,6 +86,9 @@ pub struct SessionParams {
     /// that the bot stopped speaking. Default: 350.
     pub silence_timeout_ms: u64,
 
+    /// Base multiplier for PCM playback. Defaults to 1.0.
+    pub audio_out_volume: f32,
+
     /// Whether to auto-add a [`UserInputMuteProcessor`] at the front of the
     /// pipeline. The mute processor gates user audio while the bot is speaking.
     /// Default: `true`.
@@ -65,10 +100,14 @@ impl Default for SessionParams {
         Self {
             pipeline_sample_rate: 8000,
             allow_interruptions: true,
+            enable_metrics: false,
+            enable_usage_metrics: false,
+            pipeline_options: PipelineOptions::default(),
             initial_messages: None,
             greeting_delay_ms: 500,
             mute_cooldown_ms: 300,
             silence_timeout_ms: 350,
+            audio_out_volume: 1.0,
             enable_mute: true,
         }
     }
@@ -104,18 +143,18 @@ pub async fn prepare_session(
         processors.insert(0, Box::new(mute));
     }
 
-    let mut pipeline = ChannelPipeline::new(processors);
+    let mut pipeline = ChannelPipeline::with_options(processors, params.pipeline_options.clone());
     let output_rx = pipeline.take_output().unwrap();
 
     // Initialize all services in the pipeline
-    pipeline
-        .send(FrameEnum::Start(StartFrame::new(
-            params.pipeline_sample_rate,
-            params.pipeline_sample_rate,
-            params.allow_interruptions,
-            false,
-        )))
-        .await;
+    let mut start = StartFrame::new(
+        params.pipeline_sample_rate,
+        params.pipeline_sample_rate,
+        params.allow_interruptions,
+        params.enable_metrics,
+    );
+    start.enable_usage_metrics = params.enable_usage_metrics;
+    pipeline.send(start.into()).await;
 
     // Trigger initial greeting if configured
     if let Some(ref messages) = params.initial_messages {

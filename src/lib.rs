@@ -18,6 +18,7 @@ pub mod processors;
 pub mod serializers;
 pub mod services;
 pub mod utils;
+pub mod worker;
 
 pub mod session;
 pub mod turns;

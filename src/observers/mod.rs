@@ -10,9 +10,24 @@
 //! processors without modifying the pipeline structure. Observers can be used
 //! for logging, debugging, analytics, and monitoring pipeline behavior.
 //!
-//! Observers are passed to a `PipelineTask` via the `observers` parameter and
-//! receive callbacks for every frame processed and pushed through the pipeline.
+//! Use [`crate::pipeline::PipelineOptions`] to register observers. Callbacks run
+//! outside processor tasks. If the observer queue fills, newer events are skipped.
 
 pub mod base_observer;
+mod latency;
+mod signals;
+mod startup;
+mod turn_trace;
+mod turn_tracking;
 
 pub use base_observer::{FrameProcessed, FramePushed, Observer};
+pub use latency::{
+    LatencyContribution, LatencyOwnerKind, MeasuredFrom, ServiceLatency, ToolCallLatency,
+    TurnLatency, TurnLatencyBreakdown, TurnLatencyTimeline, UserBotLatencyObserver,
+};
+pub use signals::{FrameSignal, SpeechEvent, ToolCallEvent, ToolCallPhase};
+pub use startup::{
+    ProcessorStartupTiming, StartupTimingObserver, StartupTimingReport, TransportTimingReport,
+};
+pub use turn_trace::{TracingContext, TurnTraceObserver};
+pub use turn_tracking::{TurnTrackingEvent, TurnTrackingObserver};

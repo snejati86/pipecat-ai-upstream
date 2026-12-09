@@ -63,8 +63,13 @@ use tracing;
 use crate::frames::{ErrorFrame, FrameEnum, OutputAudioRawFrame, TTSStartedFrame, TTSStoppedFrame};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
+use crate::services::shared::tts_text::{PronunciationProvider, TtsTextTransforms};
 use crate::services::{AIService, TTSService};
 use crate::utils::base_object::obj_id;
+
+fn reads_phoneme_tags(model: &str) -> bool {
+    matches!(model, "eleven_flash_v2" | "eleven_turbo_v2")
+}
 
 /// Generate a unique context ID using the shared utility.
 fn generate_context_id() -> String {
@@ -287,6 +292,8 @@ pub struct ElevenLabsTTSService {
 
     /// Whether we're currently streaming LLM tokens to ElevenLabs.
     token_streaming: bool,
+    enable_ssml_parsing: Option<bool>,
+    text_transforms: TtsTextTransforms,
 
     /// Last metrics collected (available after `run_tts` completes).
     pub last_metrics: Option<TTSMetrics>,
@@ -328,14 +335,38 @@ impl ElevenLabsTTSService {
             down_tx: None,
             current_context_id: Arc::new(StdMutex::new(None)),
             token_streaming: false,
+            enable_ssml_parsing: None,
+            text_transforms: TtsTextTransforms::for_provider(
+                PronunciationProvider::ElevenLabs,
+                false,
+            ),
             last_metrics: None,
         }
+    }
+
+    /// Configure transforms applied to the text sent to ElevenLabs.
+    pub fn text_transforms(&self) -> TtsTextTransforms {
+        self.text_transforms.clone()
     }
 
     /// Builder method: set the TTS model (e.g., "eleven_turbo_v2_5", "eleven_flash_v2_5").
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
+        self.refresh_pronunciation_support();
         self
+    }
+
+    /// Set ElevenLabs WebSocket SSML parsing, including its connection query parameter.
+    pub fn with_enable_ssml_parsing(mut self, enabled: bool) -> Self {
+        self.enable_ssml_parsing = Some(enabled);
+        self.refresh_pronunciation_support();
+        self
+    }
+
+    fn refresh_pronunciation_support(&self) {
+        self.text_transforms.set_pronunciation_enabled(
+            self.enable_ssml_parsing == Some(true) && reads_phoneme_tags(&self.model),
+        );
     }
 
     /// Builder method: set the voice identifier.
@@ -425,6 +456,9 @@ impl ElevenLabsTTSService {
         }
         if let Some(ref lang) = self.params.language_code {
             url.push_str(&format!("&language_code={}", lang));
+        }
+        if let Some(enabled) = self.enable_ssml_parsing {
+            url.push_str(&format!("&enable_ssml_parsing={enabled}"));
         }
         url
     }
@@ -949,6 +983,10 @@ impl Processor for ElevenLabsTTSService {
     ) {
         match frame {
             // ----- LLM response lifecycle (one context per turn) -----
+            FrameEnum::LLMFullResponseStart(ref start) if start.skip_tts == Some(true) => {
+                ctx.send_downstream(frame);
+            }
+
             FrameEnum::LLMFullResponseStart(_) => {
                 // Capture downstream sender on first call.
                 if self.down_tx.is_none() {
@@ -1004,12 +1042,23 @@ impl Processor for ElevenLabsTTSService {
             }
 
             // TextFrame from SentenceAggregator — append to the turn's context.
-            FrameEnum::Text(ref t) if !t.text.is_empty() => {
+            FrameEnum::Text(ref t)
+                if direction == FrameDirection::Downstream
+                    && !t.text.is_empty()
+                    && t.skip_tts != Some(true) =>
+            {
+                let Some(speech) = self
+                    .text_transforms
+                    .prepare_pipeline(&t.text, "sentence", ctx)
+                    .await
+                else {
+                    return;
+                };
                 if self.token_streaming {
                     let ctx_id = self.current_context_id.lock().unwrap().clone();
                     if let Some(ref cid) = ctx_id {
                         let text_msg = ElevenLabsWsText {
-                            text: t.text.clone(),
+                            text: speech.into_owned(),
                             context_id: cid.clone(),
                         };
                         let send_result = {
@@ -1030,7 +1079,6 @@ impl Processor for ElevenLabsTTSService {
                         }
                         tracing::debug!(
                             service = %self.name,
-                            text = %t.text,
                             context_id = %cid,
                             "Appended text to TTS context"
                         );
@@ -1057,7 +1105,7 @@ impl Processor for ElevenLabsTTSService {
                         generation_config: self.build_generation_config(),
                     };
                     let text_msg = ElevenLabsWsText {
-                        text: t.text.clone(),
+                        text: speech.into_owned(),
                         context_id: context_id.clone(),
                     };
                     let flush = ElevenLabsWsFlush {
@@ -1091,7 +1139,6 @@ impl Processor for ElevenLabsTTSService {
 
                     tracing::debug!(
                         service = %self.name,
-                        text = %t.text,
                         context_id = %context_id,
                         "Sent one-shot TTS request"
                     );
@@ -1217,8 +1264,17 @@ impl AIService for ElevenLabsTTSService {
 #[async_trait]
 impl TTSService for ElevenLabsTTSService {
     async fn run_tts(&mut self, text: &str) -> Vec<FrameEnum> {
+        self.run_tts_with_text_type(text, "sentence").await
+    }
+
+    async fn run_tts_with_text_type(&mut self, source: &str, text_type: &str) -> Vec<FrameEnum> {
+        let text = match self.text_transforms.prepare(source, text_type).await {
+            Ok(Some(text)) => text,
+            Ok(None) => return Vec::new(),
+            Err(error) => return vec![error.into()],
+        };
         tracing::debug!(service = %self.name, text = %text, "Generating TTS (WebSocket)");
-        self.run_tts_ws(text).await
+        self.run_tts_ws(&text).await
     }
 }
 
@@ -1243,6 +1299,7 @@ pub struct ElevenLabsHttpTTSService {
     base_url: String,
     params: ElevenLabsInputParams,
     client: reqwest::Client,
+    text_transforms: TtsTextTransforms,
 
     /// Last metrics collected (available after `run_tts` completes).
     pub last_metrics: Option<TTSMetrics>,
@@ -1282,13 +1339,24 @@ impl ElevenLabsHttpTTSService {
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .build()
                 .expect("failed to build HTTP client"),
+            text_transforms: TtsTextTransforms::for_provider(
+                PronunciationProvider::ElevenLabs,
+                reads_phoneme_tags(Self::DEFAULT_MODEL),
+            ),
             last_metrics: None,
         }
+    }
+
+    /// Configure transforms applied to the text sent to ElevenLabs.
+    pub fn text_transforms(&self) -> TtsTextTransforms {
+        self.text_transforms.clone()
     }
 
     /// Builder method: set the TTS model (e.g., "eleven_turbo_v2_5", "eleven_flash_v2_5").
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
+        self.text_transforms
+            .set_pronunciation_enabled(reads_phoneme_tags(&self.model));
         self
     }
 
@@ -1505,8 +1573,19 @@ impl Processor for ElevenLabsHttpTTSService {
         ctx: &ProcessorContext,
     ) {
         match frame {
-            FrameEnum::Text(ref t) if !t.text.is_empty() => {
-                let result_frames = self.run_tts(&t.text).await;
+            FrameEnum::Text(ref t)
+                if direction == FrameDirection::Downstream
+                    && !t.text.is_empty()
+                    && t.skip_tts != Some(true) =>
+            {
+                let Some(speech) = self
+                    .text_transforms
+                    .prepare_pipeline(&t.text, "sentence", ctx)
+                    .await
+                else {
+                    return;
+                };
+                let result_frames = self.run_tts_http(&speech).await;
                 for f in result_frames {
                     ctx.send_downstream(f);
                 }
@@ -1534,8 +1613,17 @@ impl TTSService for ElevenLabsHttpTTSService {
     /// the complete audio as a single `OutputAudioRawFrame`, bracketed by `TTSStartedFrame`
     /// and `TTSStoppedFrame`. If an error occurs, an `ErrorFrame` is included.
     async fn run_tts(&mut self, text: &str) -> Vec<FrameEnum> {
+        self.run_tts_with_text_type(text, "sentence").await
+    }
+
+    async fn run_tts_with_text_type(&mut self, source: &str, text_type: &str) -> Vec<FrameEnum> {
+        let text = match self.text_transforms.prepare(source, text_type).await {
+            Ok(Some(text)) => text,
+            Ok(None) => return Vec::new(),
+            Err(error) => return vec![error.into()],
+        };
         tracing::debug!(service = %self.name, text = %text, "Generating TTS (HTTP)");
-        self.run_tts_http(text).await
+        self.run_tts_http(&text).await
     }
 }
 
@@ -2342,6 +2430,64 @@ mod tests {
         assert_eq!(
             ElevenLabsHttpTTSService::DEFAULT_BASE_URL,
             "https://api.elevenlabs.io"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pronunciation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn websocket_model_and_ssml_setting_control_ipa_markup() {
+        let service = ElevenLabsTTSService::new("local", "voice");
+        let transforms = service.text_transforms();
+        transforms
+            .add_pronunciations("*", [("test", "tɛst")])
+            .unwrap();
+        let markup = "<phoneme alphabet=\"ipa\" ph=\"tɛst\">TEST</phoneme>";
+        assert!(!service.build_ws_url().contains("enable_ssml_parsing"));
+        let service = service.with_model("eleven_flash_v2");
+        assert_eq!(
+            transforms
+                .prepare("TEST", "sentence")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("TEST")
+        );
+        let service = service.with_enable_ssml_parsing(true);
+        assert!(service.build_ws_url().contains("&enable_ssml_parsing=true"));
+        assert_eq!(
+            transforms
+                .prepare("TEST", "sentence")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(markup)
+        );
+        let service = service.with_model("eleven_turbo_v2_5");
+        assert_eq!(
+            transforms
+                .prepare("TEST", "sentence")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("TEST")
+        );
+        let service = service
+            .with_enable_ssml_parsing(false)
+            .with_model("eleven_turbo_v2");
+        assert!(service
+            .build_ws_url()
+            .contains("&enable_ssml_parsing=false"));
+        assert_eq!(
+            transforms
+                .prepare("TEST", "sentence")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("TEST")
         );
     }
 }

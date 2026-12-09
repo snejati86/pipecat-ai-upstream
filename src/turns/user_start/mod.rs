@@ -4,3 +4,4 @@
 //! User turn start strategy implementations.
 
 pub mod vad_strategy;
+pub mod wake_phrase;

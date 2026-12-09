@@ -12,14 +12,16 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::audio::resampler::{pcm16_to_f32, AudioResampler, TARGET_SAMPLE_RATE};
 use crate::audio::smart_turn::SmartTurn;
 use crate::frames::frame_enum::FrameEnum;
-use crate::frames::UserStoppedSpeakingFrame;
+use crate::frames::{Frame, FrameKind, MetricsFrame, UserStoppedSpeakingFrame};
+use crate::metrics::{MetricRecord, TurnMetricsData};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
 use crate::utils::base_object::obj_id;
@@ -33,6 +35,12 @@ const DEFAULT_THRESHOLD: f32 = 0.5;
 /// Default hard timeout before releasing a held stop frame.
 const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct PendingStop {
+    frame: UserStoppedSpeakingFrame,
+    held: Vec<FrameEnum>,
+    received_at: tokio::time::Instant,
+}
+
 /// Smart Turn processor that gates UserStoppedSpeaking frames
 /// based on neural turn completion detection.
 pub struct SmartTurnProcessor {
@@ -42,12 +50,9 @@ pub struct SmartTurnProcessor {
     model_path: Option<String>,
     /// Ring buffer of f32 audio samples at 16kHz
     audio_buffer: VecDeque<f32>,
-    /// Held UserStoppedSpeaking frame + any frames received while pending
-    pending_stop: Option<UserStoppedSpeakingFrame>,
-    /// Frames received after a pending stop (to replay or forward)
-    held_frames: Vec<FrameEnum>,
-    /// When the stop frame was received
-    stop_received_at: Option<Instant>,
+    pending_stop: Arc<Mutex<Option<PendingStop>>>,
+    timeout_task: Option<tokio::task::JoinHandle<()>>,
+    enable_metrics: bool,
     /// Probability threshold for turn completion
     completion_threshold: f32,
     /// Hard timeout after which the stop frame is released regardless
@@ -71,9 +76,9 @@ impl SmartTurnProcessor {
             smart_turn: None,
             model_path,
             audio_buffer: VecDeque::with_capacity(MAX_AUDIO_BUFFER),
-            pending_stop: None,
-            held_frames: Vec::new(),
-            stop_received_at: None,
+            pending_stop: Arc::new(Mutex::new(None)),
+            timeout_task: None,
+            enable_metrics: false,
             completion_threshold: DEFAULT_THRESHOLD,
             hard_timeout: DEFAULT_HARD_TIMEOUT,
             resampler: None,
@@ -107,26 +112,60 @@ impl SmartTurnProcessor {
         }
     }
 
-    /// Release the pending stop frame and all held frames downstream.
-    fn release_pending(&mut self, ctx: &ProcessorContext) {
-        tracing::debug!(
-            held_frames = self.held_frames.len(),
-            "SmartTurn: releasing pending stop"
-        );
-        if let Some(stop_frame) = self.pending_stop.take() {
-            ctx.send_downstream(FrameEnum::UserStoppedSpeaking(stop_frame));
-        }
-        for frame in self.held_frames.drain(..) {
-            ctx.send_downstream(frame);
-        }
-        self.stop_received_at = None;
+    fn defer_stop(&mut self, frame: UserStoppedSpeakingFrame, ctx: &ProcessorContext) {
+        self.release_pending(ctx, true);
+        let received_at = tokio::time::Instant::now();
+        let frame_id = frame.id();
+        *self.pending_stop.lock().unwrap() = Some(PendingStop {
+            frame,
+            held: Vec::new(),
+            received_at,
+        });
+        let deadline = received_at + self.hard_timeout;
+        let pending = Arc::clone(&self.pending_stop);
+        let downstream = ctx.downstream_sender();
+        let cancelled = ctx.cancel_token().clone();
+        self.timeout_task = Some(tokio::spawn(async move {
+            tokio::select! {
+                _ = cancelled.cancelled() => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    let mut pending = pending.lock().unwrap();
+                    if pending.as_ref().is_some_and(|stop| stop.frame.id() == frame_id) {
+                        let stop = pending.take().unwrap();
+                        let _ = downstream.send(stop.frame.into());
+                        for frame in stop.held {
+                            let _ = downstream.send(frame);
+                        }
+                    }
+                }
+            }
+        }));
     }
 
-    /// Cancel the pending stop (user resumed speaking).
-    fn cancel_pending(&mut self) {
-        self.pending_stop = None;
-        self.held_frames.clear();
-        self.stop_received_at = None;
+    fn release_pending(&mut self, ctx: &ProcessorContext, emit_stop: bool) {
+        if let Some(task) = self.timeout_task.take() {
+            task.abort();
+        }
+        let mut pending = self.pending_stop.lock().unwrap();
+        if let Some(pending) = pending.take() {
+            if emit_stop {
+                ctx.send_downstream(pending.frame.into());
+            }
+            for frame in pending.held {
+                ctx.send_downstream(frame);
+            }
+        }
+    }
+
+    fn hold_or_send(&self, frame: FrameEnum, ctx: &ProcessorContext) -> bool {
+        let mut pending = self.pending_stop.lock().unwrap();
+        if let Some(pending) = pending.as_mut() {
+            pending.held.push(frame);
+            true
+        } else {
+            ctx.send_downstream(frame);
+            false
+        }
     }
 
     /// Append samples to audio buffer (with cap).
@@ -144,18 +183,15 @@ impl SmartTurnProcessor {
     /// Uses `spawn_blocking` for ONNX inference to avoid blocking the
     /// tokio runtime thread.
     async fn check_pending(&mut self, ctx: &ProcessorContext) {
-        if self.pending_stop.is_none() {
+        let received_at = self
+            .pending_stop
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.received_at);
+        let Some(received_at) = received_at else {
             return;
-        }
-
-        // Check hard timeout first
-        if let Some(received_at) = self.stop_received_at {
-            if received_at.elapsed() >= self.hard_timeout {
-                tracing::debug!("SmartTurn: hard timeout reached, releasing stop frame");
-                self.release_pending(ctx);
-                return;
-            }
-        }
+        };
 
         // Run inference
         if self.smart_turn.is_some() {
@@ -173,25 +209,37 @@ impl SmartTurnProcessor {
                     Ok((model, Ok(prob))) => {
                         self.smart_turn = Some(model);
                         tracing::debug!("SmartTurn: turn completion probability = {:.3}", prob);
-                        if prob >= self.completion_threshold {
+                        let is_complete = prob > self.completion_threshold;
+                        if self.enable_metrics {
+                            let metric = MetricRecord::Turn(TurnMetricsData {
+                                processor: self.name.clone(),
+                                model: Some("smart-turn-v3".into()),
+                                is_complete,
+                                probability: f64::from(prob),
+                                e2e_processing_time_ms: received_at.elapsed().as_secs_f64()
+                                    * 1000.0,
+                            });
+                            ctx.send_downstream(MetricsFrame::from_records(vec![metric]).into());
+                        }
+                        if is_complete {
                             tracing::debug!("SmartTurn: turn complete, releasing stop frame");
-                            self.release_pending(ctx);
+                            self.release_pending(ctx, true);
                         }
                     }
                     Ok((model, Err(e))) => {
                         self.smart_turn = Some(model);
                         tracing::warn!("SmartTurn: inference error: {e}, releasing stop frame");
-                        self.release_pending(ctx);
+                        self.release_pending(ctx, true);
                     }
                     Err(e) => {
                         tracing::error!("SmartTurn: spawn_blocking panicked: {e}");
-                        self.release_pending(ctx);
+                        self.release_pending(ctx, true);
                     }
                 }
             }
         } else {
             // No model loaded, pass through immediately
-            self.release_pending(ctx);
+            self.release_pending(ctx, true);
         }
     }
 }
@@ -200,7 +248,7 @@ impl fmt::Debug for SmartTurnProcessor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SmartTurnProcessor")
             .field("id", &self.id)
-            .field("pending_stop", &self.pending_stop.is_some())
+            .field("pending_stop", &self.pending_stop.lock().unwrap().is_some())
             .field("audio_buffer_len", &self.audio_buffer.len())
             .field("threshold", &self.completion_threshold)
             .finish()
@@ -248,8 +296,10 @@ impl Processor for SmartTurnProcessor {
     async fn cleanup(&mut self) {
         self.smart_turn = None;
         self.audio_buffer.clear();
-        self.pending_stop = None;
-        self.held_frames.clear();
+        if let Some(task) = self.timeout_task.take() {
+            task.abort();
+        }
+        self.pending_stop.lock().unwrap().take();
     }
 
     async fn process(
@@ -258,8 +308,13 @@ impl Processor for SmartTurnProcessor {
         direction: FrameDirection,
         ctx: &ProcessorContext,
     ) {
+        if direction == FrameDirection::Upstream {
+            ctx.send_upstream(frame);
+            return;
+        }
         match frame {
             FrameEnum::Start(ref sf) => {
+                self.enable_metrics = sf.enable_metrics;
                 if !self.initialized && sf.audio_in_sample_rate > 0 {
                     self.init_resampler(sf.audio_in_sample_rate);
                     self.initialized = true;
@@ -282,21 +337,15 @@ impl Processor for SmartTurnProcessor {
                 };
                 self.append_audio(&resampled);
 
-                if self.pending_stop.is_some() {
-                    // Audio arriving while we're holding a stop frame
-                    // Hold it and run inference
-                    self.held_frames.push(frame);
+                if self.hold_or_send(frame, ctx) {
                     self.check_pending(ctx).await;
-                } else {
-                    ctx.send_downstream(frame);
                 }
             }
 
             FrameEnum::UserStoppedSpeaking(stop_frame) => {
                 if self.smart_turn.is_some() {
                     // Hold the frame and run inference
-                    self.pending_stop = Some(stop_frame);
-                    self.stop_received_at = Some(Instant::now());
+                    self.defer_stop(stop_frame, ctx);
                     tracing::debug!(
                         audio_samples = self.audio_buffer.len(),
                         "SmartTurn: holding UserStoppedSpeaking"
@@ -312,40 +361,46 @@ impl Processor for SmartTurnProcessor {
             }
 
             FrameEnum::UserStartedSpeaking(_) => {
-                tracing::debug!(
-                    pending_stop = self.pending_stop.is_some(),
-                    "SmartTurn: received UserStartedSpeaking"
-                );
-                if self.pending_stop.is_some() {
-                    // User resumed speaking, cancel the pending stop
-                    tracing::debug!("SmartTurn: user resumed speaking, cancelling pending stop");
-                    // Release held audio frames but not the stop frame
-                    for held in self.held_frames.drain(..) {
-                        ctx.send_downstream(held);
-                    }
-                    self.cancel_pending();
-                }
+                self.release_pending(ctx, false);
                 ctx.send_downstream(frame);
             }
 
-            FrameEnum::End(_) | FrameEnum::Cancel(_) => {
-                // Release any pending frames before shutdown
-                self.release_pending(ctx);
+            FrameEnum::End(_) | FrameEnum::Cancel(_) | FrameEnum::Interruption(_) => {
+                self.release_pending(ctx, matches!(frame, FrameEnum::End(_)));
                 self.audio_buffer.clear();
                 ctx.send_downstream(frame);
             }
 
+            system if system.kind() == FrameKind::System => ctx.send_downstream(system),
             other => {
-                if self.pending_stop.is_some() {
-                    // Hold non-audio frames too while pending
-                    self.held_frames.push(other);
-                } else {
-                    match direction {
-                        FrameDirection::Downstream => ctx.send_downstream(other),
-                        FrameDirection::Upstream => ctx.send_upstream(other),
-                    }
-                }
+                self.hold_or_send(other, ctx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frames::TextFrame;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn releases_held_stop_without_more_input() {
+        let mut processor =
+            SmartTurnProcessor::new(None).with_hard_timeout(Duration::from_millis(20));
+        let (down, mut output) = mpsc::unbounded_channel();
+        let (up, _) = mpsc::unbounded_channel();
+        let ctx = ProcessorContext::for_test(down, up);
+        let stop = UserStoppedSpeakingFrame::new();
+        let stop_id = stop.id();
+
+        processor.defer_stop(stop, &ctx);
+        processor.hold_or_send(TextFrame::new("held").into(), &ctx);
+        assert!(output.try_recv().is_err());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(matches!(output.recv().await.unwrap(), FrameEnum::UserStoppedSpeaking(frame) if frame.id() == stop_id));
+            assert!(matches!(output.recv().await.unwrap(), FrameEnum::Text(frame) if frame.text == "held"));
+        }).await.unwrap();
     }
 }

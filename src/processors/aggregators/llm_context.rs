@@ -37,6 +37,7 @@ pub struct LLMContext {
     messages: Vec<serde_json::Value>,
     /// Available tool/function definitions for the LLM.
     tools: Option<Vec<serde_json::Value>>,
+    tool_choice: Option<serde_json::Value>,
     /// System prompt prepended to messages when calling the API.
     system_prompt: Option<String>,
 }
@@ -48,6 +49,7 @@ impl LLMContext {
             messages: Vec::new(),
             tools: None,
             system_prompt: None,
+            tool_choice: None,
         }
     }
 
@@ -61,6 +63,7 @@ impl LLMContext {
             messages,
             tools: None,
             system_prompt: None,
+            tool_choice: None,
         }
     }
 
@@ -80,6 +83,7 @@ impl LLMContext {
             messages,
             tools,
             system_prompt,
+            tool_choice: None,
         }
     }
 
@@ -164,6 +168,10 @@ impl LLMContext {
         &self.messages
     }
 
+    pub(crate) fn messages_mut(&mut self) -> &mut Vec<serde_json::Value> {
+        &mut self.messages
+    }
+
     /// Get messages formatted for the LLM API call.
     ///
     /// If a system prompt is set, it is prepended as the first message. This is
@@ -212,6 +220,14 @@ impl LLMContext {
     /// Get the current tool definitions, if any.
     pub fn tools(&self) -> Option<&[serde_json::Value]> {
         self.tools.as_deref()
+    }
+
+    pub fn set_tool_choice(&mut self, choice: Option<serde_json::Value>) {
+        self.tool_choice = choice.filter(|value| !value.is_null());
+    }
+
+    pub fn tool_choice(&self) -> Option<&serde_json::Value> {
+        self.tool_choice.as_ref()
     }
 
     /// Get the number of messages in the context (excluding system prompt).
