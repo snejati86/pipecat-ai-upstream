@@ -12,11 +12,18 @@
 //! and configured with an SDES identity. The adjacent RTCP port is reserved.
 
 mod codec;
+mod error;
 mod media;
 mod outbound;
+#[path = "../moq/output.rs"]
+mod output;
+pub use error::SipError;
 pub use outbound::run_outbound_sip_session;
 mod registration;
 #[cfg(feature = "sip-srtp")]
+mod srtp;
+#[cfg(not(feature = "sip-srtp"))]
+#[path = "srtp_off.rs"]
 mod srtp;
 mod telephone_event;
 mod transfer;
@@ -25,8 +32,11 @@ pub use transfer::{
 };
 #[cfg(feature = "sip-tls")]
 mod tls;
+#[cfg(not(feature = "sip-tls"))]
+#[path = "tls_off.rs"]
+mod tls;
 #[cfg(feature = "sip-tls")]
-pub use tls::{SipRegistrarTlsConfig, SipTlsConfig};
+pub use tls::{SipRegistrarTlsConfig, SipTlsConfig, SipTlsError};
 
 use codec::AudioFormat;
 use telephone_event::TelephoneEvents;
@@ -55,21 +65,35 @@ use tokio_util::sync::CancellationToken;
 use super::SessionParams;
 use crate::processors::Processor;
 
-#[cfg(not(feature = "sip-tls"))]
-fn error(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(error.to_string())
+/// Which side of an offer/answer exchange a session description comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SdpKind {
+    /// The peer's offer in an inbound INVITE.
+    Offer,
+    /// The peer's answer to the fixed offer of an outbound INVITE.
+    Answer,
 }
 
-// Stack errors can contain peer-supplied text from malformed SIP. Do not
-// expose those values to application error logs in a TLS-enabled build.
-#[cfg(feature = "sip-tls")]
-fn error(_: impl std::fmt::Display) -> io::Error {
-    io::Error::other("SIP protocol operation failed")
+/// The media protection a session description has to negotiate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protection {
+    /// Plain RTP/AVP.
+    Clear,
+    /// RTP/SAVP keyed with SDES.
+    Sdes,
+}
+
+impl Protection {
+    fn required_by(signaling: &Signaling) -> Self {
+        match signaling {
+            Signaling::Tls(transport) if transport.requires_sdes() => Self::Sdes,
+            _ => Self::Clear,
+        }
+    }
 }
 
 enum OfferedSecurity {
     Clear,
-    #[cfg(feature = "sip-srtp")]
     Sdes(srtp::SdesOffer),
 }
 
@@ -88,8 +112,8 @@ fn media_description(
     headers: &Headers,
     body: &[u8],
     trusted_peer: Ipv4Addr,
-    outbound_answer: bool,
-    require_sdes: bool,
+    kind: SdpKind,
+    protection: Protection,
 ) -> Option<NegotiatedMedia> {
     let has_sdp = headers.iter().any(|header| {
         matches!(header, Header::ContentType(value) if value.value().split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/sdp")))
@@ -112,23 +136,17 @@ fn media_description(
     if offer.attributes.iter().any(|a| a.key == "crypto") {
         return None;
     }
-    let security = if require_sdes {
-        #[cfg(feature = "sip-srtp")]
-        {
-            OfferedSecurity::Sdes(srtp::SdesOffer::negotiate(audio)?)
+    let security = match protection {
+        Protection::Sdes => OfferedSecurity::Sdes(srtp::SdesOffer::negotiate(audio)?),
+        Protection::Clear => {
+            if format.protos != ["RTP", "AVP"] || audio.has_attribute("crypto") {
+                return None;
+            }
+            OfferedSecurity::Clear
         }
-        #[cfg(not(feature = "sip-srtp"))]
-        {
-            return None;
-        }
-    } else {
-        if format.protos != ["RTP", "AVP"] || audio.has_attribute("crypto") {
-            return None;
-        }
-        OfferedSecurity::Clear
     };
     // The outbound offer has a single G.711 codec and a fixed event payload.
-    if outbound_answer && format.formats.iter().any(|pt| pt != "0" && pt != "101") {
+    if kind == SdpKind::Answer && format.formats.iter().any(|pt| pt != "0" && pt != "101") {
         return None;
     }
     for attr in offer.attributes.iter().chain(&audio.attributes) {
@@ -164,7 +182,7 @@ fn media_description(
 }
 
 struct MediaPorts {
-    #[cfg(feature = "sip-srtp")]
+    // The answer's crypto attribute and the SRTP contexts of a secured call.
     secure: Option<(String, srtp::SrtpMedia)>,
     audio: AudioFormat,
     events: Option<TelephoneEvents>,
@@ -180,14 +198,11 @@ impl MediaPorts {
         audio: AudioFormat,
         events: Option<TelephoneEvents>,
         security: OfferedSecurity,
-    ) -> io::Result<Self> {
-        #[cfg(feature = "sip-srtp")]
+    ) -> Result<Self, SipError> {
         let secure = match security {
             OfferedSecurity::Clear => None,
             OfferedSecurity::Sdes(offer) => Some(offer.answer()?),
         };
-        #[cfg(not(feature = "sip-srtp"))]
-        let OfferedSecurity::Clear = security;
         for _ in 0..64 {
             let rtp = UdpSocket::bind((local, 0)).await?;
             let port = rtp.local_addr()?.port();
@@ -200,7 +215,6 @@ impl MediaPorts {
                         rtp.connect(remote).await?;
                     }
                     return Ok(Self {
-                        #[cfg(feature = "sip-srtp")]
                         secure,
                         rtp,
                         _rtcp: rtcp,
@@ -209,16 +223,13 @@ impl MediaPorts {
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "no available RTP/RTCP port pair",
-        ))
+        Err(io::Error::new(io::ErrorKind::AddrInUse, "no available RTP/RTCP port pair").into())
     }
 
-    fn answer(&self) -> io::Result<Vec<u8>> {
+    fn answer(&self) -> Result<Vec<u8>, SipError> {
         let addr = self.rtp.local_addr()?;
         let ip = addr.ip();
         let port = addr.port();
@@ -229,12 +240,10 @@ impl MediaPorts {
             .events
             .map(|events| (format!(" {}", events.payload_type), events.attributes()))
             .unwrap_or_default();
-        let (profile, key) = ("RTP/AVP", "");
-        #[cfg(feature = "sip-srtp")]
         let (profile, key) = self
             .secure
             .as_ref()
-            .map_or((profile, key), |(attr, _)| ("RTP/SAVP", attr.as_str()));
+            .map_or(("RTP/AVP", ""), |(attr, _)| ("RTP/SAVP", attr.as_str()));
         Ok(format!("v=0\r\no=pipecat {session} 1 IN IP4 {ip}\r\ns=Pipecat\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=audio {port} {profile} {audio_payload}{payload}\r\na=rtpmap:{audio_payload} {codec}/8000\r\n{key}{attributes}a=sendrecv\r\na=ptime:20\r\n").into_bytes())
     }
 }
@@ -242,7 +251,7 @@ impl MediaPorts {
 struct Call {
     dialog: InviteDialog,
     ports: Option<MediaPorts>,
-    consultation_target: io::Result<Uri>,
+    consultation_target: Result<Uri, transfer::NoConsultation>,
 }
 
 /// Accept one call and drive its pipeline until BYE, cancellation, or local
@@ -258,7 +267,7 @@ pub async fn run_sip_session(
     trusted_peer: Ipv4Addr,
     processors: Vec<Box<dyn Processor>>,
     params: SessionParams,
-) -> io::Result<()> {
+) -> Result<(), SipError> {
     serve(
         Signaling::Udp(socket, None),
         trusted_peer,
@@ -281,7 +290,7 @@ pub async fn run_registered_sip_session(
     processors: Vec<Box<dyn Processor>>,
     params: SessionParams,
     shutdown: CancellationToken,
-) -> io::Result<()> {
+) -> Result<(), SipError> {
     serve(
         Signaling::Udp(socket, None),
         *account.registrar.ip(),
@@ -305,11 +314,10 @@ pub async fn run_registered_tls_sip_session(
     processors: Vec<Box<dyn Processor>>,
     params: SessionParams,
     shutdown: CancellationToken,
-) -> io::Result<()> {
+) -> Result<(), SipError> {
     account.target()?;
     if !direct_unicast(*account.registrar.ip()) || params.pipeline_sample_rate != 8000 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(SipError::Config(
             "registered SIP requires a unicast IPv4 registrar and an 8000 Hz pipeline",
         ));
     }
@@ -319,7 +327,7 @@ pub async fn run_registered_tls_sip_session(
         result = tls.connect(account.registrar) => result?,
     };
     serve(
-        Signaling::RegistrarTls(Box::new(stream)),
+        tls::Transport::Registrar(Box::new(stream)).into(),
         *account.registrar.ip(),
         processors,
         params,
@@ -330,11 +338,14 @@ pub async fn run_registered_tls_sip_session(
 }
 
 enum Signaling {
-    Udp(UdpSocket, Option<outbound::Destination>),
-    #[cfg(feature = "sip-tls")]
-    Tls(tokio::net::TcpListener, SipTlsConfig),
-    #[cfg(feature = "sip-tls")]
-    RegistrarTls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+    Udp(UdpSocket, Option<Box<outbound::Destination>>),
+    Tls(tls::Transport),
+}
+
+impl From<tls::Transport> for Signaling {
+    fn from(transport: tls::Transport) -> Self {
+        Self::Tls(transport)
+    }
 }
 
 /// Accept one inbound call on a caller-bound SIP/TLS listener. The TLS
@@ -349,9 +360,9 @@ pub async fn run_tls_sip_session(
     processors: Vec<Box<dyn Processor>>,
     params: SessionParams,
     shutdown: CancellationToken,
-) -> io::Result<()> {
+) -> Result<(), SipError> {
     serve(
-        Signaling::Tls(listener, tls),
+        tls::Transport::Listener(listener, tls).into(),
         trusted_peer,
         processors,
         params,
@@ -361,6 +372,9 @@ pub async fn run_tls_sip_session(
     .await
 }
 
+/// Run one session on its signalling transport. Stack errors can quote
+/// peer-supplied text from malformed SIP. A session with TLS signalling keeps
+/// that text out of the error it returns. A UDP session reports it verbatim.
 async fn serve(
     signaling: Signaling,
     trusted_peer: Ipv4Addr,
@@ -368,40 +382,49 @@ async fn serve(
     params: SessionParams,
     account: Option<SipRegistration>,
     shutdown: CancellationToken,
-) -> io::Result<()> {
-    #[cfg(feature = "sip-tls")]
-    let require_sdes = matches!(&signaling, Signaling::Tls(_,config) if config.require_sdes);
-    #[cfg(not(feature = "sip-tls"))]
-    let require_sdes = false;
+) -> Result<(), SipError> {
+    let confidential = !matches!(signaling, Signaling::Udp(..));
+    // The session state machine is far larger than its arguments. Keep it on
+    // the heap so that callers can hold, move and spawn a small future.
+    Box::pin(session(
+        signaling,
+        trusted_peer,
+        processors,
+        params,
+        account,
+        shutdown,
+        confidential,
+    ))
+    .await
+    .map_err(|error| error.sealed(confidential))
+}
+
+async fn session(
+    signaling: Signaling,
+    trusted_peer: Ipv4Addr,
+    processors: Vec<Box<dyn Processor>>,
+    params: SessionParams,
+    account: Option<SipRegistration>,
+    shutdown: CancellationToken,
+    confidential: bool,
+) -> Result<(), SipError> {
+    let protection = Protection::required_by(&signaling);
     let (address, scheme, outbound) = match &signaling {
         Signaling::Udp(socket, destination) => (
             socket.local_addr()?,
             "sip",
             destination.as_ref().map(|d| SocketAddr::V4(d.peer).into()),
         ),
-        #[cfg(feature = "sip-tls")]
-        Signaling::Tls(listener, _) => (listener.local_addr()?, "sips", None),
-        #[cfg(feature = "sip-tls")]
-        Signaling::RegistrarTls(stream) => (
-            stream.get_ref().0.local_addr()?,
-            "sips",
-            Some(rsipstack::transport::SipAddr::from(
-                stream.get_ref().0.peer_addr()?,
-            )),
-        ),
+        Signaling::Tls(transport) => (transport.local_addr()?, "sips", transport.next_hop()?),
     };
     let SocketAddr::V4(local) = address else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SIP requires an IPv4 bind address",
-        ));
+        return Err(SipError::Config("SIP requires an IPv4 bind address"));
     };
     if !direct_unicast(*local.ip())
         || !direct_unicast(trusted_peer)
         || params.pipeline_sample_rate != 8000
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(SipError::Config(
             "SIP requires concrete IPv4 endpoints and an 8000 Hz pipeline",
         ));
     }
@@ -422,69 +445,44 @@ async fn serve(
     builder
         .with_transport_layer(transport)
         .with_cancel_token(stop.clone());
-    #[cfg(feature = "sip-tls")]
     if secure_registration.is_some() {
-        builder.with_transport_inspector(Box::new(tls::RegistrarFlowClosed(flow_lost.clone())));
+        tls::watch_registrar_flow(&mut builder, flow_lost.clone());
     }
     let endpoint = Arc::new(builder.build());
     let mut transactions = JoinSet::new();
     let dial = match signaling {
         Signaling::Udp(socket, target) => {
-            let udp = UdpConnection::from_socket(Arc::new(socket), None, Some(stop.clone()))
-                .await
-                .map_err(error)?;
+            let udp =
+                UdpConnection::from_socket(Arc::new(socket), None, Some(stop.clone())).await?;
             endpoint
                 .inner
                 .transport_layer
                 .add_transport(SipConnection::Udp(udp));
             target
         }
-        #[cfg(feature = "sip-tls")]
-        Signaling::RegistrarTls(stream) => {
-            let remote = stream.get_ref().0.peer_addr()?.into();
-            let connection = rsipstack::transport::tls::TlsConnection::from_client_stream(
-                *stream,
-                remote,
-                Some(stop.child_token()),
-            )
-            .await
-            .map_err(error)?;
-            endpoint
-                .inner
-                .transport_layer
-                .add_connection(SipConnection::Tls(connection));
-            None
-        }
-        #[cfg(feature = "sip-tls")]
-        Signaling::Tls(listener, tls) => {
-            transactions.spawn(tls::listen(
-                listener,
-                tls,
-                trusted_peer,
-                endpoint.inner.clone(),
-                stop.clone(),
-            ));
+        Signaling::Tls(transport) => {
+            transport
+                .attach(&endpoint.inner, trusted_peer, &stop, &mut transactions)
+                .await?;
             None
         }
     };
-    let mut incoming = endpoint.incoming_transactions().map_err(error)?;
+    let mut incoming = endpoint.incoming_transactions()?;
     let layer = Arc::new(DialogLayer::new(endpoint.inner.clone()));
-    let contact = Uri::try_from(format!("{scheme}:pipecat@{local}").as_str()).map_err(error)?;
+    let contact = Uri::try_from(format!("{scheme}:pipecat@{local}").as_str())
+        .map_err(rsipstack::Error::from)?;
     let registration_endpoint = endpoint.inner.clone();
     let (events, mut states) = mpsc::unbounded_channel();
     transactions.spawn(async move {
         endpoint.serve().await;
-        Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "SIP endpoint closed",
-        ))
+        Err(SipError::Closed("SIP endpoint closed"))
     });
     let call = async {
         let mut call = match dial {
             Some(target) => {
                 let Some(connected) = outbound::establish(
                     &layer,
-                    target,
+                    *target,
                     &contact,
                     *local.ip(),
                     events.clone(),
@@ -504,16 +502,16 @@ async fn serve(
         let mut media_tasks = JoinSet::new();
         let mut pipeline = Some((processors, params));
         let (transfer_tx, mut transfer_rx) = mpsc::channel(1);
-        let mut transfers = transfer::Transfers::default();
+        let mut transfers = transfer::Transfers::new(confidential);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => {
                     if let Some(call) = &call {
-                        call.dialog.hangup().await.map_err(error)?;
+                        call.dialog.hangup().await?;
                     }
                     media_stop.cancel();
                     if let Some(result) = media_tasks.join_next().await {
-                        result.map_err(error)??;
+                        result??;
                     }
                     return Ok(());
                 }
@@ -526,19 +524,19 @@ async fn serve(
                         // it sees our BYE. Stop the pacer first.
                         media_stop.cancel();
                         if let Some(result) = media_tasks.join_next().await {
-                            result.map_err(error)??;
+                            result??;
                         }
-                        if let Some(call) = &call { call.dialog.hangup().await.map_err(error)?; }
+                        if let Some(call) = &call { call.dialog.hangup().await?; }
                         return Ok(());
                     }
                 }
                 Some(result) = transactions.join_next(), if !transactions.is_empty() => {
-                    result.map_err(error)??;
+                    result??;
                 }
                 Some(result) = media_tasks.join_next(), if !media_tasks.is_empty() => {
-                    let result = result.map_err(error)?;
+                    let result = result?;
                     if let Some(call) = &call {
-                        call.dialog.hangup().await.map_err(error)?;
+                        call.dialog.hangup().await?;
                     }
                     return result;
                 }
@@ -548,39 +546,39 @@ async fn serve(
                             // UDP can deliver another ACK to a retransmitted final response.
                             Method::Ack if dialog.state().is_confirmed() => {}
                             Method::Bye | Method::Ack | Method::Cancel => {
-                                dialog.handle(&mut tx).await.map_err(error)?;
+                                dialog.handle(&mut tx).await?;
                             }
                             Method::Notify => {
                                 let status = transfers.notify(&tx.original);
-                                tx.reply(status).await.map_err(error)?;
+                                tx.reply(status).await?;
                             }
                             Method::Invite | Method::Update => {
-                                tx.reply(StatusCode::NotAcceptableHere).await.map_err(error)?;
+                                tx.reply(StatusCode::NotAcceptableHere).await?;
                             }
-                            _ => tx.reply(StatusCode::MethodNotAllowed).await.map_err(error)?,
+                            _ => tx.reply(StatusCode::MethodNotAllowed).await?,
                         }
                         continue;
                     }
                     if tx.original.method != Method::Invite {
                         if tx.original.method != Method::Ack {
-                            tx.reply(StatusCode::CallTransactionDoesNotExist).await.map_err(error)?;
+                            tx.reply(StatusCode::CallTransactionDoesNotExist).await?;
                         }
                         continue;
                     }
                     if call.is_some() {
-                        tx.reply(StatusCode::BusyHere).await.map_err(error)?;
+                        tx.reply(StatusCode::BusyHere).await?;
                         continue;
                     }
-                    let Some(offer) = media_description(&tx.original.headers, &tx.original.body, trusted_peer, false, require_sdes) else {
-                        tx.reply(StatusCode::NotAcceptableHere).await.map_err(error)?;
+                    let Some(offer) = media_description(&tx.original.headers, &tx.original.body, trusted_peer, SdpKind::Offer, protection) else {
+                        tx.reply(StatusCode::NotAcceptableHere).await?;
                         continue;
                     };
                     let ports = MediaPorts::bind(*local.ip(), Some(offer.remote), offer.audio, offer.events, offer.security).await?;
                     let mut dialog = layer
                         .get_or_create_server_invite(&tx, events.clone(), None, Some(contact.clone()))
-                        .map_err(error)?;
+                        ?;
                     call = Some(Call { dialog: dialog.clone(), ports: Some(ports), consultation_target: transfer::consultation_target(&tx.original) });
-                    transactions.spawn(async move { dialog.handle(&mut tx).await.map_err(error) });
+                    transactions.spawn(async move { dialog.handle(&mut tx).await.map_err(SipError::from) });
                 }
                 Some(state) = states.recv() => match state {
                     DialogState::Calling(_) => {
@@ -588,8 +586,8 @@ async fn serve(
                             if dialog.role() != rsipstack::transaction::key::TransactionRole::Server { continue; }
                             let answer = ports.answer()?;
                             let headers = vec![Header::ContentType("application/sdp".into())];
-                            dialog.ringing(None, None).map_err(error)?;
-                            dialog.accept(Some(headers), Some(answer)).map_err(error)?;
+                            dialog.ringing(None, None)?;
+                            dialog.accept(Some(headers), Some(answer))?;
                         }
                     }
                     DialogState::Confirmed(_, _) => {
@@ -610,15 +608,13 @@ async fn serve(
                         layer.remove_dialog(&id);
                         media_stop.cancel();
                         if let Some(result) = media_tasks.join_next().await {
-                            result.map_err(error)??;
+                            result??;
                         }
                         return match reason {
                             TerminatedReason::UacCancel | TerminatedReason::UacBye
                                 | TerminatedReason::UasBye => Ok(()),
-                            TerminatedReason::Timeout => Err(io::Error::new(
-                                io::ErrorKind::TimedOut, "SIP dialog timed out",
-                            )),
-                            reason => Err(error(format!("SIP dialog ended: {reason:?}"))),
+                            TerminatedReason::Timeout => Err(SipError::Timeout("SIP dialog timed out")),
+                            reason => Err(SipError::DialogEnded(reason)),
                         };
                     }
                     _ => {}
@@ -631,9 +627,58 @@ async fn serve(
             tokio::select! {
                 biased;
                 result = registration::run(registration_endpoint, account, secure_registration, shutdown.clone(), call) => result,
-                _ = flow_lost.cancelled() => Err(io::Error::new(io::ErrorKind::BrokenPipe, "authenticated SIP registrar TLS connection closed")),
+                _ = flow_lost.cancelled() => Err(SipError::Closed("authenticated SIP registrar TLS connection closed")),
             }
         }
         None => call.await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn socket() -> UdpSocket {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+    }
+
+    // A caller may hold these futures on a thread with a small stack, nest
+    // them in its own state machine or move them into a task.
+    #[tokio::test]
+    async fn session_futures_hold_their_arguments_and_not_the_state_machine() {
+        const LIMIT: usize = 2048;
+        let peer = Ipv4Addr::LOCALHOST;
+        let inbound = run_sip_session(socket().await, peer, vec![], SessionParams::default());
+        let registered = run_registered_sip_session(
+            socket().await,
+            SipRegistration::new(
+                SocketAddrV4::new(peer, 5060),
+                "bot",
+                "example.org",
+                "secret",
+            ),
+            vec![],
+            SessionParams::default(),
+            CancellationToken::new(),
+        );
+        let outbound = run_outbound_sip_session(
+            socket().await,
+            SocketAddrV4::new(peer, 5060),
+            "sip:agent@127.0.0.1",
+            vec![],
+            SessionParams::default(),
+            CancellationToken::new(),
+        );
+        for (name, size) in [
+            ("run_sip_session", std::mem::size_of_val(&inbound)),
+            (
+                "run_registered_sip_session",
+                std::mem::size_of_val(&registered),
+            ),
+            ("run_outbound_sip_session", std::mem::size_of_val(&outbound)),
+        ] {
+            println!("{name}: {size} bytes");
+            assert!(size < LIMIT, "{name} is a {size} byte future");
+        }
     }
 }

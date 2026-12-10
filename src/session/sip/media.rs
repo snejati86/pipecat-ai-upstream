@@ -17,8 +17,10 @@ use tokio_util::sync::CancellationToken;
 use webrtc_util::marshal::Marshal;
 
 use super::telephone_event::EventPacer;
-use super::{AudioFormat, TelephoneEvents};
-use crate::frames::{AudioRawData, FrameEnum, InputAudioRawFrame, InputDTMFFrame, KeypadEntry};
+use super::{AudioFormat, SipError, TelephoneEvents};
+use crate::frames::{
+    AudioRawData, ClientConnectedFrame, FrameEnum, InputAudioRawFrame, InputDTMFFrame, KeypadEntry,
+};
 use crate::processors::Processor;
 use crate::session::{driver, SessionParams};
 
@@ -62,17 +64,14 @@ async fn enqueue(
     tx: &mpsc::Sender<Block>,
     generation: &AtomicU64,
     digits: Option<(TelephoneEvents, &mpsc::Sender<u8>)>,
-) -> io::Result<()> {
+) -> Result<(), SipError> {
     let (pcm, interruptible) = match out {
         Output::Digit(button) => {
             if let Some((format, tx)) = digits {
                 if let Some(event) = format.event_for(button) {
-                    tx.send(event).await.map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "SIP telephone-event sender stopped",
-                        )
-                    })?;
+                    tx.send(event)
+                        .await
+                        .map_err(|_| SipError::Closed("SIP telephone-event sender stopped"))?;
                 }
             }
             return Ok(());
@@ -83,24 +82,27 @@ async fn enqueue(
         }
         Output::Audio(pcm, interruptible) => (pcm, interruptible),
     };
-    if pcm.sample_rate != RATE || pcm.num_channels != 1 || !pcm.audio.len().is_multiple_of(2) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+    if pcm.sample_rate != RATE || pcm.num_channels != 1 {
+        return Err(SipError::InvalidFrame(
             "SIP G.711 output requires 8 kHz mono PCM16",
         ));
     }
+    let (samples, partial) = pcm.audio.as_chunks::<2>();
+    if !partial.is_empty() {
+        tracing::debug!("dropping an incomplete trailing PCM16 sample");
+    }
     let generation = interruptible.then(|| generation.load(Ordering::Acquire));
-    for samples in pcm.audio.chunks(5 * SAMPLES * 2) {
+    for samples in samples.chunks(5 * SAMPLES) {
         let audio = audio_format
-            .encode(samples)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "incomplete PCM16 sample"))?;
+            .encode(samples.as_flattened())
+            .ok_or(SipError::InvalidFrame("incomplete PCM16 sample"))?;
         tx.send(Block {
             audio,
             offset: 0,
             generation,
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "SIP RTP sender stopped"))?;
+        .map_err(|_| SipError::Closed("SIP RTP sender stopped"))?;
     }
     Ok(())
 }
@@ -138,7 +140,6 @@ fn packet_audio(
 
 /// G.711 and telephone-event share an SSRC and one sequence space.
 struct RtpSender<'a> {
-    #[cfg(feature = "sip-srtp")]
     secure: Option<super::srtp::SrtpSender>,
     socket: &'a UdpSocket,
     ssrc: u32,
@@ -152,7 +153,7 @@ impl RtpSender<'_> {
         timestamp: u32,
         marker: bool,
         payload: Vec<u8>,
-    ) -> io::Result<()> {
+    ) -> Result<(), SipError> {
         let packet = Packet {
             header: Header {
                 version: 2,
@@ -166,7 +167,6 @@ impl RtpSender<'_> {
             payload: payload.into(),
         };
         let payload = packet.marshal().map_err(io::Error::other)?;
-        #[cfg(feature = "sip-srtp")]
         let payload = match self.secure.as_mut() {
             Some(sender) => sender.encrypt(&payload)?.into(),
             None => payload,
@@ -175,7 +175,7 @@ impl RtpSender<'_> {
             // A peer can release its UDP port before its SIP BYE arrives.
             // An ICMP port-unreachable reports packet loss, not dialog closure.
             if error.kind() != io::ErrorKind::ConnectionRefused {
-                return Err(error);
+                return Err(error.into());
             }
         }
         self.sequence = self.sequence.wrapping_add(1);
@@ -189,13 +189,12 @@ async fn pace(
     mut rx: mpsc::Receiver<Block>,
     generation: &AtomicU64,
     mut digits: Option<EventPacer>,
-    #[cfg(feature = "sip-srtp")] secure: Option<super::srtp::SrtpSender>,
-) -> io::Result<()> {
+    secure: Option<super::srtp::SrtpSender>,
+) -> Result<(), SipError> {
     let mut ticks = interval(Duration::from_millis(20));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut current = None;
     let mut sender = RtpSender {
-        #[cfg(feature = "sip-srtp")]
         secure,
         socket,
         ssrc: rand::random(),
@@ -245,7 +244,6 @@ async fn pace(
 
 #[derive(Default)]
 struct RtpInput {
-    #[cfg(feature = "sip-srtp")]
     secure: Option<super::srtp::SrtpReceiver>,
     audio_format: AudioFormat,
     previous_audio: Option<(u32, u16)>,
@@ -256,7 +254,6 @@ struct RtpInput {
 
 impl RtpInput {
     fn receive(&mut self, wire: &[u8]) -> Option<FrameEnum> {
-        #[cfg(feature = "sip-srtp")]
         if let Some(receiver) = &mut self.secure {
             let clear = receiver.decrypt(wire).ok()?;
             return self.decode(&clear);
@@ -334,21 +331,16 @@ pub(super) async fn run(
     params: SessionParams,
     stop: CancellationToken,
     transfers: mpsc::Sender<super::transfer::TransferCommand>,
-) -> io::Result<()> {
+) -> Result<(), SipError> {
     let socket = &ports.rtp;
     let audio_format = ports.audio;
     let events = ports.events;
-    #[cfg(feature = "sip-srtp")]
-    let (receiver, sender) = match ports.secure {
-        Some((_, media)) => (Some(media.inbound), Some(media.outbound)),
-        None => (None, None),
-    };
+    let (receiver, sender) = ports.secure.map(|(_, media)| media.split()).unzip();
     let media_stop = stop.child_token();
     let reader = stream::try_unfold(
         (
             vec![0; 65_535],
             RtpInput {
-                #[cfg(feature = "sip-srtp")]
                 secure: receiver,
                 audio_format,
                 events,
@@ -360,7 +352,7 @@ pub(super) async fn run(
                 let n = match socket.recv(&mut buffer).await {
                     Ok(n) => n,
                     Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => continue,
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(SipError::Io(error)),
                 };
                 if let Some(frame) = input.receive(&buffer[..n]) {
                     return Ok(Some((frame, (buffer, input))));
@@ -393,17 +385,19 @@ pub(super) async fn run(
         }
         other => output(other),
     };
-    let session = driver::run(processors, params, None, reader, encode, |_| None, writer);
-    let digits = events.map(|format| EventPacer::new(format.payload_type, digit_rx));
-    let pacer = pace(
-        socket,
-        audio_format,
-        rx,
-        &generation,
-        digits,
-        #[cfg(feature = "sip-srtp")]
-        sender,
+    // The pacer stays within 100 ms of the pipeline, and the driver hands it
+    // 20 ms pieces, so an interruption reaches it during a long output frame.
+    let session = driver::run_with_outcome(
+        processors,
+        params,
+        None,
+        (ClientConnectedFrame::new().into(), reader),
+        encode,
+        |_| None,
+        (writer, super::output::PacketOutput::new),
     );
+    let digits = events.map(|format| EventPacer::new(format.payload_type, digit_rx));
+    let pacer = pace(socket, audio_format, rx, &generation, digits, sender);
     pin_mut!(session, pacer);
     tokio::select! {
         result = &mut session => {
@@ -417,7 +411,7 @@ pub(super) async fn run(
         }
         result = &mut pacer => {
             media_stop.cancel();
-            let shutdown = session.await;
+            let shutdown = session.await.map(|_| ());
             result.and(shutdown)
         }
     }
@@ -515,6 +509,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_incomplete_trailing_sample_is_dropped_and_other_formats_are_refused() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let generation = AtomicU64::new(0);
+        let mut odd = pcm(&[0x90, 0x91]);
+        odd.audio.push(0x7f);
+        enqueue(Output::Audio(odd, true), PCMU, &tx, &generation, None)
+            .await
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap().audio, [0x90, 0x91]);
+        assert!(rx.try_recv().is_err());
+
+        let wideband = AudioRawData::new(vec![0; 640], 16_000, 1);
+        let refused = enqueue(Output::Audio(wideband, true), PCMU, &tx, &generation, None).await;
+        assert!(matches!(refused, Err(SipError::InvalidFrame(_))));
+    }
+
+    /// Emits one four-second output frame on connection, interrupts it and ends the call.
+    struct LongSpeech {
+        id: u64,
+        name: &'static str,
+        cut: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    }
+
+    crate::impl_processor!(LongSpeech);
+
+    #[async_trait::async_trait]
+    impl Processor for LongSpeech {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        async fn process(
+            &mut self,
+            frame: FrameEnum,
+            direction: crate::processors::FrameDirection,
+            ctx: &crate::processors::ProcessorContext,
+        ) {
+            if matches!(frame, FrameEnum::ClientConnected(_)) {
+                let speech = crate::frames::OutputAudioRawFrame::new(
+                    PCMU.decode(&vec![0x80; RATE as usize * 4]),
+                    RATE,
+                    1,
+                );
+                ctx.send_downstream(speech.into());
+                let downstream = ctx.downstream_sender();
+                let cut = self.cut.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    cut.send_replace(Some(tokio::time::Instant::now()));
+                    let _ = downstream.send(crate::frames::InterruptionFrame::new().into());
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let _ = downstream.send(crate::frames::EndFrame::new().into());
+                });
+            }
+            ctx.send(frame, direction);
+        }
+    }
+
+    #[tokio::test]
+    async fn interruption_preempts_a_long_single_frame() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(remote) = peer.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let ports = crate::session::sip::MediaPorts::bind(
+            Ipv4Addr::LOCALHOST,
+            Some(remote),
+            PCMU,
+            None,
+            crate::session::sip::OfferedSecurity::Clear,
+        )
+        .await
+        .unwrap();
+        peer.connect(ports.rtp.local_addr().unwrap()).await.unwrap();
+        let (cut, cut_at) = tokio::sync::watch::channel(None);
+        let processors: Vec<Box<dyn Processor>> = vec![Box::new(LongSpeech {
+            id: crate::utils::id::obj_id(),
+            name: "LongSpeech",
+            cut,
+        })];
+        let params = SessionParams {
+            enable_mute: false,
+            ..Default::default()
+        };
+        let (transfers, _commands) = mpsc::channel(1);
+        let session = run(
+            ports,
+            processors,
+            params,
+            CancellationToken::new(),
+            transfers,
+        );
+        let mut voiced = Vec::new();
+        let listen = async {
+            let mut buffer = [0; 512];
+            loop {
+                let size = peer.recv(&mut buffer).await.unwrap();
+                let packet = Packet::unmarshal(&mut &buffer[..size]).unwrap();
+                if packet.payload.iter().any(|&b| b != SILENCE) {
+                    voiced.push(tokio::time::Instant::now());
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::select! {
+                result = session => result.unwrap(),
+                () = listen => {}
+            }
+        })
+        .await
+        .expect("the session ends with the pipeline");
+        let cut_at = cut_at.borrow().expect("the pipeline was interrupted");
+        let before = voiced.iter().filter(|at| **at < cut_at).count();
+        assert!(
+            before >= 10,
+            "only {before} voiced packets preceded the cut"
+        );
+        let overrun = voiced.last().unwrap().saturating_duration_since(cut_at);
+        assert!(
+            overrun < Duration::from_millis(300),
+            "speech continued for {overrun:?} after the interruption"
+        );
+    }
+
+    #[tokio::test]
     async fn sender_drains_both_g711_formats_and_pads_on_the_negotiated_rtp_clock() {
         for format in [PCMU, AudioFormat::Pcma(8), AudioFormat::Pcma(115)] {
             check_sender(format).await;
@@ -527,15 +652,7 @@ mod tests {
         socket.connect(peer.local_addr().unwrap()).await.unwrap();
         let (tx, rx) = mpsc::channel(4);
         let generation = AtomicU64::new(0);
-        let sender = pace(
-            &socket,
-            format,
-            rx,
-            &generation,
-            None,
-            #[cfg(feature = "sip-srtp")]
-            None,
-        );
+        let sender = pace(&socket, format, rx, &generation, None, None);
         let receiver = async {
             let mut buffer = [0; 512];
             let size = peer.recv(&mut buffer).await.unwrap();

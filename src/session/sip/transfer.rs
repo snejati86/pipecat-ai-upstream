@@ -4,7 +4,6 @@
 use std::{
     fmt::Write,
     future::{pending, Future},
-    io,
     sync::Arc,
     time::Duration,
 };
@@ -21,22 +20,23 @@ use tokio::{
 
 use tokio_util::sync::CancellationToken;
 
+use super::SipError;
 use crate::frames::{ExtensionFrame, FrameEnum};
 
+const PLAIN_TARGET: &str =
+    "expected a SIP or SIPS target URI without credentials or embedded headers";
+
 /// Receipt for a downstream SIP transfer request.
-pub struct SipTransferReceipt(oneshot::Receiver<io::Result<()>>);
+pub struct SipTransferReceipt(oneshot::Receiver<Result<(), SipError>>);
 
 impl SipTransferReceipt {
     /// Wait for the peer to accept the REFER and report a successful final
     /// status for the target call. A rejection or failed target leaves the
     /// original call active. Closing the session releases any waiting receipt.
-    pub async fn wait(self) -> io::Result<()> {
-        self.0.await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "SIP transfer ended with the call or pipeline",
-            )
-        })?
+    pub async fn wait(self) -> Result<(), SipError> {
+        self.0
+            .await
+            .map_err(|_| SipError::Closed("SIP transfer ended with the call or pipeline"))?
     }
 }
 
@@ -44,20 +44,15 @@ impl SipTransferReceipt {
 /// receipt. Send the frame before awaiting the receipt in a separate task so
 /// the pipeline can continue processing. Supports plain SIP/SIPS target URIs.
 /// A transfer has up to 60 seconds to complete once signaling starts.
-pub fn blind_transfer(target: &str) -> io::Result<(FrameEnum, SipTransferReceipt)> {
+pub fn blind_transfer(target: &str) -> Result<(FrameEnum, SipTransferReceipt), SipError> {
     Ok(refer(
         Target::Blind(plain_target(target)?.to_string()),
         "SipBlindTransfer",
     ))
 }
 
-pub(super) fn plain_target(target: &str) -> io::Result<Uri> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a SIP or SIPS target URI without credentials or embedded headers",
-        )
-    };
+pub(super) fn plain_target(target: &str) -> Result<Uri, SipError> {
+    let invalid = || SipError::Config(PLAIN_TARGET);
     if target.is_empty()
         || !target.is_ascii()
         || target
@@ -94,7 +89,30 @@ struct ConsultationDialog {
     ended: CancellationToken,
 }
 
-pub(super) fn consultation_target(invite: &impl HeadersExt) -> io::Result<Uri> {
+/// Why a call cannot be the consultation leg of an attended transfer.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NoConsultation {
+    /// The peer did not advertise RFC 3891 Replaces.
+    Replaces,
+    /// The peer did not supply exactly one well-formed Contact.
+    Contact,
+    /// The peer's Contact is not a plain SIP or SIPS URI.
+    Target,
+}
+
+impl From<NoConsultation> for SipError {
+    fn from(reason: NoConsultation) -> Self {
+        match reason {
+            NoConsultation::Replaces => {
+                Self::Unsupported("consultation peer did not advertise Replaces")
+            }
+            NoConsultation::Contact => Self::Protocol("consultation requires one Contact"),
+            NoConsultation::Target => Self::Config(PLAIN_TARGET),
+        }
+    }
+}
+
+pub(super) fn consultation_target(invite: &impl HeadersExt) -> Result<Uri, NoConsultation> {
     let supports_replaces = invite.headers().iter().any(|header| {
         let options = match header {
             Header::Supported(value) => value.value(),
@@ -106,31 +124,24 @@ pub(super) fn consultation_target(invite: &impl HeadersExt) -> io::Result<Uri> {
             .any(|name| name.trim().eq_ignore_ascii_case("replaces"))
     });
     if !supports_replaces {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "consultation peer did not advertise Replaces",
-        ));
+        return Err(NoConsultation::Replaces);
     }
-    let contacts = invite.typed_contact_headers().map_err(super::error)?;
+    let contacts = invite
+        .typed_contact_headers()
+        .map_err(|_| NoConsultation::Contact)?;
     let [contact] = contacts.as_slice() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "consultation requires one Contact",
-        ));
+        return Err(NoConsultation::Contact);
     };
-    plain_target(&contact.uri.to_string())
+    plain_target(&contact.uri.to_string()).map_err(|_| NoConsultation::Target)
 }
 
 impl SipConsultation {
     fn capture(
         dialog: &InviteDialog,
-        peer: &io::Result<Uri>,
+        peer: &Result<Uri, NoConsultation>,
         ended: &CancellationToken,
-    ) -> io::Result<Self> {
-        let target = peer
-            .as_ref()
-            .map_err(|err| io::Error::new(err.kind(), err.to_string()))?
-            .clone();
+    ) -> Result<Self, SipError> {
+        let target = peer.clone()?;
         let id = dialog.id();
         let token = |c: u8| c.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&c);
         let word = |part: &str| {
@@ -147,8 +158,7 @@ impl SipConsultation {
                 .iter()
                 .any(|tag| tag.is_empty() || !tag.bytes().all(token))
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(SipError::Protocol(
                 "invalid SIP consultation dialog identifiers",
             ));
         }
@@ -159,12 +169,9 @@ impl SipConsultation {
         })))
     }
 
-    fn active(&self) -> io::Result<()> {
+    fn active(&self) -> Result<(), SipError> {
         if self.0.ended.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "SIP consultation call has ended",
-            ));
+            return Err(SipError::NotConnected("SIP consultation call has ended"));
         }
         Ok(())
     }
@@ -172,7 +179,10 @@ impl SipConsultation {
 
 /// Send the frame downstream on the consultation leg, then await its confirmed
 /// dialog reference from another task. Its peer must advertise RFC 3891 Replaces.
-pub fn consultation_dialog() -> (FrameEnum, impl Future<Output = io::Result<SipConsultation>>) {
+pub fn consultation_dialog() -> (
+    FrameEnum,
+    impl Future<Output = Result<SipConsultation, SipError>>,
+) {
     let (tx, rx) = oneshot::channel();
     let frame = ExtensionFrame::new(
         Box::new(TransferCommand::Consultation(tx)),
@@ -180,12 +190,8 @@ pub fn consultation_dialog() -> (FrameEnum, impl Future<Output = io::Result<SipC
     )
     .with_uninterruptible(true);
     (frame.into(), async {
-        rx.await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "SIP consultation ended with the pipeline",
-            )
-        })?
+        rx.await
+            .map_err(|_| SipError::Closed("SIP consultation ended with the pipeline"))?
     })
 }
 
@@ -195,7 +201,7 @@ pub fn consultation_dialog() -> (FrameEnum, impl Future<Output = io::Result<SipC
 /// A successful receipt confirms the referee established the replacement call.
 pub fn attended_transfer(
     consultation: &SipConsultation,
-) -> io::Result<(FrameEnum, SipTransferReceipt)> {
+) -> Result<(FrameEnum, SipTransferReceipt), SipError> {
     consultation.active()?;
     Ok(refer(
         Target::Attended(consultation.clone()),
@@ -209,15 +215,14 @@ enum Target {
 }
 
 impl Target {
-    fn refer_to(&self, original: &DialogId) -> io::Result<String> {
+    fn refer_to(&self, original: &DialogId) -> Result<String, SipError> {
         match self {
             Self::Blind(uri) => Ok(format!("<{uri}>")),
             Self::Attended(consultation) => {
                 consultation.active()?;
                 let id = &consultation.0.id;
                 if id == original {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
+                    return Err(SipError::Config(
                         "SIP consultation must be a different call",
                     ));
                 }
@@ -252,17 +257,14 @@ fn refer(target: Target, name: &'static str) -> (FrameEnum, SipTransferReceipt) 
 
 pub(super) enum TransferCommand {
     Refer(TransferRequest),
-    Consultation(oneshot::Sender<io::Result<SipConsultation>>),
+    Consultation(oneshot::Sender<Result<SipConsultation, SipError>>),
 }
 
 impl TransferCommand {
     pub(super) fn enqueue(frame: ExtensionFrame, sender: &mpsc::Sender<Self>) {
         if let Ok(command) = frame.data.downcast::<Self>() {
             if let Err(mpsc::error::TrySendError::Full(command)) = sender.try_send(*command) {
-                let busy = io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "SIP transfer command queue is busy",
-                );
+                let busy = SipError::Busy("SIP transfer command queue is busy");
                 match command {
                     Self::Refer(request) => {
                         let _ = request.result.send(Err(busy));
@@ -278,15 +280,15 @@ impl TransferCommand {
 
 pub(super) struct TransferRequest {
     target: Target,
-    result: oneshot::Sender<io::Result<()>>,
+    result: oneshot::Sender<Result<(), SipError>>,
 }
 
 struct Pending {
-    result: oneshot::Sender<io::Result<()>>,
+    result: oneshot::Sender<Result<(), SipError>>,
     deadline: Instant,
     cseq: u32,
     allow_no_id: bool,
-    acceptance: Option<BoxFuture<'static, io::Result<()>>>,
+    acceptance: Option<BoxFuture<'static, Result<(), SipError>>>,
     final_code: Option<u16>,
 }
 
@@ -294,14 +296,23 @@ struct Pending {
 pub(super) struct Transfers {
     current: Option<Pending>,
     attempted: bool,
+    /// Whether receipts withhold peer-influenced failure detail.
+    confidential: bool,
 }
 
 impl Transfers {
+    pub(super) fn new(confidential: bool) -> Self {
+        Self {
+            confidential,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn start(
         &mut self,
         command: TransferCommand,
         dialog: &InviteDialog,
-        peer: &io::Result<Uri>,
+        peer: &Result<Uri, NoConsultation>,
         ended: &CancellationToken,
     ) {
         let request = match command {
@@ -312,10 +323,9 @@ impl Transfers {
             TransferCommand::Refer(request) => request,
         };
         if self.current.is_some() {
-            let _ = request.result.send(Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "a SIP transfer is already pending",
-            )));
+            let _ = request
+                .result
+                .send(Err(SipError::Busy("a SIP transfer is already pending")));
             return;
         }
         let target = match request.target.refer_to(&dialog.id()) {
@@ -332,16 +342,15 @@ impl Transfers {
         let acceptance = Box::pin(async move {
             let response = dialog
                 .refer(target, None, None)
-                .await
-                .map_err(super::error)?
-                .ok_or_else(|| io::Error::other("missing SIP REFER response"))?;
-            let status = response.status_code.code();
-            if (200..300).contains(&status) {
+                .await?
+                .ok_or(SipError::Protocol("missing SIP REFER response"))?;
+            if (200..300).contains(&response.status_code.code()) {
                 Ok(())
             } else {
-                Err(io::Error::other(format!(
-                    "SIP REFER rejected with {status}"
-                )))
+                Err(SipError::Rejected {
+                    method: "REFER",
+                    status: response.status_code,
+                })
             }
         });
         self.current = Some(Pending {
@@ -373,6 +382,7 @@ impl Transfers {
     /// A successful terminal NOTIFY and a successful REFER response may
     /// arrive in either order. Cancellation by select! preserves both.
     pub(super) async fn finished(&mut self) -> bool {
+        let confidential = self.confidential;
         let Some(current) = self.current.as_mut() else {
             return pending().await;
         };
@@ -383,19 +393,13 @@ impl Transfers {
             }
             match current.final_code {
                 Some(200..=299) => Ok(()),
-                Some(code) => Err(io::Error::other(format!(
-                    "SIP transfer target returned {code}"
-                ))),
+                Some(code) => Err(SipError::TransferFailed(code)),
                 None => pending().await,
             }
         })
         .await
-        .unwrap_or_else(|_| {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "SIP transfer timed out",
-            ))
-        });
+        .unwrap_or(Err(SipError::Timeout("SIP transfer timed out")))
+        .map_err(|error| error.sealed(confidential));
         let transferred = result.is_ok();
         let completed = self.current.take().expect("active transfer");
         let _ = completed.result.send(result);
@@ -519,26 +523,24 @@ mod tests {
             target: plain_target("sip:agent@localhost").unwrap(),
             ended: ended.clone(),
         })));
-        assert_eq!(
-            target.refer_to(&id).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(matches!(target.refer_to(&id), Err(SipError::Config(_))));
         let original = DialogId {
             call_id: "original".into(),
             ..id
         };
         assert_eq!(target.refer_to(&original).unwrap(), "<sip:agent@localhost?Replaces=consult%2Bcall%40localhost%3Bto-tag%3Dpeer-tag%3Bfrom-tag%3Drust%25tag&Require=replaces>");
         ended.cancel();
-        assert_eq!(
-            target.refer_to(&original).unwrap_err().kind(),
-            io::ErrorKind::NotConnected
-        );
+        assert!(matches!(
+            target.refer_to(&original),
+            Err(SipError::NotConnected(_))
+        ));
     }
 
     #[tokio::test]
     async fn timeout_resolves_receipt_and_does_not_close_call() {
         let (result, receipt) = oneshot::channel();
         let mut transfers = Transfers {
+            confidential: false,
             attempted: true,
             current: Some(Pending {
                 result,
@@ -550,10 +552,10 @@ mod tests {
             }),
         };
         assert!(!transfers.finished().await);
-        assert_eq!(
-            SipTransferReceipt(receipt).wait().await.unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
+        assert!(matches!(
+            SipTransferReceipt(receipt).wait().await,
+            Err(SipError::Timeout(_))
+        ));
         assert!(transfers.current.is_none());
     }
 }
