@@ -508,7 +508,7 @@ async fn explicit_context_summary_uses_isolated_inference() {
             )
             .await;
         loop {
-            if history.lock().await.get_messages()[1]["content"]
+            if history.lock().await.messages()[1]["content"]
                 == "<summary>The first turn matters.</summary>"
             {
                 break;
@@ -516,7 +516,7 @@ async fn explicit_context_summary_uses_isolated_inference() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(
-            history.lock().await.get_messages()[2]["content"],
+            history.lock().await.messages()[2]["content"],
             "This stays verbatim."
         );
         pipeline.shutdown().await;

@@ -210,7 +210,7 @@ async fn run_files<F: Future<Output = ()>>(
         }
     }
     expected.push(json!({"role":"assistant","content":"image received"}));
-    assert_eq!(context.lock().await.get_messages(), expected);
+    assert_eq!(context.lock().await.messages(), expected);
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;

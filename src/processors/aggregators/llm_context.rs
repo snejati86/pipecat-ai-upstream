@@ -28,7 +28,7 @@ use serde_json::json;
 /// context.add_user_message("Hello!");
 /// context.add_assistant_message("Hi there! How can I help you?");
 ///
-/// let api_messages = context.get_messages_for_api();
+/// let api_messages = context.api_messages();
 /// assert_eq!(api_messages.len(), 3); // system + user + assistant
 /// ```
 #[derive(Debug, Clone)]
@@ -164,7 +164,7 @@ impl LLMContext {
     /// Get a reference to the current messages.
     ///
     /// This returns only the conversation messages, without the system prompt.
-    pub fn get_messages(&self) -> &[serde_json::Value] {
+    pub fn messages(&self) -> &[serde_json::Value] {
         &self.messages
     }
 
@@ -176,7 +176,7 @@ impl LLMContext {
     ///
     /// If a system prompt is set, it is prepended as the first message. This is
     /// the method that should be used when building the actual API request.
-    pub fn get_messages_for_api(&self) -> Vec<serde_json::Value> {
+    pub fn api_messages(&self) -> Vec<serde_json::Value> {
         let mut result = Vec::with_capacity(self.messages.len() + 1);
 
         if let Some(ref prompt) = self.system_prompt {
@@ -193,7 +193,7 @@ impl LLMContext {
     /// Set the system prompt.
     ///
     /// The system prompt is prepended to messages in
-    /// [`get_messages_for_api`](LLMContext::get_messages_for_api) but is not
+    /// [`api_messages`](LLMContext::api_messages) but is not
     /// stored in the messages list itself.
     ///
     /// # Arguments
@@ -276,7 +276,7 @@ mod tests {
 
         assert_eq!(ctx.message_count(), 3);
 
-        let msgs = ctx.get_messages();
+        let msgs = ctx.messages();
         assert_eq!(msgs[0]["role"], "user");
         assert_eq!(msgs[0]["content"], "Hello");
         assert_eq!(msgs[1]["role"], "assistant");
@@ -291,7 +291,7 @@ mod tests {
         ctx.set_system_prompt("You are helpful.".to_string());
         ctx.add_user_message("Hello");
 
-        let api_msgs = ctx.get_messages_for_api();
+        let api_msgs = ctx.api_messages();
         assert_eq!(api_msgs.len(), 2);
         assert_eq!(api_msgs[0]["role"], "system");
         assert_eq!(api_msgs[0]["content"], "You are helpful.");
@@ -303,7 +303,7 @@ mod tests {
         let mut ctx = LLMContext::new();
         ctx.add_user_message("Hello");
 
-        let api_msgs = ctx.get_messages_for_api();
+        let api_msgs = ctx.api_messages();
         assert_eq!(api_msgs.len(), 1);
         assert_eq!(api_msgs[0]["role"], "user");
     }
@@ -335,7 +335,7 @@ mod tests {
 
         ctx.set_messages(vec![json!({"role": "user", "content": "new"})]);
         assert_eq!(ctx.message_count(), 1);
-        assert_eq!(ctx.get_messages()[0]["content"], "new");
+        assert_eq!(ctx.messages()[0]["content"], "new");
     }
 
     #[test]
@@ -346,7 +346,7 @@ mod tests {
             "tool_calls": [{"id": "call_1", "type": "function"}]
         }));
         assert_eq!(ctx.message_count(), 1);
-        assert!(ctx.get_messages()[0]["tool_calls"].is_array());
+        assert!(ctx.messages()[0]["tool_calls"].is_array());
     }
 
     #[test]

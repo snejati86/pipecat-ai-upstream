@@ -135,6 +135,6 @@ mod tests {
         // The pair should see the pre-existing message
         let ctx = pair.context.lock().await;
         assert_eq!(ctx.message_count(), 1);
-        assert_eq!(ctx.get_messages()[0]["content"], "pre-existing");
+        assert_eq!(ctx.messages()[0]["content"], "pre-existing");
     }
 }

@@ -274,7 +274,7 @@ async fn check_flux(case: Case) {
             json!([system,{"role":"user","content":EAGER}])
         );
         assert_eq!(
-            history.lock().await.get_messages(),
+            history.lock().await.messages(),
             std::slice::from_ref(&system)
         );
         turn(&mut peer, "TurnResumed", "").await;
@@ -316,7 +316,7 @@ async fn check_flux(case: Case) {
             json!([system,{"role":"user","content":FINAL}])
         );
         assert_eq!(
-            history.lock().await.get_messages(),
+            history.lock().await.messages(),
             std::slice::from_ref(&system)
         );
     } else {
@@ -370,7 +370,7 @@ async fn check_flux(case: Case) {
     assert_eq!(starts, 1);
     assert_eq!(answer, "confirmed answer");
     assert_eq!(
-        history.lock().await.get_messages(),
+        history.lock().await.messages(),
         [
             system,
             json!({"role":"user","content":FINAL}),

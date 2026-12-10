@@ -225,7 +225,7 @@ async fn main() {
     })];
     let context = LLMContext::with_messages(messages);
     pipeline.send(FrameEnum::LLMMessagesAppend(
-        LLMMessagesAppendFrame::new(context.get_messages_for_api())
+        LLMMessagesAppendFrame::new(context.api_messages())
     )).await;
 
     // Read output frames

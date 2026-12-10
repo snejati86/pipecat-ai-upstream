@@ -259,7 +259,7 @@ impl Summarizer {
         if state.pending.as_ref().is_some_and(|request| request.active) {
             return None;
         }
-        let messages = context.get_messages();
+        let messages = context.messages();
         let config = match trigger {
             Trigger::Manual(config) => config
                 .or_else(|| self.auto.as_ref().map(|a| a.summary_config.clone()))
@@ -320,7 +320,7 @@ impl Summarizer {
         }
         let pending = state.pending.take()?;
         let end = pending.prefix.len();
-        let messages = context.get_messages();
+        let messages = context.messages();
         if result.error.is_some()
             || result.summary.trim().is_empty()
             || result.last_summarized_index != end - 1
@@ -349,7 +349,7 @@ impl Summarizer {
 
         // The LLM may already have appended another turn when this reaches
         // it. Compact only the verified prefix and keep its own newer suffix.
-        let initial = context.get_messages_for_api();
+        let initial = context.api_messages();
         let sync = LLMMessagesTransformFrame::new(
             move |mut service_messages| {
                 if service_messages.is_empty() {
@@ -535,14 +535,14 @@ mod tests {
         };
         let update = sync.apply(
             history()
-                .get_messages()
+                .messages()
                 .iter()
                 .cloned()
                 .chain([json!({"role":"assistant","content":"I'll remember."})])
                 .collect(),
         );
         assert_eq!(update.run_llm, Some(false));
-        assert_eq!(update.messages, context.lock().await.get_messages());
+        assert_eq!(update.messages, context.lock().await.messages());
         assert_eq!(
             update.messages[1]["content"],
             "Conversation summary: User is Alice."
@@ -611,7 +611,7 @@ mod tests {
             Ok(FrameEnum::LLMMessagesTransform(_))
         ));
         assert_eq!(
-            context.lock().await.get_messages()[1]["content"],
+            context.lock().await.messages()[1]["content"],
             "Conversation summary: Alice."
         );
     }

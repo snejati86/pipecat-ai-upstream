@@ -180,7 +180,7 @@ async fn exercise(case: Case) {
         json!([initial,{"role":"user","content":"take the bus"}])
     );
     assert_eq!(
-        history.lock().await.get_messages(),
+        history.lock().await.messages(),
         std::slice::from_ref(&initial)
     );
 
@@ -243,7 +243,7 @@ async fn exercise(case: Case) {
             FrameEnum::UserStoppedSpeaking(_)
         ) {}
         assert_eq!(
-            history.lock().await.get_messages(),
+            history.lock().await.messages(),
             std::slice::from_ref(&initial),
             "an upstream copy of the stop must leave the downstream turn open"
         );
@@ -304,7 +304,7 @@ async fn exercise(case: Case) {
     };
     assert_eq!((start_count, answer.as_str()), (1, expected));
     assert_eq!(
-        history.lock().await.get_messages(),
+        history.lock().await.messages(),
         [
             initial,
             json!({"role":"user","content":committed}),

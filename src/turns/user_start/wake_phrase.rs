@@ -243,7 +243,7 @@ mod tests {
             let context = context.lock().await;
             assert_eq!(context.message_count(), 1);
             assert_eq!(
-                context.get_messages()[0]["content"],
+                context.messages()[0]["content"],
                 "Pipecat! What time is it?"
             );
         }

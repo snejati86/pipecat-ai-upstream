@@ -80,7 +80,7 @@ async fn transform_context(
     transform: LLMMessagesTransformFrame,
 ) -> LLMMessagesUpdateFrame {
     let mut context = context.lock().await;
-    let update = transform.apply(context.get_messages().to_vec());
+    let update = transform.apply(context.messages().to_vec());
     context.set_messages(update.messages.clone());
     update
 }
@@ -509,7 +509,7 @@ impl Processor for LLMUserContextAggregator {
                         crate::frames::LLMSetToolChoiceFrame::new(choice.clone()).into(),
                     );
                 }
-                let messages = context.get_messages_for_api();
+                let messages = context.api_messages();
                 if !messages.is_empty() {
                     let mut seed = LLMMessagesUpdateFrame::new(messages);
                     seed.run_llm = Some(false);
@@ -1143,7 +1143,7 @@ mod tests {
             agg.process(f, dir, &ctx).await;
         }
         assert_eq!(
-            context.lock().await.get_messages(),
+            context.lock().await.messages(),
             &[
                 json!({"role":"assistant","content":"wait"}),
                 json!({"role":"assistant","content":"complete answer"})
@@ -1239,8 +1239,8 @@ mod tests {
         // Context should now have the user message
         let c = context.lock().await;
         assert_eq!(c.message_count(), 1);
-        assert_eq!(c.get_messages()[0]["role"], "user");
-        assert_eq!(c.get_messages()[0]["content"], "Hello world");
+        assert_eq!(c.messages()[0]["role"], "user");
+        assert_eq!(c.messages()[0]["content"], "Hello world");
     }
 
     #[tokio::test]
@@ -1336,7 +1336,7 @@ mod tests {
             agg.process(frame, FrameDirection::Downstream, &ctx).await;
         }
         assert_eq!(
-            context.lock().await.get_messages(),
+            context.lock().await.messages(),
             [
                 json!({"role":"assistant","content":"Before"}),
                 attachment,
@@ -1411,8 +1411,8 @@ mod tests {
         // Context should have the assistant message
         let c = context.lock().await;
         assert_eq!(c.message_count(), 1);
-        assert_eq!(c.get_messages()[0]["role"], "assistant");
-        assert_eq!(c.get_messages()[0]["content"], "I am helpful.");
+        assert_eq!(c.messages()[0]["role"], "assistant");
+        assert_eq!(c.messages()[0]["content"], "I am helpful.");
     }
 
     #[tokio::test]
@@ -1456,8 +1456,8 @@ mod tests {
         // Context should have the partial assistant message
         let c = context.lock().await;
         assert_eq!(c.message_count(), 1);
-        assert_eq!(c.get_messages()[0]["role"], "assistant");
-        assert_eq!(c.get_messages()[0]["content"], "Hello");
+        assert_eq!(c.messages()[0]["role"], "assistant");
+        assert_eq!(c.messages()[0]["content"], "Hello");
     }
 
     #[tokio::test]

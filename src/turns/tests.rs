@@ -143,7 +143,7 @@ async fn classifier_timeout_commits_one_turn_to_shared_context() {
     })
     .await
     .unwrap();
-    assert_eq!(shared.lock().await.get_messages().len(), 1);
+    assert_eq!(shared.lock().await.messages().len(), 1);
     pipeline.shutdown().await;
 }
 
