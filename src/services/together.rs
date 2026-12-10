@@ -84,32 +84,14 @@ impl GenericLlmService<TogetherProtocol> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::shared::llm_protocol::{ChatCompletionChunk, ChatCompletionResponse};
+    use crate::services::shared::generic_llm::provider_tests::openai_compatible_provider_tests;
+    use crate::services::shared::llm_protocol::{CompletionParams, ResponseMode};
 
-    #[test]
-    fn test_service_creation() {
-        let svc = TogetherLLMService::new("test-key", "");
-        assert_eq!(svc.model, "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo");
-        assert!(svc.messages.is_empty());
-        assert!(svc.tools.is_none());
-    }
-
-    #[test]
-    fn test_service_custom_model() {
-        let svc = TogetherLLMService::new("test-key", "custom-model");
-        assert_eq!(svc.model, "custom-model");
-    }
-
-    #[test]
-    fn test_service_builder() {
-        let svc = TogetherLLMService::new("test-key", "model")
-            .with_base_url("https://custom.api.com")
-            .with_temperature(0.7)
-            .with_max_tokens(1024);
-        assert_eq!(svc.base_url, "https://custom.api.com");
-        assert_eq!(svc.temperature, Some(0.7));
-        assert_eq!(svc.max_tokens, Some(1024));
-    }
+    openai_compatible_provider_tests!(TogetherProtocol {
+        name: "Together",
+        base_url: "https://api.together.xyz/v1",
+        default_model: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+    });
 
     #[test]
     fn test_top_k_builder() {
@@ -137,7 +119,8 @@ mod tests {
             repetition_penalty: Some(1.2),
             stop: Some(vec!["STOP".to_string()]),
         };
-        let body = protocol.build_streaming_body("model", &[], &None, &None, None, None);
+        let body =
+            protocol.build_body(CompletionParams::new("model", &[]), ResponseMode::Streaming);
         assert_eq!(body["top_k"], serde_json::json!(50));
         assert_eq!(body["repetition_penalty"], serde_json::json!(1.2));
         assert_eq!(body["stop"], serde_json::json!(["STOP"]));
@@ -147,35 +130,10 @@ mod tests {
     #[test]
     fn test_extra_fields_absent_when_none() {
         let protocol = TogetherProtocol::default();
-        let body = protocol.build_streaming_body("model", &[], &None, &None, None, None);
+        let body =
+            protocol.build_body(CompletionParams::new("model", &[]), ResponseMode::Streaming);
         assert!(body.get("top_k").is_none());
         assert!(body.get("repetition_penalty").is_none());
         assert!(body.get("stop").is_none());
-    }
-
-    #[test]
-    fn test_parse_sse_chunk() {
-        let raw = r#"{"id":"cmpl-abc","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#;
-        let chunk: ChatCompletionChunk = serde_json::from_str(raw).unwrap();
-        assert_eq!(chunk.choices.len(), 1);
-        let delta = chunk.choices[0].delta.as_ref().unwrap();
-        assert_eq!(delta.content.as_deref(), Some("Hello"));
-    }
-
-    #[test]
-    fn test_parse_non_streaming_response() {
-        let raw = r#"{"choices":[{"message":{"content":"Hi"},"index":0,"finish_reason":"stop"}]}"#;
-        let resp: ChatCompletionResponse = serde_json::from_str(raw).unwrap();
-        let content = resp.choices[0].message.as_ref().unwrap().content.as_deref();
-        assert_eq!(content, Some("Hi"));
-    }
-
-    #[test]
-    fn test_display_and_debug() {
-        let svc = TogetherLLMService::new("test-key", "model");
-        let display = format!("{}", svc);
-        assert!(display.contains("Together"));
-        let debug = format!("{:?}", svc);
-        assert!(debug.contains("Together"));
     }
 }

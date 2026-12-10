@@ -8,7 +8,12 @@
 //! delegating provider-specific behavior to the protocol.
 
 mod eager;
+#[cfg(test)]
+pub(crate) mod provider_tests;
+#[cfg(test)]
+mod stream_tests;
 
+use std::time::{Duration, Instant};
 use std::{collections::BTreeMap, fmt};
 
 use async_trait::async_trait;
@@ -19,14 +24,17 @@ use super::llm_extension::{Extensions, LlmExtension};
 use super::tool_context::{ToolContext, ASYNC_INSTRUCTIONS};
 use crate::frames::frame_enum::FrameEnum;
 use crate::frames::{
-    ErrorCategory, ErrorFrame, FunctionCallFromLLM, FunctionCallsStartedFrame,
-    LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame, MetricsFrame,
+    ErrorFrame, FunctionCallFromLLM, FunctionCallsStartedFrame, LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame, LLMTextFrame, MetricsFrame,
 };
 use crate::metrics::{LLMTokenUsage, LLMUsageMetricsData, MetricRecord, TTFBMetricsData};
 use crate::processors::aggregators::llm_response::collect_assistant_text;
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
-use crate::services::shared::llm_protocol::LlmProtocol;
+use crate::services::shared::llm_protocol::{
+    ensure_success, finalize_request, validate_inline_pdf_data_url, AttachmentError,
+    ChatCompletionResponse, CompletionParams, LlmError, LlmProtocol, ResponseMode, UsageInfo,
+};
 use crate::services::shared::sse::{SseEvent, SseParser};
 use crate::services::{AIService, LLMService};
 
@@ -37,17 +45,61 @@ struct ToolCallDelta {
     arguments: String,
 }
 
+/// What one streamed response has produced so far.
+struct StreamedResponse {
+    text: String,
+    calls: BTreeMap<usize, ToolCallDelta>,
+    usage: Option<UsageInfo>,
+    /// The model reported by the provider, or the requested one until it does.
+    model: String,
+    /// When the request was sent, until the first choice has been timed.
+    ttfb_start: Option<Instant>,
+    /// A first-byte time measured while the response was prefetched.
+    prefetched_ttfb: Option<Duration>,
+}
+
+/// The text of the first choice in a one-shot completion.
+fn first_choice_text(response: ChatCompletionResponse) -> Option<String> {
+    response
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.message)
+        .and_then(|message| message.content)
+}
+
+/// Send a one-shot request and return the body of a successful response.
+async fn fetch_body(
+    service: &'static str,
+    request: reqwest::RequestBuilder,
+) -> Result<String, LlmError> {
+    let transport = |error: reqwest::Error| LlmError::Transport(error.without_url());
+    let response = request.send().await.map_err(transport)?;
+    let response = ensure_success(service, response).await?;
+    response.text().await.map_err(transport)
+}
+
+/// Decode streamed tool-call arguments; a call without any takes no arguments.
+fn parse_tool_arguments(raw: &str) -> Result<serde_json::Value, serde_json::Error> {
+    if raw.trim().is_empty() {
+        Ok(serde_json::json!({}))
+    } else {
+        serde_json::from_str(raw)
+    }
+}
+
 /// A generic LLM service parameterized by an [`LlmProtocol`].
 ///
-/// This replaces the 13+ copy-pasted OpenAI-compatible service implementations
-/// with a single struct that delegates provider-specific behavior to `P`.
+/// One implementation serves every OpenAI-compatible provider; whatever
+/// differs between providers is delegated to `P`.
 pub struct GenericLlmService<P: LlmProtocol> {
     pub(crate) protocol: P,
     eager: Option<eager::Pending>,
     pub(crate) id: u64,
-    pub(crate) name: String,
+    /// Derived from the provider and model; written only by `set_model`.
+    name: String,
     pub(crate) api_key: String,
-    pub(crate) model: String,
+    model: String,
     pub(crate) base_url: String,
     pub(crate) client: reqwest::Client,
     pub(crate) messages: Vec<serde_json::Value>,
@@ -71,36 +123,32 @@ pub struct GenericLlmService<P: LlmProtocol> {
 }
 
 impl<P: LlmProtocol + Default> GenericLlmService<P> {
-    /// Create a new service with the default protocol configuration.
+    /// Create a service for `model` with the default protocol configuration.
+    ///
+    /// The model identifier is sent to the provider as given. Use
+    /// [`from_api_key`](Self::from_api_key) for the provider's default model.
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
-        Self::with_protocol(P::default(), api_key, model)
+        Self::with_protocol(P::default(), api_key).with_model(model)
+    }
+
+    /// Create a service for the provider's default model.
+    pub fn from_api_key(api_key: impl Into<String>) -> Self {
+        Self::with_protocol(P::default(), api_key)
     }
 }
 
 impl<P: LlmProtocol> GenericLlmService<P> {
-    /// Create a new service with a specific protocol instance.
-    pub fn with_protocol(
-        protocol: P,
-        api_key: impl Into<String>,
-        model: impl Into<String>,
-    ) -> Self {
-        let api_key = api_key.into();
-        let model = model.into();
-        let model = if model.is_empty() {
-            protocol.default_model().to_string()
-        } else {
-            model
-        };
-        let name = format!("{}LLMService({})", protocol.service_name(), model);
-
+    /// Create a service for the default model of a specific protocol instance.
+    pub fn with_protocol(protocol: P, api_key: impl Into<String>) -> Self {
+        let model = protocol.default_model().to_owned();
         Self {
             id: crate::utils::id::obj_id(),
-            name,
+            name: Self::display_name(&protocol, &model),
             base_url: protocol.default_base_url().to_string(),
+            model,
             protocol,
             eager: None,
-            api_key,
-            model,
+            api_key: api_key.into(),
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(90))
                 .connect_timeout(std::time::Duration::from_secs(10))
@@ -127,9 +175,19 @@ impl<P: LlmProtocol> GenericLlmService<P> {
         }
     }
 
+    fn display_name(protocol: &P, model: &str) -> String {
+        format!("{}LLMService({})", protocol.service_name(), model)
+    }
+
+    /// Select `model` and rename the processor after it.
+    fn set_model(&mut self, model: String) {
+        self.name = Self::display_name(&self.protocol, &model);
+        self.model = model;
+    }
+
     /// Builder: set the model identifier.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = model.into();
+        self.set_model(model.into());
         self
     }
 
@@ -238,23 +296,34 @@ impl<P: LlmProtocol> GenericLlmService<P> {
         });
     }
 
+    /// The body of a conversational request: `messages` with this service's
+    /// tools, sampling settings and instructions.
+    fn conversation_body(
+        &self,
+        messages: &[serde_json::Value],
+        mode: ResponseMode,
+    ) -> Result<serde_json::Value, AttachmentError> {
+        let params = CompletionParams {
+            model: &self.model,
+            messages,
+            tools: self.tools.as_deref(),
+            tool_choice: self.tool_choice.as_ref(),
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+        };
+        let mut body = self.protocol.build_body(params, mode);
+        self.extensions.add_builtin_tools(&mut body);
+        self.apply_instructions(&mut body);
+        finalize_request(&self.protocol, &self.base_url, &mut body)?;
+        Ok(body)
+    }
+
     fn streaming_request(
         &self,
         messages: &[serde_json::Value],
-    ) -> Result<(String, serde_json::Value), &'static str> {
+    ) -> Result<(String, serde_json::Value), AttachmentError> {
         let url = self.protocol.streaming_url(&self.base_url, &self.model);
-        let mut body = self.protocol.build_streaming_body(
-            &self.model,
-            messages,
-            &self.tools,
-            &self.tool_choice,
-            self.temperature,
-            self.max_tokens,
-        );
-        self.extensions.add_builtin_tools(&mut body);
-        self.apply_instructions(&mut body);
-        super::llm_protocol::finalize_request(&self.protocol, &self.base_url, &mut body)?;
-
+        let body = self.conversation_body(messages, ResponseMode::Streaming)?;
         Ok((url, body))
     }
 
@@ -266,7 +335,37 @@ impl<P: LlmProtocol> GenericLlmService<P> {
         self.protocol.apply_auth(builder, &self.api_key).json(body)
     }
 
-    fn prediction_request(&self, text: &str) -> Result<(String, serde_json::Value), &'static str> {
+    /// Run one non-streaming inference over `messages` with this service's
+    /// tools, sampling settings and instructions.
+    ///
+    /// Returns `None` when the provider's first choice carries no text.
+    pub async fn complete(
+        &self,
+        messages: &[serde_json::Value],
+    ) -> Result<Option<String>, LlmError> {
+        let service = self.protocol.service_name();
+        let url = self.protocol.inference_url(&self.base_url, &self.model);
+        let body = self.conversation_body(messages, ResponseMode::Complete)?;
+        let text = fetch_body(service, self.request_builder(&url, &body)).await?;
+        let response = self
+            .protocol
+            .parse_inference_response(&text)
+            .map_err(|source| LlmError::Decode { service, source })?;
+        Ok(first_choice_text(response))
+    }
+
+    /// Report a failed exchange to the pipeline as a non-fatal error.
+    async fn report(&mut self, error: &LlmError, ctx: &ProcessorContext) {
+        let frame = ErrorFrame::non_fatal(error.to_string()).with_category(error.category());
+        self.extensions
+            .send(frame.into(), FrameDirection::Upstream, ctx)
+            .await;
+    }
+
+    fn prediction_request(
+        &self,
+        text: &str,
+    ) -> Result<(String, serde_json::Value), AttachmentError> {
         let mut messages = self.messages.clone();
         messages.push(serde_json::json!({"role":"user","content":text}));
         self.streaming_request(&messages)
@@ -343,6 +442,33 @@ impl<P: LlmProtocol> GenericLlmService<P> {
         self.process_stream(ctx, None).await
     }
 
+    /// Obtain a successful streaming response, reusing a confirmed prefetch.
+    async fn open_stream(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        pending: Option<eager::Pending>,
+    ) -> Result<eager::BufferedResponse, LlmError> {
+        if let Some(pending) = pending {
+            if let Some(held) = pending.finish().await {
+                return Ok(held);
+            }
+        }
+        let sent_at = Instant::now();
+        let response = self
+            .request_builder(url, body)
+            .send()
+            .await
+            .map_err(LlmError::Transport)?;
+        let response = ensure_success(self.protocol.service_name(), response).await?;
+        Ok(eager::BufferedResponse {
+            response,
+            prefix: Vec::new(),
+            sent_at,
+            ttfb: None,
+        })
+    }
+
     async fn process_stream(&mut self, ctx: &ProcessorContext, pending: Option<eager::Pending>) {
         let _request_span = ctx
             .tracing_context
@@ -353,15 +479,7 @@ impl<P: LlmProtocol> GenericLlmService<P> {
         let (url, body) = match self.streaming_request(&self.messages) {
             Ok(request) => request,
             Err(reason) => {
-                self.extensions
-                    .send(
-                        ErrorFrame::non_fatal(reason)
-                            .with_category(ErrorCategory::InvalidRequest)
-                            .into(),
-                        FrameDirection::Upstream,
-                        ctx,
-                    )
-                    .await;
+                self.report(&reason.into(), ctx).await;
                 return;
             }
         };
@@ -371,226 +489,95 @@ impl<P: LlmProtocol> GenericLlmService<P> {
             "Starting streaming chat completion"
         );
 
-        let mut ttfb_start;
-        let mut latest_usage = None;
-        let mut metric_model = self.model.clone();
-        // --- Send HTTP request ---
-        let mut prefix = None;
-        let mut prefetch_ttfb = None;
-        let prefetched = match pending {
-            Some(p) => tokio::select! {
-                biased;
-                _ = ctx.interruption_token().cancelled() => return,
-                _ = ctx.cancel_token().cancelled() => return,
-                result = p.finish() => result,
-            },
-            None => None,
+        let opened = tokio::select! {
+            biased;
+            _ = ctx.interruption_token().cancelled() => return,
+            _ = ctx.cancel_token().cancelled() => return,
+            opened = self.open_stream(&url, &body, pending) => opened,
         };
-        let response = if let Some(held) = prefetched {
-            if !held.prefix.is_empty() {
-                prefix = Some(held.prefix);
-            }
-            ttfb_start = self.enable_ttfb.then_some(held.sent_at);
-            prefetch_ttfb = held.ttfb;
-            Ok(held.response)
-        } else {
-            ttfb_start = self.enable_ttfb.then(std::time::Instant::now);
-            let request = self.request_builder(&url, &body);
-            tokio::select! {
-                biased;
-                _ = ctx.interruption_token().cancelled() => return,
-                _ = ctx.cancel_token().cancelled() => return,
-                response = request.send() => response,
-            }
-        };
-        let response = match response {
-            Ok(resp) => resp,
-            Err(e) => {
-                error!(error = %e, "Failed to send chat completion request");
-                self.extensions
-                    .send(
-                        ErrorFrame::non_fatal(format!("HTTP request failed: {e}"))
-                            .with_category(ErrorCategory::from_request_error(&e))
-                            .into(),
-                        FrameDirection::Upstream,
-                        ctx,
-                    )
-                    .await;
-
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                error!(%error, "Chat completion request failed");
+                self.report(&error, ctx).await;
                 return;
             }
         };
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_body = response.text().await.unwrap_or_default();
-            error!(
-                status = %status,
-                body = %error_body,
-                "{} API returned an error",
-                self.protocol.service_name()
-            );
-            self.extensions
-                .send(
-                    ErrorFrame::non_fatal(format!(
-                        "{} API error (HTTP {}): {}",
-                        self.protocol.service_name(),
-                        status,
-                        error_body
-                    ))
-                    .with_category(ErrorCategory::from_http_status(status.as_u16()))
-                    .into(),
-                    FrameDirection::Upstream,
-                    ctx,
-                )
-                .await;
-
-            return;
-        }
-
-        // --- Emit response-start frame ---
-        // NOTE: If the SSE loop below is interrupted, no matching
-        // LLMFullResponseEndFrame will be emitted. Downstream aggregators
-        // (LLMResponseAggregator, LLMAssistantContextAggregator) rely on the
-        // InterruptionFrame -- dispatched by the pipeline after this method
-        // returns -- to reset their state.
+        // If the event loop below is interrupted, no matching
+        // LLMFullResponseEndFrame is emitted. Downstream aggregators rely on
+        // the InterruptionFrame, dispatched by the pipeline after this method
+        // returns, to reset their state.
         let mut start = LLMFullResponseStartFrame::new();
         start.skip_tts = self.skip_tts;
         self.extensions
             .send(start.into(), FrameDirection::Downstream, ctx)
             .await;
 
-        // --- Parse SSE stream ---
-        let mut response_text = String::new();
-        let mut calls = BTreeMap::<usize, ToolCallDelta>::new();
-
+        let mut streamed = StreamedResponse {
+            text: String::new(),
+            calls: BTreeMap::new(),
+            usage: None,
+            model: self.model.clone(),
+            ttfb_start: self.enable_ttfb.then_some(opened.sent_at),
+            prefetched_ttfb: opened.ttfb,
+        };
+        let mut prefix = (!opened.prefix.is_empty()).then_some(opened.prefix);
         let mut sse_parser = SseParser::new();
-        let mut byte_stream = response.bytes_stream();
+        let mut byte_stream = opened.response.bytes_stream();
 
-        'stream: loop {
-            // Race the next SSE chunk against the interruption token.
-            // If interrupted, break immediately — don't wait for the next chunk.
-            let chunk_result = if let Some(held) = prefix.take() {
-                Ok(held.into())
+        let failure = 'stream: loop {
+            // Race the next chunk against the interruption token so an
+            // interruption does not wait for the provider's next write.
+            let chunk = if let Some(held) = prefix.take() {
+                Some(held.into())
             } else {
                 tokio::select! {
                     biased;
                     _ = ctx.interruption_token().cancelled() => {
                         debug!("LLM: SSE streaming interrupted");
-                        break 'stream;
+                        break 'stream None;
                     }
                     chunk = byte_stream.next() => match chunk {
-                        Some(c) => c,
-                        None => break 'stream,
+                        Some(Ok(bytes)) => Some(bytes),
+                        Some(Err(error)) => break 'stream Some(LlmError::Stream(error)),
+                        None => None,
                     },
                 }
             };
 
-            let chunk = match chunk_result {
-                Ok(c) => c,
-                Err(e) => {
-                    error!(error = %e, "Error reading SSE stream");
-                    self.extensions
-                        .send(
-                            FrameEnum::Error(ErrorFrame::new(
-                                format!("SSE stream read error: {e}"),
-                                false,
-                            )),
-                            FrameDirection::Upstream,
-                            ctx,
-                        )
-                        .await;
-
-                    break;
-                }
+            // A clean end of the body completes a final line that has no terminator.
+            let events = match &chunk {
+                Some(bytes) => match sse_parser.feed_bytes(bytes) {
+                    Ok(events) => events,
+                    Err(error) => break 'stream Some(error.into()),
+                },
+                None => sse_parser.finish().into_iter().collect(),
             };
-
-            for sse_event in sse_parser.feed_bytes(&chunk) {
-                let data = match sse_event {
-                    SseEvent::Done => break 'stream,
-                    SseEvent::Data { data, .. } => data,
+            for event in events {
+                let SseEvent::Data { data, .. } = event else {
+                    break 'stream None;
                 };
-
-                let chunk = match self.protocol.parse_streaming_data(&data) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        warn!(error = %e, data = %data, "Failed to parse SSE chunk JSON");
-                        continue;
-                    }
-                };
-
-                if let Some(model) = chunk.model {
-                    metric_model = model;
+                if let Err(error) = self.handle_stream_data(&data, &mut streamed, ctx).await {
+                    break 'stream Some(error);
                 }
-                if let Some(usage) = chunk.usage {
-                    latest_usage = Some(usage);
-                }
-                let Some(choice) = chunk.choices.first() else {
-                    continue;
-                };
-                if let Some(start) = ttfb_start.take() {
-                    let record = MetricRecord::Ttfb(TTFBMetricsData {
-                        processor: self.name.clone(),
-                        model: Some(metric_model.clone()),
-                        value: prefetch_ttfb
-                            .take()
-                            .unwrap_or_else(|| start.elapsed())
-                            .as_secs_f64(),
-                    });
-                    self.extensions
-                        .send(
-                            MetricsFrame::from_records(vec![record]).into(),
-                            FrameDirection::Downstream,
-                            ctx,
-                        )
-                        .await;
-                    if self.initial_ttfb_only {
-                        self.enable_ttfb = false;
-                    }
-                }
-                let Some(delta) = choice.delta.as_ref() else {
-                    continue;
-                };
-
-                if let Some(ref tool_calls) = delta.tool_calls {
-                    for tool_call in tool_calls {
-                        let call = calls.entry(tool_call.index).or_default();
-                        if let Some(function) = &tool_call.function {
-                            if let Some(name) = &function.name {
-                                call.name.push_str(name);
-                            }
-                            if let Some(arguments) = &function.arguments {
-                                call.arguments.push_str(arguments);
-                            }
-                        }
-                        if let Some(id) = &tool_call.id {
-                            call.id.clone_from(id);
-                        }
-                    }
-                }
-                if let Some(content) = &delta.content {
-                    if !content.is_empty() {
-                        let mut text = LLMTextFrame::new(content.clone());
-                        text.skip_tts = self.skip_tts;
-                        self.extensions
-                            .send_observed(text.into(), FrameDirection::Downstream, ctx, |filtered| {
-                                if let Some(marker) = collect_assistant_text(&mut response_text, filtered) {
-                                    self.messages.push(serde_json::json!({"role":"assistant","content":marker}));
-                                }
-                            })
-                            .await;
-                    }
-                }
-
-                // Belt-and-suspenders: check interruption between SSE events
                 if ctx.is_interrupted() {
                     debug!("LLM: interrupted between SSE events");
-                    break 'stream;
+                    break 'stream None;
                 }
             }
+            if chunk.is_none() {
+                break 'stream None;
+            }
+        };
+        drop(byte_stream);
+
+        if let Some(error) = &failure {
+            error!(%error, "Chat completion stream failed");
+            self.report(error, ctx).await;
         }
 
-        if let Some(usage) = latest_usage.filter(|_| self.enable_usage) {
+        if let Some(usage) = streamed.usage.filter(|_| self.enable_usage) {
             let value = LLMTokenUsage {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
@@ -611,7 +598,7 @@ impl<P: LlmProtocol> GenericLlmService<P> {
             };
             let record = MetricRecord::LlmUsage(LLMUsageMetricsData {
                 processor: self.name.clone(),
-                model: Some(metric_model),
+                model: Some(streamed.model),
                 value,
             });
             self.extensions
@@ -623,50 +610,21 @@ impl<P: LlmProtocol> GenericLlmService<P> {
                 .await;
         }
 
-        // If interrupted, skip tool call finalization and response-end emission.
-        // Partial tool calls would be corrupt, and downstream will be reset by
-        // the InterruptionFrame that the pipeline dispatches after this returns.
+        // An interrupted response is neither finalized nor ended: its tool
+        // calls may be incomplete, and the InterruptionFrame that the pipeline
+        // dispatches after this returns resets downstream state.
         if ctx.is_interrupted() {
             debug!("LLM: skipping finalization due to interruption");
-            drop(byte_stream); // Explicitly close the HTTP response body
             return;
         }
 
+        // A failed stream may have cut a tool call short, so none are started.
+        // The response still ends, and keeps the text that was already pushed.
         let assistant_index = self.messages.len();
-        let function_calls: Vec<_> = calls
-            .into_values()
-            .filter(|call| !call.name.is_empty())
-            .map(|call| FunctionCallFromLLM {
-                function_name: call.name,
-                tool_call_id: call.id,
-                arguments: serde_json::from_str(&call.arguments).unwrap_or_else(|err| {
-                    warn!(error = %err, "Failed to parse tool call arguments");
-                    serde_json::json!({})
-                }),
-                context: serde_json::Value::Array(self.messages.clone()),
-            })
-            .collect();
-
-        let function_calls = self.extensions.filter_calls(function_calls).await;
-        if !function_calls.is_empty() {
-            let mut started = FunctionCallsStartedFrame::new(function_calls);
-            if self.group_parallel_tools {
-                started.group_id = Some(crate::utils::helpers::generate_unique_id("tool-group"));
-            }
-            for call in &mut started.function_calls {
-                if call.tool_call_id.is_empty() {
-                    call.tool_call_id = crate::utils::helpers::generate_unique_id("tool");
-                }
-            }
-            self.tool_context.announce(
-                &mut self.messages,
-                &started.function_calls,
-                started.group_id.clone(),
-            );
-            self.extensions
-                .send(started.into(), FrameDirection::Downstream, ctx)
-                .await;
+        if failure.is_none() {
+            self.start_tool_calls(streamed.calls, ctx).await;
         }
+        let mut response_text = streamed.text;
         let mut end = LLMFullResponseEndFrame::new();
         end.skip_tts = self.skip_tts;
         self.extensions
@@ -687,10 +645,148 @@ impl<P: LlmProtocol> GenericLlmService<P> {
             );
         }
     }
+
+    /// Apply one streamed completion chunk: metrics, tool-call deltas and text.
+    ///
+    /// A chunk that is not valid JSON is skipped; one in which the provider
+    /// reports a failure ends the stream.
+    async fn handle_stream_data(
+        &mut self,
+        data: &str,
+        streamed: &mut StreamedResponse,
+        ctx: &ProcessorContext,
+    ) -> Result<(), LlmError> {
+        let chunk = match self.protocol.parse_streaming_data(data) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                warn!(%error, %data, "Failed to parse SSE chunk JSON");
+                return Ok(());
+            }
+        };
+        if let Some(error) = chunk.stream_error(self.protocol.service_name()) {
+            return Err(error);
+        }
+
+        if let Some(model) = chunk.model {
+            streamed.model = model;
+        }
+        if let Some(usage) = chunk.usage {
+            streamed.usage = Some(usage);
+        }
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return Ok(());
+        };
+        if let Some(start) = streamed.ttfb_start.take() {
+            let record = MetricRecord::Ttfb(TTFBMetricsData {
+                processor: self.name.clone(),
+                model: Some(streamed.model.clone()),
+                value: streamed
+                    .prefetched_ttfb
+                    .take()
+                    .unwrap_or_else(|| start.elapsed())
+                    .as_secs_f64(),
+            });
+            self.extensions
+                .send(
+                    MetricsFrame::from_records(vec![record]).into(),
+                    FrameDirection::Downstream,
+                    ctx,
+                )
+                .await;
+            if self.initial_ttfb_only {
+                self.enable_ttfb = false;
+            }
+        }
+        let Some(delta) = choice.delta else {
+            return Ok(());
+        };
+
+        for tool_call in delta.tool_calls.into_iter().flatten() {
+            let call = streamed.calls.entry(tool_call.index).or_default();
+            if let Some(function) = tool_call.function {
+                if let Some(name) = function.name {
+                    call.name.push_str(&name);
+                }
+                if let Some(arguments) = function.arguments {
+                    call.arguments.push_str(&arguments);
+                }
+            }
+            if let Some(id) = tool_call.id {
+                call.id = id;
+            }
+        }
+        if let Some(content) = delta.content.filter(|content| !content.is_empty()) {
+            let mut text = LLMTextFrame::new(content);
+            text.skip_tts = self.skip_tts;
+            let response_text = &mut streamed.text;
+            self.extensions
+                .send_observed(text.into(), FrameDirection::Downstream, ctx, |filtered| {
+                    if let Some(marker) = collect_assistant_text(response_text, filtered) {
+                        self.messages
+                            .push(serde_json::json!({"role":"assistant","content":marker}));
+                    }
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Announce and push the tool calls of a completely received response.
+    ///
+    /// A call whose arguments are not valid JSON is reported and left out: it
+    /// is neither started nor recorded in the conversation.
+    async fn start_tool_calls(
+        &mut self,
+        calls: BTreeMap<usize, ToolCallDelta>,
+        ctx: &ProcessorContext,
+    ) {
+        let mut function_calls = Vec::new();
+        for call in calls.into_values().filter(|call| !call.name.is_empty()) {
+            match parse_tool_arguments(&call.arguments) {
+                Ok(arguments) => function_calls.push(FunctionCallFromLLM {
+                    function_name: call.name,
+                    tool_call_id: call.id,
+                    arguments,
+                    context: serde_json::Value::Array(self.messages.clone()),
+                }),
+                Err(source) => {
+                    let error = LlmError::ToolArguments {
+                        function_name: call.name,
+                        tool_call_id: call.id,
+                        source,
+                    };
+                    warn!(%error, "Skipping tool call");
+                    self.report(&error, ctx).await;
+                }
+            }
+        }
+
+        let function_calls = self.extensions.filter_calls(function_calls).await;
+        if function_calls.is_empty() {
+            return;
+        }
+        let mut started = FunctionCallsStartedFrame::new(function_calls);
+        if self.group_parallel_tools {
+            started.group_id = Some(crate::utils::helpers::generate_unique_id("tool-group"));
+        }
+        for call in &mut started.function_calls {
+            if call.tool_call_id.is_empty() {
+                call.tool_call_id = crate::utils::helpers::generate_unique_id("tool");
+            }
+        }
+        self.tool_context.announce(
+            &mut self.messages,
+            &started.function_calls,
+            started.group_id.clone(),
+        );
+        self.extensions
+            .send(started.into(), FrameDirection::Downstream, ctx)
+            .await;
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Debug / Display
+// Summary inference
 // ---------------------------------------------------------------------------
 
 impl<P: LlmProtocol> crate::processors::aggregators::summary::SummaryModel
@@ -701,46 +797,34 @@ impl<P: LlmProtocol> crate::processors::aggregators::summary::SummaryModel
         messages: &[serde_json::Value],
         max_tokens: usize,
     ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
-        let mut body = self.protocol.build_inference_body(
-            &self.model,
-            messages,
-            &None,
-            &None,
-            None,
-            Some(max_tokens as u64),
-        );
-        if let Err(reason) =
-            super::llm_protocol::finalize_request(&self.protocol, &self.base_url, &mut body)
-        {
-            return Box::pin(async move { Err(reason.to_owned()) });
+        let service = self.protocol.service_name();
+        let mut params = CompletionParams::new(&self.model, messages);
+        params.max_tokens = Some(max_tokens as u64);
+        let mut body = self.protocol.build_body(params, ResponseMode::Complete);
+        if let Err(reason) = finalize_request(&self.protocol, &self.base_url, &mut body) {
+            return Box::pin(async move { Err(reason.to_string()) });
         }
         let url = self.protocol.inference_url(&self.base_url, &self.model);
-        let builder = self
+        let request = self
             .protocol
             .apply_auth(self.client.post(url), &self.api_key)
             .json(&body);
         Box::pin(async move {
-            let call = async {
-                builder
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json::<super::llm_protocol::ChatCompletionResponse>()
-                    .await
+            let summarize = async {
+                let text = fetch_body(service, request).await?;
+                let response = serde_json::from_str(&text)
+                    .map_err(|source| LlmError::Decode { service, source })?;
+                Ok::<_, LlmError>(first_choice_text(response).unwrap_or_default())
             };
-            let completion = call
-                .await
-                .map_err(|error| error.without_url().to_string())?;
-            Ok(completion
-                .choices
-                .into_iter()
-                .next()
-                .and_then(|c| c.message)
-                .and_then(|m| m.content)
-                .unwrap_or_default())
+            // The summary trait carries failures as text.
+            summarize.await.map_err(|error| error.to_string())
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Debug / Display
+// ---------------------------------------------------------------------------
 
 impl<P: LlmProtocol> fmt::Debug for GenericLlmService<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -820,16 +904,8 @@ impl<P: LlmProtocol> Processor for GenericLlmService<P> {
                     self.extensions.send(file.into(), direction, ctx).await;
                     return;
                 };
-                if let Err(reason) = super::llm_protocol::validate_inline_pdf_data_url(data) {
-                    self.extensions
-                        .send(
-                            ErrorFrame::non_fatal(reason)
-                                .with_category(ErrorCategory::InvalidRequest)
-                                .into(),
-                            FrameDirection::Upstream,
-                            ctx,
-                        )
-                        .await;
+                if let Err(reason) = validate_inline_pdf_data_url(data) {
+                    self.report(&reason.into(), ctx).await;
                     return;
                 }
                 let mut content = Vec::new();
@@ -997,67 +1073,13 @@ impl<P: LlmProtocol> AIService for GenericLlmService<P> {
 #[async_trait]
 impl<P: LlmProtocol> LLMService for GenericLlmService<P> {
     async fn run_inference(&mut self, messages: &[serde_json::Value]) -> Option<String> {
-        let url = self.protocol.inference_url(&self.base_url, &self.model);
-        let mut body = self.protocol.build_inference_body(
-            &self.model,
-            messages,
-            &self.tools,
-            &self.tool_choice,
-            self.temperature,
-            self.max_tokens,
-        );
-        self.extensions.add_builtin_tools(&mut body);
-        self.apply_instructions(&mut body);
-        if let Err(reason) =
-            super::llm_protocol::finalize_request(&self.protocol, &self.base_url, &mut body)
-        {
-            error!(reason, "Cannot build LLM inference request");
-            return None;
+        match self.complete(messages).await {
+            Ok(text) => text,
+            Err(error) => {
+                error!(%error, "run_inference failed");
+                None
+            }
         }
-
-        let builder = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json");
-        let builder = self.protocol.apply_auth(builder, &self.api_key);
-
-        let response = match builder.json(&body).send().await {
-            Ok(resp) => resp,
-            Err(e) => {
-                error!(error = %e, "run_inference HTTP request failed");
-                return None;
-            }
-        };
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body_text = response.text().await.unwrap_or_default();
-            error!(status = %status, body = %body_text, "run_inference API error");
-            return None;
-        }
-
-        let text = match response.text().await {
-            Ok(t) => t,
-            Err(e) => {
-                error!(error = %e, "Failed to read run_inference response");
-                return None;
-            }
-        };
-
-        let parsed = match self.protocol.parse_inference_response(&text) {
-            Ok(p) => p,
-            Err(e) => {
-                error!(error = %e, "Failed to parse run_inference response");
-                return None;
-            }
-        };
-
-        parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message)
-            .and_then(|m| m.content)
     }
 }
 
@@ -1066,6 +1088,7 @@ mod extension_tests {
     use super::*;
     use crate::frames::{LLMUpdateSettingsFrame, TextFrame};
     use crate::services::openai::OpenAILLMService;
+    use crate::utils::errors::ErrorCategory;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;

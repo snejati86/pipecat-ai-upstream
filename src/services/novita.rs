@@ -24,3 +24,15 @@ impl LlmProtocol for NovitaProtocol {
 
 /// Novita's OpenAI-compatible chat-completion service.
 pub type NovitaLLMService = GenericLlmService<NovitaProtocol>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::shared::generic_llm::provider_tests::openai_compatible_provider_tests;
+
+    openai_compatible_provider_tests!(NovitaProtocol {
+        name: "Novita",
+        base_url: "https://api.novita.ai/openai",
+        default_model: "deepseek/deepseek-v4.1-flash",
+    });
+}

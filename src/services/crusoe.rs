@@ -28,3 +28,15 @@ impl LlmProtocol for CrusoeProtocol {
 
 /// Crusoe's OpenAI-compatible chat-completion service.
 pub type CrusoeLLMService = GenericLlmService<CrusoeProtocol>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::shared::generic_llm::provider_tests::openai_compatible_provider_tests;
+
+    openai_compatible_provider_tests!(CrusoeProtocol {
+        name: "Crusoe",
+        base_url: "https://api.inference.crusoecloud.com/v1",
+        default_model: "openai/gpt-oss-120b",
+    });
+}

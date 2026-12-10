@@ -58,32 +58,14 @@ impl GenericLlmService<MistralProtocol> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::shared::llm_protocol::{ChatCompletionChunk, ChatCompletionResponse};
+    use crate::services::shared::generic_llm::provider_tests::openai_compatible_provider_tests;
+    use crate::services::shared::llm_protocol::{CompletionParams, ResponseMode};
 
-    #[test]
-    fn test_service_creation() {
-        let svc = MistralLLMService::new("test-key", "");
-        assert_eq!(svc.model, "mistral-large-latest");
-        assert!(svc.messages.is_empty());
-        assert!(svc.tools.is_none());
-    }
-
-    #[test]
-    fn test_service_custom_model() {
-        let svc = MistralLLMService::new("test-key", "mistral-small-latest");
-        assert_eq!(svc.model, "mistral-small-latest");
-    }
-
-    #[test]
-    fn test_service_builder() {
-        let svc = MistralLLMService::new("test-key", "model")
-            .with_base_url("https://custom.api.com")
-            .with_temperature(0.7)
-            .with_max_tokens(1024);
-        assert_eq!(svc.base_url, "https://custom.api.com");
-        assert_eq!(svc.temperature, Some(0.7));
-        assert_eq!(svc.max_tokens, Some(1024));
-    }
+    openai_compatible_provider_tests!(MistralProtocol {
+        name: "Mistral",
+        base_url: "https://api.mistral.ai/v1",
+        default_model: "mistral-large-latest",
+    });
 
     #[test]
     fn test_safe_prompt_builder() {
@@ -96,7 +78,8 @@ mod tests {
         let protocol = MistralProtocol {
             safe_prompt: Some(true),
         };
-        let body = protocol.build_streaming_body("model", &[], &None, &None, None, None);
+        let body =
+            protocol.build_body(CompletionParams::new("model", &[]), ResponseMode::Streaming);
         assert_eq!(body["safe_prompt"], serde_json::json!(true));
         assert_eq!(body["stream"], serde_json::json!(true));
     }
@@ -104,33 +87,8 @@ mod tests {
     #[test]
     fn test_safe_prompt_absent_when_none() {
         let protocol = MistralProtocol::default();
-        let body = protocol.build_streaming_body("model", &[], &None, &None, None, None);
+        let body =
+            protocol.build_body(CompletionParams::new("model", &[]), ResponseMode::Streaming);
         assert!(body.get("safe_prompt").is_none());
-    }
-
-    #[test]
-    fn test_parse_sse_chunk() {
-        let raw = r#"{"id":"cmpl-abc","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#;
-        let chunk: ChatCompletionChunk = serde_json::from_str(raw).unwrap();
-        assert_eq!(chunk.choices.len(), 1);
-        let delta = chunk.choices[0].delta.as_ref().unwrap();
-        assert_eq!(delta.content.as_deref(), Some("Hello"));
-    }
-
-    #[test]
-    fn test_parse_non_streaming_response() {
-        let raw = r#"{"choices":[{"message":{"content":"Hi"},"index":0,"finish_reason":"stop"}]}"#;
-        let resp: ChatCompletionResponse = serde_json::from_str(raw).unwrap();
-        let content = resp.choices[0].message.as_ref().unwrap().content.as_deref();
-        assert_eq!(content, Some("Hi"));
-    }
-
-    #[test]
-    fn test_display_and_debug() {
-        let svc = MistralLLMService::new("test-key", "model");
-        let display = format!("{}", svc);
-        assert!(display.contains("Mistral"));
-        let debug = format!("{:?}", svc);
-        assert!(debug.contains("Mistral"));
     }
 }

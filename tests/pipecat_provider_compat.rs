@@ -76,7 +76,6 @@ async fn deepgram_think_streams_text_through_pipeline() {
                 mip_opt_out: Some(false),
             },
             "test-key",
-            "",
         )
         .with_base_url(base_url)
         .with_max_tokens(50);

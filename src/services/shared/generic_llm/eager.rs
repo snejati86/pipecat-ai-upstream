@@ -131,7 +131,7 @@ async fn prefetch(p: &Prediction, request: RequestBuilder) -> Option<BufferedRes
             return None;
         }
         prefix.extend_from_slice(&chunk);
-        for event in parser.feed_bytes(&chunk) {
+        for event in parser.feed_bytes(&chunk).ok()? {
             let SseEvent::Data { data, .. } = event else {
                 finished = true;
                 break;

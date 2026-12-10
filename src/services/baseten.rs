@@ -28,3 +28,15 @@ impl LlmProtocol for BasetenProtocol {
 
 /// Baseten's OpenAI-compatible chat-completion service.
 pub type BasetenLLMService = GenericLlmService<BasetenProtocol>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::shared::generic_llm::provider_tests::openai_compatible_provider_tests;
+
+    openai_compatible_provider_tests!(BasetenProtocol {
+        name: "Baseten",
+        base_url: "https://inference.baseten.co/v1",
+        default_model: "zai-org/GLM-5.3",
+    });
+}
