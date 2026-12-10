@@ -35,6 +35,7 @@
 //! ```
 
 use std::mem;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,9 +43,9 @@ use async_trait::async_trait;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::audio::resampler::SincStreamAudioResampler;
+use crate::audio::resampler::{ResampleError, SincStreamAudioResampler};
 use crate::audio::utils::mix_channels;
-use crate::frames::{AudioRawData, FrameEnum};
+use crate::frames::{AudioRawData, ErrorFrame, FrameEnum};
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
 use crate::utils::id::obj_id;
 
@@ -55,8 +56,9 @@ pub struct AudioBufferParams {
     pub sample_rate: Option<u32>,
     /// One channel mixes both tracks. Two channels put the user on the left.
     pub num_channels: u32,
-    /// Emit a chunk when either mono track reaches this many bytes. Zero records until stop.
-    pub buffer_size: usize,
+    /// Emit a chunk when either mono track reaches this many bytes.
+    /// `None` records until stop.
+    pub buffer_size: Option<NonZeroUsize>,
     /// Collect runs of speech and emit them when a conversational turn ends.
     pub enable_turn_audio: bool,
     /// Begin recording on the pipeline's start frame.
@@ -68,11 +70,20 @@ impl Default for AudioBufferParams {
         Self {
             sample_rate: None,
             num_channels: 1,
-            buffer_size: 0,
+            buffer_size: None,
             enable_turn_audio: false,
             auto_start_recording: false,
         }
     }
+}
+
+/// Recording options an [`AudioBufferProcessor`] cannot honour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AudioBufferError {
+    #[error("num_channels must be one or two, not {0}")]
+    UnsupportedChannels(u32),
+    #[error("sample_rate must be positive")]
+    ZeroSampleRate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,24 +132,23 @@ impl Track {
         frame: &AudioRawData,
         rate: u32,
         now: Instant,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, ResampleError> {
+        if frame.num_channels == 0 {
+            return Err(ResampleError::NoChannels);
+        }
         let mono = mix_channels(&frame.audio, frame.num_channels as usize);
-        if mono.is_empty() || frame.sample_rate == 0 || rate == 0 {
-            return Vec::new();
+        if mono.is_empty() {
+            return Ok(Vec::new());
         }
         let rates = (frame.sample_rate, rate);
         if self.rates != Some(rates) {
             self.resampler = SincStreamAudioResampler::new();
             self.rates = Some(rates);
         }
-        let data = match self.resampler.resample(&mono, frame.sample_rate, rate) {
-            Ok(data) if !data.is_empty() => data,
-            Ok(_) => return Vec::new(),
-            Err(err) => {
-                tracing::warn!("AudioBufferProcessor resampling failed: {err}");
-                return Vec::new();
-            }
-        };
+        let data = self.resampler.resample(&mono, frame.sample_rate, rate)?;
+        if data.is_empty() {
+            return Ok(data);
+        }
         if let Some(last) = self.last_write {
             let incoming = Duration::from_secs_f64(data.len() as f64 / (2.0 * f64::from(rate)));
             let gap = now.duration_since(last).saturating_sub(incoming);
@@ -153,7 +163,7 @@ impl Track {
             other.last_write = Some(now);
         }
         self.pcm.extend_from_slice(&data);
-        data
+        Ok(data)
     }
 }
 
@@ -200,6 +210,8 @@ pub struct AudioBufferProcessor {
     params: AudioBufferParams,
     rate: u32,
     recording: bool,
+    /// Whether this recording has already reported audio it could not record.
+    failure_reported: bool,
     user: Track,
     bot: Track,
     user_run: Vec<u8>,
@@ -214,12 +226,12 @@ impl AudioBufferProcessor {
     pub fn new(
         params: AudioBufferParams,
         handler: impl Fn(AudioBufferEvent) + Send + Sync + 'static,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, AudioBufferError> {
         if !matches!(params.num_channels, 1 | 2) {
-            return Err("num_channels must be one or two");
+            return Err(AudioBufferError::UnsupportedChannels(params.num_channels));
         }
         if params.sample_rate == Some(0) {
-            return Err("sample_rate must be positive");
+            return Err(AudioBufferError::ZeroSampleRate);
         }
         Ok(Self {
             id: obj_id(),
@@ -227,6 +239,7 @@ impl AudioBufferProcessor {
             rate: params.sample_rate.unwrap_or_default(),
             params,
             recording: false,
+            failure_reported: false,
             user: Track::default(),
             bot: Track::default(),
             user_run: Vec::new(),
@@ -252,6 +265,7 @@ impl AudioBufferProcessor {
             ..Turn::default()
         }));
         self.recording = true;
+        self.failure_reported = false;
         (self.handler)(AudioBufferEvent::RecordingStarted);
     }
 
@@ -337,7 +351,9 @@ impl AudioBufferProcessor {
         }));
     }
 
-    fn record(&mut self, frame: &FrameEnum) {
+    /// Record one frame. Audio that cannot be converted to the recording's
+    /// sample rate is left out and reported as the error.
+    fn record(&mut self, frame: &FrameEnum) -> Result<(), ResampleError> {
         let turns = self.params.enable_turn_audio;
         match frame {
             FrameEnum::UserStartedSpeaking(_) => {
@@ -381,7 +397,7 @@ impl AudioBufferProcessor {
             FrameEnum::InputAudioRaw(f) => {
                 let data = self
                     .user
-                    .append(&mut self.bot, &f.audio, self.rate, Instant::now());
+                    .append(&mut self.bot, &f.audio, self.rate, Instant::now())?;
                 if turns {
                     self.user_run.extend(data);
                     if !self.user.speaking {
@@ -390,27 +406,32 @@ impl AudioBufferProcessor {
                     }
                 }
             }
-            FrameEnum::OutputAudioRaw(f) => self.record_bot(&f.audio),
-            FrameEnum::TTSAudioRaw(f) => self.record_bot(&f.audio),
+            FrameEnum::OutputAudioRaw(f) => self.record_bot(&f.audio)?,
+            FrameEnum::TTSAudioRaw(f) => self.record_bot(&f.audio)?,
             _ => {}
         }
-        if self.params.buffer_size > 0
-            && self.user.pcm.len().max(self.bot.pcm.len()) >= self.params.buffer_size
+        let buffered = self.user.pcm.len().max(self.bot.pcm.len());
+        if self
+            .params
+            .buffer_size
+            .is_some_and(|size| buffered >= size.get())
         {
             self.flush();
         }
+        Ok(())
     }
 
-    fn record_bot(&mut self, frame: &AudioRawData) {
+    fn record_bot(&mut self, frame: &AudioRawData) -> Result<(), ResampleError> {
         let data = self
             .bot
-            .append(&mut self.user, frame, self.rate, Instant::now());
+            .append(&mut self.user, frame, self.rate, Instant::now())?;
         if self.params.enable_turn_audio && self.bot.speaking {
             let mut turn = self.turn.lock().unwrap();
             if turn.bot_has_spoken {
                 turn.bot_audio.extend(data);
             }
         }
+        Ok(())
     }
 }
 
@@ -443,7 +464,17 @@ impl Processor for AudioBufferProcessor {
             FrameEnum::AudioBufferStopRecording(_) | FrameEnum::End(_) | FrameEnum::Cancel(_) => {
                 self.stop_recording()
             }
-            frame if self.recording => self.record(frame),
+            frame if self.recording => {
+                if let Err(err) = self.record(frame) {
+                    // One report per recording; the audio keeps flowing.
+                    if !mem::replace(&mut self.failure_reported, true) {
+                        ctx.send_upstream(
+                            ErrorFrame::non_fatal(format!("{} recording failed: {err}", self.name))
+                                .into(),
+                        );
+                    }
+                }
+            }
             _ => {}
         }
         ctx.send(frame, direction);
@@ -536,7 +567,7 @@ mod tests {
     async fn threshold_emits_aligned_tracks_and_end_flushes_stereo_remainder() {
         let (mut recorder, mut events) = recorder(AudioBufferParams {
             num_channels: 2,
-            buffer_size: 6,
+            buffer_size: NonZeroUsize::new(6),
             auto_start_recording: true,
             ..Default::default()
         });
@@ -597,7 +628,7 @@ mod tests {
             FrameEnum::OutputAudioRaw(OutputAudioRawFrame::new(pcm(&[20_000]), 8000, 1)),
             BotStoppedSpeakingFrame::new().into(),
         ] {
-            recorder.record(&frame);
+            recorder.record(&frame).unwrap();
         }
         assert_eq!(
             events.recv().await.unwrap(),
@@ -631,15 +662,72 @@ mod tests {
         let mut bot = Track::default();
         let data = AudioRawData::new(pcm(&[7; 10]), 100, 1);
         let start = Instant::now();
-        user.append(&mut bot, &data, 100, start);
+        user.append(&mut bot, &data, 100, start).unwrap();
         bot.speaking = true;
-        bot.append(&mut user, &data, 100, start);
-        user.append(&mut bot, &data, 100, start + Duration::from_millis(600));
+        bot.append(&mut user, &data, 100, start).unwrap();
+        user.append(&mut bot, &data, 100, start + Duration::from_millis(600))
+            .unwrap();
         assert_eq!(
             user.pcm,
             [pcm(&[7; 10]), pcm(&[0; 50]), pcm(&[7; 10])].concat()
         );
         assert_eq!(bot.pcm, pcm(&[7; 10]));
+    }
+
+    #[test]
+    fn invalid_options_are_rejected_with_a_reason() {
+        let recorder = |params| AudioBufferProcessor::new(params, |_| {}).map(|_| ());
+        assert_eq!(
+            recorder(AudioBufferParams {
+                num_channels: 3,
+                ..Default::default()
+            }),
+            Err(AudioBufferError::UnsupportedChannels(3))
+        );
+        assert_eq!(
+            recorder(AudioBufferParams {
+                sample_rate: Some(0),
+                ..Default::default()
+            }),
+            Err(AudioBufferError::ZeroSampleRate)
+        );
+    }
+
+    #[tokio::test]
+    async fn unrecordable_audio_is_reported_once_and_recording_continues() {
+        let (mut recorder, mut events) = recorder(AudioBufferParams {
+            auto_start_recording: true,
+            ..Default::default()
+        });
+        let (down, down_rx) = mpsc::unbounded_channel();
+        let (up, mut up_rx) = mpsc::unbounded_channel();
+        let ctx = ProcessorContext::for_test(down, up);
+        let input = |rate, channels| {
+            FrameEnum::InputAudioRaw(InputAudioRawFrame::new(pcm(&[6, 8]), rate, channels))
+        };
+        for frame in [
+            FrameEnum::Start(StartFrame::new(8000, 8000, false, false)),
+            input(0, 1),
+            input(8000, 0),
+            input(8000, 1),
+            EndFrame::new().into(),
+        ] {
+            recorder
+                .process(frame, FrameDirection::Downstream, &ctx)
+                .await;
+        }
+
+        assert_eq!(down_rx.len(), 5);
+        assert!(matches!(up_rx.try_recv().unwrap(), FrameEnum::Error(error) if !error.fatal));
+        assert!(up_rx.try_recv().is_err());
+        assert_eq!(
+            events.try_recv().unwrap(),
+            AudioBufferEvent::RecordingStarted
+        );
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AudioBufferEvent::AudioData { user_audio, .. } if user_audio == pcm(&[6, 8])
+        ));
     }
 
     #[tokio::test]
@@ -669,7 +757,7 @@ mod tests {
             BotStoppedSpeakingFrame::new().into(),
             UserStoppedSpeakingFrame::new().into(),
         ] {
-            r.record(&frame);
+            r.record(&frame).unwrap();
         }
         let turn = |speaker, turn_number, samples: &[i16]| AudioBufferEvent::TurnAudio {
             speaker,
