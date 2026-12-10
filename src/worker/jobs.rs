@@ -15,7 +15,7 @@ use tokio::{
     task::JoinSet,
 };
 
-use super::{Command, WorkerBus, WorkerError};
+use super::{Command, JobError, JobFailure, WorkerBus, WorkerError};
 use crate::utils::id::obj_id;
 
 mod ui;
@@ -86,31 +86,49 @@ impl JobRequest {
     }
 }
 
+/// When a group sends its requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JobDispatch {
+    /// Queue each request at once. A target that is not registered fails.
+    #[default]
+    Immediate,
+    /// Wait for every target to register first. The group deadline and
+    /// cancellation include this wait.
+    WhenAllReady,
+}
+
+/// What a group does when one of its workers fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnJobError {
+    /// End the group with that failure and cancel the handlers still running.
+    #[default]
+    CancelGroup,
+    /// Record the failure as that worker's response and wait for the others.
+    Continue,
+}
+
+/// Who may cancel a running group. Its owner always can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JobCancellation {
+    /// Any client that knows the job ID, through `WorkerBus::request_cancel_job`.
+    #[default]
+    ById,
+    OwnerOnly,
+}
+
+/// How a job or job group runs. The default dispatches at once with no
+/// deadline, ends on the first failure, and accepts cancellation by ID.
+#[derive(Default)]
 pub struct JobGroupOptions {
-    /// Wait for all targets to register before dispatching any request. The group
-    /// deadline and cancellation include this wait. Defaults to immediate dispatch.
-    pub wait_for_workers: bool,
+    pub dispatch: JobDispatch,
     pub timeout: Option<Duration>,
-    pub cancel_on_error: bool,
-    /// Allows an external client to request cancellation by ID. The owner can always cancel.
-    pub cancellable: bool,
+    /// Ignored by `WorkerBus::job`, whose single worker's failure is its result.
+    pub on_error: OnJobError,
+    pub cancellation: JobCancellation,
     pub events: Option<mpsc::Sender<JobEvent>>,
     /// An independent lane for urgent updates. With a single event channel
     /// configured, urgent events use that channel and keep their event kind.
     pub urgent_events: Option<mpsc::Sender<JobEvent>>,
-}
-
-impl Default for JobGroupOptions {
-    fn default() -> Self {
-        Self {
-            wait_for_workers: false,
-            timeout: None,
-            cancel_on_error: true,
-            cancellable: true,
-            events: None,
-            urgent_events: None,
-        }
-    }
 }
 
 /// Bounded FIFO lanes with urgent updates drained first.
@@ -120,8 +138,8 @@ pub struct JobEvents {
 }
 
 impl JobEvents {
-    #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
-    pub(super) fn close(&mut self) {
+    /// Stop accepting events. Those already queued remain readable.
+    pub fn close(&mut self) {
         self.data.close();
         self.urgent.close();
     }
@@ -148,16 +166,18 @@ impl JobGroupOptions {
     }
 }
 
-type Handler = Arc<dyn Fn(JobRequest) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
+type Handler = Arc<dyn Fn(JobRequest) -> BoxFuture<'static, Result<Value, JobError>> + Send + Sync>;
 
 #[derive(Default)]
 pub struct JobHandlers(HashMap<String, Handler>);
 
 impl JobHandlers {
+    /// Register the handler for a named job. The message of a returned
+    /// [`JobError`] is what the requester receives.
     pub fn insert<F, Fut>(&mut self, name: impl Into<String>, handler: F)
     where
         F: Fn(JobRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+        Fut: Future<Output = Result<Value, JobError>> + Send + 'static,
     {
         self.0
             .insert(name.into(), Arc::new(move |job| Box::pin(handler(job))));
@@ -184,10 +204,7 @@ impl PendingJob {
             mut reply,
         } = self;
         let Some(handler) = handlers.0.get(&request.name).cloned() else {
-            let _ = reply.send(Err(WorkerError::Job(format!(
-                "unknown job {}",
-                request.name
-            ))));
+            let _ = reply.send(Err(JobFailure::UnknownJob(request.name).into()));
             return;
         };
         jobs.spawn(async move {
@@ -211,9 +228,10 @@ impl PendingJob {
                 biased;
                 _ = reply.closed() => {}
                 result = AssertUnwindSafe(async { handler(request).await }).catch_unwind() => {
-                    let response = result
-                        .map_err(|_| WorkerError::Job("job handler panicked".into()))
-                        .and_then(|value| value.map_err(WorkerError::Job));
+                    let response = match result {
+                        Ok(outcome) => outcome.map_err(|error| JobFailure::Handler(error).into()),
+                        Err(_) => Err(JobFailure::Panicked.into()),
+                    };
                     let _ = reply.send(response);
                 }
             }
@@ -251,8 +269,6 @@ pub(super) struct ObservedJobRun {
     pub group: RunningJobGroup,
     pub drained: watch::Receiver<()>,
     pub events: JobEvents,
-    #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
-    pub update_requests: Arc<Semaphore>,
 }
 
 pub(super) struct ActiveJob {
@@ -294,7 +310,7 @@ impl RunningJobGroup {
     pub async fn wait(mut self) -> Result<JobGroup, WorkerError> {
         (&mut self.task)
             .await
-            .map_err(|e| WorkerError::Job(e.to_string()))?
+            .map_err(|error| JobFailure::Aborted(error.to_string()))?
     }
 }
 
@@ -321,49 +337,31 @@ impl WorkerBus {
             .map_err(|_| WorkerError::Unavailable(target.into()))?
     }
 
-    /// Dropping the future or expiring its deadline cancels the handler.
-    /// The timeout includes time in a worker's mailbox before readiness.
+    /// Run a named job on one worker and return its result. Dropping the future
+    /// or expiring `options.timeout` cancels the handler. The timeout includes
+    /// time in the worker's mailbox before readiness.
     pub async fn job(
         &self,
         target: &str,
         name: &str,
         payload: Value,
-        timeout: Option<Duration>,
+        options: JobGroupOptions,
     ) -> Result<Value, WorkerError> {
-        let mut group = self
-            .job_group(&[target], name, payload, timeout, false)
-            .await?;
+        let options = JobGroupOptions {
+            on_error: OnJobError::Continue,
+            ..options
+        };
+        let mut group = self.job_group(&[target], name, payload, options).await?;
         group
             .responses
             .remove(target)
             .expect("single worker result missing")
     }
 
-    /// Run the same named job concurrently on distinct workers. In fail-fast mode
-    /// a failure drops the remaining response receivers and cancels their handlers.
+    /// Run the same named job concurrently on distinct workers and collect
+    /// each response. With [`OnJobError::CancelGroup`] the first failure drops
+    /// the remaining response receivers, which cancels their handlers.
     pub async fn job_group(
-        &self,
-        targets: &[&str],
-        name: &str,
-        payload: Value,
-        timeout: Option<Duration>,
-        cancel_on_error: bool,
-    ) -> Result<JobGroup, WorkerError> {
-        self.request_group(
-            targets,
-            name,
-            payload,
-            JobGroupOptions {
-                timeout,
-                cancel_on_error,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    /// Dispatch a group with an optional channel for live updates from each worker.
-    pub async fn request_group(
         &self,
         targets: &[&str],
         name: &str,
@@ -418,30 +416,30 @@ impl WorkerBus {
 
     /// Remote callers can disappear while an actor is executing their request.
     /// The receiver closes after the group and its last admitted handler exit.
+    /// The handler consumes one `update_requests` permit per progress request;
+    /// the caller adds them.
     pub(super) fn start_observed_job(
         &self,
         target: &str,
         name: &str,
         payload: Value,
+        update_requests: Arc<Semaphore>,
     ) -> Result<ObservedJobRun, WorkerError> {
         let (lifetime, drained) = watch::channel(());
         let (options, events) = JobGroupOptions {
-            cancel_on_error: false,
+            on_error: OnJobError::Continue,
             ..Default::default()
         }
         .with_priority_events(8);
-        let update_requests = Arc::new(Semaphore::new(0));
         let handler = RemoteHandler {
             lifetime,
-            update_requests: update_requests.clone(),
+            update_requests,
         };
         let group = self.start_group(&[target], name, payload, options, Some(handler), None)?;
         Ok(ObservedJobRun {
             group,
             drained,
             events,
-            #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
-            update_requests,
         })
     }
 
@@ -459,7 +457,7 @@ impl WorkerBus {
             .map(|target| (*target).to_owned())
             .collect::<BTreeSet<_>>();
         if distinct.len() != targets.len() {
-            return Err(WorkerError::Job("duplicate worker in job group".into()));
+            return Err(JobFailure::DuplicateWorker.into());
         }
         let id = obj_id();
         let token = CancellationToken::new();
@@ -471,7 +469,7 @@ impl WorkerBus {
             ActiveJob {
                 handler_lifetime: remote.map(|handler| handler.lifetime),
                 token: token.clone(),
-                cancellable: options.cancellable,
+                cancellable: options.cancellation == JobCancellation::ById,
                 requests: HashMap::new(),
             },
         );
@@ -481,7 +479,10 @@ impl WorkerBus {
         };
         let name = name.to_owned();
         let group_cancel = token.clone();
-        let ui = ui.map(|ui| ui.start(id, targets, distinct.clone(), options.cancellable));
+        let ui = ui.map(|ui| {
+            let cancellable = options.cancellation == JobCancellation::ById;
+            ui.start(id, targets, distinct.clone(), cancellable)
+        });
         let task = tokio::spawn(async move {
             let work = registration.bus.collect_group(
                 id,
@@ -522,13 +523,14 @@ impl WorkerBus {
             ui,
         } = reporting;
         let JobGroupOptions {
+            dispatch,
             timeout,
-            cancel_on_error,
+            on_error,
             events,
             urgent_events,
             ..
         } = options;
-        let readiness = options.wait_for_workers.then(|| {
+        let readiness = (dispatch == JobDispatch::WhenAllReady).then(|| {
             targets
                 .iter()
                 .map(|name| self.watch_worker(name))
@@ -567,12 +569,16 @@ impl WorkerBus {
                 if let Some(ui) = &ui {
                     ui.response(&target, &response);
                 }
-                if let Err(error) = &response {
-                    if cancel_on_error {
-                        return Err(WorkerError::Job(format!("{target}: {error}")));
+                match response {
+                    Err(error) if on_error == OnJobError::CancelGroup => {
+                        return Err(JobFailure::Worker {
+                            worker: target,
+                            source: Box::new(error),
+                        }
+                        .into());
                     }
-                }
-                group.responses.insert(target, response);
+                    response => group.responses.insert(target, response),
+                };
             }
             Ok(group)
         })

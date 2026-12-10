@@ -4,12 +4,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::pending,
-    io,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tokio::{
     sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
@@ -18,25 +16,41 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::network_progress::{JobUpdate, JobUpdates, UpdateSender};
-use super::network_wire::JobStatus;
-use super::{network_jobs::Address, network_wire as wire, WorkerBus};
-use crate::{utils::helpers::generate_unique_id, worker::Command};
+use super::bus::Transport;
+use super::jobs::Address;
+use super::progress::{JobUpdate, JobUpdates, UpdateSender};
+use super::wire::{self, JobStatus};
+use crate::utils::helpers::generate_unique_id;
+use crate::worker::{BusError, Command, WorkerBus};
 
-pub type JobError = Box<dyn std::error::Error + Send + Sync>;
+/// The workers each remote runner last advertised.
 pub(super) type RemoteWorkers = BTreeMap<String, BTreeSet<String>>;
+/// The local workers in the registry peers received last, by mailbox.
 pub(super) type AdvertisedWorkers = BTreeMap<String, mpsc::WeakSender<Command>>;
 
-#[async_trait]
-pub(super) trait JobPublisher: Send + Sync {
-    async fn publish(&self, payload: Vec<u8>) -> Result<(), JobError>;
+type UpdateRequest = oneshot::Sender<Result<(), BusError>>;
+
+/// How to run one remote job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkJobOptions {
+    /// The request's arguments: an ordinary JSON object, or nothing.
+    pub payload: Option<Map<String, Value>>,
+    /// Time allowed for discovery, publication and the final response.
+    pub timeout: Option<Duration>,
+    /// Updates each progress lane holds for a job started with a
+    /// subscription: 1 through 64.
+    pub update_capacity: usize,
 }
 
-fn disconnected() -> io::Error {
-    io::Error::new(io::ErrorKind::NotConnected, "worker bus subscription ended")
+impl Default for NetworkJobOptions {
+    fn default() -> Self {
+        Self {
+            payload: None,
+            timeout: None,
+            update_capacity: 64,
+        }
+    }
 }
-
-type UpdateRequest = oneshot::Sender<Result<(), JobError>>;
 
 /// One normal final response from the addressed worker. All four Pipecat
 /// terminal statuses retain their original optional response object.
@@ -47,14 +61,15 @@ pub struct JobResponse {
 }
 
 /// A single addressed remote job. Cancellation and dropping the handle both
-/// attempt to notify the remote worker. Local cancellation resolves with Interrupted.
+/// attempt to notify the remote worker. Local cancellation resolves with
+/// [`BusError::Cancelled`].
 #[must_use = "dropping a remote job handle cancels the job"]
 #[derive(Debug)]
 pub struct NetworkJob {
     requests: mpsc::Sender<UpdateRequest>,
     id: String,
     cancel: CancellationToken,
-    result: oneshot::Receiver<Result<JobResponse, JobError>>,
+    result: oneshot::Receiver<Result<JobResponse, BusError>>,
 }
 
 impl NetworkJob {
@@ -73,17 +88,22 @@ impl NetworkJob {
     /// Ask the serving worker for a current update. A successful return means
     /// the broker accepted the addressed request. Subscribe with start_job_with_updates
     /// to receive the worker's asynchronously published progress.
-    pub async fn request_update(&self) -> Result<(), JobError> {
+    pub async fn request_update(&self) -> Result<(), BusError> {
         if self.cancel.is_cancelled() || !self.result.is_empty() {
-            return Err(job_ended().into());
+            return Err(BusError::JobEnded);
         }
         let (reply, received) = oneshot::channel();
-        self.requests.send(reply).await.map_err(|_| job_ended())?;
-        received.await.map_err(|_| job_ended())?
+        self.requests
+            .send(reply)
+            .await
+            .map_err(|_| BusError::JobEnded)?;
+        received.await.map_err(|_| BusError::JobEnded)?
     }
 
-    pub async fn wait(mut self) -> Result<JobResponse, JobError> {
-        (&mut self.result).await.map_err(|_| disconnected())?
+    pub async fn wait(mut self) -> Result<JobResponse, BusError> {
+        (&mut self.result)
+            .await
+            .map_err(|_| BusError::Disconnected)?
     }
 }
 
@@ -103,28 +123,24 @@ impl RequestedJobs {
         source: &str,
         target: &str,
         name: &str,
-        payload: Option<Map<String, Value>>,
-        timeout: Option<Duration>,
-    ) -> Result<NetworkJob, JobError> {
-        self.dispatch_job(source, target, name, payload, timeout, None)
-            .await
+        options: NetworkJobOptions,
+    ) -> Result<NetworkJob, BusError> {
+        self.dispatch_job(source, target, name, options, None).await
     }
 
-    /// Start a remote job with an independent progress subscription. Capacity
-    /// (1 through 64) applies per lane. Retrieve a count of discarded updates
+    /// Start a remote job with an independent progress subscription. The
+    /// update capacity applies per lane. Retrieve a count of discarded updates
     /// with JobUpdates::dropped when consumption falls behind.
     pub(super) async fn start_job_with_updates(
         &self,
         source: &str,
         target: &str,
         name: &str,
-        payload: Option<Map<String, Value>>,
-        timeout: Option<Duration>,
-        capacity: usize,
-    ) -> Result<(NetworkJob, JobUpdates), JobError> {
-        let (sender, updates) = UpdateSender::channel(capacity)?;
+        options: NetworkJobOptions,
+    ) -> Result<(NetworkJob, JobUpdates), BusError> {
+        let (sender, updates) = UpdateSender::channel(options.update_capacity)?;
         let job = self
-            .dispatch_job(source, target, name, payload, timeout, Some(sender))
+            .dispatch_job(source, target, name, options, Some(sender))
             .await?;
         Ok((job, updates))
     }
@@ -134,39 +150,37 @@ impl RequestedJobs {
         source: &str,
         target: &str,
         name: &str,
-        payload: Option<Map<String, Value>>,
-        timeout: Option<Duration>,
+        options: NetworkJobOptions,
         updates: Option<UpdateSender>,
-    ) -> Result<NetworkJob, JobError> {
-        let deadline = timeout
+    ) -> Result<NetworkJob, BusError> {
+        let deadline = options
+            .timeout
             .map(|duration| {
-                Instant::now().checked_add(duration).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "job timeout overflows the clock",
-                    )
-                })
+                Instant::now()
+                    .checked_add(duration)
+                    .ok_or(BusError::InvalidTimeout)
             })
             .transpose()?;
         let source_route = self.local.route(source)?;
-        if !source_route.ready || self.local.route(target).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a remote job requires a ready local source and a remote target",
-            )
-            .into());
+        if !source_route.ready {
+            return Err(BusError::SourceNotReady(source.into()));
+        }
+        if self.local.route(target).is_ok() {
+            return Err(BusError::LocalTarget(target.into()));
         }
         let address = Address {
             source: source.into(),
             target: target.into(),
             job_id: generate_unique_id(&self.local.runner),
         };
-        let request = wire::job_request(source, target, &address.job_id, name, payload)?;
+        let request = wire::job_request(source, target, &address.job_id, name, options.payload)?;
         // Every admitted request must fit its corresponding cancellation envelope.
         wire::job_cancel(source, target, &address.job_id, "requester disconnected")?;
-        let permit = self.capacity.clone().try_acquire_owned().map_err(|_| {
-            io::Error::new(io::ErrorKind::WouldBlock, "outgoing job capacity reached")
-        })?;
+        let permit = self
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| BusError::AtCapacity)?;
         let cancelled = CancellationToken::new();
         let signals = Signals {
             caller: cancelled.clone(),
@@ -179,10 +193,10 @@ impl RequestedJobs {
             let mut remote = self.remote.clone();
             tokio::select! {
                 ready = remote.wait_for(|runners| runners.values().any(|names| names.contains(target))) => {
-                    drop(ready.map_err(|_| disconnected())?);
+                    drop(ready.map_err(|_| BusError::Disconnected)?);
                 }
                 _ = self.local.wait_for_worker(target) => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "target is local").into());
+                    return Err(BusError::LocalTarget(target.into()));
                 }
             }
             // Remote Rust workers admit registered sources. Wait for an accepted
@@ -195,27 +209,31 @@ impl RequestedJobs {
                         .is_some_and(|published| published.same_channel(&signals.owner))
                 })
                 .await
-                .map_err(|_| disconnected())?;
-            Ok::<(), JobError>(())
+                .map_err(|_| BusError::Disconnected)?;
+            Ok::<(), BusError>(())
         };
         tokio::select! {
             biased;
-            reason = signals.interrupted() => return Err(reason.error().into()),
+            reason = signals.interrupted() => return Err(reason.into()),
             result = ready => result?,
         }
-        self.remote.has_changed().map_err(|_| disconnected())?;
-        let owners = self
+        self.remote
+            .has_changed()
+            .map_err(|_| BusError::Disconnected)?;
+        if self.local.route(target).is_ok() {
+            return Err(BusError::LocalTarget(target.into()));
+        }
+        let runners = self
             .remote
             .borrow()
             .values()
             .filter(|workers| workers.contains(target))
             .count();
-        if owners != 1 || self.local.route(target).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "target must be advertised by exactly one remote runner",
-            )
-            .into());
+        if runners != 1 {
+            return Err(BusError::AmbiguousTarget {
+                target: target.into(),
+                runners,
+            });
         }
         let (accepted, ack) = oneshot::channel();
         let (final_result, result) = oneshot::channel();
@@ -237,7 +255,7 @@ impl RequestedJobs {
             _permit: permit,
         };
         self.start(job, updates)?;
-        ack.await.map_err(|_| disconnected())??;
+        ack.await.map_err(|_| BusError::Disconnected)??;
         Ok(handle)
     }
 }
@@ -250,18 +268,19 @@ enum Interruption {
     OwnerStopped,
 }
 
-impl Interruption {
-    fn error(self) -> io::Error {
-        match self {
-            Self::Timeout => io::Error::new(io::ErrorKind::TimedOut, "remote job timed out"),
-            Self::Cancel => io::Error::new(io::ErrorKind::Interrupted, "remote job cancelled"),
-            Self::Disconnected => disconnected(),
-            Self::OwnerStopped => {
-                io::Error::new(io::ErrorKind::NotConnected, "source worker stopped")
-            }
+impl From<Interruption> for BusError {
+    fn from(interruption: Interruption) -> Self {
+        match interruption {
+            Interruption::Timeout => Self::JobTimeout,
+            Interruption::Cancel => Self::Cancelled,
+            Interruption::Disconnected => Self::Disconnected,
+            Interruption::OwnerStopped => Self::SourceStopped,
         }
     }
+}
 
+impl Interruption {
+    /// The text sent to the remote worker with the cancellation.
     fn reason(self) -> &'static str {
         match self {
             Self::Timeout => "timeout",
@@ -305,18 +324,18 @@ struct Dispatch {
     address: Address,
     request: Vec<u8>,
     signals: Signals,
-    accepted: oneshot::Sender<Result<(), JobError>>,
-    final_result: oneshot::Sender<Result<JobResponse, JobError>>,
-    publisher: Arc<dyn JobPublisher>,
+    accepted: oneshot::Sender<Result<(), BusError>>,
+    final_result: oneshot::Sender<Result<JobResponse, BusError>>,
+    publisher: Arc<dyn Transport>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Dispatch {
     async fn run(mut self, response: oneshot::Receiver<JobResponse>, ended: CancellationToken) {
-        let sent: Result<(), (JobError, &str)> = tokio::select! {
+        let sent: Result<(), (BusError, &str)> = tokio::select! {
             biased;
-            why = self.signals.interrupted() => Err((why.error().into(), why.reason())),
-            result = self.publisher.publish(self.request) => {
+            why = self.signals.interrupted() => Err((why.into(), why.reason())),
+            result = self.publisher.publish(&self.request) => {
                 result.map_err(|error| (error, "request not sent"))
             }
         };
@@ -345,7 +364,7 @@ impl Dispatch {
                 );
                 let result = match payload {
                     Ok(bytes) => {
-                        let publication = self.publisher.publish(bytes);
+                        let publication = self.publisher.publish(&bytes);
                         tokio::pin!(publication);
                         tokio::select! {
                             result = &mut publication => result,
@@ -354,7 +373,7 @@ impl Dispatch {
                                 // bounded opportunity to acknowledge the in-flight update.
                                 match tokio::time::timeout(Duration::from_secs(3), publication).await {
                                     Ok(result) => result,
-                                    Err(_) => Err(job_ended().into()),
+                                    Err(_) => Err(BusError::JobEnded),
                                 }
                             }
                         }
@@ -369,12 +388,12 @@ impl Dispatch {
                 biased;
                 why = self.signals.interrupted() => {
                     ended.cancel();
-                    let _ = self.final_result.send(Err(why.error().into()));
+                    let _ = self.final_result.send(Err(why.into()));
                     self.address.cancel(self.publisher.as_ref(), why.reason()).await;
                 }
                 result = response => {
                     ended.cancel();
-                    let _ = self.final_result.send(result.map_err(|_| disconnected().into()));
+                    let _ = self.final_result.send(result.map_err(|_| BusError::Disconnected));
                 }
             }
         };
@@ -386,17 +405,13 @@ impl Dispatch {
 }
 
 impl Address {
-    async fn cancel(&self, publisher: &dyn JobPublisher, reason: &str) {
+    async fn cancel(&self, publisher: &dyn Transport, reason: &str) {
         if let Ok(cancel) = wire::job_cancel(&self.source, &self.target, &self.job_id, reason) {
             // Socket loss can prevent delivery. A local timeout or cancellation
             // never waits for the peer to acknowledge cleanup.
-            let _ = tokio::time::timeout(Duration::from_secs(3), publisher.publish(cancel)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), publisher.publish(&cancel)).await;
         }
     }
-}
-
-fn job_ended() -> io::Error {
-    io::Error::new(io::ErrorKind::NotConnected, "remote job has ended")
 }
 
 struct Reply {
@@ -416,7 +431,7 @@ pub(super) struct RequestedJobs {
     local: WorkerBus,
     remote: watch::Receiver<RemoteWorkers>,
     advertised: watch::Receiver<AdvertisedWorkers>,
-    publisher: Arc<dyn JobPublisher>,
+    publisher: Arc<dyn Transport>,
     routes: Arc<Mutex<Routes>>,
     closed: CancellationToken,
     capacity: Arc<Semaphore>,
@@ -427,7 +442,7 @@ impl RequestedJobs {
         local: WorkerBus,
         remote: watch::Receiver<RemoteWorkers>,
         advertised: watch::Receiver<AdvertisedWorkers>,
-        publisher: Arc<dyn JobPublisher>,
+        publisher: Arc<dyn Transport>,
         stop: &CancellationToken,
     ) -> Self {
         Self {
@@ -441,10 +456,10 @@ impl RequestedJobs {
         }
     }
 
-    fn start(&self, job: Dispatch, updates: Option<UpdateSender>) -> io::Result<()> {
+    fn start(&self, job: Dispatch, updates: Option<UpdateSender>) -> Result<(), BusError> {
         let mut routes = self.routes.lock().unwrap();
         if self.closed.is_cancelled() {
-            return Err(disconnected());
+            return Err(BusError::Disconnected);
         }
         while routes.tasks.try_join_next().is_some() {}
         let address = job.address.clone();

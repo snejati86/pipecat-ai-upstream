@@ -1,10 +1,11 @@
 // Copyright (c) 2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-use std::{io, sync::Arc};
+use std::sync::Arc;
 use tokio_postgres::{Client, Row};
 
-use super::{prefix, wire, PgmqWorkerError};
+use super::{prefix, LIMIT};
+use crate::worker::BusError;
 
 pub(super) enum Backend {
     Direct {
@@ -30,13 +31,9 @@ impl Backend {
         reader: Arc<Client>,
         writer: Arc<Client>,
         channel: &str,
-    ) -> Result<Self, PgmqWorkerError> {
+    ) -> Result<Self, BusError> {
         if Arc::ptr_eq(&reader, &writer) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "isolated PGMQ needs separate reader and publisher connections",
-            )
-            .into());
+            return Err(BusError::SharedConnection);
         }
         Ok(Self::Isolated {
             reader,
@@ -45,7 +42,7 @@ impl Backend {
         })
     }
 
-    pub async fn join(&self) -> Result<String, PgmqWorkerError> {
+    pub async fn join(&self) -> Result<String, BusError> {
         match self {
             Self::Direct { client, prefix } => {
                 let suffix = rand::random::<u64>() & 0xffff_ffff_ffff;
@@ -61,18 +58,14 @@ impl Backend {
                     .await?;
                 let name: String = row.try_get(0)?;
                 if name.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bus_join returned an empty queue name",
-                    )
-                    .into());
+                    return Err(BusError::EmptyName("queue name from bus_join"));
                 }
                 Ok(name)
             }
         }
     }
 
-    pub async fn publish(&self, queue: &str, message: &str) -> Result<(), PgmqWorkerError> {
+    pub async fn publish(&self, queue: &str, message: &str) -> Result<(), BusError> {
         match self {
             Self::Direct { client, prefix } => {
                 let peers = client.query(
@@ -80,8 +73,7 @@ impl Backend {
                 ).await?;
                 for peer in peers {
                     let name: &str = peer.try_get(0)?;
-                    let suffix = &name[prefix.len()..];
-                    if suffix.len() != 12 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if !is_peer_queue(name, prefix) {
                         continue;
                     }
                     if let Err(err) = client
@@ -113,8 +105,8 @@ impl Backend {
         matches!(self, Self::Direct { .. })
     }
 
-    pub async fn read(&self, queue: &str) -> Result<Vec<Row>, PgmqWorkerError> {
-        let max_jsonb_text = (wire::LIMIT * 2) as i32;
+    pub async fn read(&self, queue: &str) -> Result<Vec<Row>, BusError> {
+        let max_jsonb_text = (LIMIT * 2) as i32;
         let rows = match self {
             Self::Direct { client, .. } => {
                 client.query(
@@ -132,7 +124,7 @@ impl Backend {
         Ok(rows)
     }
 
-    pub async fn acknowledge(&self, queue: &str, id: i64) -> Result<(), PgmqWorkerError> {
+    pub async fn acknowledge(&self, queue: &str, id: i64) -> Result<(), BusError> {
         match self {
             Self::Direct { client, .. } => {
                 client
@@ -153,7 +145,7 @@ impl Backend {
         Ok(())
     }
 
-    pub async fn leave(&self, queue: &str) -> Result<(), PgmqWorkerError> {
+    pub async fn leave(&self, queue: &str) -> Result<(), BusError> {
         match self {
             Self::Direct { client, .. } => {
                 client
@@ -169,5 +161,32 @@ impl Backend {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `name` is a queue some runner created for the channel with this
+/// prefix: the prefix followed by twelve hexadecimal digits.
+fn is_peer_queue(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_peer_queue;
+
+    #[test]
+    fn only_a_prefixed_twelve_digit_name_is_a_peer_queue() {
+        assert!(is_peer_queue("room_0123456789ab", "room_"));
+        assert!(is_peer_queue("room_ABCDEF012345", "room_"));
+        assert!(!is_peer_queue("room_0123456789a", "room_"));
+        assert!(!is_peer_queue("room_0123456789abc", "room_"));
+        assert!(!is_peer_queue("room_0123456789ag", "room_"));
+        // A row the query should not have returned is skipped, whatever its
+        // length and wherever its character boundaries fall.
+        assert!(!is_peer_queue("roo", "room_"));
+        assert!(!is_peer_queue("", "room_"));
+        assert!(!is_peer_queue("other_0123456789ab", "room_"));
+        assert!(!is_peer_queue("ro\u{e9}m0123456789ab", "room_"));
     }
 }

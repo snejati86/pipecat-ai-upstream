@@ -139,7 +139,7 @@ async fn official_ui_client_exchanges_snapshots_commands_and_job_cancellation() 
         options.jobs.insert("render", |job| async move {
             job.emit(JobEventKind::Update, json!({"fraction": 0.25}))
                 .await;
-            pending::<Result<serde_json::Value, String>>().await
+            pending::<Result<serde_json::Value, pipecat::worker::JobError>>().await
         });
         let mut worker = bus
             .start("renderer", ChannelPipeline::new(vec![]), options)

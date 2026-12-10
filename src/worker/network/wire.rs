@@ -1,37 +1,25 @@
-use std::io;
+// Copyright (c) 2024-2026, Daily
+// SPDX-License-Identifier: BSD-2-Clause
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+//! The messages a network bus exchanges with other runners. Inbound envelopes
+//! are validated into [`Message`]; outbound ones are built from names and
+//! plain JSON objects. The wire schema itself lives in `bus_text`.
 
-#[cfg(test)]
-use crate::frames::Frame;
+use std::borrow::Cow;
+
+use serde_json::{Map, Value};
+
 use crate::frames::FrameEnum;
-#[cfg(test)]
-use crate::frames::TextFrame;
-
 use crate::processors::FrameDirection;
 use crate::worker::bus_text::{
-    encode, invalid, plain_object, tagged, FrameEnvelope, Tagged, ENTRY, REGISTRY,
+    encode, parse, plain_object, Bus, JobAddressData, JobCancelData, JobRequestData,
+    JobResponseData, JobUpdateData, ReadyData, RegistryData, RegistryEntry, WireStatus,
 };
-pub(super) use crate::worker::bus_text::{encode_frame as frame, LIMIT};
-#[cfg(test)]
-use crate::worker::bus_text::{DIRECTION, FRAME, TEXT};
+pub(super) use crate::worker::bus_text::{encode_frame as frame, JobStatus};
+use crate::worker::error::CodecError;
 
-const JOB_RESPONSE: &str = "pipecat.bus.messages.BusJobResponseMessage";
-const JOB_UPDATE: &str = "pipecat.bus.messages.BusJobUpdateMessage";
-const JOB_UPDATE_URGENT: &str = "pipecat.bus.messages.BusJobUpdateUrgentMessage";
-const JOB_UPDATE_REQUEST: &str = "pipecat.bus.messages.BusJobUpdateRequestMessage";
-const JOB_STATUS: &str = "pipecat.pipeline.job_context.JobStatus";
-
-/// Terminal result of a remotely dispatched Pipecat job.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum JobStatus {
-    Completed,
-    Cancelled,
-    Failed,
-    Error,
-}
+/// Bytes of a skipped message that may appear in a log line.
+const EXCERPT: usize = 96;
 
 pub(super) enum Message {
     Snapshot {
@@ -82,137 +70,6 @@ pub(super) enum Message {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "__type__", content = "__data__", deny_unknown_fields)]
-enum Bus {
-    #[serde(rename = "pipecat.bus.messages.BusWorkerRegistryMessage")]
-    Snapshot {
-        source: String,
-        runner: String,
-        workers: Vec<Tagged<Worker>>,
-        #[serde(rename = "target")]
-        _target: Option<()>,
-        #[serde(rename = "id")]
-        _id: Option<u64>,
-        #[serde(rename = "name")]
-        _name: Option<String>,
-    },
-    #[serde(rename = "pipecat.bus.messages.BusWorkerReadyMessage")]
-    Ready {
-        source: String,
-        runner: String,
-        #[serde(rename = "target")]
-        _target: Option<()>,
-        #[serde(rename = "id")]
-        _id: Option<u64>,
-        #[serde(rename = "name")]
-        _name: Option<String>,
-        #[serde(rename = "parent")]
-        _parent: Option<String>,
-        #[serde(default, rename = "active")]
-        _active: bool,
-        #[serde(default, rename = "bridged")]
-        _bridged: bool,
-        #[serde(rename = "started_at")]
-        _started_at: Option<f64>,
-    },
-    #[serde(rename = "pipecat.bus.messages.BusFrameMessage")]
-    Frame(FrameEnvelope),
-    #[serde(rename = "pipecat.bus.messages.BusJobRequestMessage")]
-    JobRequest {
-        source: String,
-        target: String,
-        job_id: String,
-        job_name: Option<String>,
-        payload: Option<Map<String, Value>>,
-        #[serde(rename = "id")]
-        _id: Option<u64>,
-        #[serde(rename = "name")]
-        _name: Option<String>,
-    },
-    #[serde(rename = "pipecat.bus.messages.BusJobCancelMessage")]
-    JobCancel {
-        source: String,
-        target: String,
-        job_id: String,
-        reason: Option<String>,
-        #[serde(rename = "id")]
-        _id: Option<u64>,
-        #[serde(rename = "name")]
-        _name: Option<String>,
-    },
-    #[serde(rename = "pipecat.bus.messages.BusJobUpdateMessage")]
-    JobUpdate(JobUpdateData),
-    #[serde(rename = "pipecat.bus.messages.BusJobUpdateUrgentMessage")]
-    JobUpdateUrgent(JobUpdateData),
-    #[serde(rename = "pipecat.bus.messages.BusJobUpdateRequestMessage")]
-    JobUpdateRequest {
-        source: String,
-        target: String,
-        job_id: String,
-        #[serde(rename = "id")]
-        _id: Option<u64>,
-        #[serde(rename = "name")]
-        _name: Option<String>,
-    },
-    #[serde(rename = "pipecat.bus.messages.BusJobResponseMessage")]
-    JobResponse {
-        source: String,
-        target: String,
-        job_id: String,
-        status: Tagged<JobStatus>,
-        response: Option<Map<String, Value>>,
-        #[serde(rename = "id")]
-        _id: Option<u64>,
-        #[serde(rename = "name")]
-        _name: Option<String>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JobUpdateData {
-    source: String,
-    target: String,
-    job_id: String,
-    update: Option<Map<String, Value>>,
-    #[serde(rename = "id")]
-    _id: Option<u64>,
-    #[serde(rename = "name")]
-    _name: Option<String>,
-}
-
-impl JobUpdateData {
-    fn into_message(self, urgent: bool) -> Option<Message> {
-        if !valid_job_address(&self.source, &self.target, &self.job_id)
-            || !plain_job_data(&self.update)
-        {
-            return None;
-        }
-        Some(Message::JobUpdate {
-            source: self.source,
-            target: self.target,
-            job_id: self.job_id,
-            urgent,
-            update: self.update,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Worker {
-    name: String,
-    #[serde(rename = "parent")]
-    _parent: Option<String>,
-    #[serde(default, rename = "active")]
-    _active: bool,
-    #[serde(default, rename = "bridged")]
-    _bridged: bool,
-    #[serde(rename = "started_at")]
-    _started_at: Option<f64>,
-}
-
 fn valid_job_address(source: &str, target: &str, job_id: &str) -> bool {
     !source.is_empty() && !target.is_empty() && !job_id.is_empty()
 }
@@ -221,33 +78,49 @@ fn plain_job_data(data: &Option<Map<String, Value>>) -> bool {
     data.as_ref().is_none_or(|object| plain_object(object, 0))
 }
 
-pub(super) fn decode(raw: &[u8]) -> Option<Message> {
-    if raw.len() > LIMIT {
+fn update(data: JobUpdateData<'_>, urgent: bool) -> Option<Message> {
+    if !valid_job_address(&data.source, &data.target, &data.job_id) || !plain_job_data(&data.update)
+    {
         return None;
     }
-    match serde_json::from_slice::<Bus>(raw).ok()? {
-        Bus::Snapshot {
+    Some(Message::JobUpdate {
+        source: data.source.into_owned(),
+        target: data.target.into_owned(),
+        job_id: data.job_id.into_owned(),
+        urgent,
+        update: data.update,
+    })
+}
+
+pub(super) fn decode(raw: &[u8]) -> Option<Message> {
+    match parse(raw)? {
+        Bus::Registry(RegistryData {
             source,
             runner,
             workers,
             ..
-        } if !runner.is_empty() && source == runner => {
+        }) if !runner.is_empty() && source == runner => {
             let workers = workers
                 .into_iter()
-                .map(|entry| {
-                    (entry.kind == ENTRY && !entry.data.name.is_empty()).then_some(entry.data.name)
+                .map(|RegistryEntry::Worker(worker)| {
+                    (!worker.name.is_empty()).then(|| worker.name.into_owned())
                 })
                 .collect::<Option<_>>()?;
-            Some(Message::Snapshot { runner, workers })
+            Some(Message::Snapshot {
+                runner: runner.into_owned(),
+                workers,
+            })
         }
-        Bus::Ready { source, runner, .. } if !runner.is_empty() && !source.is_empty() => {
+        Bus::Ready(ReadyData { source, runner, .. })
+            if !runner.is_empty() && !source.is_empty() =>
+        {
             Some(Message::Ready {
                 runner,
                 worker: source,
             })
         }
-        Bus::Frame(data) => {
-            let (source, target, frame, direction) = data.into_frame()?;
+        Bus::Frame(envelope) => {
+            let (source, target, frame, direction) = envelope.into_frame()?;
             Some(Message::Frame {
                 source,
                 target,
@@ -255,62 +128,59 @@ pub(super) fn decode(raw: &[u8]) -> Option<Message> {
                 direction,
             })
         }
-        Bus::JobRequest {
+        Bus::JobRequest(JobRequestData {
             source,
             target,
             job_id,
             job_name,
             payload,
             ..
-        } if valid_job_address(&source, &target, &job_id) && plain_job_data(&payload) => {
+        }) if valid_job_address(&source, &target, &job_id) && plain_job_data(&payload) => {
             Some(Message::JobRequest {
-                source,
-                target,
-                job_id,
-                job_name,
+                source: source.into_owned(),
+                target: target.into_owned(),
+                job_id: job_id.into_owned(),
+                job_name: job_name.map(Cow::into_owned),
                 payload,
             })
         }
-        Bus::JobCancel {
+        Bus::JobCancel(JobCancelData {
             source,
             target,
             job_id,
             reason,
             ..
-        } if valid_job_address(&source, &target, &job_id) => Some(Message::JobCancel {
-            source,
-            target,
-            job_id,
-            reason,
+        }) if valid_job_address(&source, &target, &job_id) => Some(Message::JobCancel {
+            source: source.into_owned(),
+            target: target.into_owned(),
+            job_id: job_id.into_owned(),
+            reason: reason.map(Cow::into_owned),
         }),
-        Bus::JobUpdate(data) => data.into_message(false),
-        Bus::JobUpdateUrgent(data) => data.into_message(true),
-        Bus::JobUpdateRequest {
+        Bus::JobUpdate(data) => update(data, false),
+        Bus::JobUpdateUrgent(data) => update(data, true),
+        Bus::JobUpdateRequest(JobAddressData {
             source,
             target,
             job_id,
             ..
-        } if valid_job_address(&source, &target, &job_id) => Some(Message::JobUpdateRequest {
-            source,
-            target,
-            job_id,
+        }) if valid_job_address(&source, &target, &job_id) => Some(Message::JobUpdateRequest {
+            source: source.into_owned(),
+            target: target.into_owned(),
+            job_id: job_id.into_owned(),
         }),
-        Bus::JobResponse {
+        Bus::JobResponse(JobResponseData {
             source,
             target,
             job_id,
-            status,
+            status: WireStatus::Status(status),
             response,
             ..
-        } if valid_job_address(&source, &target, &job_id)
-            && status.kind == JOB_STATUS
-            && plain_job_data(&response) =>
-        {
+        }) if valid_job_address(&source, &target, &job_id) && plain_job_data(&response) => {
             Some(Message::JobResponse {
-                source,
-                target,
-                job_id,
-                status: status.data,
+                source: source.into_owned(),
+                target: target.into_owned(),
+                job_id: job_id.into_owned(),
+                status,
                 response,
             })
         }
@@ -318,19 +188,41 @@ pub(super) fn decode(raw: &[u8]) -> Option<Message> {
     }
 }
 
-pub(super) fn snapshot(runner: &str, workers: Vec<(String, bool)>) -> serde_json::Result<Vec<u8>> {
-    if runner.is_empty() || workers.iter().any(|(name, _)| name.is_empty()) {
-        return Err(serde_json::Error::io(invalid(
-            "empty runner or worker name",
-        )));
+/// Decode one inbound envelope. A message that is malformed, oversized, or of
+/// a kind this bus does not handle is skipped and leaves one bounded debug record.
+pub(super) fn decode_reported(channel: &str, raw: &[u8]) -> Option<Message> {
+    let message = decode(raw);
+    if message.is_none() {
+        report_skipped(channel, raw);
     }
-    let workers: Vec<_> = workers.into_iter().map(|(name, active)| tagged(ENTRY, json!({
-        "name": name, "parent": null, "active": active, "bridged": true, "started_at": null
-    }))).collect();
-    encode(tagged(
-        REGISTRY,
-        json!({"source": runner, "target": null, "runner": runner, "workers": workers}),
-    ))
+    message
+}
+
+/// Record a skipped message by its size and leading bytes, never in full.
+pub(super) fn report_skipped(channel: &str, raw: &[u8]) {
+    tracing::debug!(
+        channel,
+        bytes = raw.len(),
+        excerpt = %String::from_utf8_lossy(&raw[..raw.len().min(EXCERPT)]).escape_debug(),
+        "skipping undecodable worker bus message"
+    );
+}
+
+pub(super) fn snapshot(runner: &str, workers: Vec<(String, bool)>) -> Result<Vec<u8>, CodecError> {
+    if runner.is_empty() || workers.iter().any(|(name, _)| name.is_empty()) {
+        return Err(CodecError::MissingName("empty runner or worker name"));
+    }
+    encode(&Bus::Registry(RegistryData {
+        source: runner.into(),
+        runner: runner.into(),
+        workers: workers
+            .into_iter()
+            .map(|(name, active)| RegistryEntry::new(name, active, true))
+            .collect(),
+        target: None,
+        _id: None,
+        _name: None,
+    }))
 }
 
 pub(super) fn job_request(
@@ -339,21 +231,24 @@ pub(super) fn job_request(
     job_id: &str,
     name: &str,
     payload: Option<Map<String, Value>>,
-) -> io::Result<Vec<u8>> {
+) -> Result<Vec<u8>, CodecError> {
     if !valid_job_address(source, target, job_id) || name.is_empty() {
-        return Err(invalid(
+        return Err(CodecError::MissingName(
             "named job requests require source, target, job_id and name",
         ));
     }
     if !plain_job_data(&payload) {
-        return Err(invalid("job payload must contain ordinary JSON values"));
+        return Err(CodecError::TypedValue("job payload"));
     }
-    Ok(encode(tagged(
-        "pipecat.bus.messages.BusJobRequestMessage",
-        json!({
-            "source": source, "target": target, "job_id": job_id, "job_name": name, "payload": payload
-        }),
-    ))?)
+    encode(&Bus::JobRequest(JobRequestData {
+        source: source.into(),
+        target: target.into(),
+        job_id: job_id.into(),
+        job_name: Some(name.into()),
+        payload,
+        _id: None,
+        _name: None,
+    }))
 }
 
 pub(super) fn job_cancel(
@@ -361,18 +256,20 @@ pub(super) fn job_cancel(
     target: &str,
     job_id: &str,
     reason: &str,
-) -> io::Result<Vec<u8>> {
+) -> Result<Vec<u8>, CodecError> {
     if !valid_job_address(source, target, job_id) {
-        return Err(invalid(
+        return Err(CodecError::MissingName(
             "job cancellation requires source, target and job_id",
         ));
     }
-    Ok(encode(tagged(
-        "pipecat.bus.messages.BusJobCancelMessage",
-        json!({
-            "source": source, "target": target, "job_id": job_id, "reason": reason
-        }),
-    ))?)
+    encode(&Bus::JobCancel(JobCancelData {
+        source: source.into(),
+        target: target.into(),
+        job_id: job_id.into(),
+        reason: Some(reason.into()),
+        _id: None,
+        _name: None,
+    }))
 }
 
 pub(super) fn job_update(
@@ -381,35 +278,47 @@ pub(super) fn job_update(
     job_id: &str,
     urgent: bool,
     update: Option<Map<String, Value>>,
-) -> io::Result<Vec<u8>> {
+) -> Result<Vec<u8>, CodecError> {
     if !valid_job_address(source, target, job_id) {
-        return Err(invalid("a job update requires source, target and job_id"));
+        return Err(CodecError::MissingName(
+            "a job update requires source, target and job_id",
+        ));
     }
     if !plain_job_data(&update) {
-        return Err(invalid("job update must contain ordinary JSON values"));
+        return Err(CodecError::TypedValue("job update"));
     }
-    Ok(encode(tagged(
-        if urgent {
-            JOB_UPDATE_URGENT
-        } else {
-            JOB_UPDATE
-        },
-        json!({
-            "source":source, "target":target, "job_id":job_id, "update":update
-        }),
-    ))?)
+    let data = JobUpdateData {
+        source: source.into(),
+        target: target.into(),
+        job_id: job_id.into(),
+        update,
+        _id: None,
+        _name: None,
+    };
+    encode(&if urgent {
+        Bus::JobUpdateUrgent(data)
+    } else {
+        Bus::JobUpdate(data)
+    })
 }
 
-pub(super) fn job_update_request(source: &str, target: &str, job_id: &str) -> io::Result<Vec<u8>> {
+pub(super) fn job_update_request(
+    source: &str,
+    target: &str,
+    job_id: &str,
+) -> Result<Vec<u8>, CodecError> {
     if !valid_job_address(source, target, job_id) {
-        return Err(invalid(
+        return Err(CodecError::MissingName(
             "a job update request requires source, target and job_id",
         ));
     }
-    Ok(encode(tagged(
-        JOB_UPDATE_REQUEST,
-        json!({"source":source, "target":target, "job_id":job_id}),
-    ))?)
+    encode(&Bus::JobUpdateRequest(JobAddressData {
+        source: source.into(),
+        target: target.into(),
+        job_id: job_id.into(),
+        _id: None,
+        _name: None,
+    }))
 }
 
 pub(super) fn job_response(
@@ -418,25 +327,41 @@ pub(super) fn job_response(
     job_id: &str,
     status: JobStatus,
     response: Option<Map<String, Value>>,
-) -> io::Result<Vec<u8>> {
+) -> Result<Vec<u8>, CodecError> {
     if !valid_job_address(source, target, job_id) {
-        return Err(invalid("a job response requires source, target and job_id"));
+        return Err(CodecError::MissingName(
+            "a job response requires source, target and job_id",
+        ));
     }
     if !plain_job_data(&response) {
-        return Err(invalid("job response must contain ordinary JSON values"));
+        return Err(CodecError::TypedValue("job response"));
     }
-    Ok(encode(tagged(
-        JOB_RESPONSE,
-        json!({
-            "source": source, "target": target, "job_id": job_id,
-            "status": tagged(JOB_STATUS, json!(status)), "response": response,
-        }),
-    ))?)
+    encode(&Bus::JobResponse(JobResponseData {
+        source: source.into(),
+        target: target.into(),
+        job_id: job_id.into(),
+        status: WireStatus::Status(status),
+        response,
+        _id: None,
+        _name: None,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frames::{Frame, TextFrame};
+    use crate::worker::bus_text::testing::{tagged, TEXT};
+    use crate::worker::bus_text::LIMIT;
+    use serde_json::json;
+
+    const JOB_RESPONSE: &str = "pipecat.bus.messages.BusJobResponseMessage";
+    const JOB_UPDATE: &str = "pipecat.bus.messages.BusJobUpdateMessage";
+    const JOB_UPDATE_URGENT: &str = "pipecat.bus.messages.BusJobUpdateUrgentMessage";
+    const JOB_UPDATE_REQUEST: &str = "pipecat.bus.messages.BusJobUpdateRequestMessage";
+    const JOB_STATUS: &str = "pipecat.pipeline.job_context.JobStatus";
+    const FRAME: &str = "pipecat.bus.messages.BusFrameMessage";
+    const DIRECTION: &str = "pipecat.processors.frame_processor.FrameDirection";
 
     fn python_text(direction: &str) -> Value {
         tagged(
@@ -777,5 +702,113 @@ mod tests {
         assert!(
             matches!(decoded(&ready), Some(Message::Ready { runner, worker }) if runner == "runner" && worker == "child")
         );
+    }
+
+    #[test]
+    fn registry_and_job_encoders_emit_pinned_bytes() {
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        let words = Map::from_iter([
+            ("words".to_owned(), json!(["hello", "again"])),
+            ("a".to_owned(), json!(1)),
+        ]);
+        let two = vec![("idle".into(), false), ("active".into(), true)];
+        assert_eq!(
+            text(snapshot("runner", two).unwrap()),
+            r#"{"__data__":{"runner":"runner","source":"runner","target":null,"workers":[{"__data__":{"active":false,"bridged":true,"name":"idle","parent":null,"started_at":null},"__type__":"pipecat.registry.types.WorkerRegistryEntry"},{"__data__":{"active":true,"bridged":true,"name":"active","parent":null,"started_at":null},"__type__":"pipecat.registry.types.WorkerRegistryEntry"}]},"__type__":"pipecat.bus.messages.BusWorkerRegistryMessage"}"#
+        );
+        assert_eq!(
+            text(snapshot("runner", vec![]).unwrap()),
+            r#"{"__data__":{"runner":"runner","source":"runner","target":null,"workers":[]},"__type__":"pipecat.bus.messages.BusWorkerRegistryMessage"}"#
+        );
+        let request =
+            |payload| text(job_request("caller", "worker", "job-9", "summary", payload).unwrap());
+        assert_eq!(
+            request(Some(words.clone())),
+            r#"{"__data__":{"job_id":"job-9","job_name":"summary","payload":{"a":1,"words":["hello","again"]},"source":"caller","target":"worker"},"__type__":"pipecat.bus.messages.BusJobRequestMessage"}"#
+        );
+        assert_eq!(
+            request(None),
+            r#"{"__data__":{"job_id":"job-9","job_name":"summary","payload":null,"source":"caller","target":"worker"},"__type__":"pipecat.bus.messages.BusJobRequestMessage"}"#
+        );
+        assert_eq!(
+            text(job_cancel("caller", "worker", "job-9", "timed out").unwrap()),
+            r#"{"__data__":{"job_id":"job-9","reason":"timed out","source":"caller","target":"worker"},"__type__":"pipecat.bus.messages.BusJobCancelMessage"}"#
+        );
+        let update =
+            |urgent, body| text(job_update("worker", "caller", "job-9", urgent, body).unwrap());
+        assert_eq!(
+            update(false, Some(words.clone())),
+            r#"{"__data__":{"job_id":"job-9","source":"worker","target":"caller","update":{"a":1,"words":["hello","again"]}},"__type__":"pipecat.bus.messages.BusJobUpdateMessage"}"#
+        );
+        assert_eq!(
+            update(true, None),
+            r#"{"__data__":{"job_id":"job-9","source":"worker","target":"caller","update":null},"__type__":"pipecat.bus.messages.BusJobUpdateUrgentMessage"}"#
+        );
+        assert_eq!(
+            text(job_update_request("caller", "worker", "job-9").unwrap()),
+            r#"{"__data__":{"job_id":"job-9","source":"caller","target":"worker"},"__type__":"pipecat.bus.messages.BusJobUpdateRequestMessage"}"#
+        );
+        let response =
+            |status, body| text(job_response("worker", "caller", "job-9", status, body).unwrap());
+        assert_eq!(
+            response(JobStatus::Completed, Some(words)),
+            r#"{"__data__":{"job_id":"job-9","response":{"a":1,"words":["hello","again"]},"source":"worker","status":{"__data__":"COMPLETED","__type__":"pipecat.pipeline.job_context.JobStatus"},"target":"caller"},"__type__":"pipecat.bus.messages.BusJobResponseMessage"}"#
+        );
+        assert_eq!(
+            response(JobStatus::Error, None),
+            r#"{"__data__":{"job_id":"job-9","response":null,"source":"worker","status":{"__data__":"ERROR","__type__":"pipecat.pipeline.job_context.JobStatus"},"target":"caller"},"__type__":"pipecat.bus.messages.BusJobResponseMessage"}"#
+        );
+    }
+
+    #[test]
+    fn skipped_messages_leave_one_bounded_debug_record() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Capture {
+            type Writer = Self;
+            fn make_writer(&self) -> Self {
+                self.clone()
+            }
+        }
+
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let unsupported = serde_json::to_vec(&json!({
+            "__type__": "pipecat.bus.messages.BusEndWorkerMessage",
+            "padding": "x".repeat(8 * EXCERPT),
+            "tail": "confidential-tail",
+        }))
+        .unwrap();
+        let supported = job_update_request("caller", "worker", "j").unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(decode_reported("channel-7", &unsupported).is_none());
+            assert!(decode_reported("channel-7", &supported).is_some());
+        });
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("DEBUG"), "{log}");
+        assert!(log.contains("channel-7"), "{log}");
+        assert!(
+            log.contains(&format!("bytes={}", unsupported.len())),
+            "{log}"
+        );
+        assert!(log.contains("BusEndWorkerMessage"), "{log}");
+        assert!(!log.contains("confidential-tail"), "{log}");
+        assert!(log.len() < unsupported.len(), "{log}");
     }
 }

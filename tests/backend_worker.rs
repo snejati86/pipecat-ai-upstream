@@ -9,9 +9,11 @@ use pipecat::{
     },
 };
 use serde_json::{json, Value};
-use std::{future::pending, io, sync::Arc, time::Duration};
+use std::{future::pending, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
+
+type TestError = Box<dyn std::error::Error + Send + Sync>;
 
 const LIMIT: Duration = Duration::from_secs(5);
 struct OnDrop(mpsc::UnboundedSender<&'static str>, &'static str);
@@ -23,7 +25,7 @@ impl Drop for OnDrop {
 
 #[tokio::test]
 async fn attached_events_preserve_outputs_and_all_tool_phases_before_a_final(
-) -> Result<(), BackendError> {
+) -> Result<(), TestError> {
     timeout(LIMIT, async {
         let bus = WorkerBus::default();
         let release = Arc::new(Notify::new());
@@ -60,7 +62,7 @@ async fn attached_events_preserve_outputs_and_all_tool_phases_before_a_final(
         });
         let worker = bus.start("backend", ChannelPipeline::new(vec![]), options)?;
         let mut session = bus.attach_backend("backend", Some(LIMIT)).await?;
-        assert_eq!(session.capabilities().get("steering"), Some(&true));
+        assert!(session.capabilities().steering);
         let sender = session.sender();
         assert_eq!(sender.send("check").await?, BackendActivity::Working);
         release.notify_one();
@@ -93,7 +95,7 @@ async fn attached_events_preserve_outputs_and_all_tool_phases_before_a_final(
 }
 
 #[tokio::test]
-async fn close_cancels_a_concurrent_message_and_detaches_its_sender() -> Result<(), BackendError> {
+async fn close_cancels_a_concurrent_message_and_detaches_its_sender() -> Result<(), TestError> {
     timeout(LIMIT, async {
         let bus = WorkerBus::default();
         let mut options = WorkerOptions::default();
@@ -122,7 +124,7 @@ async fn close_cancels_a_concurrent_message_and_detaches_its_sender() -> Result<
         let in_flight = tokio::spawn(async move { sender.send("pending").await });
         assert_eq!(observed.recv().await, Some("message started"));
         session.close().await?;
-        assert!(in_flight.await?.is_err());
+        assert!(matches!(in_flight.await?, Err(BackendError::Detached)));
         let mut notes = [
             observed.recv().await.unwrap(),
             observed.recv().await.unwrap(),
@@ -132,7 +134,10 @@ async fn close_cancels_a_concurrent_message_and_detaches_its_sender() -> Result<
         let session = bus.attach_backend("backend", Some(LIMIT)).await?;
         let late = session.sender();
         drop(session);
-        assert!(late.send("too late").await.is_err());
+        assert!(matches!(
+            late.send("too late").await,
+            Err(BackendError::Detached)
+        ));
         assert_eq!(observed.recv().await, Some("detached"));
         bus.end("backend").await?;
         worker.join().await?;
@@ -142,8 +147,8 @@ async fn close_cancels_a_concurrent_message_and_detaches_its_sender() -> Result<
 }
 
 #[tokio::test]
-async fn timed_out_handshake_cancels_handler_and_preserves_refusal_reason(
-) -> Result<(), BackendError> {
+async fn timed_out_handshake_cancels_handler_and_preserves_refusal_reason() -> Result<(), TestError>
+{
     timeout(LIMIT, async {
         let bus = WorkerBus::default();
         let mut options = WorkerOptions::default();
@@ -162,10 +167,7 @@ async fn timed_out_handshake_cancels_handler_and_preserves_refusal_reason(
             .await
             .err()
             .unwrap();
-        assert_eq!(
-            err.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::TimedOut
-        );
+        assert!(matches!(err, BackendError::AttachTimeout));
         assert_eq!(observed.recv().await, Some("released"));
         bus.end("backend").await?;
         worker.join().await?;
@@ -190,7 +192,7 @@ async fn timed_out_handshake_cancels_handler_and_preserves_refusal_reason(
 
 #[tokio::test]
 async fn native_backend_bounds_its_queue_and_releases_one_attachment_on_detach(
-) -> Result<(), BackendError> {
+) -> Result<(), TestError> {
     use pipecat::worker::backend::backend_jobs;
     timeout(LIMIT, async {
         let bus = WorkerBus::default();
@@ -227,8 +229,9 @@ async fn native_backend_bounds_its_queue_and_releases_one_attachment_on_detach(
             },
         )?;
         let session = bus.attach_backend("backend", Some(LIMIT)).await?;
-        assert_eq!(session.capabilities().get("steering"), Some(&false));
-        assert_eq!(session.capabilities().get("progress"), Some(&true));
+        assert!(!session.capabilities().steering);
+        assert!(session.capabilities().progress);
+        assert!(session.capabilities().other.is_empty());
         assert!(bus
             .attach_backend("backend", Some(LIMIT))
             .await
@@ -256,7 +259,10 @@ async fn native_backend_bounds_its_queue_and_releases_one_attachment_on_detach(
             .contains("full"));
         session.close().await?;
         assert_eq!(events.recv().await, Some("hold released"));
-        assert!(sender.send("stale").await.is_err());
+        assert!(matches!(
+            sender.send("stale").await,
+            Err(BackendError::Detached)
+        ));
         let mut session = bus.attach_backend("backend", Some(LIMIT)).await?;
         assert_eq!(session.sender().send("new").await?, BackendActivity::Idle);
         assert_eq!(

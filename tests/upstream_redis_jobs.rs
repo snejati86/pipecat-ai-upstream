@@ -18,12 +18,12 @@ use pipecat::{
         ProcessorContext, TextFrame,
     },
     worker::{
-        JobEventKind, PipelineWorker, RedisJobStatus, RedisWorkerBus, WorkerBus, WorkerError,
-        WorkerOptions,
+        BusError, JobEventKind, NetworkJobOptions, PipelineWorker, RedisJobStatus, RedisWorkerBus,
+        WorkerBus, WorkerError, WorkerOptions,
     },
 };
 use redis::aio::MultiplexedConnection;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -35,6 +35,17 @@ type TestError = Box<dyn Error + Send + Sync>;
 const CHANNEL: &str = "pipecat:jobs:integration";
 const BOUND: Duration = Duration::from_secs(8);
 
+fn job_options(
+    payload: Option<Map<String, Value>>,
+    timeout: Option<Duration>,
+) -> NetworkJobOptions {
+    NetworkJobOptions {
+        payload,
+        timeout,
+        ..Default::default()
+    }
+}
+
 #[derive(Debug)]
 enum HandlerEvent {
     Started(String, u64),
@@ -44,8 +55,6 @@ enum HandlerEvent {
 #[tokio::test]
 #[ignore = "requires redis-server and python3 with pipecat-ai[redis]==1.18.0"]
 async fn rust_runs_and_cancels_official_python_jobs() -> Result<(), TestError> {
-    use std::io::ErrorKind;
-
     timeout(Duration::from_secs(45), async {
         let mut f = Fixture::start().await?;
         let mut peer = Command::new(
@@ -99,7 +108,12 @@ async fn rust_runs_and_cancels_official_python_jobs() -> Result<(), TestError> {
         ] {
             let job = f
                 .adapter
-                .start_job("rs-worker", "py-worker", name, payload, Some(BOUND))
+                .start_job(
+                    "rs-worker",
+                    "py-worker",
+                    name,
+                    job_options(payload, Some(BOUND)),
+                )
                 .await?;
             let result = timeout(BOUND, job.wait()).await??;
             assert_eq!(result.status, status);
@@ -107,7 +121,16 @@ async fn rust_runs_and_cancels_official_python_jobs() -> Result<(), TestError> {
         }
         let (job, mut updates) = f
             .adapter
-            .start_job_with_updates("rs-worker", "py-worker", "progress", None, Some(BOUND), 8)
+            .start_job_with_updates(
+                "rs-worker",
+                "py-worker",
+                "progress",
+                NetworkJobOptions {
+                    timeout: Some(BOUND),
+                    update_capacity: 8,
+                    ..Default::default()
+                },
+            )
             .await?;
         for (urgent, payload) in [(false, json!({"phase":"started"})), (true, Value::Null)] {
             let update = timeout(BOUND, updates.recv())
@@ -125,7 +148,12 @@ async fn rust_runs_and_cancels_official_python_jobs() -> Result<(), TestError> {
             let deadline = (path == "timeout").then_some(Duration::from_secs(1));
             let job = f
                 .adapter
-                .start_job("rs-worker", "py-worker", "hang", None, deadline)
+                .start_job(
+                    "rs-worker",
+                    "py-worker",
+                    "hang",
+                    job_options(None, deadline),
+                )
                 .await?;
             let id = job.id().to_owned();
             assert_eq!(
@@ -135,19 +163,19 @@ async fn rust_runs_and_cancels_official_python_jobs() -> Result<(), TestError> {
             if path == "drop" {
                 drop(job);
             } else {
-                let expected = if path == "explicit" {
+                let explicit = path == "explicit";
+                if explicit {
                     job.cancel();
-                    ErrorKind::Interrupted
-                } else {
-                    ErrorKind::TimedOut
-                };
+                }
                 let result = timeout(BOUND, job.wait()).await?;
                 let error = result.expect_err("the local caller must observe cancellation");
-                assert_eq!(
-                    error
-                        .downcast_ref::<std::io::Error>()
-                        .map(std::io::Error::kind),
-                    Some(expected)
+                assert!(
+                    match error {
+                        BusError::Cancelled => explicit,
+                        BusError::JobTimeout => !explicit,
+                        _ => false,
+                    },
+                    "{path}: {error}"
                 );
             }
             assert_eq!(
@@ -578,14 +606,13 @@ async fn stalled_text_delivery_allows_remote_cancellation_and_broker_loss_cleanu
 #[ignore = "requires redis-server"]
 async fn outbound_jobs_match_full_addresses_and_release_waiters_on_broker_loss(
 ) -> Result<(), TestError> {
-    use std::io::ErrorKind;
     timeout(Duration::from_secs(25), async {
         let mut f = Fixture::start().await?;
-        let missing = f.adapter.start_job("rs-worker", "absent", "echo", None, Some(Duration::from_millis(30))).await;
+        let missing = f.adapter.start_job("rs-worker", "absent", "echo", job_options(None, Some(Duration::from_millis(30)))).await;
         let error = missing.expect_err("discovery must share the deadline");
-        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), ErrorKind::TimedOut);
+        assert!(matches!(error, BusError::JobTimeout), "{error}");
         f.announce().await?;
-        let (job, mut updates) = f.adapter.start_job_with_updates("rs-worker", "raw-client", "echo", None, Some(BOUND), 1).await?;
+        let (job, mut updates) = f.adapter.start_job_with_updates("rs-worker", "raw-client", "echo", NetworkJobOptions { timeout: Some(BOUND), update_capacity: 1, ..Default::default() }).await?;
         // Let both lanes fill before consuming. Wrongly addressed updates must
         // not occupy a slot, and a full lane must not block the normal final.
         for (source, target, class, value) in [
@@ -626,15 +653,15 @@ async fn outbound_jobs_match_full_addresses_and_release_waiters_on_broker_loss(
 
         let mut active = Vec::new();
         for _ in 0..64 {
-            active.push(f.adapter.start_job("rs-worker", "raw-client", "hang", None, None).await?);
+            active.push(f.adapter.start_job("rs-worker", "raw-client", "hang", NetworkJobOptions::default()).await?);
         }
-        let overflow = f.adapter.start_job("rs-worker", "raw-client", "hang", None, None).await;
+        let overflow = f.adapter.start_job("rs-worker", "raw-client", "hang", NetworkJobOptions::default()).await;
         let error = overflow.expect_err("outgoing job capacity must be bounded");
-        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), ErrorKind::WouldBlock);
+        assert!(matches!(error, BusError::AtCapacity), "{error}");
         f.redis.kill().await?;
         for job in active {
             let error = timeout(BOUND, job.wait()).await?.unwrap_err();
-            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), ErrorKind::NotConnected);
+            assert!(matches!(error, BusError::Disconnected), "{error}");
         }
         assert!(f.adapter.shutdown().await.is_err());
         f.bus.end("rs-worker").await?;
@@ -660,30 +687,34 @@ async fn outgoing_job_cancellation_precedes_graceful_registry_withdrawal() -> Re
         caller.wait_ready().await?;
         let abandoned = f
             .adapter
-            .start_job("temporary", "raw-client", "hang", None, None)
+            .start_job(
+                "temporary",
+                "raw-client",
+                "hang",
+                NetworkJobOptions::default(),
+            )
             .await?;
         f.bus.end("temporary").await?;
         caller.join().await?;
         let error = abandoned.wait().await.unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::NotConnected
-        );
+        assert!(matches!(error, BusError::SourceStopped), "{error}");
         let mut sub = redis::Client::open(f.url.as_str())?
             .get_async_pubsub()
             .await?;
         sub.subscribe(CHANNEL).await?;
         let job = f
             .adapter
-            .start_job("rs-worker", "raw-client", "hang", None, None)
+            .start_job(
+                "rs-worker",
+                "raw-client",
+                "hang",
+                NetworkJobOptions::default(),
+            )
             .await?;
         let id = job.id().to_string();
         f.adapter.shutdown().await?;
         let error = job.wait().await.unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::NotConnected
-        );
+        assert!(matches!(error, BusError::Disconnected), "{error}");
         let mut messages = sub.on_message();
         let mut cancelled = false;
         while let Some(message) = messages.next().await {
@@ -731,8 +762,12 @@ async fn rust_peers_can_dispatch_immediately_after_runner_or_source_discovery(
         // The source was already advertised before this second runner subscribed.
         // Dispatch as soon as its target becomes visible, with no external barrier.
         let (started, adapter) = tokio::join!(
-            f.adapter
-                .start_job("rs-worker", "responder", "echo", None, Some(BOUND)),
+            f.adapter.start_job(
+                "rs-worker",
+                "responder",
+                "echo",
+                job_options(None, Some(BOUND))
+            ),
             RedisWorkerBus::connect(remote.clone(), &f.url, CHANNEL),
         );
         let adapter = adapter?;
@@ -749,7 +784,7 @@ async fn rust_peers_can_dispatch_immediately_after_runner_or_source_discovery(
             late.wait_ready().await?;
             let result = f
                 .adapter
-                .start_job("late", "responder", "echo", None, Some(BOUND))
+                .start_job("late", "responder", "echo", job_options(None, Some(BOUND)))
                 .await?
                 .wait()
                 .await?;
@@ -806,8 +841,8 @@ async fn rust_frontend_attaches_steers_and_reattaches_to_official_backend() -> R
                 .adapter
                 .attach_backend("rs-worker", "py-backend", Some(BOUND))
                 .await?;
-            assert_eq!(session.capabilities().get("steering"), Some(&true));
-            assert_eq!(session.capabilities().get("progress"), Some(&true));
+            assert!(session.capabilities().steering);
+            assert!(session.capabilities().progress);
             let sender = session.sender();
             if first {
                 let duplicate = f

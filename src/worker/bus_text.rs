@@ -1,73 +1,335 @@
 // Copyright (c) 2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! The Pipecat 1.18 worker-bus envelope for addressed text and streaming LLM responses.
+//! The Pipecat 1.18 worker-bus wire schema, and the codec for addressed text
+//! and streaming LLM responses.
+//!
+//! Peers wrap every typed value as `{"__type__": <class path>, "__data__": ...}`.
+//! The types here are that schema: each class path appears once, on the variant
+//! that both reads and writes it. Everything outside this codec works with
+//! frames, names and plain JSON objects.
 
+use std::{borrow::Cow, collections::HashMap};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::error::CodecError;
 use crate::frames::{
     Frame, FrameEnum, LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame, TextFrame,
 };
 use crate::processors::FrameDirection;
-use serde::Deserialize;
-use serde_json::{json, Value};
-use std::{collections::HashMap, io};
 
 pub(super) const LIMIT: usize = 64 * 1024;
-pub(super) const REGISTRY: &str = "pipecat.bus.messages.BusWorkerRegistryMessage";
-pub(super) const ENTRY: &str = "pipecat.registry.types.WorkerRegistryEntry";
-pub(super) const FRAME: &str = "pipecat.bus.messages.BusFrameMessage";
-pub(super) const TEXT: &str = "pipecat.frames.frames.TextFrame";
-const LLM_TEXT: &str = "pipecat.frames.frames.LLMTextFrame";
-const LLM_START: &str = "pipecat.frames.frames.LLMFullResponseStartFrame";
-const LLM_END: &str = "pipecat.frames.frames.LLMFullResponseEndFrame";
-pub(super) const DIRECTION: &str = "pipecat.processors.frame_processor.FrameDirection";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Tagged<T> {
-    #[serde(rename = "__type__")]
-    pub(super) kind: String,
-    #[serde(rename = "__data__")]
-    pub(super) data: T,
+/// Terminal result of a remotely dispatched Pipecat job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum JobStatus {
+    Completed,
+    Cancelled,
+    Failed,
+    Error,
 }
 
-#[derive(Deserialize)]
+/// Every bus message this crate reads or writes. The `id` and `name` fields
+/// that Python assigns to each object are accepted and never emitted.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "__type__", content = "__data__", deny_unknown_fields)]
+pub(super) enum Bus<'a> {
+    #[serde(rename = "pipecat.bus.messages.BusWorkerRegistryMessage")]
+    Registry(RegistryData<'a>),
+    #[serde(rename = "pipecat.bus.messages.BusWorkerReadyMessage")]
+    Ready(ReadyData),
+    #[serde(rename = "pipecat.bus.messages.BusFrameMessage")]
+    Frame(FrameEnvelope<'a>),
+    #[serde(rename = "pipecat.bus.messages.BusJobRequestMessage")]
+    JobRequest(JobRequestData<'a>),
+    #[serde(rename = "pipecat.bus.messages.BusJobCancelMessage")]
+    JobCancel(JobCancelData<'a>),
+    #[serde(rename = "pipecat.bus.messages.BusJobUpdateMessage")]
+    JobUpdate(JobUpdateData<'a>),
+    #[serde(rename = "pipecat.bus.messages.BusJobUpdateUrgentMessage")]
+    JobUpdateUrgent(JobUpdateData<'a>),
+    #[serde(rename = "pipecat.bus.messages.BusJobUpdateRequestMessage")]
+    JobUpdateRequest(JobAddressData<'a>),
+    #[serde(rename = "pipecat.bus.messages.BusJobResponseMessage")]
+    JobResponse(JobResponseData<'a>),
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FrameEnvelope {
-    source: String,
-    target: String,
-    frame: Box<Tagged<FrameData>>,
-    direction: Tagged<String>,
-    #[serde(rename = "bridge")]
-    _bridge: Option<()>,
-    #[serde(rename = "id")]
+pub(super) struct RegistryData<'a> {
+    pub source: Cow<'a, str>,
+    pub runner: Cow<'a, str>,
+    pub workers: Vec<RegistryEntry<'a>>,
+    /// A registry is addressed to every peer.
+    pub target: Option<()>,
+    #[serde(default, rename = "id", skip_serializing)]
+    pub _id: Option<u64>,
+    #[serde(default, rename = "name", skip_serializing)]
+    pub _name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "__type__", content = "__data__", deny_unknown_fields)]
+pub(super) enum RegistryEntry<'a> {
+    #[serde(rename = "pipecat.registry.types.WorkerRegistryEntry")]
+    Worker(RegistryWorker<'a>),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RegistryWorker<'a> {
+    pub name: Cow<'a, str>,
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub bridged: bool,
+    pub started_at: Option<f64>,
+}
+
+impl<'a> RegistryEntry<'a> {
+    pub(super) fn new(name: impl Into<Cow<'a, str>>, active: bool, bridged: bool) -> Self {
+        Self::Worker(RegistryWorker {
+            name: name.into(),
+            parent: None,
+            active,
+            bridged,
+            started_at: None,
+        })
+    }
+}
+
+/// One worker's own readiness announcement. Its `source` is the worker.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReadyData {
+    pub source: String,
+    pub runner: String,
+    pub target: Option<()>,
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub bridged: bool,
+    pub started_at: Option<f64>,
+    #[serde(default, rename = "id", skip_serializing)]
+    pub _id: Option<u64>,
+    #[serde(default, rename = "name", skip_serializing)]
+    pub _name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JobRequestData<'a> {
+    pub source: Cow<'a, str>,
+    pub target: Cow<'a, str>,
+    pub job_id: Cow<'a, str>,
+    pub job_name: Option<Cow<'a, str>>,
+    pub payload: Option<Map<String, Value>>,
+    #[serde(default, rename = "id", skip_serializing)]
+    pub _id: Option<u64>,
+    #[serde(default, rename = "name", skip_serializing)]
+    pub _name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JobCancelData<'a> {
+    pub source: Cow<'a, str>,
+    pub target: Cow<'a, str>,
+    pub job_id: Cow<'a, str>,
+    pub reason: Option<Cow<'a, str>>,
+    #[serde(default, rename = "id", skip_serializing)]
+    pub _id: Option<u64>,
+    #[serde(default, rename = "name", skip_serializing)]
+    pub _name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JobUpdateData<'a> {
+    pub source: Cow<'a, str>,
+    pub target: Cow<'a, str>,
+    pub job_id: Cow<'a, str>,
+    pub update: Option<Map<String, Value>>,
+    #[serde(default, rename = "id", skip_serializing)]
+    pub _id: Option<u64>,
+    #[serde(default, rename = "name", skip_serializing)]
+    pub _name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JobAddressData<'a> {
+    pub source: Cow<'a, str>,
+    pub target: Cow<'a, str>,
+    pub job_id: Cow<'a, str>,
+    #[serde(default, rename = "id", skip_serializing)]
+    pub _id: Option<u64>,
+    #[serde(default, rename = "name", skip_serializing)]
+    pub _name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JobResponseData<'a> {
+    pub source: Cow<'a, str>,
+    pub target: Cow<'a, str>,
+    pub job_id: Cow<'a, str>,
+    pub status: WireStatus,
+    pub response: Option<Map<String, Value>>,
+    #[serde(default, rename = "id", skip_serializing)]
+    pub _id: Option<u64>,
+    #[serde(default, rename = "name", skip_serializing)]
+    pub _name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "__type__", content = "__data__", deny_unknown_fields)]
+pub(super) enum WireStatus {
+    #[serde(rename = "pipecat.pipeline.job_context.JobStatus")]
+    Status(JobStatus),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FrameEnvelope<'a> {
+    source: Cow<'a, str>,
+    target: Cow<'a, str>,
+    frame: Box<WireFrame<'a>>,
+    direction: WireDirection,
+    /// Set on frames relayed by a bridge, which are not addressed to a worker.
+    bridge: Option<()>,
+    #[serde(default, rename = "id", skip_serializing)]
     _id: Option<u64>,
-    #[serde(rename = "name")]
+    #[serde(default, rename = "name", skip_serializing)]
     _name: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "__type__", content = "__data__", deny_unknown_fields)]
+enum WireFrame<'a> {
+    #[serde(rename = "pipecat.frames.frames.TextFrame")]
+    Text(FrameData<'a>),
+    #[serde(rename = "pipecat.frames.frames.LLMTextFrame")]
+    LlmText(FrameData<'a>),
+    #[serde(rename = "pipecat.frames.frames.LLMFullResponseStartFrame")]
+    LlmStart(FrameData<'a>),
+    #[serde(rename = "pipecat.frames.frames.LLMFullResponseEndFrame")]
+    LlmEnd(FrameData<'a>),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "__type__", content = "__data__", deny_unknown_fields)]
+enum WireDirection {
+    #[serde(rename = "pipecat.processors.frame_processor.FrameDirection")]
+    Direction(DirectionName),
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum DirectionName {
+    Upstream,
+    Downstream,
+}
+
+impl From<FrameDirection> for WireDirection {
+    fn from(direction: FrameDirection) -> Self {
+        Self::Direction(match direction {
+            FrameDirection::Upstream => DirectionName::Upstream,
+            FrameDirection::Downstream => DirectionName::Downstream,
+        })
+    }
+}
+
+impl From<WireDirection> for FrameDirection {
+    fn from(WireDirection::Direction(name): WireDirection) -> Self {
+        match name {
+            DirectionName::Upstream => Self::Upstream,
+            DirectionName::Downstream => Self::Downstream,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct FrameData {
-    #[serde(default, deserialize_with = "present")]
-    text: Option<String>,
+struct FrameData<'a> {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    text: Option<Cow<'a, str>>,
     skip_tts: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     includes_inter_frame_spaces: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     append_to_context: Option<bool>,
     #[serde(default = "yes")]
     interruptible: bool,
     pts: Option<u64>,
-    transport_source: Option<String>,
-    transport_destination: Option<String>,
+    transport_source: Option<Cow<'a, str>>,
+    transport_destination: Option<Cow<'a, str>>,
     #[serde(default)]
-    metadata: HashMap<String, Value>,
-    #[serde(rename = "broadcast_sibling_id")]
+    metadata: Cow<'a, HashMap<String, Value>>,
+    #[serde(default, rename = "broadcast_sibling_id", skip_serializing)]
     _sibling: Option<u64>,
-    #[serde(rename = "id")]
+    #[serde(default, rename = "id", skip_serializing)]
     _id: Option<u64>,
-    #[serde(rename = "name")]
+    #[serde(default, rename = "name", skip_serializing)]
     _name: Option<String>,
+}
+
+impl<'a> FrameData<'a> {
+    /// The fields of a response boundary, which carries no text.
+    fn boundary(frame: &'a FrameEnum, skip_tts: Option<bool>) -> Self {
+        Self {
+            text: None,
+            skip_tts,
+            includes_inter_frame_spaces: None,
+            append_to_context: None,
+            interruptible: true,
+            pts: frame.pts(),
+            transport_source: frame.transport_source().map(Cow::Borrowed),
+            transport_destination: frame.transport_destination().map(Cow::Borrowed),
+            metadata: Cow::Borrowed(frame.metadata()),
+            _sibling: None,
+            _id: None,
+            _name: None,
+        }
+    }
+
+    fn text(
+        frame: &'a FrameEnum,
+        text: &'a str,
+        skip_tts: Option<bool>,
+        includes_inter_frame_spaces: bool,
+        append_to_context: bool,
+    ) -> Self {
+        Self {
+            text: Some(Cow::Borrowed(text)),
+            includes_inter_frame_spaces: Some(includes_inter_frame_spaces),
+            append_to_context: Some(append_to_context),
+            ..Self::boundary(frame, skip_tts)
+        }
+    }
+
+    fn is_boundary(&self) -> bool {
+        self.text.is_none()
+            && self.includes_inter_frame_spaces.is_none()
+            && self.append_to_context.is_none()
+    }
 }
 
 // An omitted text-only field is valid on a boundary. Explicit null is not
@@ -106,7 +368,7 @@ pub(super) fn plain_object<'a>(
     })
 }
 
-impl FrameEnvelope {
+impl FrameEnvelope<'_> {
     pub(super) fn into_frame(self) -> Option<(String, String, FrameEnum, FrameDirection)> {
         let Self {
             source,
@@ -115,84 +377,77 @@ impl FrameEnvelope {
             direction,
             ..
         } = self;
-        if source.is_empty() || target.is_empty() || direction.kind != DIRECTION {
+        if source.is_empty() || target.is_empty() {
             return None;
         }
-        let direction = match direction.data.as_str() {
-            "UPSTREAM" => FrameDirection::Upstream,
-            "DOWNSTREAM" => FrameDirection::Downstream,
-            _ => return None,
-        };
-        let data = frame.data;
-        if !data.interruptible || !plain_object(&data.metadata, 0) {
-            return None;
-        }
-        let boundary = data.text.is_none()
-            && data.includes_inter_frame_spaces.is_none()
-            && data.append_to_context.is_none();
-        let mut frame: FrameEnum = match frame.kind.as_str() {
-            TEXT => {
-                let mut text = TextFrame::new(data.text?);
+        let (mut frame, data): (FrameEnum, FrameData) = match *frame {
+            WireFrame::Text(mut data) => {
+                let mut text = TextFrame::new(data.text.take()?);
                 text.skip_tts = data.skip_tts;
                 text.includes_inter_frame_spaces =
                     data.includes_inter_frame_spaces.unwrap_or(false);
                 text.append_to_context = data.append_to_context.unwrap_or(true);
-                text.into()
+                (text.into(), data)
             }
-            LLM_TEXT => {
-                let mut text = LLMTextFrame::new(data.text?);
+            WireFrame::LlmText(mut data) => {
+                let mut text = LLMTextFrame::new(data.text.take()?.into_owned());
                 text.skip_tts = data.skip_tts;
                 text.includes_inter_frame_spaces = data.includes_inter_frame_spaces.unwrap_or(true);
                 text.append_to_context = data.append_to_context.unwrap_or(true);
-                text.into()
+                (text.into(), data)
             }
-            LLM_START if boundary => {
+            WireFrame::LlmStart(data) if data.is_boundary() => {
                 let mut start = LLMFullResponseStartFrame::new();
                 start.skip_tts = data.skip_tts;
-                start.into()
+                (start.into(), data)
             }
-            LLM_END if boundary => {
+            WireFrame::LlmEnd(data) if data.is_boundary() => {
                 let mut end = LLMFullResponseEndFrame::new();
                 end.skip_tts = data.skip_tts;
-                end.into()
+                (end.into(), data)
             }
-            _ => return None,
+            WireFrame::LlmStart(_) | WireFrame::LlmEnd(_) => return None,
         };
-        frame.set_pts(data.pts);
-        frame.set_transport_source(data.transport_source);
-        frame.set_transport_destination(data.transport_destination);
-        if !data.metadata.is_empty() {
-            *frame.metadata_mut() = data.metadata;
+        if !data.interruptible || !plain_object(&*data.metadata, 0) {
+            return None;
         }
-        Some((source, target, frame, direction))
+        frame.set_pts(data.pts);
+        frame.set_transport_source(data.transport_source.map(Cow::into_owned));
+        frame.set_transport_destination(data.transport_destination.map(Cow::into_owned));
+        if !data.metadata.is_empty() {
+            *frame.metadata_mut() = data.metadata.into_owned();
+        }
+        Some((
+            source.into_owned(),
+            target.into_owned(),
+            frame,
+            direction.into(),
+        ))
     }
 }
 
+/// Read one message of the schema within the envelope limit.
+pub(super) fn parse(raw: &[u8]) -> Option<Bus<'static>> {
+    if raw.len() > LIMIT {
+        return None;
+    }
+    serde_json::from_slice(raw).ok()
+}
+
+/// Read an addressed frame envelope. Any other message yields `None`.
 pub(super) fn decode(raw: &[u8]) -> Option<(String, String, FrameEnum, FrameDirection)> {
-    if raw.len() > LIMIT {
-        return None;
+    match parse(raw)? {
+        Bus::Frame(envelope) => envelope.into_frame(),
+        _ => None,
     }
-    let envelope: Tagged<FrameEnvelope> = serde_json::from_slice(raw).ok()?;
-    if envelope.kind != FRAME {
-        return None;
-    }
-    envelope.data.into_frame()
 }
 
-pub(super) fn tagged(kind: &str, data: Value) -> Value {
-    json!({ "__type__": kind, "__data__": data })
-}
-
-pub(super) fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-pub(super) fn encode(value: Value) -> serde_json::Result<Vec<u8>> {
-    let raw = serde_json::to_vec(&value)?;
+/// Serialize one message within the envelope limit. Object keys are emitted
+/// in sorted order.
+pub(super) fn encode(message: &Bus<'_>) -> Result<Vec<u8>, CodecError> {
+    let raw = serde_json::to_vec(&serde_json::to_value(message)?)?;
     if raw.len() > LIMIT {
-        return Err(serde_json::Error::io(invalid(
-            "worker bus message exceeds 64 KiB",
-        )));
+        return Err(CodecError::TooLarge);
     }
     Ok(raw)
 }
@@ -218,145 +473,114 @@ pub(super) fn encode_frame(
     target: &str,
     frame: &FrameEnum,
     direction: FrameDirection,
-) -> io::Result<Vec<u8>> {
-    let (kind, mut data) = match frame {
-        FrameEnum::Text(f) => (
-            TEXT,
-            text_data(
-                &f.text,
-                f.skip_tts,
-                f.includes_inter_frame_spaces,
-                f.append_to_context,
-            ),
-        ),
-        FrameEnum::LLMText(f) => (
-            LLM_TEXT,
-            text_data(
-                &f.text,
-                f.skip_tts,
-                f.includes_inter_frame_spaces,
-                f.append_to_context,
-            ),
-        ),
-        FrameEnum::LLMFullResponseStart(f) => (LLM_START, json!({"skip_tts": f.skip_tts})),
-        FrameEnum::LLMFullResponseEnd(f) => (LLM_END, json!({"skip_tts": f.skip_tts})),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unsupported remote worker frame",
-            ))
+) -> Result<Vec<u8>, CodecError> {
+    let payload = match frame {
+        FrameEnum::Text(f) => WireFrame::Text(FrameData::text(
+            frame,
+            &f.text,
+            f.skip_tts,
+            f.includes_inter_frame_spaces,
+            f.append_to_context,
+        )),
+        FrameEnum::LLMText(f) => WireFrame::LlmText(FrameData::text(
+            frame,
+            &f.text,
+            f.skip_tts,
+            f.includes_inter_frame_spaces,
+            f.append_to_context,
+        )),
+        FrameEnum::LLMFullResponseStart(f) => {
+            WireFrame::LlmStart(FrameData::boundary(frame, f.skip_tts))
         }
+        FrameEnum::LLMFullResponseEnd(f) => {
+            WireFrame::LlmEnd(FrameData::boundary(frame, f.skip_tts))
+        }
+        _ => return Err(CodecError::UnsupportedFrame),
     };
     if source.is_empty() || target.is_empty() {
-        return Err(invalid("an addressed frame requires source and target"));
+        return Err(CodecError::MissingName(
+            "an addressed frame requires source and target",
+        ));
     }
     if !plain_object(frame.metadata(), 0) {
-        return Err(invalid("frame metadata must contain ordinary JSON values"));
+        return Err(CodecError::TypedValue("frame metadata"));
     }
-    let direction = match direction {
-        FrameDirection::Upstream => "UPSTREAM",
-        FrameDirection::Downstream => "DOWNSTREAM",
-    };
-    data["interruptible"] = json!(true);
-    data["pts"] = json!(frame.pts());
-    data["metadata"] = json!(frame.metadata());
-    data["transport_source"] = json!(frame.transport_source());
-    data["transport_destination"] = json!(frame.transport_destination());
-    let payload = tagged(kind, data);
-    Ok(encode(tagged(
-        FRAME,
-        json!({
-            "source": source, "target": target, "frame": payload,
-            "direction": tagged(DIRECTION, json!(direction)), "bridge": null
-        }),
-    ))?)
+    encode(&Bus::Frame(FrameEnvelope {
+        source: source.into(),
+        target: target.into(),
+        frame: Box::new(payload),
+        direction: direction.into(),
+        bridge: None,
+        _id: None,
+        _name: None,
+    }))
 }
 
-fn text_data(
-    text: &str,
-    skip_tts: Option<bool>,
-    includes_inter_frame_spaces: bool,
-    append_to_context: bool,
-) -> Value {
-    json!({
-        "text": text,
-        "skip_tts": skip_tts,
-        "includes_inter_frame_spaces": includes_inter_frame_spaces,
-        "append_to_context": append_to_context,
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Registry {
-    source: String,
-    runner: String,
-    workers: Vec<Tagged<RegistryWorker>>,
-    #[serde(rename = "target")]
-    _target: Option<()>,
-    #[serde(rename = "id")]
-    _id: Option<u64>,
-    #[serde(rename = "name")]
-    _name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegistryWorker {
-    name: String,
-    #[serde(rename = "parent")]
-    _parent: Option<String>,
-    #[serde(default, rename = "active")]
-    _active: bool,
-    #[serde(default, rename = "bridged")]
-    _bridged: bool,
-    #[serde(rename = "started_at")]
-    _started_at: Option<f64>,
-}
-
+/// Read the registry a proxy peer sends once `remote` is ready behind it.
 pub(super) fn proxy_ready(raw: &[u8], remote: &str) -> Option<super::WorkerReadyData> {
-    if raw.len() > LIMIT {
+    let Bus::Registry(registry) = parse(raw)? else {
         return None;
-    }
-    let message: Tagged<Registry> = serde_json::from_slice(raw).ok()?;
-    let registry = message.data;
-    if message.kind != REGISTRY
-        || registry.source.is_empty()
+    };
+    let mut names = registry
+        .workers
+        .iter()
+        .map(|RegistryEntry::Worker(worker)| &*worker.name);
+    if registry.source.is_empty()
         || registry.runner.is_empty()
-        || !registry
-            .workers
-            .iter()
-            .all(|entry| entry.kind == ENTRY && !entry.data.name.is_empty())
-        || !registry
-            .workers
-            .iter()
-            .any(|entry| entry.data.name == remote)
+        || names.clone().any(str::is_empty)
+        || !names.any(|name| name == remote)
     {
         return None;
     }
     Some(super::WorkerReadyData {
         worker_name: remote.into(),
-        runner: registry.runner,
+        runner: registry.runner.into_owned(),
     })
 }
 
-pub(super) fn proxy_registry(proxy: &str, runner: &str, worker: &str) -> io::Result<Vec<u8>> {
+pub(super) fn proxy_registry(
+    proxy: &str,
+    runner: &str,
+    worker: &str,
+) -> Result<Vec<u8>, CodecError> {
     if proxy.is_empty() || runner.is_empty() || worker.is_empty() {
-        return Err(invalid("empty proxy, runner or worker name"));
+        return Err(CodecError::MissingName(
+            "empty proxy, runner or worker name",
+        ));
     }
-    let entry = tagged(
-        ENTRY,
-        json!({ "name":worker, "parent":null, "active":false, "bridged":false, "started_at":null }),
-    );
-    Ok(encode(tagged(
-        REGISTRY,
-        json!({"source":proxy,"target":null,"runner":runner,"workers":[entry]}),
-    ))?)
+    encode(&Bus::Registry(RegistryData {
+        source: proxy.into(),
+        runner: runner.into(),
+        workers: vec![RegistryEntry::new(worker, false, false)],
+        target: None,
+        _id: None,
+        _name: None,
+    }))
+}
+
+/// Class paths and the typed-value wrapper as peers spell them, kept apart
+/// from the schema so tests pin the wire independently of it.
+#[cfg(test)]
+pub(super) mod testing {
+    use serde_json::{json, Value};
+
+    pub const REGISTRY: &str = "pipecat.bus.messages.BusWorkerRegistryMessage";
+    pub const ENTRY: &str = "pipecat.registry.types.WorkerRegistryEntry";
+    pub const TEXT: &str = "pipecat.frames.frames.TextFrame";
+    pub const LLM_TEXT: &str = "pipecat.frames.frames.LLMTextFrame";
+    pub const LLM_START: &str = "pipecat.frames.frames.LLMFullResponseStartFrame";
+    pub const LLM_END: &str = "pipecat.frames.frames.LLMFullResponseEndFrame";
+
+    pub fn tagged(kind: &str, data: Value) -> Value {
+        json!({ "__type__": kind, "__data__": data })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testing::*;
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn proxy_readiness_names_the_proxy_and_its_distinct_runner() {
@@ -479,11 +703,51 @@ mod tests {
         }
         let lifecycle = crate::frames::EndFrame::new().into();
         assert!(keep_local(&lifecycle));
+        assert!(matches!(
+            encode_frame("a", "b", &lifecycle, FrameDirection::Downstream),
+            Err(CodecError::UnsupportedFrame)
+        ));
+    }
+
+    #[test]
+    fn frame_and_proxy_registry_encoders_emit_pinned_bytes() {
+        let encoded = |frame: FrameEnum, direction| {
+            String::from_utf8(encode_frame("sender", "receiver", &frame, direction).unwrap())
+                .unwrap()
+        };
+        let (up, down) = (FrameDirection::Upstream, FrameDirection::Downstream);
+        let mut text = TextFrame::new(" Hei!");
+        text.set_pts(Some(1024));
+        text.metadata_mut().insert("turn".into(), json!(1));
+        text.metadata_mut()
+            .insert("tags".into(), json!(["fi", "en"]));
+        text.set_transport_source(Some("mic".into()));
+        text.set_transport_destination(Some("left".into()));
+        text.skip_tts = Some(false);
         assert_eq!(
-            encode_frame("a", "b", &lifecycle, FrameDirection::Downstream)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
+            encoded(text.into(), up),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"UPSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"append_to_context":true,"includes_inter_frame_spaces":false,"interruptible":true,"metadata":{"tags":["fi","en"],"turn":1},"pts":1024,"skip_tts":false,"text":" Hei!","transport_destination":"left","transport_source":"mic"},"__type__":"pipecat.frames.frames.TextFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            encoded(TextFrame::new("x").into(), down),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"DOWNSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"append_to_context":true,"includes_inter_frame_spaces":false,"interruptible":true,"metadata":{},"pts":null,"skip_tts":null,"text":"x","transport_destination":null,"transport_source":null},"__type__":"pipecat.frames.frames.TextFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            encoded(LLMTextFrame::new(" delta".into()).into(), down),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"DOWNSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"append_to_context":true,"includes_inter_frame_spaces":true,"interruptible":true,"metadata":{},"pts":null,"skip_tts":null,"text":" delta","transport_destination":null,"transport_source":null},"__type__":"pipecat.frames.frames.LLMTextFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            encoded(LLMFullResponseStartFrame::new().into(), down),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"DOWNSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"interruptible":true,"metadata":{},"pts":null,"skip_tts":null,"transport_destination":null,"transport_source":null},"__type__":"pipecat.frames.frames.LLMFullResponseStartFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            encoded(LLMFullResponseEndFrame::new().into(), up),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"UPSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"interruptible":true,"metadata":{},"pts":null,"skip_tts":null,"transport_destination":null,"transport_source":null},"__type__":"pipecat.frames.frames.LLMFullResponseEndFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            String::from_utf8(proxy_registry("rs-proxy", "rs-runner", "rs-worker").unwrap())
+                .unwrap(),
+            r#"{"__data__":{"runner":"rs-runner","source":"rs-proxy","target":null,"workers":[{"__data__":{"active":false,"bridged":false,"name":"rs-worker","parent":null,"started_at":null},"__type__":"pipecat.registry.types.WorkerRegistryEntry"}]},"__type__":"pipecat.bus.messages.BusWorkerRegistryMessage"}"#
         );
     }
 }

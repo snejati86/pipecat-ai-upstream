@@ -11,7 +11,7 @@ use futures_util::{
 };
 use serde_json::{Map, Value};
 
-use super::network_wire::{job_response, job_update, JobStatus};
+use super::wire::{job_response, job_update, JobStatus};
 use crate::worker::{JobEvent, JobEventKind, JobEvents, WorkerBus, WorkerError};
 
 const MAX_IN_FLIGHT: usize = 64;
@@ -43,7 +43,8 @@ impl Address {
             Err(WorkerError::JobCancelled(_) | WorkerError::Cancelled) => {
                 self.response(JobStatus::Cancelled, None)
             }
-            Err(WorkerError::Job(detail)) => self.error(detail),
+            // The requester receives the failure itself, without the local prefix.
+            Err(WorkerError::Job(failure)) => self.error(failure.to_string()),
             Err(error) => self.error(error.to_string()),
         }
     }
@@ -153,7 +154,8 @@ impl RemoteJobs {
         let fallback = address
             .error("job response must fit 64 KiB and contain an ordinary JSON object or null")?;
         let payload = payload.map_or(Value::Null, Value::Object);
-        let run = match bus.start_observed_job(&address.target, name, payload) {
+        let requests = Arc::new(Semaphore::new(0));
+        let run = match bus.start_observed_job(&address.target, name, payload, requests.clone()) {
             Ok(started) => started,
             Err(error) => return address.error(error.to_string()).or(Some(fallback)),
         };
@@ -161,7 +163,7 @@ impl RemoteJobs {
             address.clone(),
             Active {
                 id: run.group.id,
-                requests: run.update_requests,
+                requests,
             },
         );
         let request_address = address.clone();
