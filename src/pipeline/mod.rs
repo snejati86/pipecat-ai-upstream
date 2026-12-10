@@ -10,6 +10,7 @@ pub mod channel;
 mod observe;
 mod output_pump;
 pub mod parallel;
+mod processor_task;
 pub mod service_switcher;
 pub use channel::{
     ChannelPipeline, DirectedFrame, FlushError, PipelineOptions, PriorityReceiver, PrioritySender,

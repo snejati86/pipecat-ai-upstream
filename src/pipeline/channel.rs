@@ -19,8 +19,8 @@
 //!   for clean shutdown.
 //! - **CancellationToken**: Cooperative cancellation per generation.
 
+use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
-use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,12 +33,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
 
 use crate::frames::frame_enum::FrameEnum;
-use crate::frames::{FrameKind, PipelineFlushFrame};
+use crate::frames::{ErrorFrame, FrameKind, PipelineFlushFrame};
 use crate::observers::{Endpoint, Observer};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
 
 use super::observe::{self, Event, ObservedEdge, ObservedProcessor, ObserverQueue};
+use super::processor_task::ProcessorTask;
 use super::startup::{PipelineSetup, PipelineSetupError, ProcessorSetup, SetupProgress};
 
 // ---------------------------------------------------------------------------
@@ -175,11 +176,21 @@ impl PrioritySender {
 pub struct PriorityReceiver {
     priority_rx: mpsc::UnboundedReceiver<DirectedFrame>,
     data_rx: mpsc::Receiver<DirectedFrame>,
+    /// Uninterruptible frames kept by [`Self::discard_interruptible`], oldest
+    /// first. They are older than anything still in the data channel.
+    retained: VecDeque<DirectedFrame>,
 }
 
 impl PriorityReceiver {
-    /// Receive the next frame, preferring priority frames over data frames.
+    /// Receive the next frame: system frames first, then data in order.
     pub async fn recv(&mut self) -> Option<DirectedFrame> {
+        if !self.retained.is_empty() {
+            return self
+                .priority_rx
+                .try_recv()
+                .ok()
+                .or_else(|| self.retained.pop_front());
+        }
         tokio::select! {
             biased;
             Some(frame) = self.priority_rx.recv() => Some(frame),
@@ -193,43 +204,34 @@ impl PriorityReceiver {
         self.priority_rx
             .try_recv()
             .ok()
+            .or_else(|| self.retained.pop_front())
             .or_else(|| self.data_rx.try_recv().ok())
     }
 
-    /// Receive the next priority frame only.
+    /// Wait for the next system frame, leaving data frames queued.
     ///
-    /// This is an async blocking receive on the priority channel only.
-    /// Used by the two-level monitoring loop inside `tokio::select!` to check
-    /// for InterruptionFrame while a Heavy processor's `process()` is running.
+    /// The pipeline uses this to notice an interruption while a Heavy
+    /// processor's `process()` is still running.
     pub async fn recv_priority(&mut self) -> Option<DirectedFrame> {
         self.priority_rx.recv().await
     }
 
-    /// Drain the data channel, preserving uninterruptible frames.
+    /// Drop queued data frames that an interruption makes stale.
     ///
-    /// Returns `(preserved_frames, discarded_count)`. Preserved frames are
-    /// those for which `is_uninterruptible()` returns true (e.g.,
-    /// `FunctionCallResultFrame`, settings frames, `ErrorFrame`).
-    pub fn drain_data_selective(&mut self) -> (Vec<DirectedFrame>, usize) {
-        let mut preserved = Vec::new();
-        let mut discarded = 0usize;
-
+    /// Uninterruptible frames (function call results, settings updates, end
+    /// frames) stay queued in their original order and are returned by later
+    /// calls to [`Self::recv`]. System frames are untouched. Returns the
+    /// number of frames dropped.
+    pub fn discard_interruptible(&mut self) -> usize {
+        let mut discarded = 0;
         while let Ok(directed) = self.data_rx.try_recv() {
             if directed.frame.is_uninterruptible() {
-                preserved.push(directed);
+                self.retained.push_back(directed);
             } else {
                 discarded += 1;
             }
         }
-
-        // Also drain priority channel — all priority frames are preserved
-        // unconditionally. They were routed to the priority channel because
-        // they are system frames that should not be lost.
-        while let Ok(directed) = self.priority_rx.try_recv() {
-            preserved.push(directed);
-        }
-
-        (preserved, discarded)
+        discarded
     }
 }
 
@@ -248,6 +250,7 @@ fn priority_channel(data_capacity: usize) -> (PrioritySender, PriorityReceiver) 
         PriorityReceiver {
             priority_rx,
             data_rx,
+            retained: VecDeque::new(),
         },
     )
 }
@@ -260,24 +263,15 @@ fn priority_channel(data_capacity: usize) -> (PrioritySender, PriorityReceiver) 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Why a pipeline flush could not complete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FlushError {
     /// The pipeline closed or a processor discarded the probe.
+    #[error("the pipeline closed or did not forward the flush probe")]
     Closed,
     /// The probe did not complete within the caller's deadline.
+    #[error("the pipeline flush timed out")]
     TimedOut,
 }
-
-impl std::fmt::Display for FlushError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Closed => write!(f, "the pipeline closed or did not forward the flush probe"),
-            Self::TimedOut => write!(f, "the pipeline flush timed out"),
-        }
-    }
-}
-
-impl std::error::Error for FlushError {}
 
 #[derive(Clone, Default)]
 pub struct PipelineOptions {
@@ -345,7 +339,7 @@ impl ChannelPipeline {
     }
 
     /// Build a pipeline with explicit setup and observation options.
-    pub fn with_options(mut processors: Vec<Box<dyn Processor>>, options: PipelineOptions) -> Self {
+    pub fn with_options(processors: Vec<Box<dyn Processor>>, options: PipelineOptions) -> Self {
         let PipelineOptions {
             setup_timeout,
             observers,
@@ -409,29 +403,16 @@ impl ChannelPipeline {
             };
         }
 
-        // Create N+1 downstream channel pairs (input→proc[0]→...→proc[N-1]→output)
-        let mut down_txs: Vec<PrioritySender> = Vec::with_capacity(n + 1);
-        let mut down_rxs: Vec<Option<PriorityReceiver>> = Vec::with_capacity(n + 1);
-        // Channels sized by processor weight, plus a final output channel
-        let caps: Vec<usize> = processors
+        // N+1 downstream channels: input → proc[0] → … → proc[N-1] → output.
+        // Each is sized for the processor that reads it; the last is the output.
+        let (mut down_txs, mut down_rxs): (Vec<_>, Vec<_>) = processors
             .iter()
             .map(|p| data_channel_capacity(p.weight()))
             .chain(std::iter::once(64))
-            .collect();
-        for cap in caps {
-            let (tx, rx) = priority_channel(cap);
-            down_txs.push(tx);
-            down_rxs.push(Some(rx));
-        }
-
-        // Create N+1 upstream channel pairs
-        let mut up_txs: Vec<PrioritySender> = Vec::with_capacity(n + 1);
-        let mut up_rxs: Vec<Option<PriorityReceiver>> = Vec::with_capacity(n + 1);
-        for _ in 0..=n {
-            let (tx, rx) = priority_channel(32); // upstream is typically light traffic
-            up_txs.push(tx);
-            up_rxs.push(Some(rx));
-        }
+            .map(priority_channel)
+            .unzip();
+        // N+1 upstream channels. Upstream traffic is light.
+        let (mut up_txs, up_rxs): (Vec<_>, Vec<_>) = (0..=n).map(|_| priority_channel(32)).unzip();
 
         if let Some(queue) = &observer_queue {
             let mut addresses = Vec::with_capacity(n + 2);
@@ -460,50 +441,54 @@ impl ChannelPipeline {
         down_txs[n].flush_boundary = Some(FlushBoundary::Sink(up_txs[n].data_tx.clone()));
         up_txs[0].flush_boundary = Some(FlushBoundary::Source(down_txs[0].data_tx.clone()));
 
-        // Pipeline endpoints
-        let pipeline_input_tx = down_txs[0].clone();
-        let pipeline_output_rx = down_rxs[n].take();
+        // Pipeline endpoints. Processor i reads down_rxs[i] and up_rxs[i + 1];
+        // the remaining receiver on each side belongs to the caller.
+        let pipeline_output_rx = down_rxs.pop();
         let pipeline_output_tx = down_txs[n].clone();
-        let pipeline_upstream_rx = up_rxs[0].take();
+        let mut up_rxs = up_rxs.into_iter();
+        let pipeline_upstream_rx = up_rxs.next();
 
-        // Replace processors with NoopProcessor placeholders so we can take ownership
-        for i in 0..n {
-            let processor = std::mem::replace(
-                &mut processors[i],
-                Box::new(NoopProcessor) as Box<dyn Processor>,
-            );
-
-            let mut down_rx = down_rxs[i]
-                .take()
-                .expect("BUG: down_rx[i] already taken — loop invariant violated");
-            let mut up_rx = up_rxs[i + 1]
-                .take()
-                .expect("BUG: up_rx[i+1] already taken — loop invariant violated");
-            let downstream_tx = down_txs[i + 1].clone();
-            let upstream_tx = up_txs[i].clone();
+        let inputs = down_rxs.into_iter().zip(up_rxs);
+        for (i, (processor, (input, upstream_input))) in
+            processors.into_iter().zip(inputs).enumerate()
+        {
             let token = cancel_token.clone();
 
-            // ProcessorContext uses unbounded channels to prevent deadlock.
-            // After each process() call, we drain these into priority channels.
-            let (ctx_down_tx, mut ctx_down_rx) = mpsc::unbounded_channel::<FrameEnum>();
-            let (ctx_up_tx, mut ctx_up_rx) = mpsc::unbounded_channel::<FrameEnum>();
-            let ctx = ProcessorContext::new(ctx_down_tx, ctx_up_tx, token.clone(), generation_id);
+            // The context's channels are unbounded so a processor never blocks
+            // on its own output; the task forwards them to the bounded
+            // channels between process() calls.
+            let (output_tx, output) = mpsc::unbounded_channel();
+            let (upstream_output_tx, upstream_output) = mpsc::unbounded_channel();
+            let mut ctx =
+                ProcessorContext::new(output_tx, upstream_output_tx, token.clone(), generation_id);
+            ctx.tracing_context = tracing_context.clone();
 
-            let is_heavy = processor.weight() == ProcessorWeight::Heavy;
+            let name: Arc<str> = processor.name().into();
+            let weight = processor.weight();
             let observer = observer_queue.clone();
-            let mut processor: Box<dyn Processor> = match &observer {
+            let processor: Box<dyn Processor> = match &observer {
                 Some(queue) => Box::new(ObservedProcessor::new(processor, queue.clone())),
                 None => processor,
             };
-            let mut ctx = ctx;
-            ctx.tracing_context = tracing_context.clone();
+            let mut task = ProcessorTask {
+                name,
+                processor,
+                ctx,
+                input,
+                upstream_input,
+                output,
+                upstream_output,
+                downstream: down_txs[i + 1].clone(),
+                upstream: up_txs[i].clone(),
+                cancel: token.clone(),
+            };
             let progress = progress.clone();
             let setup_complete = setup_complete.clone();
-            let output = pipeline_output_tx.clone();
+            let pipeline_output = pipeline_output_tx.clone();
             join_set.spawn(async move {
                 let started_at = time_origin.elapsed();
                 let setup = async {
-                    let setup = AssertUnwindSafe(processor.setup()).catch_unwind();
+                    let setup = AssertUnwindSafe(task.processor.setup()).catch_unwind();
                     match setup_timeout {
                         Some(timeout) => tokio::time::timeout(timeout, setup).await.map_err(|_| ()),
                         None => Ok(setup.await),
@@ -516,10 +501,14 @@ impl ChannelPipeline {
                 };
                 let failure = match result {
                     Some(Ok(Ok(()))) => None,
-                    Some(Ok(Err(_))) => Some(PipelineSetupError::Panicked { processor: processor.name().into() }),
-                    Some(Err(())) => Some(PipelineSetupError::TimedOut { processor: processor.name().into() }),
+                    Some(Ok(Err(_))) => Some(PipelineSetupError::Panicked {
+                        processor: task.name.to_string(),
+                    }),
+                    Some(Err(())) => Some(PipelineSetupError::TimedOut {
+                        processor: task.name.to_string(),
+                    }),
                     None => {
-                        processor.cleanup().await;
+                        task.cleanup().await;
                         return;
                     }
                 };
@@ -532,15 +521,20 @@ impl ChannelPipeline {
                         state.failure = Some(error.clone());
                         true
                     });
-                    output.send(crate::frames::ErrorFrame::new(error.to_string(), true).into(), FrameDirection::Downstream).await;
+                    pipeline_output
+                        .send(
+                            ErrorFrame::new(error.to_string(), true).into(),
+                            FrameDirection::Downstream,
+                        )
+                        .await;
                     token.cancel();
-                    processor.cleanup().await;
+                    task.cleanup().await;
                     return;
                 }
 
                 let timing = ProcessorSetup {
-                    processor_id: processor.id(),
-                    processor_name: processor.name().into(),
+                    processor_id: task.processor.id(),
+                    processor_name: task.name.to_string(),
                     started_at,
                     finished_at: time_origin.elapsed(),
                 };
@@ -555,317 +549,33 @@ impl ChannelPipeline {
                             let mut processors = state.timings.clone();
                             processors.sort_by_key(|timing| timing.started_at);
                             queue.emit(Event::PipelineSetup(PipelineSetup {
-                                elapsed: time_origin.elapsed(), processors,
+                                elapsed: time_origin.elapsed(),
+                                processors,
                             }));
                         }
                         setup_complete.cancel();
                     }
                 });
+                // Frames wait until every processor is ready.
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => {
-                        processor.cleanup().await;
+                        task.cleanup().await;
                         return;
                     }
                     _ = setup_complete.cancelled() => {}
                 }
-                tracing::debug!(
-                    processor = %processor.name(),
-                    weight = %if is_heavy { "Heavy" } else { "Light/Standard" },
-                    "Pipeline: processor started"
-                );
+                tracing::debug!(processor = %task.name, ?weight, "Pipeline: processor started");
 
-                'outer: loop {
-                    // Wait for next input frame, background output, or cancellation.
-                    // Background output (ctx channels) is also polled so that frames
-                    // produced by processor-internal tasks (e.g. WS reader loops)
-                    // are forwarded even when no input frames are arriving.
-                    let directed = tokio::select! {
-                        biased;
-                        _ = token.cancelled() => break,
-                        Some(d) = down_rx.recv() => d,
-                        Some(d) = up_rx.recv() => d,
-                        Some(frame) = ctx_down_rx.recv() => {
-                            downstream_tx.send(frame, FrameDirection::Downstream).await;
-                            continue;
-                        }
-                        Some(frame) = ctx_up_rx.recv() => {
-                            upstream_tx.send(frame, FrameDirection::Upstream).await;
-                            continue;
-                        }
-                        else => break,
-                    };
+                task.run().await;
 
-                    tracing::trace!(
-                        processor = %processor.name(),
-                        frame = %directed.frame,
-                        direction = ?directed.direction,
-                        "Pipeline: dispatching"
-                    );
-
-                    if is_heavy {
-                        // --- Heavy processor: two-level monitoring ---
-                        // Race process() against the priority channel so we can
-                        // detect InterruptionFrame while process() is blocked
-                        // (e.g., streaming an LLM SSE response).
-
-                        // Fresh interruption token for this process() call
-                        let interrupt_token = CancellationToken::new();
-                        ctx.set_interruption_token(interrupt_token.clone());
-
-                        // Capture processor name before the mutable borrow
-                        let proc_name = processor.name().to_string();
-
-                        let mut buffered_priority: Vec<DirectedFrame> = Vec::new();
-
-                        // Result of the inner monitoring loop.
-                        // The process future borrows &mut processor, so all
-                        // post-interruption processor access must happen after
-                        // this block scope ends and the borrow is released.
-                        enum MonitorResult {
-                            Completed,
-                            Interrupted(DirectedFrame),
-                            Cancelled,
-                            Panicked(String),
-                        }
-
-                        let result = {
-                            let mut process_fut = pin!(
-                                AssertUnwindSafe(
-                                    processor.process(directed.frame, directed.direction, &ctx)
-                                )
-                                .catch_unwind()
-                            );
-
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    _ = token.cancelled() => break MonitorResult::Cancelled,
-                                    panic_result = &mut process_fut => {
-                                        if let Err(panic_info) = panic_result {
-                                            let msg = if let Some(s) = panic_info.downcast_ref::<&str>() {
-                                                s.to_string()
-                                            } else if let Some(s) = panic_info.downcast_ref::<String>() {
-                                                s.clone()
-                                            } else {
-                                                "unknown panic".to_string()
-                                            };
-                                            break MonitorResult::Panicked(msg);
-                                        }
-                                        break MonitorResult::Completed;
-                                    }
-                                    Some(pf) = down_rx.recv_priority() => {
-                                        if matches!(pf.frame, FrameEnum::Interruption(_)) {
-                                            tracing::debug!(
-                                                processor = %proc_name,
-                                                "Pipeline: InterruptionFrame detected during Heavy process()"
-                                            );
-
-                                            // Signal the processor to break out early
-                                            interrupt_token.cancel();
-
-                                            // Wait for process() to finish cooperatively
-                                            // (catch_unwind wraps this too)
-                                            let _ = process_fut.await;
-
-                                            break MonitorResult::Interrupted(pf);
-                                        } else {
-                                            // Non-interruption priority frame: buffer for later
-                                            buffered_priority.push(pf);
-                                        }
-                                    }
-                                    // Forward ctx output immediately during Heavy process()
-                                    // so streaming frames (e.g. LLM tokens, TTS audio chunks)
-                                    // reach downstream processors without waiting for process()
-                                    // to complete.
-                                    Some(frame) = ctx_down_rx.recv() => {
-                                        downstream_tx.send(frame, FrameDirection::Downstream).await;
-                                    }
-                                    Some(frame) = ctx_up_rx.recv() => {
-                                        upstream_tx.send(frame, FrameDirection::Upstream).await;
-                                    }
-                                }
-                            }
-                        };
-                        // process_fut is dropped here — processor borrow released.
-
-                        match result {
-                            MonitorResult::Cancelled => break 'outer,
-                            MonitorResult::Panicked(msg) => {
-                                tracing::error!(
-                                    processor = %proc_name,
-                                    "Processor panicked: {msg}"
-                                );
-                                // Send directly to downstream priority channel (not
-                                // through ctx) because we're about to break out of the
-                                // loop and the context drain won't run.
-                                downstream_tx.send(
-                                    FrameEnum::Error(crate::frames::ErrorFrame::new(
-                                        format!("Processor {proc_name} panicked: {msg}"),
-                                        true,
-                                    )),
-                                    FrameDirection::Downstream,
-                                ).await;
-                                break 'outer;
-                            }
-                            MonitorResult::Interrupted(int_frame) => {
-                                // Activate flush: any background tasks pushing
-                                // data frames through this sender will have them
-                                // silently dropped until we finish processing the
-                                // interruption.
-                                downstream_tx.start_flush();
-
-                                // Drain stale context output selectively
-                                let mut ctx_discarded = 0usize;
-                                while let Ok(frame) = ctx_down_rx.try_recv() {
-                                    if frame.is_uninterruptible() {
-                                        downstream_tx.send(frame, FrameDirection::Downstream).await;
-                                    } else {
-                                        ctx_discarded += 1;
-                                    }
-                                }
-                                while let Ok(frame) = ctx_up_rx.try_recv() {
-                                    if frame.is_uninterruptible() {
-                                        upstream_tx.send(frame, FrameDirection::Upstream).await;
-                                    } else {
-                                        ctx_discarded += 1;
-                                    }
-                                }
-                                if ctx_discarded > 0 {
-                                    tracing::debug!(
-                                        processor = %proc_name,
-                                        ctx_discarded,
-                                        "Pipeline: drained stale context output frames"
-                                    );
-                                }
-
-                                // Drain stale data channel selectively
-                                let (preserved, discarded) = down_rx.drain_data_selective();
-                                if discarded > 0 {
-                                    tracing::debug!(
-                                        processor = %proc_name,
-                                        discarded,
-                                        preserved = preserved.len(),
-                                        "Pipeline: drained stale data frames"
-                                    );
-                                }
-
-                                // Re-inject preserved frames in their original direction
-                                for pf in preserved {
-                                    match pf.direction {
-                                        FrameDirection::Downstream => {
-                                            downstream_tx.send(pf.frame, pf.direction).await;
-                                        }
-                                        FrameDirection::Upstream => {
-                                            upstream_tx.send(pf.frame, pf.direction).await;
-                                        }
-                                    }
-                                }
-
-                                // Dispatch InterruptionFrame to process() for cleanup
-                                ctx.set_interruption_token(CancellationToken::new());
-                                processor.process(
-                                    int_frame.frame,
-                                    int_frame.direction,
-                                    &ctx,
-                                ).await;
-
-                                // Drain context output from interruption dispatch.
-                                // NOTE: Flush is still active here by design. Any
-                                // interruptible data frames emitted during InterruptionFrame
-                                // processing will be dropped by the flush gate. This is
-                                // intentional — the processor should only emit control/system
-                                // frames during interruption handling.
-                                while let Ok(frame) = ctx_down_rx.try_recv() {
-                                    downstream_tx.send(frame, FrameDirection::Downstream).await;
-                                }
-                                while let Ok(frame) = ctx_up_rx.try_recv() {
-                                    upstream_tx.send(frame, FrameDirection::Upstream).await;
-                                }
-
-                                // Deactivate flush: interruption processing is
-                                // complete, data frames may flow normally again.
-                                downstream_tx.stop_flush();
-
-                                // Re-dispatch any buffered priority frames
-                                for pf in buffered_priority.drain(..) {
-                                    processor.process(pf.frame, pf.direction, &ctx).await;
-                                    while let Ok(frame) = ctx_down_rx.try_recv() {
-                                        downstream_tx.send(frame, FrameDirection::Downstream).await;
-                                    }
-                                    while let Ok(frame) = ctx_up_rx.try_recv() {
-                                        upstream_tx.send(frame, FrameDirection::Upstream).await;
-                                    }
-                                }
-
-                                continue;
-                            }
-                            MonitorResult::Completed => {
-                                // Re-dispatch any buffered priority frames
-                                for pf in buffered_priority.drain(..) {
-                                    processor.process(pf.frame, pf.direction, &ctx).await;
-                                    while let Ok(frame) = ctx_down_rx.try_recv() {
-                                        downstream_tx.send(frame, FrameDirection::Downstream).await;
-                                    }
-                                    while let Ok(frame) = ctx_up_rx.try_recv() {
-                                        upstream_tx.send(frame, FrameDirection::Upstream).await;
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        // --- Light/Standard: simple direct call ---
-                        let result = AssertUnwindSafe(
-                            processor.process(directed.frame, directed.direction, &ctx),
-                        )
-                        .catch_unwind()
-                        .await;
-
-                        if let Err(panic_info) = result {
-                            let msg = if let Some(s) = panic_info.downcast_ref::<&str>() {
-                                s.to_string()
-                            } else if let Some(s) = panic_info.downcast_ref::<String>() {
-                                s.clone()
-                            } else {
-                                "unknown panic".to_string()
-                            };
-                            tracing::error!(
-                                processor = %processor,
-                                "Processor panicked: {msg}"
-                            );
-                            // Send directly to downstream priority channel (not
-                            // through ctx) because we're about to break out of the
-                            // loop and the context drain won't run.
-                            downstream_tx.send(
-                                FrameEnum::Error(crate::frames::ErrorFrame::new(
-                                    format!("Processor {} panicked: {msg}", processor.name()),
-                                    true,
-                                )),
-                                FrameDirection::Downstream,
-                            ).await;
-                            break;
-                        }
-                    }
-
-                    // Drain all context output into priority channels before
-                    // accepting the next input. This ensures correct ordering:
-                    // all output from processing frame N is forwarded before
-                    // frame N+1 is consumed.
-                    while let Ok(frame) = ctx_down_rx.try_recv() {
-                        downstream_tx.send(frame, FrameDirection::Downstream).await;
-                    }
-                    while let Ok(frame) = ctx_up_rx.try_recv() {
-                        upstream_tx.send(frame, FrameDirection::Upstream).await;
-                    }
-                }
-
-                processor.cleanup().await;
-                tracing::debug!(processor = %processor.name(), "Pipeline: processor stopped");
+                task.cleanup().await;
+                tracing::debug!(processor = %task.name, "Pipeline: processor stopped");
             });
         }
 
         Self {
-            input_tx: pipeline_input_tx,
+            input_tx: down_txs[0].clone(),
             upstream_input_tx: up_txs[n].clone(),
             output_rx: pipeline_output_rx,
             upstream_rx: pipeline_upstream_rx,
@@ -979,38 +689,6 @@ impl ChannelPipeline {
                 tracing::error!("ChannelPipeline: processor task panicked during shutdown: {e}");
             }
         }
-    }
-}
-
-/// A no-op processor used as a placeholder during construction.
-struct NoopProcessor;
-
-impl std::fmt::Debug for NoopProcessor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "NoopProcessor")
-    }
-}
-
-impl std::fmt::Display for NoopProcessor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Noop")
-    }
-}
-
-#[async_trait::async_trait]
-impl Processor for NoopProcessor {
-    fn name(&self) -> &str {
-        "Noop"
-    }
-    fn id(&self) -> u64 {
-        0
-    }
-    async fn process(
-        &mut self,
-        _frame: FrameEnum,
-        _direction: FrameDirection,
-        _ctx: &ProcessorContext,
-    ) {
     }
 }
 
@@ -1697,54 +1375,58 @@ mod tests {
         pipeline.shutdown().await;
     }
 
-    // -- drain_data_selective tests -------------------------------------------
+    // -- discard_interruptible tests ------------------------------------------
 
     #[tokio::test]
-    async fn test_drain_data_selective_preserves_uninterruptible() {
+    async fn discard_interruptible_keeps_uninterruptible_frames_in_order() {
+        use crate::frames::{CancelFrame, FrameType, StopFrame};
+
         let (tx, mut rx) = priority_channel(64);
+        for frame in [
+            FrameEnum::Text(TextFrame::new("stale")),
+            FrameEnum::End(EndFrame::new()),
+            FrameEnum::Text(TextFrame::new("also stale")),
+            FrameEnum::Stop(StopFrame::new()),
+        ] {
+            tx.send(frame, FrameDirection::Downstream).await;
+        }
 
-        // Send a mix of data and uninterruptible frames
-        tx.send(
-            FrameEnum::Text(TextFrame::new("discard me")),
-            FrameDirection::Downstream,
-        )
-        .await;
-        tx.send(FrameEnum::End(EndFrame::new()), FrameDirection::Downstream)
+        assert_eq!(rx.discard_interruptible(), 2);
+
+        // Frames sent after the interruption queue behind the retained ones,
+        // and system frames still jump ahead of both.
+        tx.send(TextFrame::new("fresh").into(), FrameDirection::Downstream)
             .await;
-        tx.send(
-            FrameEnum::Text(TextFrame::new("discard too")),
-            FrameDirection::Downstream,
-        )
-        .await;
-        tx.send(
-            FrameEnum::Error(crate::frames::ErrorFrame::new("keep me", false)),
-            FrameDirection::Downstream,
-        )
-        .await;
-
-        // Give channels time to deliver
-        tokio::task::yield_now().await;
-
-        let (preserved, discarded) = rx.drain_data_selective();
-
-        assert_eq!(discarded, 2, "should discard 2 TextFrames");
+        tx.send(CancelFrame::default().into(), FrameDirection::Downstream)
+            .await;
+        let mut order = Vec::new();
+        while let Some(directed) = rx.try_recv() {
+            order.push(directed.frame.frame_type());
+        }
         assert_eq!(
-            preserved.len(),
-            2,
-            "should preserve EndFrame and ErrorFrame"
+            order,
+            [
+                FrameType::Cancel,
+                FrameType::End,
+                FrameType::Stop,
+                FrameType::Text
+            ]
         );
-
-        let names: Vec<&str> = preserved.iter().map(|p| p.frame.name()).collect();
-        assert!(names.contains(&"EndFrame"));
-        assert!(names.contains(&"ErrorFrame"));
     }
 
     #[tokio::test]
-    async fn test_drain_data_selective_empty_channel() {
-        let (_tx, mut rx) = priority_channel(64);
-        let (preserved, discarded) = rx.drain_data_selective();
-        assert_eq!(preserved.len(), 0);
-        assert_eq!(discarded, 0);
+    async fn recv_yields_retained_frames_before_waiting_for_new_data() {
+        let (tx, mut rx) = priority_channel(64);
+        tx.send(EndFrame::new().into(), FrameDirection::Downstream)
+            .await;
+        assert_eq!(rx.discard_interruptible(), 0);
+        let received = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("a retained frame must not wait for new input")
+            .unwrap();
+        assert!(matches!(received.frame, FrameEnum::End(_)));
+        assert_eq!(rx.discard_interruptible(), 0);
+        assert!(rx.try_recv().is_none());
     }
 
     // -- Heavy processor interruption tests -----------------------------------
@@ -2210,5 +1892,238 @@ mod tests {
         }
 
         pipeline.shutdown().await;
+    }
+
+    // -- Processor task regression tests --------------------------------------
+
+    /// A Heavy processor that blocks on text until interrupted, records every
+    /// frame it is handed, and panics on one chosen frame type.
+    struct ScriptedHeavy {
+        panic_on: Option<crate::frames::FrameType>,
+        seen: mpsc::UnboundedSender<crate::frames::FrameType>,
+    }
+
+    impl ScriptedHeavy {
+        fn pipeline(
+            panic_on: Option<crate::frames::FrameType>,
+        ) -> (
+            ChannelPipeline,
+            PriorityReceiver,
+            mpsc::UnboundedReceiver<crate::frames::FrameType>,
+        ) {
+            let (seen, seen_rx) = mpsc::unbounded_channel();
+            let mut pipeline = ChannelPipeline::new(vec![Box::new(Self { panic_on, seen })]);
+            let output = pipeline.take_output().unwrap();
+            (pipeline, output, seen_rx)
+        }
+    }
+
+    impl std::fmt::Debug for ScriptedHeavy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ScriptedHeavy")
+        }
+    }
+    impl std::fmt::Display for ScriptedHeavy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ScriptedHeavy")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Processor for ScriptedHeavy {
+        fn name(&self) -> &str {
+            "ScriptedHeavy"
+        }
+        fn id(&self) -> u64 {
+            7
+        }
+        fn weight(&self) -> ProcessorWeight {
+            ProcessorWeight::Heavy
+        }
+
+        async fn process(
+            &mut self,
+            frame: FrameEnum,
+            _direction: FrameDirection,
+            ctx: &ProcessorContext,
+        ) {
+            let frame_type = frame.frame_type();
+            self.seen.send(frame_type).unwrap();
+            if self.panic_on == Some(frame_type) {
+                panic!("scripted panic on {frame_type}");
+            }
+            if let FrameEnum::Text(text) = &frame {
+                if text.text == "block" {
+                    tokio::select! {
+                        _ = ctx.interruption_token().cancelled() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    return;
+                }
+            }
+            ctx.send_downstream(frame);
+        }
+    }
+
+    async fn next_frame(output: &mut PriorityReceiver) -> FrameEnum {
+        tokio::time::timeout(Duration::from_secs(2), output.recv())
+            .await
+            .expect("timed out waiting for pipeline output")
+            .expect("pipeline output closed")
+            .frame
+    }
+
+    async fn wait_until_seen(
+        seen: &mut mpsc::UnboundedReceiver<crate::frames::FrameType>,
+        expected: crate::frames::FrameType,
+    ) {
+        let got = tokio::time::timeout(Duration::from_secs(2), seen.recv())
+            .await
+            .expect("timed out waiting for the processor")
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn heavy_panic_while_handling_an_interruption_is_reported() {
+        use crate::frames::{FrameType, InterruptionFrame};
+
+        let (pipeline, mut output, mut seen) =
+            ScriptedHeavy::pipeline(Some(FrameType::Interruption));
+        pipeline.send(TextFrame::new("block").into()).await;
+        wait_until_seen(&mut seen, FrameType::Text).await;
+        pipeline.send(InterruptionFrame::new().into()).await;
+
+        let FrameEnum::Error(error) = next_frame(&mut output).await else {
+            panic!("expected a fatal error frame");
+        };
+        assert!(error.fatal);
+        assert!(
+            error.error.contains("scripted panic on InterruptionFrame"),
+            "{}",
+            error.error
+        );
+        pipeline.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn heavy_panic_on_a_deferred_system_frame_is_reported() {
+        use crate::frames::{FrameType, InterruptionFrame, UserStartedSpeakingFrame};
+
+        let (pipeline, mut output, mut seen) =
+            ScriptedHeavy::pipeline(Some(FrameType::UserStartedSpeaking));
+        pipeline.send(TextFrame::new("block").into()).await;
+        wait_until_seen(&mut seen, FrameType::Text).await;
+        // Deferred until the blocked call returns, which the interruption forces.
+        pipeline.send(UserStartedSpeakingFrame::new().into()).await;
+        pipeline.send(InterruptionFrame::new().into()).await;
+
+        assert!(matches!(
+            next_frame(&mut output).await,
+            FrameEnum::Interruption(_)
+        ));
+        let FrameEnum::Error(error) = next_frame(&mut output).await else {
+            panic!("expected a fatal error frame");
+        };
+        assert!(error.fatal);
+        assert!(
+            error
+                .error
+                .contains("scripted panic on UserStartedSpeakingFrame"),
+            "{}",
+            error.error
+        );
+        pipeline.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn uninterruptible_input_is_processed_after_an_interruption() {
+        use crate::frames::{FrameType, InterruptionFrame, StopFrame};
+
+        let (pipeline, mut output, mut seen) = ScriptedHeavy::pipeline(None);
+        pipeline.send(TextFrame::new("block").into()).await;
+        wait_until_seen(&mut seen, FrameType::Text).await;
+        // Queued behind the blocked call: one frame that must survive the
+        // interruption and one that must not.
+        pipeline.send(StopFrame::new().into()).await;
+        pipeline.send(TextFrame::new("stale").into()).await;
+        pipeline.send(InterruptionFrame::new().into()).await;
+
+        assert!(matches!(
+            next_frame(&mut output).await,
+            FrameEnum::Interruption(_)
+        ));
+        assert!(matches!(next_frame(&mut output).await, FrameEnum::Stop(_)));
+        // The processor itself handled the surviving frame, in order, and the
+        // stale text never reached it.
+        wait_until_seen(&mut seen, FrameType::Interruption).await;
+        wait_until_seen(&mut seen, FrameType::Stop).await;
+        pipeline.send(TextFrame::new("fresh").into()).await;
+        assert!(
+            matches!(next_frame(&mut output).await, FrameEnum::Text(text) if text.text == "fresh")
+        );
+        wait_until_seen(&mut seen, FrameType::Text).await;
+        assert!(seen.try_recv().is_err());
+        pipeline.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_frame_ends_a_heavy_call_early() {
+        use crate::frames::{CancelFrame, FrameType};
+
+        let (pipeline, mut output, mut seen) = ScriptedHeavy::pipeline(None);
+        pipeline.send(TextFrame::new("block").into()).await;
+        wait_until_seen(&mut seen, FrameType::Text).await;
+        pipeline.send(CancelFrame::default().into()).await;
+
+        // Without the early exit this would wait out the 30 second call.
+        assert!(matches!(
+            next_frame(&mut output).await,
+            FrameEnum::Cancel(_)
+        ));
+        pipeline.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn panic_during_cleanup_is_contained() {
+        struct PanicsOnCleanup;
+        impl std::fmt::Debug for PanicsOnCleanup {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("PanicsOnCleanup")
+            }
+        }
+        impl std::fmt::Display for PanicsOnCleanup {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("PanicsOnCleanup")
+            }
+        }
+        #[async_trait::async_trait]
+        impl Processor for PanicsOnCleanup {
+            fn name(&self) -> &str {
+                "PanicsOnCleanup"
+            }
+            fn id(&self) -> u64 {
+                8
+            }
+            async fn process(
+                &mut self,
+                frame: FrameEnum,
+                _: FrameDirection,
+                ctx: &ProcessorContext,
+            ) {
+                ctx.send_downstream(frame);
+            }
+            async fn cleanup(&mut self) {
+                panic!("cleanup failed");
+            }
+        }
+
+        let mut pipeline = ChannelPipeline::new(vec![Box::new(PanicsOnCleanup)]);
+        pipeline.wait_for_setup().await.unwrap();
+        pipeline.cancel_token().cancel();
+        // Every task must finish normally rather than unwind.
+        while let Some(result) = pipeline.join_set.join_next().await {
+            result.expect("a processor task unwound");
+        }
     }
 }
