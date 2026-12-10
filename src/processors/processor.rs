@@ -230,7 +230,7 @@ impl fmt::Debug for ProcessorContext {
 /// }
 /// ```
 #[async_trait]
-pub trait Processor: Send + Sync + fmt::Debug + fmt::Display {
+pub trait Processor: Send + fmt::Debug + fmt::Display {
     /// Human-readable name for logging and debugging.
     fn name(&self) -> &str;
 

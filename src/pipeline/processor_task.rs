@@ -276,7 +276,7 @@ impl ProcessorTask {
     ///
     /// The frame goes straight to the neighbour's channel: the loop is about
     /// to end, so nothing would forward it from the context.
-    async fn report(&self, Panicked(message): Panicked) {
+    async fn report(&mut self, Panicked(message): Panicked) {
         let name = &self.name;
         tracing::error!(processor = %name, "Processor panicked: {message}");
         let error = ErrorFrame::new(format!("Processor {name} panicked: {message}"), true);
