@@ -30,7 +30,6 @@ pub use server::{MoqServer, MoqServerTls};
 use transcript::{PublishedTranscript, ReceivedTranscript};
 mod error;
 mod media;
-mod output;
 mod reconnect;
 mod server;
 mod transcript;
@@ -400,7 +399,7 @@ async fn drive_pipeline(
         (crate::frames::ClientConnectedFrame::new().into(), frames),
         Some,
         |value| Some(OutputTransportMessageUrgentFrame::new(value).into()),
-        (outgoing, output::PacketOutput::new),
+        (outgoing, crate::session::packet_output::PacketOutput::new),
     )
     .await
 }

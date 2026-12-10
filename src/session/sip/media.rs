@@ -394,7 +394,7 @@ pub(super) async fn run(
         (ClientConnectedFrame::new().into(), reader),
         encode,
         |_| None,
-        (writer, super::output::PacketOutput::new),
+        (writer, crate::session::packet_output::PacketOutput::new),
     );
     let digits = events.map(|format| EventPacer::new(format.payload_type, digit_rx));
     let pacer = pace(socket, audio_format, rx, &generation, digits, sender);

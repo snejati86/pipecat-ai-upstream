@@ -15,8 +15,6 @@ mod codec;
 mod error;
 mod media;
 mod outbound;
-#[path = "../moq/output.rs"]
-mod output;
 pub use error::SipError;
 pub use outbound::run_outbound_sip_session;
 mod registration;

@@ -6,8 +6,6 @@
 
 mod codec;
 mod error;
-#[path = "moq/output.rs"]
-mod output;
 mod playback;
 #[cfg(feature = "smallwebrtc-video")]
 mod video;
@@ -742,7 +740,7 @@ pub async fn run_smallwebrtc_session(
             (ClientConnectedFrame::new().into(), frames),
             Some,
             |event| Some(OutputTransportMessageUrgentFrame::new(event).into()),
-            (outgoing, output::PacketOutput::new),
+            (outgoing, crate::session::packet_output::PacketOutput::new),
         )
         .await
         .map(|_| ())
