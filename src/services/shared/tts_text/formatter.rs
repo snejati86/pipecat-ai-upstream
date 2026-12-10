@@ -1,6 +1,7 @@
 // Copyright (c) 2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
+use super::TextTransformError;
 use super::*;
 
 /// Options for the ordered English Pipecat 1.18 voice formatter.
@@ -47,7 +48,10 @@ impl Default for VoiceFormatterOptions {
 /// and custom substitutions run last.
 pub fn voice_formatter(
     options: VoiceFormatterOptions,
-) -> Result<impl Fn(String, String) -> BoxFuture<'static, Result<String, String>>, String> {
+) -> Result<
+    impl Fn(String, String) -> BoxFuture<'static, Result<String, TextTransformError>>,
+    TextTransformError,
+> {
     let chain = TtsTextTransforms::default();
     if options.strip_markdown {
         chain.add("*", strip_markdown(options.strip_urls));
@@ -81,7 +85,9 @@ pub fn voice_formatter(
     }
     let transforms: Arc<[Arc<Transform>]> = chain.snapshot("*").into();
     Ok(
-        move |text: String, kind: String| -> BoxFuture<'static, Result<String, String>> {
+        move |text: String,
+              kind: String|
+              -> BoxFuture<'static, Result<String, TextTransformError>> {
             let transforms = transforms.clone();
             Box::pin(async move { apply(&transforms, text, &kind).await })
         },

@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use fancy_regex::{Captures, Regex};
 
 use super::speech::replace;
+use super::TextTransformError;
 
 // Group aliases with the same singular and plural forms.
 const UNITS: &[(&str, &str, &str)] = &[
@@ -108,7 +109,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     }
 });
 
-fn spoken_unit(m: &Captures<'_, str>) -> Result<String, String> {
+fn spoken_unit(m: &Captures<'_, str>) -> Result<String, TextTransformError> {
     let abbreviation = m[2].to_lowercase();
     let (_, singular, plural) = UNITS
         .iter()
@@ -117,7 +118,9 @@ fn spoken_unit(m: &Captures<'_, str>) -> Result<String, String> {
                 .split_ascii_whitespace()
                 .any(|name| name == abbreviation)
         })
-        .ok_or_else(|| format!("unknown unit abbreviation: {abbreviation}"))?;
+        .ok_or_else(|| {
+            TextTransformError::invalid(format!("unknown unit abbreviation: {abbreviation}"))
+        })?;
     let number = &m[1];
     let unit = if number == "1" { singular } else { plural };
     let mut phrase = format!("{number} {unit}");
@@ -126,7 +129,7 @@ fn spoken_unit(m: &Captures<'_, str>) -> Result<String, String> {
         let (_, spoken) = PERIODS
             .iter()
             .find(|(names, _)| names.split_ascii_whitespace().any(|name| name == period))
-            .ok_or_else(|| format!("unknown rate period: {period}"))?;
+            .ok_or_else(|| TextTransformError::invalid(format!("unknown rate period: {period}")))?;
         phrase.push_str(" per ");
         phrase.push_str(spoken);
     }
@@ -136,7 +139,7 @@ fn spoken_unit(m: &Captures<'_, str>) -> Result<String, String> {
 /// Expand written quantities, rates and degrees while retaining the written number.
 /// A bare `1` takes the singular. Ambiguous units such as `m` and `in` must
 /// touch the number unless they introduce a rate.
-pub async fn expand_units(mut text: String, _: String) -> Result<String, String> {
+pub async fn expand_units(mut text: String, _: String) -> Result<String, TextTransformError> {
     let p = &*PATTERNS;
     replace(&mut text, &p.zero, "0")?;
     replace(&mut text, &p.range, |m: &Captures<'_, str>| {

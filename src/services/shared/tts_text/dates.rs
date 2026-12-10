@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use fancy_regex::{Captures, Regex};
 use time::{Date, Month};
 
+use super::TextTransformError;
 use super::{
     english::{cardinal, digits},
     speech::replace,
@@ -50,7 +51,7 @@ fn date(captures: &Captures<'_, str>, positions: [usize; 3]) -> Option<String> {
 
 /// Speak valid ISO and US calendar dates with English month names, ordinal
 /// suffixes and spoken years. Unrecognized and invalid dates pass through.
-pub async fn normalize_dates(mut text: String, _: String) -> Result<String, String> {
+pub async fn normalize_dates(mut text: String, _: String) -> Result<String, TextTransformError> {
     for (pattern, positions) in [(&*ISO, [1, 2, 3]), (&*US, [3, 1, 2])] {
         replace(&mut text, pattern, |captures: &Captures<'_, str>| {
             date(captures, positions).unwrap_or_else(|| captures[0].to_owned())

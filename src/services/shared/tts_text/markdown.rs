@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use fancy_regex::{Captures, Regex};
 
 use super::speech::replace;
+use super::TextTransformError;
 
 static FENCES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     [
@@ -50,11 +51,11 @@ static EMPHASIS: LazyLock<[Regex; 6]> = LazyLock::new(|| {
 /// Register with `TtsTextTransforms::add("*", strip_markdown(true))`.
 pub fn strip_markdown(
     strip_urls: bool,
-) -> impl Fn(String, String) -> Ready<Result<String, String>> {
+) -> impl Fn(String, String) -> Ready<Result<String, TextTransformError>> {
     move |text, _| ready(render(text, strip_urls))
 }
 
-fn render(mut text: String, strip_urls: bool) -> Result<String, String> {
+fn render(mut text: String, strip_urls: bool) -> Result<String, TextTransformError> {
     for fence in FENCES.iter() {
         replace(&mut text, fence, "")?;
     }
@@ -69,7 +70,9 @@ fn render(mut text: String, strip_urls: bool) -> Result<String, String> {
             .chain(0x100000..=0x10fffd)
             .filter_map(char::from_u32)
             .find(|ch| !used.contains(ch))
-            .ok_or("no available delimiter for protected Markdown spans")?;
+            .ok_or_else(|| {
+                TextTransformError::invalid("no available delimiter for protected Markdown spans")
+            })?;
     }
     let mut spans = Vec::new();
     let mut hold = |s: &str| {
@@ -109,7 +112,7 @@ fn render(mut text: String, strip_urls: bool) -> Result<String, String> {
                 .parse::<usize>()
                 .ok()
                 .and_then(|i| spans.get(i))
-                .ok_or("invalid protected Markdown span")?;
+                .ok_or_else(|| TextTransformError::invalid("invalid protected Markdown span"))?;
             restored.push_str(span);
         }
     }

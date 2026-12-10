@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use fancy_regex::{Captures, Regex};
 
+use super::TextTransformError;
 use super::{
     english::{cardinal, digits, SMALL},
     speech::replace,
@@ -63,7 +64,7 @@ fn number_and_unit(n: u128, unit: (&str, &str)) -> String {
     format!("{} {}", cardinal(n), if n == 1 { unit.0 } else { unit.1 })
 }
 
-fn decimal(whole: u128, fraction: &str) -> Result<String, String> {
+fn decimal(whole: u128, fraction: &str) -> Result<String, TextTransformError> {
     let mut spoken = cardinal(whole);
     let fraction = fraction.trim_end_matches('0');
     if !fraction.is_empty() {
@@ -76,7 +77,7 @@ fn decimal(whole: u128, fraction: &str) -> Result<String, String> {
     Ok(spoken)
 }
 
-fn amount(capture: &Captures<'_, str>) -> Result<String, String> {
+fn amount(capture: &Captures<'_, str>) -> Result<String, TextTransformError> {
     let (unit, subunit) = match &capture[1] {
         "$" => (("dollar", "dollars"), Some(("cent", "cents"))),
         "€" => (("euro", "euros"), Some(("cent", "cents"))),
@@ -90,7 +91,7 @@ fn amount(capture: &Captures<'_, str>) -> Result<String, String> {
     } else {
         whole
             .parse()
-            .map_err(|_| "currency whole part exceeds u128")?
+            .map_err(|_| TextTransformError::OutOfRange("currency whole part exceeds u128"))?
     };
     let fraction = capture.get(3).map_or("", |m| m.as_str());
     if let Some(scale) = capture.get(4).or_else(|| capture.get(5)) {
@@ -122,14 +123,12 @@ fn amount(capture: &Captures<'_, str>) -> Result<String, String> {
     Ok(spoken)
 }
 
-fn range_value(raw: &str) -> Result<f64, String> {
+fn range_value(raw: &str) -> Result<f64, TextTransformError> {
     let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
-    format!("{}.{}", digits(whole)?, digits(fraction)?)
-        .parse()
-        .map_err(|e| format!("invalid currency range: {e}"))
+    Ok(format!("{}.{}", digits(whole)?, digits(fraction)?).parse()?)
 }
 
-fn shared_range(capture: &Captures<'_, str>) -> Result<String, String> {
+fn shared_range(capture: &Captures<'_, str>) -> Result<String, TextTransformError> {
     let mut first = capture[1].to_owned();
     let second = &capture[7];
     let scale = capture.get(8).map_or("", |m| m.as_str());
@@ -149,12 +148,12 @@ fn shared_range(capture: &Captures<'_, str>) -> Result<String, String> {
 fn rewrite(
     text: &str,
     regex: &Regex,
-    f: impl Fn(&Captures<'_, str>) -> Result<String, String>,
-) -> Result<String, String> {
+    f: impl Fn(&Captures<'_, str>) -> Result<String, TextTransformError>,
+) -> Result<String, TextTransformError> {
     let mut start = 0;
     let mut out = String::with_capacity(text.len());
     for c in regex.captures_iter(text) {
-        let c = c.map_err(|e| e.to_string())?;
+        let c = c?;
         let m = c.get(0).unwrap();
         out.push_str(&text[start..m.start()]);
         out.push_str(&f(&c)?);
@@ -166,7 +165,7 @@ fn rewrite(
 
 /// Speak English dollar, euro, pound, yen and rupee amounts, including signed
 /// prices, subunits, scales and ranges. Whole amounts must fit a `u128`.
-pub async fn expand_currency(text: String, _: String) -> Result<String, String> {
+pub async fn expand_currency(text: String, _: String) -> Result<String, TextTransformError> {
     if !text.contains(['$', '€', '£', '¥', '₹']) && !text.contains("Rs") {
         return Ok(text);
     }
@@ -184,7 +183,7 @@ pub async fn expand_currency(text: String, _: String) -> Result<String, String> 
             .char_indices()
             .next_back()
             .map_or("", |(i, _)| &prefix[i..]);
-        if LETTER.is_match(previous).map_err(|e| e.to_string())? {
+        if LETTER.is_match(previous)? {
             Ok(format!(" {spoken}"))
         } else {
             Ok(spoken)

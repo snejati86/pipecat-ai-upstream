@@ -12,6 +12,8 @@ use fancy_regex::Regex;
 mod phonemes;
 use phonemes::format_ipa;
 
+use super::TextTransformError;
+
 /// Provider markup used by an IPA pronunciation registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PronunciationProvider {
@@ -53,7 +55,7 @@ impl Pronunciations {
     fn new<W: AsRef<str>, P: AsRef<str>>(
         provider: PronunciationProvider,
         entries: impl IntoIterator<Item = (W, P)>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, TextTransformError> {
         let mut words = HashMap::new();
         let mut omitted = 0;
         for (order, (word, ipa)) in entries.into_iter().enumerate() {
@@ -102,12 +104,9 @@ impl Pronunciations {
             None
         } else {
             let alternatives = alternatives.join("|");
-            Some(
-                Regex::new(&format!(
-                    r"(?i)(?<![\p{{L}}\p{{N}}_\-])(?:{alternatives})(?![\p{{L}}\p{{N}}_\-])"
-                ))
-                .map_err(|e| e.to_string())?,
-            )
+            Some(Regex::new(&format!(
+                r"(?i)(?<![\p{{L}}\p{{N}}_\-])(?:{alternatives})(?![\p{{L}}\p{{N}}_\-])"
+            ))?)
         };
         Ok(Self {
             provider,
@@ -116,14 +115,14 @@ impl Pronunciations {
         })
     }
 
-    fn apply(&self, text: String) -> Result<String, String> {
+    fn apply(&self, text: String) -> Result<String, TextTransformError> {
         let Some(pattern) = &self.pattern else {
             return Ok(text);
         };
         let mut out = String::with_capacity(text.len());
         let mut end = 0;
         for result in pattern.captures_iter(&text) {
-            let captures = result.map_err(|e| e.to_string())?;
+            let captures = result?;
             let m = captures.get(0).unwrap();
             let entry = (1..captures.len())
                 .find(|i| captures.get(*i).is_some())
@@ -172,11 +171,11 @@ impl super::TtsTextTransforms {
         &self,
         text_type: impl Into<String>,
         entries: impl IntoIterator<Item = (W, P)>,
-    ) -> Result<super::TtsTextTransformId, String> {
+    ) -> Result<super::TtsTextTransformId, TextTransformError> {
         let provider = self
             .provider
             .as_ref()
-            .ok_or("an IPA dictionary needs a provider-specific registry")?;
+            .ok_or(TextTransformError::NoPronunciationProvider)?;
         let pronunciations = Pronunciations::new(provider.kind, entries)?;
         Ok(self.register(
             text_type.into(),

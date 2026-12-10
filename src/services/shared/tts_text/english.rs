@@ -5,9 +5,11 @@ use std::sync::LazyLock;
 
 use fancy_regex::Regex;
 
+use super::TextTransformError;
+
 static DECIMAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d$").unwrap());
 
-pub(super) fn digits(input: &str) -> Result<String, String> {
+pub(super) fn digits(input: &str) -> Result<String, TextTransformError> {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars().filter(|ch| *ch != ',') {
         if ch.is_ascii_digit() {
@@ -17,10 +19,7 @@ pub(super) fn digits(input: &str) -> Result<String, String> {
             let mut start = ch as u32;
             let mut buf = [0; 4];
             while let Some(prev) = char::from_u32(start - 1) {
-                if !DECIMAL
-                    .is_match(&*prev.encode_utf8(&mut buf))
-                    .map_err(|e| e.to_string())?
-                {
+                if !DECIMAL.is_match(&*prev.encode_utf8(&mut buf))? {
                     break;
                 }
                 start -= 1;

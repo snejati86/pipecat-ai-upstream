@@ -32,13 +32,22 @@ pub fn encode_base64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
+/// Why an inline file's data URL was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DataUrlError {
+    #[error("Invalid base64 data URL")]
+    Malformed,
+    #[error("Data URL does not match the file MIME type or base64 encoding")]
+    Mismatch,
+}
+
 /// Borrow the encoded body of an inline file after matching its declared MIME.
-pub(crate) fn data_url_base64<'a>(url: &'a str, mime: &str) -> Result<&'a str, &'static str> {
+pub(crate) fn data_url_base64<'a>(url: &'a str, mime: &str) -> Result<&'a str, DataUrlError> {
     let (header, payload) = url
         .strip_prefix("data:")
         .and_then(|s| s.split_once(','))
-        .ok_or("Invalid base64 data URL")?;
-    let (content_type, encoding) = header.rsplit_once(';').ok_or("Invalid base64 data URL")?;
+        .ok_or(DataUrlError::Malformed)?;
+    let (content_type, encoding) = header.rsplit_once(';').ok_or(DataUrlError::Malformed)?;
     let mut fields = content_type.split(';');
     let matches_mime = fields
         .next()
@@ -51,7 +60,7 @@ pub(crate) fn data_url_base64<'a>(url: &'a str, mime: &str) -> Result<&'a str, &
     if matches_mime && valid_parameters && encoding.eq_ignore_ascii_case("base64") {
         Ok(payload)
     } else {
-        Err("Data URL does not match the file MIME type or base64 encoding")
+        Err(DataUrlError::Mismatch)
     }
 }
 

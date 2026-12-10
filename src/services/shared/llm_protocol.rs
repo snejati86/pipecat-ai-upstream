@@ -31,8 +31,8 @@ pub enum AttachmentError {
     #[error("Inline PDF file_data must be a PDF base64 data URL")]
     MissingData,
     /// The data URL header is malformed or names another media type.
-    #[error("{0}")]
-    DataUrl(&'static str),
+    #[error(transparent)]
+    DataUrl(#[from] crate::utils::helpers::DataUrlError),
     #[error("Invalid base64 PDF data")]
     InvalidBase64,
     #[error("Inline PDF filename must be a string")]
@@ -328,8 +328,7 @@ pub struct CompletionMessage {
 
 /// Validate a direct canonical PDF attachment without retaining its decoded bytes.
 pub(crate) fn validate_inline_pdf_data_url(url: &str) -> Result<(), AttachmentError> {
-    let encoded = crate::utils::helpers::data_url_base64(url, "application/pdf")
-        .map_err(AttachmentError::DataUrl)?;
+    let encoded = crate::utils::helpers::data_url_base64(url, "application/pdf")?;
     let mut reader = base64::read::DecoderReader::new(
         encoded.as_bytes(),
         &base64::engine::general_purpose::STANDARD,

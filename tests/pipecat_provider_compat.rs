@@ -160,7 +160,11 @@ async fn plivo_http_streams_sample_aligned_pcm_through_pipeline() {
             .text_transforms()
             .add("sentence", |text, _| async move {
                 match text.as_str() {
-                    "denied" => Err("cannot prepare speech".into()),
+                    "denied" => Err(
+                        pipecat::services::shared::tts_text::TextTransformError::custom(
+                            "cannot prepare speech",
+                        ),
+                    ),
                     "Hi" => Ok("Hello".into()),
                     _ => Ok(text),
                 }

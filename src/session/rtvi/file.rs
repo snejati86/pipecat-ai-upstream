@@ -76,7 +76,7 @@ impl SendFile<'_> {
             } => {
                 let has_prefix = bytes.starts_with("data:");
                 let encoded = if has_prefix {
-                    data_url_base64(&bytes, &format).map_err(RtviError::InvalidDataUrl)?
+                    data_url_base64(&bytes, &format)?
                 } else {
                     &bytes
                 };

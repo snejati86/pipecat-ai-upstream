@@ -35,8 +35,8 @@ pub(super) enum RtviError {
     MisalignedAudio,
     #[error("Invalid file MIME type")]
     InvalidFileMimeType,
-    #[error("{0}")]
-    InvalidDataUrl(&'static str),
+    #[error(transparent)]
+    InvalidDataUrl(#[from] crate::utils::helpers::DataUrlError),
     #[error("Invalid base64 file data")]
     InvalidFileEncoding,
     #[error("Missing file URL")]

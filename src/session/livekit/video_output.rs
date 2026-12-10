@@ -66,12 +66,12 @@ impl LiveKitVideoOutput {
         Ok(())
     }
 
-    fn image(&self, image: &ImageRawData) -> Result<VideoFrame<I420Buffer>, &'static str> {
+    fn image(&self, image: &ImageRawData) -> Result<VideoFrame<I420Buffer>, ImageRejected> {
         if image.size != (self.width, self.height) {
-            return Err("image dimensions differ from the published LiveKit camera");
+            return Err(ImageRejected::Dimensions);
         }
         if image.format.as_deref() != Some(self.format.name()) {
-            return Err("image pixel format differs from the configured LiveKit camera");
+            return Err(ImageRejected::Format);
         }
         let bytes_per_pixel = if self.format == LiveKitVideoFormat::Rgb {
             3
@@ -80,7 +80,7 @@ impl LiveKitVideoOutput {
         };
         let pixels = self.width as usize * self.height as usize;
         if image.image.len() != pixels * bytes_per_pixel {
-            return Err("incomplete or oversized LiveKit output image");
+            return Err(ImageRejected::Length);
         }
         let packed = if self.format == LiveKitVideoFormat::Rgb {
             let mut rgba = Vec::with_capacity(pixels * 4);
@@ -120,6 +120,17 @@ impl LiveKitVideoOutput {
         );
         Ok(VideoFrame::new(VideoRotation::VideoRotation0, buffer))
     }
+}
+
+/// Why an output image cannot be published on the configured camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum ImageRejected {
+    #[error("image dimensions differ from the published LiveKit camera")]
+    Dimensions,
+    #[error("image pixel format differs from the configured LiveKit camera")]
+    Format,
+    #[error("incomplete or oversized LiveKit output image")]
+    Length,
 }
 
 pub(super) struct VideoOutput {

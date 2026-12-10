@@ -150,7 +150,7 @@ and reoffers at `/api/offer`. Pass the current `pc_id` in a reoffer. Set
 Rust pipeline with the new `pc_id`. To exercise the session and routes with a
 real Python peer, install `aiortc>=1.17,<2` in the virtual environment and run
 `cargo test --features smallwebrtc,runner --test smallwebrtc --test smallwebrtc_ice -- --include-ignored`.
-Use `run_smallwebrtc_session_with_config` or `smallwebrtc_router_with_rtvi`
+Set `SmallWebRtcOptions.rtvi`, or use `smallwebrtc_router_with_rtvi`,
 to set shared RTVI options such as typed UI and file dispatch. The router
 keeps those options when the client replaces its peer.
 Enable `smallwebrtc-video` for H.264 Baseline camera video and a compatible
@@ -221,9 +221,8 @@ Supply a LiveKit room WebSocket URL and a room-scoped join token with publish
 and subscribe grants. The transport carries audio and RTVI messages, and
 attaches LiveKit participant identities to incoming media frames. It receives
 SIP DTMF events as `InputDTMFFrame` and publishes downstream single-button
-`OutputDTMFFrame` events in order. Call
-`run_livekit_session_with_params` with `LiveKitOptions.audio_in_user_tracks`
-set to `false` to mix participant audio into a single input for STT or VAD.
+`OutputDTMFFrame` events in order. Set `LiveKitOptions.audio_in_user_tracks`
+to `false` to mix participant audio into a single input for STT or VAD.
 Set `LiveKitOptions.camera` to `LiveKitCameraMode::Continuous` or `OnRequest`
 to receive RGB24 camera frames tagged with the participant identity. Set
 `LiveKitOptions.screen` to a `LiveKitVideoInputMode` to configure screen input

@@ -9,6 +9,7 @@ use std::{
 use fancy_regex::Regex;
 
 use super::english::{cardinal, digits, SMALL};
+use super::TextTransformError;
 
 // Python's Unicode word characters are letters, numbers and underscore. A
 // decimal matches only at word boundaries, even next to a combining mark.
@@ -27,21 +28,17 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 /// `u128`; the digit-by-digit path also accepts larger identifiers.
 pub fn expand_numbers(
     digit_cutoff: Option<u128>,
-) -> impl Fn(String, String) -> Ready<Result<String, String>> {
+) -> impl Fn(String, String) -> Ready<Result<String, TextTransformError>> {
     move |text, _| ready(expand(&text, digit_cutoff))
 }
 
-fn expand(text: &str, cutoff: Option<u128>) -> Result<String, String> {
-    let zeroed = MISSING_ZERO
-        .try_replacen(text, 0, "0")
-        .map_err(|e| e.to_string())?;
-    let signed = NEGATIVE
-        .try_replacen(&zeroed, 0, "minus ")
-        .map_err(|e| e.to_string())?;
+fn expand(text: &str, cutoff: Option<u128>) -> Result<String, TextTransformError> {
+    let zeroed = MISSING_ZERO.try_replacen(text, 0, "0")?;
+    let signed = NEGATIVE.try_replacen(&zeroed, 0, "minus ")?;
     let mut out = String::with_capacity(signed.len());
     let mut start = 0;
     for result in NUMBER.captures_iter(signed.as_ref()) {
-        let captures = result.map_err(|e| e.to_string())?;
+        let captures = result?;
         let matched = captures.get(0).unwrap();
         out.push_str(&signed[start..matched.start()]);
         let raw = captures.get(1).unwrap().as_str();
@@ -56,7 +53,9 @@ fn expand(text: &str, cutoff: Option<u128>) -> Result<String, String> {
                 spaced_digits(&mut out, fraction);
             }
         } else {
-            out.push_str(&cardinal(whole.ok_or("numeric quantity exceeds u128")?));
+            out.push_str(&cardinal(whole.ok_or(TextTransformError::OutOfRange(
+                "numeric quantity exceeds u128",
+            ))?));
             if let Some(fraction) = fraction {
                 out.push_str(" point");
                 for digit in digits(fraction)?.bytes() {

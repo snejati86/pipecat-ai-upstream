@@ -568,13 +568,13 @@ impl Actor {
                     pipeline.send(HeartbeatFrame::new(nanos).into()).await;
                 }
             }
-            std::future::pending::<()>().await;
+            std::future::pending::<std::convert::Infallible>().await
         };
         tokio::pin!(ingress, send_probes);
         loop {
             tokio::select! {
                 _ = &mut ingress => return Err(WorkerError::Cancelled),
-                _ = &mut send_probes => unreachable!(),
+                never = &mut send_probes => match never {},
                 _ = pipeline.cancel_token().cancelled() => return Err(WorkerError::Cancelled),
                 _ = async {
                     if let Some(period) = monitor_period { tokio::time::sleep_until(seen_at + period).await; }

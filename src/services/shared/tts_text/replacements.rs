@@ -5,12 +5,14 @@ use std::future::{ready, Ready};
 
 use fancy_regex::{Captures, CompileError, Error, Regex, RegexBuilder};
 
+use super::TextTransformError;
+
 enum Part {
     Literal(String),
     Group(usize),
 }
 
-fn template(pattern: &Regex, input: &str) -> Result<Vec<Part>, String> {
+fn template(pattern: &Regex, input: &str) -> Result<Vec<Part>, TextTransformError> {
     let mut parts = Vec::new();
     let mut text = String::new();
     let mut chars = input.chars().peekable();
@@ -19,18 +21,24 @@ fn template(pattern: &Regex, input: &str) -> Result<Vec<Part>, String> {
             text.push(ch);
             continue;
         }
-        let escaped = chars.next().ok_or("trailing backslash in replacement")?;
+        let escaped = chars
+            .next()
+            .ok_or_else(|| TextTransformError::invalid("trailing backslash in replacement"))?;
         let group = match escaped {
             'g' => {
                 if chars.next() != Some('<') {
-                    return Err("expected <group> after \\g".into());
+                    return Err(TextTransformError::invalid("expected <group> after \\g"));
                 }
                 let mut name = String::new();
                 loop {
                     match chars.next() {
                         Some('>') => break,
                         Some(c) => name.push(c),
-                        None => return Err("missing > in replacement group".into()),
+                        None => {
+                            return Err(TextTransformError::invalid(
+                                "missing > in replacement group",
+                            ))
+                        }
                     }
                 }
                 name.parse::<usize>()
@@ -40,7 +48,9 @@ fn template(pattern: &Regex, input: &str) -> Result<Vec<Part>, String> {
                             .capture_names()
                             .position(|n| n == Some(name.as_str()))
                     })
-                    .ok_or_else(|| format!("unknown replacement group {name}"))?
+                    .ok_or_else(|| {
+                        TextTransformError::invalid(format!("unknown replacement group {name}"))
+                    })?
             }
             '0'..='9' => {
                 let mut number = String::from(escaped);
@@ -58,8 +68,11 @@ fn template(pattern: &Regex, input: &str) -> Result<Vec<Part>, String> {
                     if escaped <= '7' && c <= '7' {
                         if let Some(c) = chars.next_if(|c| matches!(c, '0'..='7')) {
                             number.push(c);
-                            let octal = u8::from_str_radix(&number, 8)
-                                .map_err(|_| "replacement octal escape exceeds 0o377")?;
+                            let octal = u8::from_str_radix(&number, 8).map_err(|_| {
+                                TextTransformError::OutOfRange(
+                                    "replacement octal escape exceeds 0o377",
+                                )
+                            })?;
                             text.push(char::from(octal));
                             continue;
                         }
@@ -78,7 +91,9 @@ fn template(pattern: &Regex, input: &str) -> Result<Vec<Part>, String> {
                     'v' => '\x0b',
                     '\\' => '\\',
                     c if c.is_ascii_alphabetic() => {
-                        return Err(format!("unknown replacement escape \\{c}"))
+                        return Err(TextTransformError::invalid(format!(
+                            "unknown replacement escape \\{c}"
+                        )))
                     }
                     other => {
                         text.push('\\');
@@ -90,7 +105,9 @@ fn template(pattern: &Regex, input: &str) -> Result<Vec<Part>, String> {
             }
         };
         if group >= pattern.captures_len() {
-            return Err(format!("unknown replacement group {group}"));
+            return Err(TextTransformError::invalid(format!(
+                "unknown replacement group {group}"
+            )));
         }
         if !text.is_empty() {
             parts.push(Part::Literal(std::mem::take(&mut text)));
@@ -110,8 +127,8 @@ struct Rule {
 }
 
 impl Rule {
-    fn new(pattern: &str, replacement: &str) -> Result<Self, String> {
-        let regex = Regex::new(pattern).map_err(|e| e.to_string())?;
+    fn new(pattern: &str, replacement: &str) -> Result<Self, TextTransformError> {
+        let regex = Regex::new(pattern)?;
         let template = template(&regex, replacement)?;
         // After an empty match Python tries a nonempty alternative at the
         // same position before advancing to the next Unicode character.
@@ -121,7 +138,7 @@ impl Rule {
         {
             Ok(re) => Some(re),
             Err(Error::CompileError(e)) if matches!(*e, CompileError::PatternCanNeverMatch) => None,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.into()),
         };
         Ok(Self {
             pattern: regex,
@@ -143,14 +160,10 @@ impl Rule {
         }
     }
 
-    fn apply(&self, text: &str) -> Result<String, String> {
+    fn apply(&self, text: &str) -> Result<String, TextTransformError> {
         let mut output = String::with_capacity(text.len());
         let (mut start, mut cursor) = (0, 0);
-        while let Some(c) = self
-            .pattern
-            .captures_from_pos(text, cursor)
-            .map_err(|e| e.to_string())?
-        {
+        while let Some(c) = self.pattern.captures_from_pos(text, cursor)? {
             let matched = c.get(0).unwrap();
             output.push_str(&text[start..matched.start()]);
             self.expand(&c, &mut output);
@@ -158,10 +171,7 @@ impl Rule {
             cursor = start;
             if matched.as_str().is_empty() {
                 if let Some(re) = &self.nonempty {
-                    if let Some(c) = re
-                        .captures_from_pos(text, start)
-                        .map_err(|e| e.to_string())?
-                    {
+                    if let Some(c) = re.captures_from_pos(text, start)? {
                         self.expand(&c, &mut output);
                         start = c.get(0).unwrap().end();
                         cursor = start;
@@ -184,7 +194,8 @@ impl Rule {
 /// references, octal escapes and escaped control characters.
 pub fn replace_text(
     replacements: Vec<(String, String)>,
-) -> Result<impl Fn(String, String) -> Ready<Result<String, String>>, String> {
+) -> Result<impl Fn(String, String) -> Ready<Result<String, TextTransformError>>, TextTransformError>
+{
     let rules = replacements
         .into_iter()
         .map(|(pattern, replacement)| Rule::new(&pattern, &replacement))

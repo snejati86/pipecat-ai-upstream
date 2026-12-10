@@ -6,6 +6,8 @@ use std::sync::LazyLock;
 
 use fancy_regex::{Captures, Regex, Replacer};
 
+use super::TextTransformError;
+
 // Python's word boundaries count Unicode letters, numbers and underscore. An
 // explicit boundary keeps the result identical next to combining marks, too.
 static ACRONYM: LazyLock<Regex> =
@@ -24,11 +26,8 @@ pub(super) fn replace(
     text: &mut String,
     pattern: &Regex,
     replacement: impl Replacer,
-) -> Result<(), String> {
-    if let Cow::Owned(result) = pattern
-        .try_replacen(text, 0, replacement)
-        .map_err(|e| e.to_string())?
-    {
+) -> Result<(), TextTransformError> {
+    if let Cow::Owned(result) = pattern.try_replacen(text, 0, replacement)? {
         *text = result;
     }
     Ok(())
@@ -47,7 +46,10 @@ fn spaced(chars: impl Iterator<Item = char>) -> String {
 
 /// Spell standalone runs of two or more ASCII capital letters individually.
 /// Register directly with `TtsTextTransforms::add("*", normalize_acronyms)`.
-pub async fn normalize_acronyms(mut text: String, _text_type: String) -> Result<String, String> {
+pub async fn normalize_acronyms(
+    mut text: String,
+    _text_type: String,
+) -> Result<String, TextTransformError> {
     replace(&mut text, &ACRONYM, |m: &Captures<'_, str>| {
         spaced(m.get(0).unwrap().as_str().chars())
     })?;
@@ -56,7 +58,10 @@ pub async fn normalize_acronyms(mut text: String, _text_type: String) -> Result<
 
 /// Speak an address's local-part punctuation, "at", and domain separators.
 /// The 1.18 pattern accepts ASCII addresses with an alphabetic suffix of at least two letters.
-pub async fn email_to_speech(mut text: String, _text_type: String) -> Result<String, String> {
+pub async fn email_to_speech(
+    mut text: String,
+    _text_type: String,
+) -> Result<String, TextTransformError> {
     replace(&mut text, &EMAIL, |m: &Captures<'_, str>| {
         let mut result = String::new();
         for ch in m.get(0).unwrap().as_str().chars() {
@@ -76,7 +81,10 @@ pub async fn email_to_speech(mut text: String, _text_type: String) -> Result<Str
 
 /// Space the digits of a ten-digit North American phone number, including its
 /// optional leading 1. Retains the written digits in their original script.
-pub async fn expand_phone_numbers(mut text: String, _text_type: String) -> Result<String, String> {
+pub async fn expand_phone_numbers(
+    mut text: String,
+    _text_type: String,
+) -> Result<String, TextTransformError> {
     replace(&mut text, &PHONE, |m: &Captures<'_, str>| {
         spaced(
             m.get(0)

@@ -103,20 +103,41 @@ impl Capture {
         }
     }
 
-    pub(super) fn request(&self, request: UserImageRequestFrame) -> Result<(), &'static str> {
+    pub(super) fn request(&self, request: UserImageRequestFrame) -> Result<(), RequestRefused> {
         let mut pending = self.pending.lock().unwrap();
         if pending.disabled {
-            return Err("The peer turned off the requested video source");
+            return Err(RequestRefused::SourceOff);
         }
         if pending.stopped {
-            return Err("The peer stopped sending this video source");
+            return Err(RequestRefused::SourceStopped);
         }
         if pending.queue.len() >= 64 {
-            return Err("Too many pending image requests for this video source");
+            return Err(RequestRefused::TooManyPending);
         }
         pending.queue.push_back(request);
         Ok(())
     }
+}
+
+/// Why an image request cannot be queued on this peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(super) enum RequestRefused {
+    #[error("The peer turned off the requested video source")]
+    SourceOff,
+    #[error("The peer stopped sending this video source")]
+    SourceStopped,
+    #[error("Too many pending image requests for this video source")]
+    TooManyPending,
+    #[error("The requested participant is not the connected peer")]
+    OtherParticipant,
+    #[error("The requested peer is disconnected")]
+    Disconnected,
+    #[error("Unknown SmallWebRTC video source")]
+    UnknownSource,
+    #[error("The peer is not sending video")]
+    NoVideo,
+    #[error("The peer is not sending the requested video source")]
+    SourceNotOffered,
 }
 
 pub(super) struct CaptureStream {
@@ -188,29 +209,29 @@ impl ImageRequestInput {
         }
     }
 
-    fn request(&self, mut request: UserImageRequestFrame) -> Result<(), &'static str> {
+    fn request(&self, mut request: UserImageRequestFrame) -> Result<(), RequestRefused> {
         // Hold the watch read guard while enqueueing so restart_pc can clear
         // the old connection's queues after replacing it.
         let current = self.session.current.borrow();
         if current.id != request.user_id {
-            return Err("The requested participant is not the connected peer");
+            return Err(RequestRefused::OtherParticipant);
         }
         if self.session.closed.load(Ordering::Acquire)
             || current.pc.connection_state() != RTCPeerConnectionState::Connected
         {
-            return Err("The requested peer is disconnected");
+            return Err(RequestRefused::Disconnected);
         }
         let source = request
             .video_source
             .get_or_insert_with(|| SmallWebRtcVideoSource::Camera.as_str().into())
             .parse()
-            .map_err(|_| "Unknown SmallWebRTC video source")?;
+            .map_err(|_| RequestRefused::UnknownSource)?;
         let video = current
             .media
             .video
             .0
             .as_ref()
-            .ok_or("The peer is not sending video")?;
+            .ok_or(RequestRefused::NoVideo)?;
         let track = match source {
             SmallWebRtcVideoSource::Camera => &video.camera,
             SmallWebRtcVideoSource::Screen => &video.screen,
@@ -218,7 +239,7 @@ impl ImageRequestInput {
         let track = track
             .as_ref()
             .filter(|t| t.offer.can_receive)
-            .ok_or("The peer is not sending the requested video source")?;
+            .ok_or(RequestRefused::SourceNotOffered)?;
         track.capture.request(request)
     }
 }
@@ -249,7 +270,7 @@ impl Processor for ImageRequestInput {
             (FrameDirection::Upstream, FrameEnum::UserImageRequest(request)) => {
                 let id = request.id();
                 if let Err(reason) = self.request(request) {
-                    ctx.send_downstream(request_error(id, reason));
+                    ctx.send_downstream(request_error(id, reason.to_string()));
                 }
             }
             // A frame decoded shortly before restart_pc can still be in the

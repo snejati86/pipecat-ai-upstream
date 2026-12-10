@@ -56,7 +56,42 @@ pub use units::expand_units;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TtsTextTransformId(u64);
 
-type Transform = dyn Fn(String, String) -> BoxFuture<'static, Result<String, String>> + Send + Sync;
+/// Why a TTS text transform could not produce speech text.
+#[derive(Debug, thiserror::Error)]
+pub enum TextTransformError {
+    /// A pattern failed to compile or exceeded its backtracking limit.
+    #[error(transparent)]
+    Pattern(#[from] fancy_regex::Error),
+    /// A quantity in the text is not a readable number.
+    #[error(transparent)]
+    Number(#[from] std::num::ParseFloatError),
+    /// A quantity is too large to read out.
+    #[error("{0}")]
+    OutOfRange(&'static str),
+    /// A replacement template, unit or protected span is malformed.
+    #[error("{0}")]
+    Invalid(String),
+    /// A pronunciation dictionary was added to a registry without a provider.
+    #[error("an IPA dictionary needs a provider-specific registry")]
+    NoPronunciationProvider,
+    /// An application transform failed.
+    #[error(transparent)]
+    Custom(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl TextTransformError {
+    fn invalid(detail: impl Into<String>) -> Self {
+        Self::Invalid(detail.into())
+    }
+
+    /// Wrap the failure of an application transform.
+    pub fn custom(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Custom(error.into())
+    }
+}
+
+type Transform =
+    dyn Fn(String, String) -> BoxFuture<'static, Result<String, TextTransformError>> + Send + Sync;
 
 struct Registration {
     id: TtsTextTransformId,
@@ -78,7 +113,7 @@ impl TtsTextTransforms {
     pub fn add<F, Fut>(&self, text_type: impl Into<String>, transform: F) -> TtsTextTransformId
     where
         F: Fn(String, String) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<String, String>> + Send + 'static,
+        Fut: Future<Output = Result<String, TextTransformError>> + Send + 'static,
     {
         self.register(
             text_type.into(),
@@ -170,7 +205,7 @@ async fn apply(
     transforms: &[Arc<Transform>],
     mut text: String,
     text_type: &str,
-) -> Result<String, String> {
+) -> Result<String, TextTransformError> {
     for transform in transforms {
         text = transform(text, text_type.to_owned()).await?;
     }
@@ -283,7 +318,9 @@ mod tests {
                 .as_deref(),
             Some("Value: 42")
         );
-        transforms.add("sentence", |_, _| async { Err("unavailable".into()) });
+        transforms.add("sentence", |_, _| async {
+            Err(TextTransformError::custom("unavailable"))
+        });
         let error = transforms.prepare(source, "sentence").await.unwrap_err();
         assert_eq!(error.category, ErrorCategory::Application);
         assert!(!error.fatal);

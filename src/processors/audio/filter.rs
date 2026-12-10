@@ -16,7 +16,8 @@ use crate::frames::{AudioRawData, ErrorFrame, Frame, FrameEnum};
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
 use crate::utils::id::obj_id;
 
-/// Errors returned by filter implementations, including native audio library errors.
+/// The error of a filter implementation. Filters are supplied by the
+/// application and wrap native audio libraries, so their error type is erased.
 pub type FilterError = Box<dyn Error + Send + Sync>;
 
 /// Control frames received by a running audio filter.
@@ -29,7 +30,7 @@ pub enum FilterControl<'a> {
 
 /// A stateful PCM16 filter, owned by one input or output stream.
 #[async_trait]
-pub trait AudioFilter: Send + Sync {
+pub trait AudioFilter: Send {
     /// Initialize for the transport's sample rate, or reinitialize after a rate change.
     async fn start(&mut self, _sample_rate: u32) -> Result<(), FilterError> {
         Ok(())
