@@ -1,12 +1,12 @@
 // Copyright (c) 2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{empty_metadata, Frame, FrameFields, SystemFrameMarker, TransportInfo};
+use super::{Frame, FrameFields, FrameKind};
 
 /// An element in a client accessibility tree. Platform-specific fields are retained.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +120,7 @@ impl_frame_display_simple!(RtviUiEventFrame);
 impl_frame_display_simple!(RtviUiSnapshotFrame);
 impl_frame_display_simple!(RtviUiCancelJobGroupFrame);
 impl_frame_display_simple!(RtviFlowNodeEnteredFrame);
-impl_system_frame!(RtviUiEventFrame);
-impl_system_frame!(RtviUiSnapshotFrame);
-impl_system_frame!(RtviUiCancelJobGroupFrame);
-impl_system_frame!(RtviFlowNodeEnteredFrame);
+impl_frame!(RtviUiEventFrame, System);
+impl_frame!(RtviUiSnapshotFrame, System);
+impl_frame!(RtviUiCancelJobGroupFrame, System);
+impl_frame!(RtviFlowNodeEnteredFrame, System);

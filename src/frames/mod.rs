@@ -3,20 +3,21 @@
 
 //! Core frame definitions for the Pipecat pipeline.
 //!
-//! All data flows as [`Frame`] trait objects through a pipeline of frame
-//! processors. Frames represent data units (audio, text, video) and control
-//! signals. They flow **downstream** (input to output) or **upstream**
+//! All data flows as [`FrameEnum`] values through a pipeline of processors.
+//! Frames represent data units (audio, text, video) and control signals. They flow **downstream** (input to output) or **upstream**
 //! (acknowledgments, errors).
 //!
-//! # Frame Hierarchy
+//! # Frame categories
 //!
-//! - **System frames** ([`SystemFrameMarker`]): High-priority, not cancelled by interruptions.
-//! - **Data frames** ([`DataFrameMarker`]): Ordered content, cancelled by interruptions.
-//! - **Control frames** ([`ControlFrameMarker`]): Ordered control signals, cancelled by interruptions.
-//! - **Uninterruptible** ([`UninterruptibleFrameMarker`]): Mixin that prevents interruption disposal.
+//! Every frame type declares a [`FrameKind`] in its [`Frame`] implementation:
+//!
+//! - [`FrameKind::System`]: high priority, never discarded by an interruption.
+//! - [`FrameKind::Data`] and [`FrameKind::Control`]: delivered in order and
+//!   discarded by an interruption unless [`Frame::is_uninterruptible`] says
+//!   otherwise.
 
 pub mod frame_enum;
-pub use frame_enum::{ExtensionFrame, FrameEnum};
+pub use frame_enum::{ExtensionFrame, FrameEnum, FrameType};
 pub use rtvi::{
     RtviA11yNode, RtviA11ySelection, RtviA11ySnapshot, RtviFlowNode, RtviFlowNodeEnteredFrame,
     RtviUiCancelJobGroupFrame, RtviUiEventFrame, RtviUiSnapshotFrame,
@@ -27,7 +28,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use downcast_rs::{impl_downcast, DowncastSync};
 use serde::{Deserialize, Serialize};
 
 use crate::utils::id::obj_id;
@@ -36,15 +36,16 @@ use crate::utils::id::obj_id;
 // Presentation timestamp helpers
 // ---------------------------------------------------------------------------
 
-/// Format a presentation timestamp (nanoseconds) to a human-readable string.
-pub fn format_pts(pts: Option<u64>) -> String {
-    match pts {
-        Some(ns) => {
-            let secs = ns / 1_000_000_000;
-            let frac = ns % 1_000_000_000;
-            format!("{}.{:09}", secs, frac)
+/// Displays a presentation timestamp (nanoseconds) as seconds, or `-` when unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pts(pub Option<u64>);
+
+impl fmt::Display for Pts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(ns) => write!(f, "{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000),
+            None => f.write_str("-"),
         }
-        None => "None".to_string(),
     }
 }
 
@@ -234,95 +235,86 @@ impl Default for FunctionCallResultProperties {
 }
 
 // ---------------------------------------------------------------------------
-// Frame trait and marker traits
+// Frame trait
 // ---------------------------------------------------------------------------
 
-/// Core trait implemented by all frame types in the pipeline.
+/// Behaviour shared by every frame type.
 ///
-/// Every frame has a unique [`id`](Frame::id), a human-readable [`name`](Frame::name),
-/// an optional presentation timestamp ([`pts`](Frame::pts)), and metadata.
-pub trait Frame: DowncastSync + fmt::Debug + fmt::Display + Send + Sync {
+/// A frame declares its type name, its [`FrameKind`] and whether an
+/// interruption may discard it exactly once, in its `impl Frame`. [`FrameEnum`]
+/// forwards to these, so a frame reports the same answers whether it is held
+/// as a struct or as an enum variant.
+pub trait Frame: fmt::Debug + fmt::Display + Send + Sync + 'static {
+    /// Type name used in logs, observers and wire formats (e.g. `"TextFrame"`).
+    fn name(&self) -> &'static str;
+
+    /// Processing category of this frame.
+    fn kind(&self) -> FrameKind;
+
+    /// Returns `true` if an interruption must not discard this frame.
+    fn is_uninterruptible(&self) -> bool;
+
+    /// Identity, timing and routing fields common to all frames.
+    fn fields(&self) -> &FrameFields;
+
+    /// Mutable access to the common fields.
+    fn fields_mut(&mut self) -> &mut FrameFields;
+
     /// Unique numeric identifier for this frame instance.
-    fn id(&self) -> u64;
+    fn id(&self) -> u64 {
+        self.fields().id
+    }
 
-    /// Human-readable name (e.g. `"TextFrame#42"`).
-    fn name(&self) -> &str;
-
-    /// Presentation timestamp in nanoseconds, or `None`.
-    fn pts(&self) -> Option<u64>;
+    /// Presentation timestamp in nanoseconds, if any.
+    fn pts(&self) -> Option<u64> {
+        self.fields().pts
+    }
 
     /// Set the presentation timestamp.
-    fn set_pts(&mut self, pts: Option<u64>);
+    fn set_pts(&mut self, pts: Option<u64>) {
+        self.fields_mut().pts = pts;
+    }
 
     /// Arbitrary key-value metadata.
-    fn metadata(&self) -> &HashMap<String, serde_json::Value>;
+    fn metadata(&self) -> &HashMap<String, serde_json::Value> {
+        self.fields().metadata()
+    }
 
-    /// Mutable access to metadata.
-    fn metadata_mut(&mut self) -> &mut HashMap<String, serde_json::Value>;
+    /// Mutable access to metadata, allocating the map on first use.
+    fn metadata_mut(&mut self) -> &mut HashMap<String, serde_json::Value> {
+        self.fields_mut().metadata_mut()
+    }
 
     /// Name of the transport source that created this frame.
-    fn transport_source(&self) -> Option<&str>;
+    fn transport_source(&self) -> Option<&str> {
+        self.fields().transport_source()
+    }
 
     /// Set the transport source name.
-    fn set_transport_source(&mut self, source: Option<String>);
+    fn set_transport_source(&mut self, source: Option<String>) {
+        self.fields_mut().set_transport_source(source);
+    }
 
     /// Name of the transport destination for this frame.
-    fn transport_destination(&self) -> Option<&str>;
+    fn transport_destination(&self) -> Option<&str> {
+        self.fields().transport_destination()
+    }
 
     /// Set the transport destination name.
-    fn set_transport_destination(&mut self, dest: Option<String>);
+    fn set_transport_destination(&mut self, destination: Option<String>) {
+        self.fields_mut().set_transport_destination(destination);
+    }
 
     /// ID of the paired frame when this frame was broadcast in both directions.
-    fn broadcast_sibling_id(&self) -> Option<u64>;
+    fn broadcast_sibling_id(&self) -> Option<u64> {
+        self.fields().broadcast_sibling_id
+    }
 
     /// Set the broadcast sibling ID.
-    fn set_broadcast_sibling_id(&mut self, id: Option<u64>);
-
-    /// Returns `true` if this is a system frame.
-    fn is_system_frame(&self) -> bool {
-        false
-    }
-
-    /// Returns `true` if this is a data frame.
-    fn is_data_frame(&self) -> bool {
-        false
-    }
-
-    /// Returns `true` if this is a control frame.
-    fn is_control_frame(&self) -> bool {
-        false
-    }
-
-    /// Returns `true` if this frame should not be discarded during interruptions.
-    fn is_uninterruptible(&self) -> bool {
-        false
-    }
-
-    /// Returns the [`FrameKind`] for this frame.
-    fn kind(&self) -> FrameKind {
-        if self.is_system_frame() {
-            FrameKind::System
-        } else if self.is_data_frame() {
-            FrameKind::Data
-        } else {
-            FrameKind::Control
-        }
+    fn set_broadcast_sibling_id(&mut self, id: Option<u64>) {
+        self.fields_mut().broadcast_sibling_id = id;
     }
 }
-
-impl_downcast!(sync Frame);
-
-/// Marker trait for system frames: high-priority, not affected by interruptions.
-pub trait SystemFrameMarker: Frame {}
-
-/// Marker trait for data frames: ordered content, cancelled by interruptions.
-pub trait DataFrameMarker: Frame {}
-
-/// Marker trait for control frames: ordered control signals, cancelled by interruptions.
-pub trait ControlFrameMarker: Frame {}
-
-/// Marker trait for frames that must not be discarded during interruptions.
-pub trait UninterruptibleFrameMarker: Frame {}
 
 // ---------------------------------------------------------------------------
 // Common base fields for all frames
@@ -372,6 +364,44 @@ impl FrameFields {
     }
 }
 
+impl FrameFields {
+    /// Metadata map, or an empty map when none was ever written.
+    pub fn metadata(&self) -> &HashMap<String, serde_json::Value> {
+        self.metadata.as_deref().unwrap_or_else(|| empty_metadata())
+    }
+
+    /// Mutable metadata map, allocated on first use.
+    pub fn metadata_mut(&mut self) -> &mut HashMap<String, serde_json::Value> {
+        self.metadata.get_or_insert_default()
+    }
+
+    /// Name of the transport source that created the frame.
+    pub fn transport_source(&self) -> Option<&str> {
+        self.transport.as_ref().and_then(|t| t.source.as_deref())
+    }
+
+    /// Set the transport source. Clearing an unset source allocates nothing.
+    pub fn set_transport_source(&mut self, source: Option<String>) {
+        if source.is_some() || self.transport.is_some() {
+            self.transport.get_or_insert_default().source = source;
+        }
+    }
+
+    /// Name of the transport destination for the frame.
+    pub fn transport_destination(&self) -> Option<&str> {
+        self.transport
+            .as_ref()
+            .and_then(|t| t.destination.as_deref())
+    }
+
+    /// Set the transport destination. Clearing an unset destination allocates nothing.
+    pub fn set_transport_destination(&mut self, destination: Option<String>) {
+        if destination.is_some() || self.transport.is_some() {
+            self.transport.get_or_insert_default().destination = destination;
+        }
+    }
+}
+
 impl Default for FrameFields {
     fn default() -> Self {
         Self::new()
@@ -388,143 +418,42 @@ const _: () = assert!(
 // Macros for reducing frame boilerplate
 // ---------------------------------------------------------------------------
 
-/// Internal macro: implements the Frame trait delegating to `self.fields`.
-macro_rules! impl_frame_trait {
-    ($name:ident) => {
-        fn id(&self) -> u64 {
-            self.fields.id
-        }
-        fn name(&self) -> &str {
-            stringify!($name)
-        }
-        fn pts(&self) -> Option<u64> {
-            self.fields.pts
-        }
-        fn set_pts(&mut self, pts: Option<u64>) {
-            self.fields.pts = pts;
-        }
-        fn metadata(&self) -> &HashMap<String, serde_json::Value> {
-            self.fields
-                .metadata
-                .as_deref()
-                .unwrap_or_else(|| empty_metadata())
-        }
-        fn metadata_mut(&mut self) -> &mut HashMap<String, serde_json::Value> {
-            self.fields
-                .metadata
-                .get_or_insert_with(|| Box::new(HashMap::new()))
-        }
-        fn transport_source(&self) -> Option<&str> {
-            self.fields
-                .transport
-                .as_ref()
-                .and_then(|t| t.source.as_deref())
-        }
-        fn set_transport_source(&mut self, source: Option<String>) {
-            if source.is_some() || self.fields.transport.is_some() {
-                let t = self
-                    .fields
-                    .transport
-                    .get_or_insert_with(|| Box::new(TransportInfo::default()));
-                t.source = source;
-            }
-        }
-        fn transport_destination(&self) -> Option<&str> {
-            self.fields
-                .transport
-                .as_ref()
-                .and_then(|t| t.destination.as_deref())
-        }
-        fn set_transport_destination(&mut self, dest: Option<String>) {
-            if dest.is_some() || self.fields.transport.is_some() {
-                let t = self
-                    .fields
-                    .transport
-                    .get_or_insert_with(|| Box::new(TransportInfo::default()));
-                t.destination = dest;
-            }
-        }
-        fn broadcast_sibling_id(&self) -> Option<u64> {
-            self.fields.broadcast_sibling_id
-        }
-        fn set_broadcast_sibling_id(&mut self, id: Option<u64>) {
-            self.fields.broadcast_sibling_id = id;
-        }
+/// Implements [`Frame`] for a struct that has a `fields: FrameFields` member.
+///
+/// ```ignore
+/// impl_frame!(TextFrame, Data);
+/// impl_frame!(EndFrame, Control, uninterruptible);
+/// impl_frame!(TTSAudioRawFrame, Data, interruptible_if = interruptible);
+/// ```
+macro_rules! impl_frame {
+    ($name:ident, $kind:ident) => {
+        impl_frame!(@impl $name, $kind, |_frame| false);
     };
-}
-
-/// Implements Frame + marker traits for a system frame.
-macro_rules! impl_system_frame {
-    ($name:ident) => {
-        impl Frame for $name {
-            impl_frame_trait!($name);
-            fn is_system_frame(&self) -> bool {
-                true
-            }
-        }
-        impl SystemFrameMarker for $name {}
+    ($name:ident, $kind:ident, uninterruptible) => {
+        impl_frame!(@impl $name, $kind, |_frame| true);
     };
-}
-
-/// Implements Frame + marker traits for a data frame.
-macro_rules! impl_data_frame {
-    ($name:ident $(, $interruptible:ident)?) => {
-        impl Frame for $name {
-            impl_frame_trait!($name);
-            $(fn is_uninterruptible(&self) -> bool { !self.$interruptible })?
-            fn is_data_frame(&self) -> bool {
-                true
-            }
-        }
-        impl DataFrameMarker for $name {}
+    ($name:ident, $kind:ident, interruptible_if = $field:ident) => {
+        impl_frame!(@impl $name, $kind, |frame| !frame.$field);
     };
-}
-
-/// Implements Frame + marker traits for a control frame.
-macro_rules! impl_control_frame {
-    ($name:ident $(, $interruptible:ident)?) => {
+    (@impl $name:ident, $kind:ident, |$frame:ident| $uninterruptible:expr) => {
         impl Frame for $name {
-            impl_frame_trait!($name);
-            $(fn is_uninterruptible(&self) -> bool { !self.$interruptible })?
-            fn is_control_frame(&self) -> bool {
-                true
+            fn name(&self) -> &'static str {
+                stringify!($name)
             }
-        }
-        impl ControlFrameMarker for $name {}
-    };
-}
-
-/// Implements Frame + marker traits for a control + uninterruptible frame.
-macro_rules! impl_control_uninterruptible_frame {
-    ($name:ident) => {
-        impl Frame for $name {
-            impl_frame_trait!($name);
-            fn is_control_frame(&self) -> bool {
-                true
+            fn kind(&self) -> FrameKind {
+                FrameKind::$kind
             }
             fn is_uninterruptible(&self) -> bool {
-                true
+                let $frame = self;
+                $uninterruptible
+            }
+            fn fields(&self) -> &FrameFields {
+                &self.fields
+            }
+            fn fields_mut(&mut self) -> &mut FrameFields {
+                &mut self.fields
             }
         }
-        impl ControlFrameMarker for $name {}
-        impl UninterruptibleFrameMarker for $name {}
-    };
-}
-
-/// Implements Frame + marker traits for a data + uninterruptible frame.
-macro_rules! impl_data_uninterruptible_frame {
-    ($name:ident) => {
-        impl Frame for $name {
-            impl_frame_trait!($name);
-            fn is_data_frame(&self) -> bool {
-                true
-            }
-            fn is_uninterruptible(&self) -> bool {
-                true
-            }
-        }
-        impl DataFrameMarker for $name {}
-        impl UninterruptibleFrameMarker for $name {}
     };
 }
 
@@ -541,9 +470,9 @@ macro_rules! impl_frame_display_simple {
 
 mod rtvi;
 
-/// Declares a simple frame struct with only `fields`, plus new()/Default.
+/// Declares a frame struct that carries only the common fields.
 macro_rules! declare_simple_frame {
-    ($(#[$meta:meta])* $name:ident, system) => {
+    ($(#[$meta:meta])* $name:ident, $kind:ident $(, $flag:ident)?) => {
         $(#[$meta])*
         #[derive(Debug, Clone)]
         pub struct $name {
@@ -558,58 +487,7 @@ macro_rules! declare_simple_frame {
             fn default() -> Self { Self::new() }
         }
         impl_frame_display_simple!($name);
-        impl_system_frame!($name);
-    };
-    ($(#[$meta:meta])* $name:ident, data) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone)]
-        pub struct $name {
-            pub fields: FrameFields,
-        }
-        impl $name {
-            pub fn new() -> Self {
-                Self { fields: FrameFields::new() }
-            }
-        }
-        impl Default for $name {
-            fn default() -> Self { Self::new() }
-        }
-        impl_frame_display_simple!($name);
-        impl_data_frame!($name);
-    };
-    ($(#[$meta:meta])* $name:ident, control) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone)]
-        pub struct $name {
-            pub fields: FrameFields,
-        }
-        impl $name {
-            pub fn new() -> Self {
-                Self { fields: FrameFields::new() }
-            }
-        }
-        impl Default for $name {
-            fn default() -> Self { Self::new() }
-        }
-        impl_frame_display_simple!($name);
-        impl_control_frame!($name);
-    };
-    ($(#[$meta:meta])* $name:ident, control_uninterruptible) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone)]
-        pub struct $name {
-            pub fields: FrameFields,
-        }
-        impl $name {
-            pub fn new() -> Self {
-                Self { fields: FrameFields::new() }
-            }
-        }
-        impl Default for $name {
-            fn default() -> Self { Self::new() }
-        }
-        impl_frame_display_simple!($name);
-        impl_control_uninterruptible_frame!($name);
+        impl_frame!($name, $kind $(, $flag)?);
     };
 }
 
@@ -668,18 +546,8 @@ impl Default for StartFrame {
 
 impl_frame_display_simple!(StartFrame);
 
-// StartFrame is system + uninterruptible (must not be dropped).
-impl Frame for StartFrame {
-    impl_frame_trait!(StartFrame);
-    fn is_system_frame(&self) -> bool {
-        true
-    }
-    fn is_uninterruptible(&self) -> bool {
-        true
-    }
-}
-impl SystemFrameMarker for StartFrame {}
-impl UninterruptibleFrameMarker for StartFrame {}
+// The start frame must reach every processor, so an interruption never drops it.
+impl_frame!(StartFrame, System, uninterruptible);
 
 /// Frame requesting immediate pipeline cancellation.
 #[derive(Debug, Clone)]
@@ -710,7 +578,7 @@ impl fmt::Display for CancelFrame {
     }
 }
 
-impl_system_frame!(CancelFrame);
+impl_frame!(CancelFrame, System);
 
 pub use crate::utils::errors::ErrorCategory;
 
@@ -762,7 +630,7 @@ impl fmt::Display for ErrorFrame {
     }
 }
 
-impl_system_frame!(ErrorFrame);
+impl_frame!(ErrorFrame, System, uninterruptible);
 
 /// Fatal error frame -- always fatal, causes bot shutdown.
 #[derive(Debug, Clone)]
@@ -787,7 +655,7 @@ impl fmt::Display for FatalErrorFrame {
     }
 }
 
-impl_system_frame!(FatalErrorFrame);
+impl_frame!(FatalErrorFrame, System, uninterruptible);
 
 /// Interruption signal frame.
 ///
@@ -831,7 +699,7 @@ impl Default for InterruptionFrame {
 }
 
 impl_frame_display_simple!(InterruptionFrame);
-impl_system_frame!(InterruptionFrame);
+impl_frame!(InterruptionFrame, System);
 
 /// Withdraw an eager user-turn prediction without interrupting ordinary speech.
 #[derive(Debug, Default, Clone)]
@@ -851,7 +719,7 @@ impl UserTurnResponseCancelFrame {
     }
 }
 impl_frame_display_simple!(UserTurnResponseCancelFrame);
-impl_system_frame!(UserTurnResponseCancelFrame);
+impl_frame!(UserTurnResponseCancelFrame, System);
 
 /// Frame indicating the user turn has started.
 #[derive(Debug, Clone)]
@@ -877,7 +745,7 @@ impl Default for UserStartedSpeakingFrame {
 }
 
 impl_frame_display_simple!(UserStartedSpeakingFrame);
-impl_system_frame!(UserStartedSpeakingFrame);
+impl_frame!(UserStartedSpeakingFrame, System);
 
 /// Frame indicating the user turn has ended.
 #[derive(Debug, Clone)]
@@ -903,42 +771,42 @@ impl Default for UserStoppedSpeakingFrame {
 }
 
 impl_frame_display_simple!(UserStoppedSpeakingFrame);
-impl_system_frame!(UserStoppedSpeakingFrame);
+impl_frame!(UserStoppedSpeakingFrame, System);
 
 declare_simple_frame!(
     /// Frame indicating the user is currently speaking (emitted by VAD).
     UserSpeakingFrame,
-    system
+    System
 );
 
 declare_simple_frame!(
     /// Frame indicating the bot started speaking.
     BotStartedSpeakingFrame,
-    system
+    System
 );
 
 declare_simple_frame!(
     /// Frame indicating the bot stopped speaking.
     BotStoppedSpeakingFrame,
-    system
+    System
 );
 
 declare_simple_frame!(
     /// Frame indicating the bot is currently speaking.
     BotSpeakingFrame,
-    system
+    System
 );
 
 declare_simple_frame!(
     /// Frame indicating the user has been muted.
     UserMuteStartedFrame,
-    system
+    System
 );
 
 declare_simple_frame!(
     /// Frame indicating the user has been unmuted.
     UserMuteStoppedFrame,
-    system
+    System
 );
 
 /// Performance metrics frame.
@@ -980,7 +848,7 @@ impl MetricsFrame {
 }
 
 impl_frame_display_simple!(MetricsFrame);
-impl_system_frame!(MetricsFrame);
+impl_frame!(MetricsFrame, System);
 
 /// Frame to mute/unmute the Speech-to-Text service.
 #[derive(Debug, Clone)]
@@ -1000,7 +868,7 @@ impl STTMuteFrame {
 }
 
 impl_frame_display_simple!(STTMuteFrame);
-impl_system_frame!(STTMuteFrame);
+impl_frame!(STTMuteFrame, System);
 
 /// Raw audio input from transport.
 #[derive(Debug, Clone)]
@@ -1025,7 +893,7 @@ impl fmt::Display for InputAudioRawFrame {
             f,
             "{}(pts: {}, source: {:?}, size: {}, frames: {}, sample_rate: {}, channels: {})",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.transport_source(),
             self.audio.audio.len(),
             self.audio.num_frames,
@@ -1035,7 +903,7 @@ impl fmt::Display for InputAudioRawFrame {
     }
 }
 
-impl_data_frame!(InputAudioRawFrame);
+impl_frame!(InputAudioRawFrame, Data);
 
 /// Raw image input from transport.
 #[derive(Debug, Clone)]
@@ -1064,7 +932,7 @@ impl fmt::Display for InputImageRawFrame {
             f,
             "{}(pts: {}, source: {:?}, size: {:?}, format: {:?})",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.transport_source(),
             self.image.size,
             self.image.format
@@ -1072,7 +940,7 @@ impl fmt::Display for InputImageRawFrame {
     }
 }
 
-impl_data_frame!(InputImageRawFrame);
+impl_frame!(InputImageRawFrame, Data);
 
 /// Raw image associated with a particular camera user and optional capture request.
 #[derive(Debug, Clone)]
@@ -1113,7 +981,7 @@ impl fmt::Display for UserImageRawFrame {
     }
 }
 
-impl_data_frame!(UserImageRawFrame);
+impl_frame!(UserImageRawFrame, Data);
 
 /// Inline file contents as a base64 data URL, or an unresolved client URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1177,7 +1045,7 @@ impl fmt::Display for UserFileRawFrame {
     }
 }
 
-impl_system_frame!(UserFileRawFrame);
+impl_frame!(UserFileRawFrame, System);
 
 /// Raw text input from transport.
 #[derive(Debug, Clone)]
@@ -1202,14 +1070,14 @@ impl fmt::Display for InputTextRawFrame {
             f,
             "{}(pts: {}, source: {:?}, text: [{}])",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.transport_source(),
             self.text
         )
     }
 }
 
-impl_data_frame!(InputTextRawFrame);
+impl_frame!(InputTextRawFrame, Data);
 
 /// VAD detected user started speaking.
 #[derive(Debug, Clone)]
@@ -1232,7 +1100,7 @@ impl VADUserStartedSpeakingFrame {
 }
 
 impl_frame_display_simple!(VADUserStartedSpeakingFrame);
-impl_system_frame!(VADUserStartedSpeakingFrame);
+impl_frame!(VADUserStartedSpeakingFrame, System);
 
 /// VAD detected user stopped speaking.
 #[derive(Debug, Clone)]
@@ -1255,7 +1123,7 @@ impl VADUserStoppedSpeakingFrame {
 }
 
 impl_frame_display_simple!(VADUserStoppedSpeakingFrame);
-impl_system_frame!(VADUserStoppedSpeakingFrame);
+impl_frame!(VADUserStoppedSpeakingFrame, System);
 
 macro_rules! connection_frame {
     ($(#[$meta:meta])* $name:ident) => {
@@ -1276,7 +1144,7 @@ macro_rules! connection_frame {
         }
 
         impl_frame_display_simple!($name);
-        impl_system_frame!($name);
+        impl_frame!($name, System);
     };
 }
 
@@ -1311,7 +1179,7 @@ impl FunctionCallsStartedFrame {
 }
 
 impl_frame_display_simple!(FunctionCallsStartedFrame);
-impl_system_frame!(FunctionCallsStartedFrame);
+impl_frame!(FunctionCallsStartedFrame, System);
 
 /// Frame signaling that a function call has been cancelled.
 #[derive(Debug, Clone)]
@@ -1337,7 +1205,7 @@ impl FunctionCallCancelFrame {
 }
 
 impl_frame_display_simple!(FunctionCallCancelFrame);
-impl_system_frame!(FunctionCallCancelFrame);
+impl_frame!(FunctionCallCancelFrame, System);
 
 /// Frame for transport messages received from external sources.
 #[derive(Debug, Clone)]
@@ -1362,7 +1230,7 @@ impl fmt::Display for InputTransportMessageFrame {
     }
 }
 
-impl_system_frame!(InputTransportMessageFrame);
+impl_frame!(InputTransportMessageFrame, System);
 
 /// Frame for urgent transport messages that need to be sent immediately.
 #[derive(Debug, Clone)]
@@ -1387,7 +1255,7 @@ impl fmt::Display for OutputTransportMessageUrgentFrame {
     }
 }
 
-impl_system_frame!(OutputTransportMessageUrgentFrame);
+impl_frame!(OutputTransportMessageUrgentFrame, System);
 
 /// Frame requesting an image from a specific user.
 #[derive(Debug, Clone)]
@@ -1435,7 +1303,7 @@ impl fmt::Display for UserImageRequestFrame {
     }
 }
 
-impl_system_frame!(UserImageRequestFrame);
+impl_frame!(UserImageRequestFrame, System);
 
 /// Base metadata frame for services.
 #[derive(Debug, Clone)]
@@ -1455,7 +1323,7 @@ impl ServiceMetadataFrame {
 }
 
 impl_frame_display_simple!(ServiceMetadataFrame);
-impl_system_frame!(ServiceMetadataFrame);
+impl_frame!(ServiceMetadataFrame, System);
 
 /// Metadata from STT service.
 #[derive(Debug, Clone)]
@@ -1478,7 +1346,7 @@ impl STTMetadataFrame {
 }
 
 impl_frame_display_simple!(STTMetadataFrame);
-impl_system_frame!(STTMetadataFrame);
+impl_frame!(STTMetadataFrame, System);
 
 /// Frame for notifying processors of speech control parameter changes.
 #[derive(Debug, Clone)]
@@ -1507,17 +1375,11 @@ impl Default for SpeechControlParamsFrame {
 }
 
 impl_frame_display_simple!(SpeechControlParamsFrame);
-impl_system_frame!(SpeechControlParamsFrame);
+impl_frame!(SpeechControlParamsFrame, System);
 
 // ---------------------------------------------------------------------------
 // Task frames (system frames pushed upstream to the pipeline task)
 // ---------------------------------------------------------------------------
-
-declare_simple_frame!(
-    /// Base task frame -- system frame pushed upstream to the pipeline task.
-    TaskFrame,
-    system
-);
 
 /// Frame to request graceful pipeline task closure.
 #[derive(Debug, Clone)]
@@ -1548,7 +1410,7 @@ impl fmt::Display for EndTaskFrame {
     }
 }
 
-impl_system_frame!(EndTaskFrame);
+impl_frame!(EndTaskFrame, System);
 
 /// Frame to request immediate pipeline task cancellation.
 #[derive(Debug, Clone)]
@@ -1579,12 +1441,12 @@ impl fmt::Display for CancelTaskFrame {
     }
 }
 
-impl_system_frame!(CancelTaskFrame);
+impl_frame!(CancelTaskFrame, System);
 
 declare_simple_frame!(
     /// Frame to request pipeline task stop while keeping processors running.
     StopTaskFrame,
-    system
+    System
 );
 
 /// Task-level interruption frame (pushed upstream to the pipeline task).
@@ -1618,7 +1480,7 @@ impl Default for InterruptionTaskFrame {
 }
 
 impl_frame_display_simple!(InterruptionTaskFrame);
-impl_system_frame!(InterruptionTaskFrame);
+impl_frame!(InterruptionTaskFrame, System);
 
 // =========================================================================
 // DATA FRAMES
@@ -1670,13 +1532,13 @@ impl fmt::Display for TextFrame {
             f,
             "{}(pts: {}, text: [{}])",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.text
         )
     }
 }
 
-impl_data_frame!(TextFrame);
+impl_frame!(TextFrame, Data);
 
 /// Text frame generated by LLM services.
 ///
@@ -1712,13 +1574,13 @@ impl fmt::Display for LLMTextFrame {
             f,
             "{}(pts: {}, text: [{}])",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.text
         )
     }
 }
 
-impl_data_frame!(LLMTextFrame);
+impl_frame!(LLMTextFrame, Data);
 
 /// Audio data frame for output to transport.
 #[derive(Debug, Clone)]
@@ -1746,7 +1608,7 @@ impl fmt::Display for OutputAudioRawFrame {
             f,
             "{}(pts: {}, destination: {:?}, size: {}, frames: {}, sample_rate: {}, channels: {})",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.transport_destination(),
             self.audio.audio.len(),
             self.audio.num_frames,
@@ -1756,7 +1618,7 @@ impl fmt::Display for OutputAudioRawFrame {
     }
 }
 
-impl_data_frame!(OutputAudioRawFrame, interruptible);
+impl_frame!(OutputAudioRawFrame, Data, interruptible_if = interruptible);
 
 /// Audio data frame generated by Text-to-Speech services.
 #[derive(Debug, Clone)]
@@ -1787,7 +1649,7 @@ impl fmt::Display for TTSAudioRawFrame {
             f,
             "{}(pts: {}, destination: {:?}, size: {}, frames: {}, sample_rate: {}, channels: {})",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.transport_destination(),
             self.audio.audio.len(),
             self.audio.num_frames,
@@ -1797,7 +1659,7 @@ impl fmt::Display for TTSAudioRawFrame {
     }
 }
 
-impl_data_frame!(TTSAudioRawFrame, interruptible);
+impl_frame!(TTSAudioRawFrame, Data, interruptible_if = interruptible);
 
 /// Image data frame for output to transport.
 #[derive(Debug, Clone)]
@@ -1826,7 +1688,7 @@ impl fmt::Display for OutputImageRawFrame {
             f,
             "{}(pts: {}, destination: {:?}, size: {:?}, format: {:?})",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.transport_destination(),
             self.image.size,
             self.image.format
@@ -1834,7 +1696,7 @@ impl fmt::Display for OutputImageRawFrame {
     }
 }
 
-impl_data_frame!(OutputImageRawFrame);
+impl_frame!(OutputImageRawFrame, Data);
 
 /// Transcription result from STT.
 #[derive(Debug, Clone)]
@@ -1886,7 +1748,7 @@ impl fmt::Display for TranscriptionFrame {
     }
 }
 
-impl_data_frame!(TranscriptionFrame);
+impl_frame!(TranscriptionFrame, Data);
 
 /// Confirmation that an STT service has finished an utterance without more text.
 #[derive(Debug, Clone)]
@@ -1907,7 +1769,7 @@ impl TranscriptionFinalizedFrame {
 }
 
 impl_frame_display_simple!(TranscriptionFinalizedFrame);
-impl_data_frame!(TranscriptionFinalizedFrame);
+impl_frame!(TranscriptionFinalizedFrame, Data);
 
 /// Interim (partial) transcription from STT.
 #[derive(Debug, Clone)]
@@ -1956,7 +1818,7 @@ impl fmt::Display for InterimTranscriptionFrame {
     }
 }
 
-impl_data_frame!(InterimTranscriptionFrame);
+impl_frame!(InterimTranscriptionFrame, Data);
 
 /// Result of an LLM function call (uninterruptible).
 #[derive(Debug, Clone)]
@@ -1996,7 +1858,7 @@ impl FunctionCallResultFrame {
 }
 
 impl_frame_display_simple!(FunctionCallResultFrame);
-impl_data_uninterruptible_frame!(FunctionCallResultFrame);
+impl_frame!(FunctionCallResultFrame, Data, uninterruptible);
 
 /// Frame containing text that should be spoken by TTS.
 #[derive(Debug, Clone)]
@@ -2019,7 +1881,7 @@ impl TTSSpeakFrame {
 }
 
 impl_frame_display_simple!(TTSSpeakFrame);
-impl_data_frame!(TTSSpeakFrame);
+impl_frame!(TTSSpeakFrame, Data);
 
 /// Frame containing transport-specific message data.
 #[derive(Debug, Clone)]
@@ -2044,7 +1906,7 @@ impl fmt::Display for OutputTransportMessageFrame {
     }
 }
 
-impl_data_frame!(OutputTransportMessageFrame);
+impl_frame!(OutputTransportMessageFrame, Data);
 
 /// Frame containing LLM messages to append to current context.
 #[derive(Debug, Clone)]
@@ -2067,7 +1929,7 @@ impl LLMMessagesAppendFrame {
 }
 
 impl_frame_display_simple!(LLMMessagesAppendFrame);
-impl_control_frame!(LLMMessagesAppendFrame);
+impl_frame!(LLMMessagesAppendFrame, Data);
 
 /// Frame containing LLM messages to replace current context.
 #[derive(Debug, Clone)]
@@ -2090,7 +1952,7 @@ impl LLMMessagesUpdateFrame {
 }
 
 impl_frame_display_simple!(LLMMessagesUpdateFrame);
-impl_control_frame!(LLMMessagesUpdateFrame);
+impl_frame!(LLMMessagesUpdateFrame, Data);
 
 type MessageTransform = dyn FnOnce(Vec<serde_json::Value>) -> Vec<serde_json::Value> + Send + Sync;
 
@@ -2132,7 +1994,7 @@ impl fmt::Debug for LLMMessagesTransformFrame {
 }
 
 impl_frame_display_simple!(LLMMessagesTransformFrame);
-impl_data_frame!(LLMMessagesTransformFrame);
+impl_frame!(LLMMessagesTransformFrame, Data);
 
 /// Frame containing tools for LLM function calling.
 #[derive(Debug, Clone)]
@@ -2152,7 +2014,7 @@ impl LLMSetToolsFrame {
 }
 
 impl_frame_display_simple!(LLMSetToolsFrame);
-impl_control_frame!(LLMSetToolsFrame);
+impl_frame!(LLMSetToolsFrame, Data);
 
 /// Changes the tool selection policy for subsequent model requests. A null
 /// choice clears the override and restores the provider default.
@@ -2172,12 +2034,12 @@ impl LLMSetToolChoiceFrame {
 }
 
 impl_frame_display_simple!(LLMSetToolChoiceFrame);
-impl_data_frame!(LLMSetToolChoiceFrame);
+impl_frame!(LLMSetToolChoiceFrame, Data);
 
 declare_simple_frame!(
     /// Frame to trigger LLM processing with current context.
     LLMRunFrame,
-    control
+    Data
 );
 
 /// Frame to configure LLM output.
@@ -2198,7 +2060,7 @@ impl LLMConfigureOutputFrame {
 }
 
 impl_frame_display_simple!(LLMConfigureOutputFrame);
-impl_control_frame!(LLMConfigureOutputFrame);
+impl_frame!(LLMConfigureOutputFrame, Data);
 
 /// Frame to enable/disable prompt caching in LLMs.
 #[derive(Debug, Clone)]
@@ -2218,7 +2080,7 @@ impl LLMEnablePromptCachingFrame {
 }
 
 impl_frame_display_simple!(LLMEnablePromptCachingFrame);
-impl_control_frame!(LLMEnablePromptCachingFrame);
+impl_frame!(LLMEnablePromptCachingFrame, Data);
 
 /// DTMF keypress output frame for transport queuing.
 #[derive(Debug, Clone)]
@@ -2243,7 +2105,7 @@ impl fmt::Display for OutputDTMFFrame {
     }
 }
 
-impl_data_frame!(OutputDTMFFrame);
+impl_frame!(OutputDTMFFrame, Data);
 
 /// Animated sprite frame containing multiple images.
 #[derive(Debug, Clone)]
@@ -2268,13 +2130,13 @@ impl fmt::Display for SpriteFrame {
             f,
             "{}(pts: {}, size: {})",
             self.name(),
-            format_pts(self.fields.pts),
+            Pts(self.fields.pts),
             self.images.len()
         )
     }
 }
 
-impl_data_frame!(SpriteFrame);
+impl_frame!(SpriteFrame, Data);
 
 // =========================================================================
 // CONTROL FRAMES
@@ -2305,7 +2167,7 @@ impl PipelineFlushFrame {
 }
 
 impl_frame_display_simple!(PipelineFlushFrame);
-impl_control_uninterruptible_frame!(PipelineFlushFrame);
+impl_frame!(PipelineFlushFrame, Control, uninterruptible);
 
 /// Set the output transport’s base volume multiplier.
 #[derive(Debug, Clone)]
@@ -2324,7 +2186,7 @@ impl VolumeFrame {
 }
 
 impl_frame_display_simple!(VolumeFrame);
-impl_control_uninterruptible_frame!(VolumeFrame);
+impl_frame!(VolumeFrame, Control, uninterruptible);
 
 /// Set an additional multiplier applied to output audio.
 #[derive(Debug, Clone)]
@@ -2343,7 +2205,7 @@ impl VolumeGainFrame {
 }
 
 impl_frame_display_simple!(VolumeGainFrame);
-impl_control_uninterruptible_frame!(VolumeGainFrame);
+impl_frame!(VolumeGainFrame, Control, uninterruptible);
 
 /// End frame -- signals graceful pipeline shutdown (uninterruptible).
 ///
@@ -2384,7 +2246,7 @@ impl fmt::Display for EndFrame {
     }
 }
 
-impl_control_uninterruptible_frame!(EndFrame);
+impl_frame!(EndFrame, Control, uninterruptible);
 
 /// Stop frame -- stops pipeline but keeps processors running (uninterruptible).
 ///
@@ -2409,7 +2271,7 @@ impl Default for StopFrame {
 }
 
 impl_frame_display_simple!(StopFrame);
-impl_control_uninterruptible_frame!(StopFrame);
+impl_frame!(StopFrame, Control, uninterruptible);
 
 /// Heartbeat frame for pipeline health monitoring.
 #[derive(Debug, Clone)]
@@ -2429,7 +2291,7 @@ impl HeartbeatFrame {
 }
 
 impl_frame_display_simple!(HeartbeatFrame);
-impl_control_frame!(HeartbeatFrame);
+impl_frame!(HeartbeatFrame, Control);
 
 /// Frame indicating the beginning of an LLM response.
 #[derive(Debug, Clone)]
@@ -2455,7 +2317,7 @@ impl Default for LLMFullResponseStartFrame {
 }
 
 impl_frame_display_simple!(LLMFullResponseStartFrame);
-impl_control_frame!(LLMFullResponseStartFrame);
+impl_frame!(LLMFullResponseStartFrame, Data);
 
 /// Frame indicating the end of an LLM response.
 #[derive(Debug, Clone)]
@@ -2481,7 +2343,7 @@ impl Default for LLMFullResponseEndFrame {
 }
 
 impl_frame_display_simple!(LLMFullResponseEndFrame);
-impl_control_frame!(LLMFullResponseEndFrame);
+impl_frame!(LLMFullResponseEndFrame, Data);
 
 /// Frame indicating the beginning of a TTS response.
 #[derive(Debug, Clone)]
@@ -2504,7 +2366,7 @@ impl TTSStartedFrame {
 }
 
 impl_frame_display_simple!(TTSStartedFrame);
-impl_control_frame!(TTSStartedFrame, interruptible);
+impl_frame!(TTSStartedFrame, Data, interruptible_if = interruptible);
 
 /// Frame indicating the end of a TTS response.
 #[derive(Debug, Clone)]
@@ -2527,7 +2389,7 @@ impl TTSStoppedFrame {
 }
 
 impl_frame_display_simple!(TTSStoppedFrame);
-impl_control_frame!(TTSStoppedFrame, interruptible);
+impl_frame!(TTSStoppedFrame, Data, interruptible_if = interruptible);
 
 /// Frame for updating LLM service settings (uninterruptible).
 #[derive(Debug, Clone)]
@@ -2562,7 +2424,7 @@ impl LLMUpdateSettingsFrame {
 }
 
 impl_frame_display_simple!(LLMUpdateSettingsFrame);
-impl_control_uninterruptible_frame!(LLMUpdateSettingsFrame);
+impl_frame!(LLMUpdateSettingsFrame, Control, uninterruptible);
 
 /// Frame for updating TTS service settings (uninterruptible).
 #[derive(Debug, Clone)]
@@ -2597,7 +2459,7 @@ impl TTSUpdateSettingsFrame {
 }
 
 impl_frame_display_simple!(TTSUpdateSettingsFrame);
-impl_control_uninterruptible_frame!(TTSUpdateSettingsFrame);
+impl_frame!(TTSUpdateSettingsFrame, Control, uninterruptible);
 
 /// Frame for updating STT service settings (uninterruptible).
 #[derive(Debug, Clone)]
@@ -2632,7 +2494,7 @@ impl STTUpdateSettingsFrame {
 }
 
 impl_frame_display_simple!(STTUpdateSettingsFrame);
-impl_control_uninterruptible_frame!(STTUpdateSettingsFrame);
+impl_frame!(STTUpdateSettingsFrame, Control, uninterruptible);
 
 /// Frame for updating VAD parameters at runtime.
 ///
@@ -2655,12 +2517,12 @@ impl VADParamsUpdateFrame {
 }
 
 impl_frame_display_simple!(VADParamsUpdateFrame);
-impl_control_frame!(VADParamsUpdateFrame);
+impl_frame!(VADParamsUpdateFrame, Control);
 
 declare_simple_frame!(
     /// Base control frame for audio filter operations.
     FilterControlFrame,
-    control
+    Control
 );
 
 /// Frame for enabling/disabling audio filters at runtime.
@@ -2681,13 +2543,7 @@ impl FilterEnableFrame {
 }
 
 impl_frame_display_simple!(FilterEnableFrame);
-impl_control_frame!(FilterEnableFrame);
-
-declare_simple_frame!(
-    /// Base control frame for audio mixer operations.
-    MixerControlFrame,
-    control
-);
+impl_frame!(FilterEnableFrame, Control);
 
 /// Frame for enabling/disabling audio mixer at runtime.
 #[derive(Debug, Clone)]
@@ -2707,12 +2563,12 @@ impl MixerEnableFrame {
 }
 
 impl_frame_display_simple!(MixerEnableFrame);
-impl_control_frame!(MixerEnableFrame);
+impl_frame!(MixerEnableFrame, Control);
 
 declare_simple_frame!(
     /// Indicates that the output transport is ready and able to receive frames.
     OutputTransportReadyFrame,
-    control
+    Control
 );
 
 /// Ask the assistant context aggregator to summarize the conversation now.
@@ -2730,7 +2586,7 @@ impl LLMSummarizeContextFrame {
 }
 
 impl_frame_display_simple!(LLMSummarizeContextFrame);
-impl_control_frame!(LLMSummarizeContextFrame);
+impl_frame!(LLMSummarizeContextFrame, Control);
 
 /// Frame requesting context summarization from an LLM service.
 #[derive(Debug, Clone)]
@@ -2771,7 +2627,7 @@ impl LLMContextSummaryRequestFrame {
 }
 
 impl_frame_display_simple!(LLMContextSummaryRequestFrame);
-impl_control_frame!(LLMContextSummaryRequestFrame);
+impl_frame!(LLMContextSummaryRequestFrame, Control);
 
 /// Frame containing the result of context summarization (uninterruptible).
 #[derive(Debug, Clone)]
@@ -2800,7 +2656,7 @@ impl LLMContextSummaryResultFrame {
 }
 
 impl_frame_display_simple!(LLMContextSummaryResultFrame);
-impl_control_uninterruptible_frame!(LLMContextSummaryResultFrame);
+impl_frame!(LLMContextSummaryResultFrame, Control, uninterruptible);
 
 /// Frame signaling that a function call is currently executing (uninterruptible).
 #[derive(Debug, Clone)]
@@ -2832,13 +2688,7 @@ impl FunctionCallInProgressFrame {
 }
 
 impl_frame_display_simple!(FunctionCallInProgressFrame);
-impl_control_uninterruptible_frame!(FunctionCallInProgressFrame);
-
-declare_simple_frame!(
-    /// A base control frame that affects ServiceSwitcher behavior.
-    ServiceSwitcherFrame,
-    control
-);
+impl_frame!(FunctionCallInProgressFrame, Control, uninterruptible);
 
 /// The LLM's decision about whether more user speech is expected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2865,7 +2715,7 @@ impl InputDTMFFrame {
 }
 
 impl_frame_display_simple!(InputDTMFFrame);
-impl_system_frame!(InputDTMFFrame);
+impl_frame!(InputDTMFFrame, System);
 
 /// A typed segment of output text.
 #[derive(Debug, Clone)]
@@ -2893,7 +2743,7 @@ impl AggregatedTextFrame {
 }
 
 impl_frame_display_simple!(AggregatedTextFrame);
-impl_data_frame!(AggregatedTextFrame, interruptible);
+impl_frame!(AggregatedTextFrame, Data, interruptible_if = interruptible);
 
 /// Progress reported for an existing spoken output segment.
 #[derive(Debug, Clone)]
@@ -2929,18 +2779,18 @@ impl AggregatedTextProgressFrame {
 }
 
 impl_frame_display_simple!(AggregatedTextProgressFrame);
-impl_data_frame!(AggregatedTextProgressFrame);
+impl_frame!(AggregatedTextProgressFrame, Data);
 
 declare_simple_frame!(
     /// Start collecting input and output audio.
     AudioBufferStartRecordingFrame,
-    control_uninterruptible
+    Control, uninterruptible
 );
 
 declare_simple_frame!(
     /// Stop recording and publish the remaining buffered audio.
     AudioBufferStopRecordingFrame,
-    control_uninterruptible
+    Control, uninterruptible
 );
 
 /// A non-blocking job or tool has started.
@@ -2960,7 +2810,7 @@ impl BackgroundWorkStartedFrame {
 }
 
 impl_frame_display_simple!(BackgroundWorkStartedFrame);
-impl_system_frame!(BackgroundWorkStartedFrame);
+impl_frame!(BackgroundWorkStartedFrame, System);
 
 /// A non-blocking job or tool has settled.
 #[derive(Debug, Clone)]
@@ -2979,7 +2829,7 @@ impl BackgroundWorkFinishedFrame {
 }
 
 impl_frame_display_simple!(BackgroundWorkFinishedFrame);
-impl_system_frame!(BackgroundWorkFinishedFrame);
+impl_frame!(BackgroundWorkFinishedFrame, System);
 
 /// Set the idle timeout. Zero disables the idle timer.
 #[derive(Debug, Clone)]
@@ -2998,7 +2848,7 @@ impl UserIdleTimeoutUpdateFrame {
 }
 
 impl_frame_display_simple!(UserIdleTimeoutUpdateFrame);
-impl_system_frame!(UserIdleTimeoutUpdateFrame);
+impl_frame!(UserIdleTimeoutUpdateFrame, System);
 
 /// Set the waiting timeout. Zero disables the waiting timer.
 #[derive(Debug, Clone)]
@@ -3017,7 +2867,7 @@ impl UserWaitingTimeoutUpdateFrame {
 }
 
 impl_frame_display_simple!(UserWaitingTimeoutUpdateFrame);
-impl_system_frame!(UserWaitingTimeoutUpdateFrame);
+impl_frame!(UserWaitingTimeoutUpdateFrame, System);
 
 /// An optional semantic LLM verdict for the user turn.
 #[derive(Debug, Clone)]
@@ -3044,7 +2894,7 @@ impl UserTurnCompletionFrame {
 }
 
 impl_frame_display_simple!(UserTurnCompletionFrame);
-impl_system_frame!(UserTurnCompletionFrame);
+impl_frame!(UserTurnCompletionFrame, System);
 
 /// An acknowledgment from the user while the bot is speaking. It carries
 /// attribution for observers without entering conversational context.
@@ -3070,7 +2920,7 @@ impl UserBackchannelFrame {
     }
 }
 impl_frame_display_simple!(UserBackchannelFrame);
-impl_data_frame!(UserBackchannelFrame);
+impl_frame!(UserBackchannelFrame, Data);
 
 /// Ask TTS to speak a brief acknowledgment without taking the conversational turn.
 #[derive(Debug, Clone)]
@@ -3091,7 +2941,7 @@ impl BotBackchannelFrame {
     }
 }
 impl_frame_display_simple!(BotBackchannelFrame);
-impl_data_frame!(BotBackchannelFrame, interruptible);
+impl_frame!(BotBackchannelFrame, Data, interruptible_if = interruptible);
 
 /// Provisional STT end-of-turn prediction. A transform treats this text as
 /// final, but context aggregators can only commit a confirmed transcription.
@@ -3122,7 +2972,7 @@ impl EagerTranscriptionFrame {
     }
 }
 impl_frame_display_simple!(EagerTranscriptionFrame);
-impl_data_frame!(EagerTranscriptionFrame);
+impl_frame!(EagerTranscriptionFrame, Data);
 
 /// The user has been quiet while background work is in progress.
 #[derive(Debug, Clone)]
@@ -3140,7 +2990,7 @@ impl UserWaitingFrame {
     }
 }
 impl_frame_display_simple!(UserWaitingFrame);
-impl_system_frame!(UserWaitingFrame);
+impl_frame!(UserWaitingFrame, System);
 
 /// The conversation is waiting for user input.
 #[derive(Debug, Clone)]
@@ -3158,7 +3008,7 @@ impl UserTurnIdleFrame {
     }
 }
 impl_frame_display_simple!(UserTurnIdleFrame);
-impl_system_frame!(UserTurnIdleFrame);
+impl_frame!(UserTurnIdleFrame, System);
 
 /// An assistant-context marker that is never spoken.
 #[derive(Debug, Clone)]
@@ -3178,7 +3028,7 @@ impl LLMMarkerFrame {
     }
 }
 impl_frame_display_simple!(LLMMarkerFrame);
-impl_data_frame!(LLMMarkerFrame);
+impl_frame!(LLMMarkerFrame, Data);
 
 /// The raw model response and the markers recognized by a text filter.
 #[derive(Debug, Clone)]
@@ -3207,7 +3057,7 @@ impl LLMMarkerResponseFrame {
     }
 }
 impl_frame_display_simple!(LLMMarkerResponseFrame);
-impl_data_frame!(LLMMarkerResponseFrame);
+impl_frame!(LLMMarkerResponseFrame, Data);
 
 /// Apply settings to the input audio filter.
 #[derive(Debug, Clone)]
@@ -3225,7 +3075,7 @@ impl FilterUpdateSettingsFrame {
     }
 }
 impl_frame_display_simple!(FilterUpdateSettingsFrame);
-impl_control_frame!(FilterUpdateSettingsFrame);
+impl_frame!(FilterUpdateSettingsFrame, Control);
 
 /// Select the service with the given processor ID.
 #[derive(Debug, Clone)]
@@ -3244,7 +3094,7 @@ impl ManuallySwitchServiceFrame {
 }
 
 impl_frame_display_simple!(ManuallySwitchServiceFrame);
-impl_control_uninterruptible_frame!(ManuallySwitchServiceFrame);
+impl_frame!(ManuallySwitchServiceFrame, Control, uninterruptible);
 
 /// A service switcher selected a different service.
 #[derive(Debug, Clone)]
@@ -3265,7 +3115,7 @@ impl ServiceSwitchedFrame {
 }
 
 impl_frame_display_simple!(ServiceSwitchedFrame);
-impl_system_frame!(ServiceSwitchedFrame);
+impl_frame!(ServiceSwitchedFrame, System);
 
 // =========================================================================
 // TEST UTILITY FRAMES
@@ -3295,7 +3145,7 @@ impl Default for SleepFrame {
 }
 
 impl_frame_display_simple!(SleepFrame);
-impl_system_frame!(SleepFrame);
+impl_frame!(SleepFrame, System);
 
 // =========================================================================
 // TESTS
@@ -3312,10 +3162,10 @@ mod tests {
         assert_eq!(frame.audio_out_sample_rate, 24000);
         assert!(!frame.allow_interruptions);
         assert!(!frame.enable_metrics);
-        assert!(frame.is_system_frame());
+        assert_eq!(frame.kind(), FrameKind::System);
         assert!(frame.is_uninterruptible());
-        assert!(!frame.is_data_frame());
-        assert!(!frame.is_control_frame());
+        assert_ne!(frame.kind(), FrameKind::Data);
+        assert_ne!(frame.kind(), FrameKind::Control);
         assert_eq!(frame.kind(), FrameKind::System);
     }
 
@@ -3326,9 +3176,9 @@ mod tests {
         assert!(frame.skip_tts.is_none());
         assert!(!frame.includes_inter_frame_spaces);
         assert!(frame.append_to_context);
-        assert!(frame.is_data_frame());
-        assert!(!frame.is_system_frame());
-        assert!(!frame.is_control_frame());
+        assert_eq!(frame.kind(), FrameKind::Data);
+        assert_ne!(frame.kind(), FrameKind::System);
+        assert_ne!(frame.kind(), FrameKind::Control);
         assert_eq!(frame.kind(), FrameKind::Data);
     }
 
@@ -3343,7 +3193,7 @@ mod tests {
         let frame = ErrorFrame::new("something broke".to_string(), false);
         assert_eq!(frame.error, "something broke");
         assert!(!frame.fatal);
-        assert!(frame.is_system_frame());
+        assert_eq!(frame.kind(), FrameKind::System);
         let display = format!("{}", frame);
         assert!(display.contains("something broke"));
     }
@@ -3352,23 +3202,23 @@ mod tests {
     fn test_fatal_error_frame() {
         let frame = FatalErrorFrame::new("critical failure".to_string());
         assert_eq!(frame.error, "critical failure");
-        assert!(frame.is_system_frame());
+        assert_eq!(frame.kind(), FrameKind::System);
     }
 
     #[test]
     fn test_end_frame_is_control_and_uninterruptible() {
         let frame = EndFrame::default();
-        assert!(frame.is_control_frame());
+        assert_eq!(frame.kind(), FrameKind::Control);
         assert!(frame.is_uninterruptible());
-        assert!(!frame.is_system_frame());
-        assert!(!frame.is_data_frame());
+        assert_ne!(frame.kind(), FrameKind::System);
+        assert_ne!(frame.kind(), FrameKind::Data);
         assert_eq!(frame.kind(), FrameKind::Control);
     }
 
     #[test]
     fn test_stop_frame_is_control_and_uninterruptible() {
         let frame = StopFrame::new();
-        assert!(frame.is_control_frame());
+        assert_eq!(frame.kind(), FrameKind::Control);
         assert!(frame.is_uninterruptible());
     }
 
@@ -3396,7 +3246,7 @@ mod tests {
         assert_eq!(frame.audio.num_frames, 80);
         assert_eq!(frame.audio.sample_rate, 16000);
         assert_eq!(frame.audio.num_channels, 1);
-        assert!(frame.is_data_frame());
+        assert_eq!(frame.kind(), FrameKind::Data);
     }
 
     #[test]
@@ -3404,7 +3254,7 @@ mod tests {
         let audio = vec![0u8; 480];
         let frame = OutputAudioRawFrame::new(audio, 24000, 1);
         assert_eq!(frame.audio.num_frames, 240);
-        assert!(frame.is_data_frame());
+        assert_eq!(frame.kind(), FrameKind::Data);
     }
 
     #[test]
@@ -3417,7 +3267,7 @@ mod tests {
         assert_eq!(frame.text, "hello");
         assert_eq!(frame.user_id, "user-1");
         assert!(!frame.finalized);
-        assert!(frame.is_data_frame());
+        assert_eq!(frame.kind(), FrameKind::Data);
     }
 
     #[test]
@@ -3428,7 +3278,7 @@ mod tests {
             serde_json::json!({"city": "SF"}),
             serde_json::json!({"temp": 72}),
         );
-        assert!(frame.is_data_frame());
+        assert_eq!(frame.kind(), FrameKind::Data);
         assert!(frame.is_uninterruptible());
     }
 
@@ -3436,7 +3286,7 @@ mod tests {
     fn test_heartbeat_frame() {
         let frame = HeartbeatFrame::new(12345);
         assert_eq!(frame.timestamp, 12345);
-        assert!(frame.is_control_frame());
+        assert_eq!(frame.kind(), FrameKind::Control);
         assert!(!frame.is_uninterruptible());
     }
 
@@ -3444,8 +3294,9 @@ mod tests {
     fn test_tts_started_stopped() {
         let start = TTSStartedFrame::new(Some("ctx-1".to_string()));
         let stop = TTSStoppedFrame::new(Some("ctx-1".to_string()));
-        assert!(start.is_control_frame());
-        assert!(stop.is_control_frame());
+        // The delimiters travel with the audio they bracket.
+        assert_eq!(start.kind(), FrameKind::Data);
+        assert_eq!(stop.kind(), FrameKind::Data);
         assert_eq!(start.context_id, Some("ctx-1".to_string()));
         assert_eq!(stop.context_id, Some("ctx-1".to_string()));
     }
@@ -3454,7 +3305,7 @@ mod tests {
     fn test_llm_context_summary_result_uninterruptible() {
         let frame =
             LLMContextSummaryResultFrame::new("req-1".to_string(), "Summary text".to_string(), 5);
-        assert!(frame.is_control_frame());
+        assert_eq!(frame.kind(), FrameKind::Control);
         assert!(frame.is_uninterruptible());
     }
 
@@ -3465,7 +3316,7 @@ mod tests {
             "tc-1".to_string(),
             serde_json::json!({"q": "rust"}),
         );
-        assert!(frame.is_control_frame());
+        assert_eq!(frame.kind(), FrameKind::Control);
         assert!(frame.is_uninterruptible());
         assert!(!frame.cancel_on_interruption);
     }
@@ -3508,10 +3359,10 @@ mod tests {
     }
 
     #[test]
-    fn test_format_pts() {
-        assert_eq!(format_pts(None), "None");
-        assert_eq!(format_pts(Some(1_500_000_000)), "1.500000000");
-        assert_eq!(format_pts(Some(0)), "0.000000000");
+    fn test_pts_display() {
+        assert_eq!(Pts(None).to_string(), "-");
+        assert_eq!(Pts(Some(1_500_000_000)).to_string(), "1.500000000");
+        assert_eq!(Pts(Some(0)).to_string(), "0.000000000");
     }
 
     #[test]
@@ -3534,42 +3385,20 @@ mod tests {
     #[test]
     fn test_simple_frame_macros() {
         let frame = UserSpeakingFrame::new();
-        assert!(frame.is_system_frame());
+        assert_eq!(frame.kind(), FrameKind::System);
 
         let frame = BotStartedSpeakingFrame::new();
-        assert!(frame.is_system_frame());
+        assert_eq!(frame.kind(), FrameKind::System);
 
         let frame = OutputTransportReadyFrame::new();
-        assert!(frame.is_control_frame());
+        assert_eq!(frame.kind(), FrameKind::Control);
 
         let frame = FilterControlFrame::new();
-        assert!(frame.is_control_frame());
+        assert_eq!(frame.kind(), FrameKind::Control);
 
-        let frame = MixerControlFrame::new();
-        assert!(frame.is_control_frame());
-
-        let frame = ServiceSwitcherFrame::new();
-        assert!(frame.is_control_frame());
-
+        // A run request is ordered with the context frames that precede it.
         let frame = LLMRunFrame::new();
-        assert!(frame.is_control_frame());
-    }
-
-    #[test]
-    fn test_downcast() {
-        let frame: Box<dyn Frame> = Box::new(TextFrame::new("downcast test".to_string()));
-        assert!(frame.is::<TextFrame>());
-        assert!(!frame.is::<LLMTextFrame>());
-        let text_frame = frame.downcast_ref::<TextFrame>().unwrap();
-        assert_eq!(text_frame.text, "downcast test");
-    }
-
-    #[test]
-    fn test_arc_dyn_frame() {
-        let frame: Arc<dyn Frame> = Arc::new(TextFrame::new("arc test".to_string()));
-        assert!(frame.is_data_frame());
-        let text = frame.downcast_ref::<TextFrame>().unwrap();
-        assert_eq!(text.text, "arc test");
+        assert_eq!(frame.kind(), FrameKind::Data);
     }
 
     #[test]
@@ -3583,7 +3412,7 @@ mod tests {
     fn test_sleep_frame() {
         let frame = SleepFrame::new(0.5);
         assert_eq!(frame.sleep_secs, 0.5);
-        assert!(frame.is_system_frame());
+        assert_eq!(frame.kind(), FrameKind::System);
 
         let default_frame = SleepFrame::default();
         assert!((default_frame.sleep_secs - 0.2).abs() < f64::EPSILON);
@@ -3607,7 +3436,7 @@ mod tests {
     #[test]
     fn test_output_dtmf_frame() {
         let frame = OutputDTMFFrame::new(KeypadEntry::Five);
-        assert!(frame.is_data_frame());
+        assert_eq!(frame.kind(), FrameKind::Data);
         assert_eq!(frame.button, KeypadEntry::Five);
     }
 
@@ -3626,7 +3455,7 @@ mod tests {
             },
         ];
         let frame = SpriteFrame::new(images);
-        assert!(frame.is_data_frame());
+        assert_eq!(frame.kind(), FrameKind::Data);
         assert_eq!(frame.images.len(), 2);
     }
 
