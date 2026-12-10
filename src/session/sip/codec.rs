@@ -3,7 +3,7 @@
 
 use sdp::description::{common::Attribute, media::MediaDescription};
 
-use crate::audio::g711::{alaw_to_pcm, pcm_to_alaw, pcm_to_ulaw, ulaw_to_pcm};
+use crate::audio::codec::{alaw_to_pcm, pcm_to_alaw, pcm_to_ulaw, ulaw_to_pcm};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AudioFormat {

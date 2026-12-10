@@ -10,6 +10,7 @@ use pipecat::frames::{
 };
 use pipecat::prelude::*;
 use pipecat::serializers::upstream_protobuf::UpstreamProtobufFrameSerializer;
+use pipecat::serializers::WireData;
 use pipecat::session::websocket::{
     run_rtvi_websocket_session, run_websocket_session, RtviClientMessage,
 };
@@ -220,8 +221,8 @@ async fn fatal_setup_error_reaches_rtvi_client_before_close() {
             let Message::Binary(bytes) = next else {
                 panic!("expected error event")
             };
-            let serializer = UpstreamProtobufFrameSerializer::new();
-            let Some(FrameEnum::InputTransportMessage(frame)) = serializer.deserialize(&bytes)
+            let mut serializer = UpstreamProtobufFrameSerializer::new();
+            let Some(FrameEnum::InputTransportMessage(frame)) = decode(&mut serializer, &bytes)
             else {
                 panic!("expected incoming RTVI message");
             };
@@ -339,7 +340,7 @@ async fn websocket_applies_playback_volume_in_audio_order() {
         false,
         |url| async move {
             let (mut ws, _) = connect_async(url.as_str()).await.unwrap();
-            let serializer = UpstreamProtobufFrameSerializer::new();
+            let mut serializer = UpstreamProtobufFrameSerializer::new();
             let Some(SerializedFrame::Binary(start)) =
                 serializer.serialize(&TextFrame::new("play").into())
             else {
@@ -353,7 +354,7 @@ async fn websocket_applies_playback_volume_in_audio_order() {
                 let Message::Binary(bytes) = ws.next().await.unwrap().unwrap() else {
                     panic!("expected audio on the wire");
                 };
-                let Some(FrameEnum::InputAudioRaw(received)) = serializer.deserialize(&bytes)
+                let Some(FrameEnum::InputAudioRaw(received)) = decode(&mut serializer, &bytes)
                 else {
                     panic!("expected audio frame");
                 };
@@ -373,4 +374,13 @@ async fn websocket_applies_playback_volume_in_audio_order() {
         },
     )
     .await;
+}
+
+/// Decode a wire message that carries a single frame.
+fn decode(serializer: &mut UpstreamProtobufFrameSerializer, bytes: &[u8]) -> Option<FrameEnum> {
+    serializer
+        .deserialize(WireData::Binary(bytes))
+        .ok()?
+        .frames
+        .pop()
 }

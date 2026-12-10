@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use pipecat::frames::{FrameEnum, OutputTransportMessageFrame};
 use pipecat::serializers::upstream_protobuf::UpstreamProtobufFrameSerializer;
-use pipecat::serializers::{FrameSerializer, SerializedFrame};
+use pipecat::serializers::{FrameSerializer, SerializedFrame, WireData};
 use pipecat::session::{runner::websocket_router, SessionParams};
 use serde_json::json;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -42,7 +42,7 @@ async fn status_and_per_connection_rtvi_sessions() {
             json!({"status":"ready", "transports":["websocket"]})
         );
         assert_eq!(sessions.load(Ordering::Relaxed), 0);
-        let codec = UpstreamProtobufFrameSerializer::new();
+        let mut codec = UpstreamProtobufFrameSerializer::new();
         for id in ["one", "two"] {
             let (mut ws, _) = connect_async(format!("ws://{address}/ws-client"))
                 .await
@@ -56,7 +56,7 @@ async fn status_and_per_connection_rtvi_sessions() {
             ws.send(Message::Binary(bytes)).await.unwrap();
             let reply = ws.next().await.unwrap().unwrap();
             let Some(FrameEnum::InputTransportMessage(reply)) =
-                codec.deserialize(&reply.into_data())
+                decode(&mut codec, &reply.into_data())
             else {
                 panic!("expected RTVI reply");
             };
@@ -69,4 +69,13 @@ async fn status_and_per_connection_rtvi_sessions() {
     .await
     .unwrap();
     server.abort();
+}
+
+/// Decode a wire message that carries a single frame.
+fn decode(serializer: &mut UpstreamProtobufFrameSerializer, bytes: &[u8]) -> Option<FrameEnum> {
+    serializer
+        .deserialize(WireData::Binary(bytes))
+        .ok()?
+        .frames
+        .pop()
 }

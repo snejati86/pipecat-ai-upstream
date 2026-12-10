@@ -31,94 +31,54 @@
 //!
 //! Ref docs: <https://developer.vonage.com/en/video/guides/audio-connector>
 
-use serde::Deserialize;
-use tracing::{debug, warn};
+use std::borrow::Cow;
 
-use crate::frames::*;
-use crate::serializers::{FrameSerializer, SerializedFrame};
+use serde::{Deserialize, Serialize};
 
-// ---------------------------------------------------------------------------
-// Linear interpolation resampler
-// ---------------------------------------------------------------------------
+use super::wire::{self, DtmfIn};
+use crate::audio::codec::resample_linear;
+use crate::frames::FrameEnum;
+use crate::serializers::{
+    Deserialized, FrameSerializer, SerializedFrame, SerializerError, WireData,
+};
 
-/// Resample 16-bit PCM audio using linear interpolation.
-///
-/// Converts audio from `from_rate` Hz to `to_rate` Hz. If the rates are
-/// equal, the input is returned unchanged.
-fn resample_linear(pcm: &[u8], from_rate: u32, to_rate: u32) -> Vec<u8> {
-    if from_rate == to_rate || pcm.len() < 4 {
-        // Need at least 2 samples (4 bytes) for interpolation.
-        return pcm.to_vec();
-    }
-
-    // Parse input samples.
-    let samples: Vec<i16> = pcm
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(i16::from_le_bytes)
-        .collect();
-
-    if samples.is_empty() {
-        return Vec::new();
-    }
-
-    let in_len = samples.len();
-    let out_len = ((in_len as u64) * (to_rate as u64) / (from_rate as u64)) as usize;
-    if out_len == 0 {
-        return Vec::new();
-    }
-
-    let ratio = (in_len as f64 - 1.0) / (out_len as f64 - 1.0).max(1.0);
-    let mut output = Vec::with_capacity(out_len * 2);
-
-    for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = pos as usize;
-        let frac = pos - idx as f64;
-
-        let sample = if idx + 1 < in_len {
-            let s0 = samples[idx] as f64;
-            let s1 = samples[idx + 1] as f64;
-            (s0 + frac * (s1 - s0)) as i16
-        } else {
-            samples[in_len - 1]
-        };
-
-        output.extend_from_slice(&sample.to_le_bytes());
-    }
-
-    output
-}
-
-// ---------------------------------------------------------------------------
-// Vonage wire-format types (deserialization)
-// ---------------------------------------------------------------------------
-
-/// Incoming Vonage WebSocket JSON message envelope.
+/// A JSON event Vonage sends as a text message.
 #[derive(Deserialize)]
-struct VonageMessageIn {
-    #[serde(default)]
-    event: Option<String>,
-    /// DTMF digit (top-level format).
-    #[serde(default)]
-    digit: Option<String>,
-    /// Nested DTMF object format.
-    #[serde(default)]
-    dtmf: Option<VonageDtmfIn>,
+#[serde(tag = "event")]
+enum VonageEvent<'a> {
+    #[serde(rename = "websocket:connected")]
+    Connected,
+    #[serde(rename = "websocket:cleared")]
+    Cleared,
+    #[serde(rename = "websocket:notify")]
+    Notify,
+    #[serde(rename = "websocket:dtmf")]
+    Dtmf(#[serde(borrow)] VonageDtmf<'a>),
+    #[serde(other)]
+    Unknown,
 }
 
-/// Nested DTMF payload inside a Vonage event.
+/// Vonage reports the digit either at the top level of the event or inside
+/// a `dtmf` object.
 #[derive(Deserialize)]
-struct VonageDtmfIn {
-    #[serde(default)]
-    digit: Option<String>,
+#[serde(untagged)]
+enum VonageDtmf<'a> {
+    TopLevel {
+        #[serde(borrow)]
+        digit: Cow<'a, str>,
+    },
+    Nested {
+        #[serde(borrow)]
+        dtmf: DtmfIn<'a>,
+    },
 }
 
-// ---------------------------------------------------------------------------
-// VonageFrameSerializer
-// ---------------------------------------------------------------------------
+/// A JSON command sent to Vonage.
+#[derive(Serialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum VonageAction {
+    Clear,
+}
 
 /// Configuration parameters for the Vonage serializer.
 #[derive(Debug, Clone)]
@@ -127,7 +87,6 @@ pub struct VonageParams {
     /// Common values: 8000, 16000, 24000 Hz.
     pub vonage_sample_rate: u32,
     /// Pipeline sample rate for input/output audio.
-    /// Set via `setup()` from StartFrame or overridden here.
     pub sample_rate: u32,
 }
 
@@ -149,8 +108,8 @@ impl Default for VonageParams {
 ///
 /// # Usage
 ///
-/// ```rust,ignore
-/// use pipecat::serializers::vonage::VonageFrameSerializer;
+/// ```
+/// use pipecat::serializers::vonage::{VonageFrameSerializer, VonageParams};
 ///
 /// // Default: both Vonage and pipeline at 16kHz
 /// let serializer = VonageFrameSerializer::new();
@@ -191,96 +150,6 @@ impl VonageFrameSerializer {
     pub fn sample_rate(&self) -> u32 {
         self.params.sample_rate
     }
-
-    /// Parse a DTMF digit string to a KeypadEntry.
-    fn parse_dtmf_digit(digit: &str) -> Option<KeypadEntry> {
-        match digit {
-            "0" => Some(KeypadEntry::Zero),
-            "1" => Some(KeypadEntry::One),
-            "2" => Some(KeypadEntry::Two),
-            "3" => Some(KeypadEntry::Three),
-            "4" => Some(KeypadEntry::Four),
-            "5" => Some(KeypadEntry::Five),
-            "6" => Some(KeypadEntry::Six),
-            "7" => Some(KeypadEntry::Seven),
-            "8" => Some(KeypadEntry::Eight),
-            "9" => Some(KeypadEntry::Nine),
-            "#" => Some(KeypadEntry::Pound),
-            "*" => Some(KeypadEntry::Star),
-            _ => None,
-        }
-    }
-
-    /// Attempt to deserialize a text (JSON) WebSocket message from Vonage.
-    fn deserialize_text(&self, text: &str) -> Option<FrameEnum> {
-        let message: VonageMessageIn = serde_json::from_str(text).ok()?;
-        let event = message.event.as_deref().unwrap_or("");
-
-        match event {
-            "websocket:connected" => {
-                debug!("Vonage: WebSocket connected");
-                None
-            }
-            "websocket:cleared" => {
-                debug!("Vonage: audio buffer cleared");
-                None
-            }
-            "websocket:notify" => {
-                debug!("Vonage: notify event received");
-                None
-            }
-            "websocket:dtmf" => {
-                // Vonage may send digit in different formats: top-level or nested.
-                let digit = message
-                    .digit
-                    .as_deref()
-                    .or_else(|| message.dtmf.as_ref().and_then(|d| d.digit.as_deref()));
-
-                if let Some(digit_str) = digit {
-                    debug!("Vonage: DTMF digit={}", digit_str);
-                    if let Some(entry) = Self::parse_dtmf_digit(digit_str) {
-                        Some(FrameEnum::OutputDTMF(OutputDTMFFrame::new(entry)))
-                    } else {
-                        warn!("Vonage: unknown DTMF digit '{}'", digit_str);
-                        None
-                    }
-                } else {
-                    warn!("Vonage: DTMF event received but no digit found");
-                    None
-                }
-            }
-            other => {
-                if !other.is_empty() {
-                    debug!("Vonage: unhandled event '{}'", other);
-                }
-                None
-            }
-        }
-    }
-
-    /// Attempt to deserialize a binary (audio) WebSocket message from Vonage.
-    fn deserialize_binary(&self, data: &[u8]) -> Option<FrameEnum> {
-        if data.is_empty() {
-            return None;
-        }
-
-        // Vonage sends raw 16-bit linear PCM audio bytes.
-        // Resample from Vonage rate to pipeline rate if needed.
-        let resampled = resample_linear(
-            data,
-            self.params.vonage_sample_rate,
-            self.params.sample_rate,
-        );
-        if resampled.is_empty() {
-            return None;
-        }
-
-        Some(FrameEnum::InputAudioRaw(InputAudioRawFrame::new(
-            resampled,
-            self.params.sample_rate,
-            1, // Vonage always sends mono audio
-        )))
-    }
 }
 
 impl Default for VonageFrameSerializer {
@@ -290,72 +159,49 @@ impl Default for VonageFrameSerializer {
 }
 
 impl FrameSerializer for VonageFrameSerializer {
-    fn setup(&mut self) {}
-
     fn serialize(&self, frame: &FrameEnum) -> Option<SerializedFrame> {
         match frame {
-            // InterruptionFrame -> clear action JSON
-            FrameEnum::Interruption(_) => {
-                let json_str =
-                    serde_json::to_string(&serde_json::json!({"action": "clear"})).ok()?;
-                Some(SerializedFrame::Text(json_str))
-            }
-            // OutputAudioRawFrame -> raw binary PCM
-            FrameEnum::OutputAudioRaw(audio_frame) => {
-                let pcm = &audio_frame.audio.audio;
-                if pcm.is_empty() {
-                    return None;
-                }
-
-                // Resample from pipeline rate to Vonage rate if needed.
-                let resampled = resample_linear(
-                    pcm,
-                    audio_frame.audio.sample_rate,
+            FrameEnum::Interruption(_) => wire::json_text(&VonageAction::Clear),
+            FrameEnum::OutputAudioRaw(audio) => {
+                let pcm = resample_linear(
+                    &audio.audio.audio,
+                    audio.audio.sample_rate,
                     self.params.vonage_sample_rate,
                 );
-                if resampled.is_empty() {
-                    return None;
-                }
-
-                Some(SerializedFrame::Binary(resampled))
+                (!pcm.is_empty()).then(|| SerializedFrame::Binary(pcm.into_owned()))
             }
-            // OutputTransportMessageFrame -> JSON text
-            FrameEnum::OutputTransportMessage(msg_frame) => {
-                let json_str = serde_json::to_string(&msg_frame.message).ok()?;
-                Some(SerializedFrame::Text(json_str))
-            }
-            // EndFrame and CancelFrame are ignored (hang-up is done externally).
-            FrameEnum::End(_) | FrameEnum::Cancel(_) => None,
-            other => {
-                warn!("VonageFrameSerializer: unsupported frame type '{}'", other);
-                None
-            }
+            FrameEnum::OutputTransportMessage(message) => wire::json_text(&message.message),
+            // Hang-up is done through the Vonage API.
+            _ => None,
         }
     }
 
-    fn deserialize(&self, data: &[u8]) -> Option<FrameEnum> {
-        // Try to parse as UTF-8 text first (JSON events).
-        // If it parses as valid JSON with an "event" field, treat as text event.
-        // Otherwise, treat as binary audio data.
-        if let Ok(text) = std::str::from_utf8(data) {
-            // Attempt JSON parse. If valid JSON, handle as text event.
-            if serde_json::from_str::<serde_json::Value>(text).is_ok() {
-                return self.deserialize_text(text);
-            }
+    fn deserialize(&mut self, data: WireData<'_>) -> Result<Deserialized, SerializerError> {
+        match data {
+            WireData::Binary(pcm) => Ok(wire::pcm_audio(
+                pcm,
+                self.params.vonage_sample_rate,
+                self.params.sample_rate,
+            )),
+            WireData::Text(text) => match serde_json::from_str(text)? {
+                VonageEvent::Dtmf(VonageDtmf::TopLevel { digit })
+                | VonageEvent::Dtmf(VonageDtmf::Nested {
+                    dtmf: DtmfIn { digit },
+                }) => wire::dtmf_frame(&digit),
+                VonageEvent::Connected
+                | VonageEvent::Cleared
+                | VonageEvent::Notify
+                | VonageEvent::Unknown => Ok(Deserialized::default()),
+            },
         }
-
-        // Binary audio data (raw PCM).
-        self.deserialize_binary(data)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frames::*;
+    use crate::serializers::testing::{decode, decode_binary, decode_text};
 
     // -----------------------------------------------------------------------
     // Constructor tests
@@ -387,75 +233,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Resampler tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_resample_same_rate() {
-        let input = vec![0u8, 0, 1, 0, 2, 0]; // three samples
-        let output = resample_linear(&input, 16000, 16000);
-        assert_eq!(output, input);
-    }
-
-    #[test]
-    fn test_resample_upsample_doubles() {
-        // 2 samples at 8000 Hz -> should produce 4 samples at 16000 Hz.
-        let samples: Vec<i16> = vec![0, 1000];
-        let input: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-
-        let output = resample_linear(&input, 8000, 16000);
-        let out_samples: Vec<i16> = output
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes)
-            .collect();
-
-        assert_eq!(out_samples.len(), 4);
-        assert_eq!(out_samples[0], 0);
-        assert_eq!(out_samples[3], 1000);
-        // Middle samples should be interpolated.
-        assert!(out_samples[1] > 0 && out_samples[1] < 1000);
-        assert!(out_samples[2] > 0 && out_samples[2] < 1000);
-    }
-
-    #[test]
-    fn test_resample_downsample_halves() {
-        // 4 samples at 16000 Hz -> should produce 2 samples at 8000 Hz.
-        let samples: Vec<i16> = vec![0, 500, 1000, 1500];
-        let input: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-
-        let output = resample_linear(&input, 16000, 8000);
-        let out_samples: Vec<i16> = output
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes)
-            .collect();
-
-        assert_eq!(out_samples.len(), 2);
-        assert_eq!(out_samples[0], 0);
-        assert_eq!(out_samples[1], 1500);
-    }
-
-    #[test]
-    fn test_resample_empty_input() {
-        let output = resample_linear(&[], 8000, 16000);
-        assert!(output.is_empty());
-    }
-
-    #[test]
-    fn test_resample_single_sample() {
-        let samples: Vec<i16> = vec![500];
-        let input: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        // Single sample (2 bytes < 4): no interpolation possible, returned as-is.
-        let output = resample_linear(&input, 8000, 16000);
-        assert_eq!(output, input);
-    }
-
-    // -----------------------------------------------------------------------
     // Deserialization: binary audio data
     // -----------------------------------------------------------------------
 
@@ -472,13 +249,13 @@ mod tests {
 
     #[test]
     fn test_deserialize_binary_audio_same_rate() {
-        let serializer = make_serializer_with_rates(16000, 16000);
+        let mut serializer = make_serializer_with_rates(16000, 16000);
 
         // Create 160 samples of PCM at 16kHz (10ms of audio).
         let samples: Vec<i16> = (0..160).map(|i| (i * 100) as i16).collect();
         let pcm_bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
 
-        let frame = serializer.deserialize(&pcm_bytes).unwrap();
+        let frame = decode_binary(&mut serializer, &pcm_bytes).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -493,13 +270,13 @@ mod tests {
     #[test]
     fn test_deserialize_binary_audio_with_resampling() {
         // Vonage at 8kHz, pipeline at 16kHz
-        let serializer = make_serializer_with_rates(8000, 16000);
+        let mut serializer = make_serializer_with_rates(8000, 16000);
 
         // 80 PCM samples at 8kHz (10ms).
         let samples: Vec<i16> = (0..80).map(|i| (i * 100) as i16).collect();
         let pcm_bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
 
-        let frame = serializer.deserialize(&pcm_bytes).unwrap();
+        let frame = decode_binary(&mut serializer, &pcm_bytes).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -512,8 +289,8 @@ mod tests {
 
     #[test]
     fn test_deserialize_binary_audio_empty() {
-        let serializer = make_serializer();
-        let result = serializer.deserialize(&[]);
+        let mut serializer = make_serializer();
+        let result = decode_binary(&mut serializer, &[]);
         assert!(result.is_none());
     }
 
@@ -523,140 +300,89 @@ mod tests {
 
     #[test]
     fn test_deserialize_websocket_connected() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"websocket:connected","content-type":"audio/l16;rate=16000"}"#;
-        let result = serializer.deserialize(json.as_bytes());
+        let result = decode_text(&mut serializer, json);
         // Connected events return None (informational, just logged).
         assert!(result.is_none());
     }
 
     #[test]
     fn test_deserialize_websocket_cleared() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"websocket:cleared"}"#;
-        let result = serializer.deserialize(json.as_bytes());
+        let result = decode_text(&mut serializer, json);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_deserialize_websocket_notify() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"websocket:notify","payload":{"key":"value"}}"#;
-        let result = serializer.deserialize(json.as_bytes());
+        let result = decode_text(&mut serializer, json);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_deserialize_dtmf_top_level_digit() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"websocket:dtmf","digit":"5"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let dtmf = match &frame {
-            FrameEnum::OutputDTMF(inner) => inner,
-            other => panic!("expected OutputDTMFFrame, got {other}"),
+            FrameEnum::InputDTMF(inner) => inner,
+            other => panic!("expected InputDTMFFrame, got {other}"),
         };
         assert_eq!(dtmf.button, KeypadEntry::Five);
     }
 
     #[test]
     fn test_deserialize_dtmf_nested_digit() {
-        let serializer = make_serializer();
-        let json = r#"{"event":"websocket:dtmf","dtmf":{"digit":"9"}}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let mut serializer = make_serializer();
+        let json = r##"{"event":"websocket:dtmf","dtmf":{"digit":"#"}}"##;
+        let frame = decode_text(&mut serializer, json).unwrap();
         let dtmf = match &frame {
-            FrameEnum::OutputDTMF(inner) => inner,
-            other => panic!("expected OutputDTMFFrame, got {other}"),
-        };
-        assert_eq!(dtmf.button, KeypadEntry::Nine);
-    }
-
-    #[test]
-    fn test_deserialize_dtmf_star() {
-        let serializer = make_serializer();
-        let json = r#"{"event":"websocket:dtmf","digit":"*"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
-        let dtmf = match &frame {
-            FrameEnum::OutputDTMF(inner) => inner,
-            other => panic!("expected OutputDTMFFrame, got {other}"),
-        };
-        assert_eq!(dtmf.button, KeypadEntry::Star);
-    }
-
-    #[test]
-    fn test_deserialize_dtmf_pound() {
-        let serializer = make_serializer();
-        let json = r##"{"event":"websocket:dtmf","digit":"#"}"##;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
-        let dtmf = match &frame {
-            FrameEnum::OutputDTMF(inner) => inner,
-            other => panic!("expected OutputDTMFFrame, got {other}"),
+            FrameEnum::InputDTMF(inner) => inner,
+            other => panic!("expected InputDTMFFrame, got {other}"),
         };
         assert_eq!(dtmf.button, KeypadEntry::Pound);
     }
 
     #[test]
-    fn test_deserialize_dtmf_all_digits() {
-        let serializer = make_serializer();
-        let digits_and_entries = [
-            ("0", KeypadEntry::Zero),
-            ("1", KeypadEntry::One),
-            ("2", KeypadEntry::Two),
-            ("3", KeypadEntry::Three),
-            ("4", KeypadEntry::Four),
-            ("5", KeypadEntry::Five),
-            ("6", KeypadEntry::Six),
-            ("7", KeypadEntry::Seven),
-            ("8", KeypadEntry::Eight),
-            ("9", KeypadEntry::Nine),
-            ("#", KeypadEntry::Pound),
-            ("*", KeypadEntry::Star),
-        ];
-
-        for (digit, expected) in &digits_and_entries {
-            let json = format!(r#"{{"event":"websocket:dtmf","digit":"{}"}}"#, digit);
-            let frame = serializer.deserialize(json.as_bytes()).unwrap();
-            let dtmf = match &frame {
-                FrameEnum::OutputDTMF(inner) => inner,
-                other => panic!("expected OutputDTMFFrame, got {other}"),
-            };
-            assert_eq!(dtmf.button, *expected, "Failed for digit '{}'", digit);
-        }
-    }
-
-    #[test]
     fn test_deserialize_dtmf_invalid_digit() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"websocket:dtmf","digit":"A"}"#;
-        let result = serializer.deserialize(json.as_bytes());
-        assert!(result.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Dtmf(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_dtmf_no_digit() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"websocket:dtmf"}"#;
-        let result = serializer.deserialize(json.as_bytes());
-        assert!(result.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_unknown_event() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"websocket:unknown"}"#;
-        let result = serializer.deserialize(json.as_bytes());
+        let result = decode_text(&mut serializer, json);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_deserialize_invalid_json() {
-        let serializer = make_serializer();
-        // This is not valid JSON and not valid binary audio either.
-        // The deserializer tries text first, fails, then treats as binary audio.
-        let result = serializer.deserialize(b"not json at all");
-        // "not json at all" is 15 bytes, which is valid binary data but odd-length.
-        // The resampler would still produce output. Let's verify it produces an audio frame.
-        assert!(result.is_some());
-        assert!(matches!(&result.unwrap(), FrameEnum::InputAudioRaw(_)));
+        let mut serializer = make_serializer();
+        // A text message is an event, never audio.
+        assert!(matches!(
+            serializer.deserialize(WireData::Text("not json at all")),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -776,7 +502,7 @@ mod tests {
     fn test_audio_roundtrip_same_rate() {
         // Serialize OutputAudioRawFrame -> binary, then deserialize back.
         // Using same rate so no resampling artifacts.
-        let serializer = make_serializer_with_rates(16000, 16000);
+        let mut serializer = make_serializer_with_rates(16000, 16000);
 
         let original_samples: Vec<i16> = vec![0, 1000, -1000, 5000, -5000, 10000, -10000];
         let pcm: Vec<u8> = original_samples
@@ -785,15 +511,10 @@ mod tests {
             .collect();
         let frame = FrameEnum::from(OutputAudioRawFrame::new(pcm.clone(), 16000, 1));
 
-        // Serialize
         let serialized = serializer.serialize(&frame).unwrap();
-        let bytes = match &serialized {
-            SerializedFrame::Binary(b) => b.as_slice(),
-            SerializedFrame::Text(_) => panic!("expected binary"),
-        };
+        assert!(matches!(serialized, SerializedFrame::Binary(_)));
 
-        // Deserialize
-        let deserialized = serializer.deserialize(bytes).unwrap();
+        let deserialized = decode(&mut serializer, (&serialized).into()).unwrap();
         let audio = match &deserialized {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -801,19 +522,8 @@ mod tests {
 
         assert_eq!(audio.audio.sample_rate, 16000);
         assert_eq!(audio.audio.num_channels, 1);
-
         // PCM passthrough at same rate: exact match.
-        let decoded_samples: Vec<i16> = audio
-            .audio
-            .audio
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes)
-            .collect();
-
-        assert_eq!(decoded_samples, original_samples);
+        assert_eq!(audio.audio.audio, pcm);
     }
 
     #[test]
@@ -821,7 +531,7 @@ mod tests {
         // Pipeline at 16kHz, Vonage at 8kHz.
         // Serialize: resample 16kHz -> 8kHz.
         // Deserialize: resample 8kHz -> 16kHz.
-        let serializer = make_serializer_with_rates(8000, 16000);
+        let mut serializer = make_serializer_with_rates(8000, 16000);
 
         let original_samples: Vec<i16> = (0..160).map(|i| (i * 100) as i16).collect();
         let pcm: Vec<u8> = original_samples
@@ -841,7 +551,7 @@ mod tests {
         assert_eq!(bytes.len(), 160);
 
         // Deserialize
-        let deserialized = serializer.deserialize(&bytes).unwrap();
+        let deserialized = decode_binary(&mut serializer, &bytes).unwrap();
         let audio = match &deserialized {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -865,79 +575,16 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // DTMF parsing tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_parse_dtmf_all_digits() {
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("0"),
-            Some(KeypadEntry::Zero)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("1"),
-            Some(KeypadEntry::One)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("2"),
-            Some(KeypadEntry::Two)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("3"),
-            Some(KeypadEntry::Three)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("4"),
-            Some(KeypadEntry::Four)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("5"),
-            Some(KeypadEntry::Five)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("6"),
-            Some(KeypadEntry::Six)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("7"),
-            Some(KeypadEntry::Seven)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("8"),
-            Some(KeypadEntry::Eight)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("9"),
-            Some(KeypadEntry::Nine)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("#"),
-            Some(KeypadEntry::Pound)
-        );
-        assert_eq!(
-            VonageFrameSerializer::parse_dtmf_digit("*"),
-            Some(KeypadEntry::Star)
-        );
-    }
-
-    #[test]
-    fn test_parse_dtmf_invalid() {
-        assert_eq!(VonageFrameSerializer::parse_dtmf_digit("A"), None);
-        assert_eq!(VonageFrameSerializer::parse_dtmf_digit(""), None);
-        assert_eq!(VonageFrameSerializer::parse_dtmf_digit("10"), None);
-    }
-
-    // -----------------------------------------------------------------------
     // Edge cases
     // -----------------------------------------------------------------------
 
     #[test]
     fn test_deserialize_non_utf8_binary_as_audio() {
         // Non-UTF8 binary data should be treated as audio.
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         // Construct valid PCM (4 bytes = 2 samples minimum for resampling).
         let pcm_data: Vec<u8> = vec![0x00, 0x01, 0xFF, 0x7F]; // two 16-bit samples
-        let result = serializer.deserialize(&pcm_data);
+        let result = decode_binary(&mut serializer, &pcm_data);
         assert!(result.is_some());
         assert!(matches!(&result.unwrap(), FrameEnum::InputAudioRaw(_)));
     }
@@ -957,5 +604,57 @@ mod tests {
         };
 
         assert_eq!(binary, original);
+    }
+
+    #[test]
+    fn binary_audio_that_reads_as_json_is_still_audio() {
+        let mut serializer = make_serializer();
+        // Two samples whose bytes spell the JSON number 1234.
+        let frame = decode_binary(&mut serializer, b"1234").unwrap();
+        let audio = match &frame {
+            FrameEnum::InputAudioRaw(inner) => inner,
+            other => panic!("expected InputAudioRawFrame, got {other}"),
+        };
+        assert_eq!(audio.audio.audio, b"1234");
+    }
+
+    #[test]
+    fn degenerate_audio_is_dropped_without_panicking() {
+        let pcm: Vec<u8> = [i16::MIN, i16::MAX, 0, 1]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+
+        // A frame that claims a zero sample rate carries no audio.
+        let serializer = make_serializer();
+        let frame = FrameEnum::from(OutputAudioRawFrame::new(pcm.clone(), 0, 1));
+        assert!(serializer.serialize(&frame).is_none());
+
+        // Neither side of the conversion may be zero.
+        let mut zero_pipeline = make_serializer_with_rates(16000, 0);
+        assert!(decode_binary(&mut zero_pipeline, &pcm).is_none());
+        let mut zero_wire = make_serializer_with_rates(0, 16000);
+        assert!(decode_binary(&mut zero_wire, &pcm).is_none());
+        let frame = FrameEnum::from(OutputAudioRawFrame::new(pcm.clone(), 16000, 1));
+        assert!(zero_wire.serialize(&frame).is_none());
+
+        // A trailing half sample is discarded.
+        let mut serializer = make_serializer();
+        let frame = decode_binary(&mut serializer, &pcm[..5]).unwrap();
+        let audio = match &frame {
+            FrameEnum::InputAudioRaw(inner) => inner,
+            other => panic!("expected InputAudioRawFrame, got {other}"),
+        };
+        assert_eq!(audio.audio.audio, &pcm[..4]);
+        assert!(decode_binary(&mut serializer, &pcm[..1]).is_none());
+    }
+
+    #[test]
+    fn interruption_clears_the_playback_buffer() {
+        let serializer = make_serializer();
+        assert_eq!(
+            serializer.serialize(&InterruptionFrame::new().into()),
+            Some(SerializedFrame::Text(r#"{"action":"clear"}"#.to_string()))
+        );
     }
 }

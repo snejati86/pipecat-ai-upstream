@@ -28,8 +28,11 @@
 use prost::Message;
 use tracing::warn;
 
-use crate::frames::{self, Frame, FrameEnum};
-use crate::serializers::{FrameSerializer, SerializedFrame};
+use super::audio_proto::AudioRaw;
+use crate::frames::{self, AudioRawData, Frame, FrameEnum};
+use crate::serializers::{
+    Deserialized, FrameSerializer, SerializedFrame, SerializerError, WireData,
+};
 
 /// Include the generated protobuf types from the `pipecat.frames` package.
 pub mod proto {
@@ -60,20 +63,41 @@ impl Default for ProtobufFrameSerializer {
     }
 }
 
-impl FrameSerializer for ProtobufFrameSerializer {
-    fn serialize(&self, frame: &FrameEnum) -> Option<SerializedFrame> {
-        let proto_frame = serialize_frame_to_proto(frame)?;
-        let bytes = proto_frame.encode_to_vec();
-        Some(SerializedFrame::Binary(bytes))
-    }
+/// `oneof` field numbers of the audio variants in the `Frame` wrapper.
+const AUDIO_INPUT_TAG: u32 = 2;
+const AUDIO_OUTPUT_TAG: u32 = 3;
 
-    fn deserialize(&self, data: &[u8]) -> Option<frames::FrameEnum> {
-        let proto_frame = proto::Frame::decode(data).ok()?;
-        deserialize_frame_from_proto(proto_frame)
+fn audio_raw<'a>(frame: &'a impl Frame, audio: &'a AudioRawData) -> AudioRaw<'a> {
+    AudioRaw {
+        id: frame.id(),
+        name: frame.name(),
+        audio: &audio.audio,
+        sample_rate: audio.sample_rate,
+        num_channels: audio.num_channels,
+        pts: frame.pts(),
     }
 }
 
-/// Serialize a pipeline frame to a protobuf `Frame` wrapper.
+impl FrameSerializer for ProtobufFrameSerializer {
+    fn serialize(&self, frame: &FrameEnum) -> Option<SerializedFrame> {
+        let bytes = match frame {
+            FrameEnum::InputAudioRaw(f) => audio_raw(f, &f.audio).encode_wrapped(AUDIO_INPUT_TAG),
+            FrameEnum::OutputAudioRaw(f) => audio_raw(f, &f.audio).encode_wrapped(AUDIO_OUTPUT_TAG),
+            other => serialize_frame_to_proto(other)?.encode_to_vec(),
+        };
+        Some(SerializedFrame::Binary(bytes))
+    }
+
+    fn deserialize(&mut self, data: WireData<'_>) -> Result<Deserialized, SerializerError> {
+        let frame = proto::Frame::decode(data.as_bytes())?
+            .frame
+            .ok_or(SerializerError::EmptyProtobuf)?;
+        Ok(Deserialized::frame(deserialize_frame_from_proto(frame)?))
+    }
+}
+
+/// Serialize a pipeline frame other than raw audio to a protobuf `Frame`
+/// wrapper.
 ///
 /// Returns `None` if the frame type is not supported.
 fn serialize_frame_to_proto(frame: &FrameEnum) -> Option<proto::Frame> {
@@ -111,28 +135,6 @@ fn serialize_frame_to_proto(frame: &FrameEnum) -> Option<proto::Frame> {
                     language: f.language.clone(),
                 },
             )),
-        }),
-        // InputAudioRawFrame
-        FrameEnum::InputAudioRaw(f) => Some(proto::Frame {
-            frame: Some(proto::frame::Frame::AudioInput(proto::AudioRawFrame {
-                id: f.id(),
-                name: f.name().to_string(),
-                audio: f.audio.audio.clone(),
-                sample_rate: f.audio.sample_rate,
-                num_channels: f.audio.num_channels,
-                pts: f.pts(),
-            })),
-        }),
-        // OutputAudioRawFrame
-        FrameEnum::OutputAudioRaw(f) => Some(proto::Frame {
-            frame: Some(proto::frame::Frame::AudioOutput(proto::AudioRawFrame {
-                id: f.id(),
-                name: f.name().to_string(),
-                audio: f.audio.audio.clone(),
-                sample_rate: f.audio.sample_rate,
-                num_channels: f.audio.num_channels,
-                pts: f.pts(),
-            })),
         }),
         // InputTransportMessageFrame
         FrameEnum::InputTransportMessage(f) => {
@@ -188,55 +190,47 @@ fn serialize_frame_to_proto(frame: &FrameEnum) -> Option<proto::Frame> {
     }
 }
 
-/// Deserialize a protobuf `Frame` wrapper to a pipeline frame.
-///
-/// Returns `None` if the frame is empty or the data is invalid.
-fn deserialize_frame_from_proto(proto_frame: proto::Frame) -> Option<frames::FrameEnum> {
+/// Convert a decoded protobuf frame to a pipeline frame.
+fn deserialize_frame_from_proto(
+    frame: proto::frame::Frame,
+) -> Result<frames::FrameEnum, SerializerError> {
     use frames::FrameEnum;
-    match proto_frame.frame? {
-        proto::frame::Frame::Text(f) => Some(FrameEnum::Text(frames::TextFrame::new(f.text))),
+    Ok(match frame {
+        proto::frame::Frame::Text(f) => FrameEnum::Text(frames::TextFrame::new(f.text)),
         proto::frame::Frame::Transcription(f) => {
             let mut frame = frames::TranscriptionFrame::new(f.text, f.user_id, f.timestamp);
             frame.language = f.language;
-            Some(FrameEnum::Transcription(frame))
+            FrameEnum::Transcription(frame)
         }
         proto::frame::Frame::InterimTranscription(f) => {
             let mut frame = frames::InterimTranscriptionFrame::new(f.text, f.user_id, f.timestamp);
             frame.language = f.language;
-            Some(FrameEnum::InterimTranscription(frame))
+            FrameEnum::InterimTranscription(frame)
         }
-        proto::frame::Frame::AudioInput(f) => Some(FrameEnum::InputAudioRaw(
+        proto::frame::Frame::AudioInput(f) => FrameEnum::InputAudioRaw(
             frames::InputAudioRawFrame::new(f.audio, f.sample_rate, f.num_channels),
-        )),
-        proto::frame::Frame::AudioOutput(f) => Some(FrameEnum::OutputAudioRaw(
+        ),
+        proto::frame::Frame::AudioOutput(f) => FrameEnum::OutputAudioRaw(
             frames::OutputAudioRawFrame::new(f.audio, f.sample_rate, f.num_channels),
-        )),
-        proto::frame::Frame::MessageInput(f) => {
-            let message: serde_json::Value = serde_json::from_str(&f.data).ok()?;
-            Some(FrameEnum::InputTransportMessage(
-                frames::InputTransportMessageFrame::new(message),
-            ))
-        }
-        proto::frame::Frame::MessageOutput(f) => {
-            let message: serde_json::Value = serde_json::from_str(&f.data).ok()?;
-            Some(FrameEnum::OutputTransportMessage(
-                frames::OutputTransportMessageFrame::new(message),
-            ))
-        }
-        proto::frame::Frame::Start(f) => Some(FrameEnum::Start(frames::StartFrame::new(
+        ),
+        proto::frame::Frame::MessageInput(f) => FrameEnum::InputTransportMessage(
+            frames::InputTransportMessageFrame::new(serde_json::from_str(&f.data)?),
+        ),
+        proto::frame::Frame::MessageOutput(f) => FrameEnum::OutputTransportMessage(
+            frames::OutputTransportMessageFrame::new(serde_json::from_str(&f.data)?),
+        ),
+        proto::frame::Frame::Start(f) => FrameEnum::Start(frames::StartFrame::new(
             f.audio_in_sample_rate,
             f.audio_out_sample_rate,
             f.allow_interruptions,
             f.enable_metrics,
-        ))),
-        proto::frame::Frame::End(_) => Some(FrameEnum::End(frames::EndFrame::new())),
-        proto::frame::Frame::Cancel(f) => {
-            Some(FrameEnum::Cancel(frames::CancelFrame::new(f.reason)))
-        }
+        )),
+        proto::frame::Frame::End(_) => FrameEnum::End(frames::EndFrame::new()),
+        proto::frame::Frame::Cancel(f) => FrameEnum::Cancel(frames::CancelFrame::new(f.reason)),
         proto::frame::Frame::Error(f) => {
-            Some(FrameEnum::Error(frames::ErrorFrame::new(f.error, f.fatal)))
+            FrameEnum::Error(frames::ErrorFrame::new(f.error, f.fatal))
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -247,15 +241,13 @@ fn deserialize_frame_from_proto(proto_frame: proto::Frame) -> Option<frames::Fra
 mod tests {
     use super::*;
     use crate::frames::*;
+    use crate::serializers::audio_proto;
+    use crate::serializers::testing::decode;
 
     /// Helper to serialize and then deserialize a frame through the serializer.
     fn roundtrip(serializer: &ProtobufFrameSerializer, frame: &FrameEnum) -> FrameEnum {
         let serialized = serializer.serialize(frame).unwrap();
-        let bytes = match &serialized {
-            SerializedFrame::Text(t) => t.as_bytes(),
-            SerializedFrame::Binary(b) => b.as_slice(),
-        };
-        serializer.deserialize(bytes).unwrap()
+        decode(&mut ProtobufFrameSerializer::new(), (&serialized).into()).unwrap()
     }
 
     // -----------------------------------------------------------------------
@@ -615,16 +607,21 @@ mod tests {
 
     #[test]
     fn test_malformed_data_returns_none() {
-        let serializer = ProtobufFrameSerializer::new();
-        assert!(serializer.deserialize(b"not protobuf data!!!!").is_none());
+        let mut serializer = ProtobufFrameSerializer::new();
+        assert!(matches!(
+            serializer.deserialize(WireData::Binary(b"not protobuf data!!!!")),
+            Err(SerializerError::Protobuf(_))
+        ));
     }
 
     #[test]
     fn test_empty_data_returns_none() {
-        let serializer = ProtobufFrameSerializer::new();
-        // An empty protobuf message decodes as Frame { frame: None }
-        // which our deserializer handles by returning None.
-        assert!(serializer.deserialize(b"").is_none());
+        let mut serializer = ProtobufFrameSerializer::new();
+        // An empty protobuf message decodes as Frame { frame: None }.
+        assert!(matches!(
+            serializer.deserialize(WireData::Binary(b"")),
+            Err(SerializerError::EmptyProtobuf)
+        ));
     }
 
     #[test]
@@ -758,5 +755,53 @@ mod tests {
             FrameEnum::InterimTranscription(_)
         ));
         assert!(!matches!(interim_deserialized, FrameEnum::Transcription(_)));
+    }
+
+    #[test]
+    fn borrowed_audio_encodes_like_the_generated_message() {
+        for audio in audio_proto::cases() {
+            let generated = || proto::AudioRawFrame {
+                id: audio.id,
+                name: audio.name.to_owned(),
+                audio: audio.audio.to_vec(),
+                sample_rate: audio.sample_rate,
+                num_channels: audio.num_channels,
+                pts: audio.pts,
+            };
+            let input = proto::Frame {
+                frame: Some(proto::frame::Frame::AudioInput(generated())),
+            };
+            assert_eq!(audio.encode_wrapped(AUDIO_INPUT_TAG), input.encode_to_vec());
+            let output = proto::Frame {
+                frame: Some(proto::frame::Frame::AudioOutput(generated())),
+            };
+            assert_eq!(
+                audio.encode_wrapped(AUDIO_OUTPUT_TAG),
+                output.encode_to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn audio_frames_carry_their_identity_on_the_wire() {
+        let mut frame = OutputAudioRawFrame::new(vec![1, 2, 3, 4], 24000, 2);
+        frame.set_pts(Some(99));
+        let id = frame.id();
+        let Some(SerializedFrame::Binary(bytes)) =
+            ProtobufFrameSerializer::new().serialize(&frame.into())
+        else {
+            panic!("expected a binary message");
+        };
+        let Some(proto::frame::Frame::AudioOutput(audio)) =
+            proto::Frame::decode(bytes.as_slice()).unwrap().frame
+        else {
+            panic!("expected output audio");
+        };
+        assert_eq!(audio.id, id);
+        assert_eq!(audio.name, "OutputAudioRawFrame");
+        assert_eq!(audio.audio, [1, 2, 3, 4]);
+        assert_eq!(audio.sample_rate, 24000);
+        assert_eq!(audio.num_channels, 2);
+        assert_eq!(audio.pts, Some(99));
     }
 }

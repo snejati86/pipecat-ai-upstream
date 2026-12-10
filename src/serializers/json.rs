@@ -21,12 +21,16 @@
 //! { "type": "error", "error": "...", "fatal": false }
 //! ```
 
-use crate::utils::helpers::{decode_base64, encode_base64};
-use serde::{Deserialize, Serialize};
+use base64::display::Base64Display;
+use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Serialize, Serializer};
 use tracing::warn;
 
 use crate::frames::*;
-use crate::serializers::{FrameSerializer, SerializedFrame};
+use crate::serializers::{
+    Deserialized, FrameSerializer, SerializedFrame, SerializerError, WireData,
+};
+use crate::utils::helpers::decode_base64;
 
 /// A JSON frame serializer for common Pipecat frame types.
 ///
@@ -53,73 +57,166 @@ impl Default for JsonFrameSerializer {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Internal wire-format types: serialization (borrowed, zero-copy where possible)
-// ---------------------------------------------------------------------------
+/// Audio bytes written as a base64 JSON string.
+struct Base64<'a>(&'a [u8]);
 
-/// Envelope used when serializing frames to JSON (borrows the type string).
-#[derive(Serialize)]
-struct WireFrameOut<'a> {
-    #[serde(rename = "type")]
-    frame_type: &'a str,
-    #[serde(flatten)]
-    payload: serde_json::Value,
+impl Serialize for Base64<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Base64Display::new(self.0, &STANDARD))
+    }
 }
 
-/// Borrowed transcription payload for serialization.
+/// An outbound message, borrowing from the frame it encodes.
+///
+/// Fields are declared in the order they appear on the wire: `type` leads
+/// the messages with a payload object and is sorted among the keys of the
+/// others.
 #[derive(Serialize)]
-struct WireTranscriptionOut<'a> {
-    text: &'a str,
-    user_id: &'a str,
-    timestamp: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    language: Option<&'a str>,
+#[serde(untagged)]
+enum WireOut<'a> {
+    Text {
+        text: &'a str,
+        r#type: &'static str,
+    },
+    Transcription {
+        r#type: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        language: Option<&'a str>,
+        text: &'a str,
+        timestamp: &'a str,
+        user_id: &'a str,
+    },
+    Audio {
+        r#type: &'static str,
+        audio: Base64<'a>,
+        num_channels: u32,
+        sample_rate: u32,
+    },
+    Message {
+        r#type: &'static str,
+        message: &'a serde_json::Value,
+    },
+    Start {
+        r#type: &'static str,
+        allow_interruptions: bool,
+        audio_in_sample_rate: u32,
+        audio_out_sample_rate: u32,
+        enable_metrics: bool,
+    },
+    End {
+        r#type: &'static str,
+    },
+    Cancel {
+        reason: Option<&'a str>,
+        r#type: &'static str,
+    },
+    Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        category: Option<ErrorCategory>,
+        error: &'a str,
+        fatal: bool,
+        r#type: &'static str,
+    },
 }
 
-/// Audio payload for serialization (base64 string is always freshly allocated).
-#[derive(Serialize)]
-struct WireAudioOut {
-    /// Base64-encoded PCM audio bytes.
-    audio: String,
-    sample_rate: u32,
-    num_channels: u32,
+impl<'a> WireOut<'a> {
+    fn audio(r#type: &'static str, audio: &'a AudioRawData) -> Self {
+        Self::Audio {
+            r#type,
+            audio: Base64(&audio.audio),
+            num_channels: audio.num_channels,
+            sample_rate: audio.sample_rate,
+        }
+    }
+
+    /// The wire message for a frame, or `None` when the format has none.
+    fn from_frame(frame: &'a FrameEnum) -> Option<Self> {
+        Some(match frame {
+            FrameEnum::Text(f) => Self::Text {
+                text: &f.text,
+                r#type: "text",
+            },
+            FrameEnum::Transcription(f) => Self::Transcription {
+                r#type: "transcription",
+                language: f.language.as_deref(),
+                text: &f.text,
+                timestamp: &f.timestamp,
+                user_id: &f.user_id,
+            },
+            FrameEnum::InputAudioRaw(f) => Self::audio("audio_input", &f.audio),
+            FrameEnum::OutputAudioRaw(f) => Self::audio("audio_output", &f.audio),
+            FrameEnum::InputTransportMessage(f) => Self::Message {
+                r#type: "message_input",
+                message: &f.message,
+            },
+            FrameEnum::OutputTransportMessage(f) => Self::Message {
+                r#type: "message_output",
+                message: &f.message,
+            },
+            FrameEnum::Start(f) => Self::Start {
+                r#type: "start",
+                allow_interruptions: f.allow_interruptions,
+                audio_in_sample_rate: f.audio_in_sample_rate,
+                audio_out_sample_rate: f.audio_out_sample_rate,
+                enable_metrics: f.enable_metrics,
+            },
+            FrameEnum::End(_) => Self::End { r#type: "end" },
+            FrameEnum::Cancel(f) => Self::Cancel {
+                reason: f.reason.as_deref(),
+                r#type: "cancel",
+            },
+            FrameEnum::Error(f) => Self::Error {
+                category: (f.category != ErrorCategory::Unknown).then_some(f.category),
+                error: &f.error,
+                fatal: f.fatal,
+                r#type: "error",
+            },
+            _ => return None,
+        })
+    }
 }
 
-/// Message payload for serialization (borrows the JSON value).
-#[derive(Serialize)]
-struct WireMessageOut<'a> {
-    message: &'a serde_json::Value,
-}
-
-/// Start frame payload for serialization (all Copy fields).
-#[derive(Serialize)]
-struct WireStartOut {
-    audio_in_sample_rate: u32,
-    audio_out_sample_rate: u32,
-    allow_interruptions: bool,
-    enable_metrics: bool,
-}
-
-// ---------------------------------------------------------------------------
-// Internal wire-format types: deserialization (owned)
-// ---------------------------------------------------------------------------
-
-/// Envelope used when deserializing frames from JSON (owned type string).
+/// An inbound message.
 #[derive(Deserialize)]
-struct WireFrameIn {
-    #[serde(rename = "type")]
-    frame_type: String,
-    #[serde(flatten)]
-    payload: serde_json::Value,
-}
-
-#[derive(Deserialize)]
-struct WireTranscriptionIn {
-    text: String,
-    user_id: String,
-    timestamp: String,
-    #[serde(default)]
-    language: Option<String>,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireIn {
+    Text {
+        text: String,
+    },
+    Transcription {
+        text: String,
+        user_id: String,
+        timestamp: String,
+        #[serde(default)]
+        language: Option<String>,
+    },
+    AudioInput(WireAudioIn),
+    AudioOutput(WireAudioIn),
+    MessageInput {
+        message: serde_json::Value,
+    },
+    MessageOutput {
+        message: serde_json::Value,
+    },
+    Start {
+        audio_in_sample_rate: u32,
+        audio_out_sample_rate: u32,
+        allow_interruptions: bool,
+        enable_metrics: bool,
+    },
+    End,
+    Cancel {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    Error {
+        error: String,
+        fatal: bool,
+        #[serde(default)]
+        category: ErrorCategory,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize)]
@@ -130,268 +227,82 @@ struct WireAudioIn {
     num_channels: u32,
 }
 
-#[derive(Deserialize)]
-struct WireMessageIn {
-    message: serde_json::Value,
+impl WireAudioIn {
+    fn decode(self) -> Result<(Vec<u8>, u32, u32), SerializerError> {
+        let audio = decode_base64(&self.audio).ok_or(SerializerError::Base64)?;
+        Ok((audio, self.sample_rate, self.num_channels))
+    }
 }
-
-#[derive(Deserialize)]
-struct WireStartIn {
-    audio_in_sample_rate: u32,
-    audio_out_sample_rate: u32,
-    allow_interruptions: bool,
-    enable_metrics: bool,
-}
-
-#[derive(Deserialize)]
-struct WireCancelIn {
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WireErrorIn {
-    error: String,
-    fatal: bool,
-    #[serde(default)]
-    category: crate::frames::ErrorCategory,
-}
-
-// ---------------------------------------------------------------------------
-// FrameSerializer implementation (sync)
-// ---------------------------------------------------------------------------
 
 impl FrameSerializer for JsonFrameSerializer {
     fn serialize(&self, frame: &FrameEnum) -> Option<SerializedFrame> {
-        let json_str = serialize_frame_to_json(frame)?;
-        Some(SerializedFrame::Text(json_str))
-    }
-
-    fn deserialize(&self, data: &[u8]) -> Option<FrameEnum> {
-        let text = std::str::from_utf8(data).ok()?;
-        deserialize_frame_from_json(text)
-    }
-}
-
-/// Serialize a frame reference to a JSON string.
-///
-/// Returns `None` if the frame type is not supported. Uses the `json!` macro
-/// for simple frames (Text, End, Cancel, Error) and struct-based serialization
-/// for complex frames (Audio, Transcription, Start, Message).
-fn serialize_frame_to_json(frame: &FrameEnum) -> Option<String> {
-    match frame {
-        // TextFrame -- simple, use json! macro.
-        FrameEnum::Text(f) => {
-            let json = serde_json::json!({
-                "type": "text",
-                "text": &f.text,
-            });
-            serde_json::to_string(&json).ok()
-        }
-        // TranscriptionFrame -- complex, use struct.
-        FrameEnum::Transcription(f) => {
-            let wire = WireFrameOut {
-                frame_type: "transcription",
-                payload: serde_json::to_value(WireTranscriptionOut {
-                    text: &f.text,
-                    user_id: &f.user_id,
-                    timestamp: &f.timestamp,
-                    language: f.language.as_deref(),
-                })
-                .ok()?,
-            };
-            serde_json::to_string(&wire).ok()
-        }
-        // InputAudioRawFrame -- complex, use struct.
-        FrameEnum::InputAudioRaw(f) => {
-            let wire = WireFrameOut {
-                frame_type: "audio_input",
-                payload: serde_json::to_value(WireAudioOut {
-                    audio: encode_base64(&f.audio.audio),
-                    sample_rate: f.audio.sample_rate,
-                    num_channels: f.audio.num_channels,
-                })
-                .ok()?,
-            };
-            serde_json::to_string(&wire).ok()
-        }
-        // OutputAudioRawFrame -- complex, use struct.
-        FrameEnum::OutputAudioRaw(f) => {
-            let wire = WireFrameOut {
-                frame_type: "audio_output",
-                payload: serde_json::to_value(WireAudioOut {
-                    audio: encode_base64(&f.audio.audio),
-                    sample_rate: f.audio.sample_rate,
-                    num_channels: f.audio.num_channels,
-                })
-                .ok()?,
-            };
-            serde_json::to_string(&wire).ok()
-        }
-        // InputTransportMessageFrame -- use struct (borrows Value).
-        FrameEnum::InputTransportMessage(f) => {
-            let wire = WireFrameOut {
-                frame_type: "message_input",
-                payload: serde_json::to_value(WireMessageOut {
-                    message: &f.message,
-                })
-                .ok()?,
-            };
-            serde_json::to_string(&wire).ok()
-        }
-        // OutputTransportMessageFrame -- use struct (borrows Value).
-        FrameEnum::OutputTransportMessage(f) => {
-            let wire = WireFrameOut {
-                frame_type: "message_output",
-                payload: serde_json::to_value(WireMessageOut {
-                    message: &f.message,
-                })
-                .ok()?,
-            };
-            serde_json::to_string(&wire).ok()
-        }
-        // StartFrame -- complex, use struct.
-        FrameEnum::Start(f) => {
-            let wire = WireFrameOut {
-                frame_type: "start",
-                payload: serde_json::to_value(WireStartOut {
-                    audio_in_sample_rate: f.audio_in_sample_rate,
-                    audio_out_sample_rate: f.audio_out_sample_rate,
-                    allow_interruptions: f.allow_interruptions,
-                    enable_metrics: f.enable_metrics,
-                })
-                .ok()?,
-            };
-            serde_json::to_string(&wire).ok()
-        }
-        // EndFrame -- simple, use json! macro.
-        FrameEnum::End(_) => {
-            let json = serde_json::json!({ "type": "end" });
-            serde_json::to_string(&json).ok()
-        }
-        // CancelFrame -- simple, use json! macro.
-        FrameEnum::Cancel(f) => {
-            let json = serde_json::json!({
-                "type": "cancel",
-                "reason": f.reason.as_deref(),
-            });
-            serde_json::to_string(&json).ok()
-        }
-        // ErrorFrame -- simple, use json! macro.
-        FrameEnum::Error(f) => {
-            let mut json = serde_json::json!({
-                "type": "error",
-                "error": &f.error,
-                "fatal": f.fatal,
-            });
-            if f.category != crate::frames::ErrorCategory::Unknown {
-                json["category"] = serde_json::to_value(f.category).ok()?;
-            }
-            serde_json::to_string(&json).ok()
-        }
-        _ => {
+        let Some(wire) = WireOut::from_frame(frame) else {
             warn!(
                 "JsonFrameSerializer: unsupported frame type '{}'",
                 frame.name()
             );
-            None
-        }
+            return None;
+        };
+        serde_json::to_string(&wire).ok().map(SerializedFrame::Text)
     }
-}
 
-/// Deserialize a JSON string to a pipeline frame.
-///
-/// Returns `None` if the JSON is malformed or the frame type is unknown.
-fn deserialize_frame_from_json(text: &str) -> Option<FrameEnum> {
-    let wire: WireFrameIn = serde_json::from_str(text).ok()?;
-
-    match wire.frame_type.as_str() {
-        "text" => {
-            // Text payload is just {"text": "..."}, parse inline.
-            let text_val = wire.payload.get("text")?.as_str()?;
-            Some(FrameEnum::Text(TextFrame::new(text_val.to_owned())))
-        }
-        "transcription" => {
-            let w: WireTranscriptionIn = serde_json::from_value(wire.payload).ok()?;
-            let mut frame = TranscriptionFrame::new(w.text, w.user_id, w.timestamp);
-            frame.language = w.language;
-            Some(FrameEnum::Transcription(frame))
-        }
-        "audio_input" => {
-            let w: WireAudioIn = serde_json::from_value(wire.payload).ok()?;
-            let audio = decode_base64(&w.audio)?;
-            Some(FrameEnum::InputAudioRaw(InputAudioRawFrame::new(
-                audio,
-                w.sample_rate,
-                w.num_channels,
-            )))
-        }
-        "audio_output" => {
-            let w: WireAudioIn = serde_json::from_value(wire.payload).ok()?;
-            let audio = decode_base64(&w.audio)?;
-            Some(FrameEnum::OutputAudioRaw(OutputAudioRawFrame::new(
-                audio,
-                w.sample_rate,
-                w.num_channels,
-            )))
-        }
-        "message_input" => {
-            let w: WireMessageIn = serde_json::from_value(wire.payload).ok()?;
-            Some(FrameEnum::InputTransportMessage(
-                InputTransportMessageFrame::new(w.message),
-            ))
-        }
-        "message_output" => {
-            let w: WireMessageIn = serde_json::from_value(wire.payload).ok()?;
-            Some(FrameEnum::OutputTransportMessage(
-                OutputTransportMessageFrame::new(w.message),
-            ))
-        }
-        "start" => {
-            let w: WireStartIn = serde_json::from_value(wire.payload).ok()?;
-            Some(FrameEnum::Start(StartFrame::new(
-                w.audio_in_sample_rate,
-                w.audio_out_sample_rate,
-                w.allow_interruptions,
-                w.enable_metrics,
-            )))
-        }
-        "end" => Some(FrameEnum::End(EndFrame::new())),
-        "cancel" => {
-            let w: WireCancelIn = serde_json::from_value(wire.payload).ok()?;
-            Some(FrameEnum::Cancel(CancelFrame::new(w.reason)))
-        }
-        "error" => {
-            let w: WireErrorIn = serde_json::from_value(wire.payload).ok()?;
-            Some(
-                ErrorFrame::new(w.error, w.fatal)
-                    .with_category(w.category)
-                    .into(),
+    fn deserialize(&mut self, data: WireData<'_>) -> Result<Deserialized, SerializerError> {
+        let frame: FrameEnum = match serde_json::from_str(data.as_str()?)? {
+            WireIn::Text { text } => TextFrame::new(text).into(),
+            WireIn::Transcription {
+                text,
+                user_id,
+                timestamp,
+                language,
+            } => {
+                let mut frame = TranscriptionFrame::new(text, user_id, timestamp);
+                frame.language = language;
+                frame.into()
+            }
+            WireIn::AudioInput(audio) => {
+                let (audio, sample_rate, num_channels) = audio.decode()?;
+                InputAudioRawFrame::new(audio, sample_rate, num_channels).into()
+            }
+            WireIn::AudioOutput(audio) => {
+                let (audio, sample_rate, num_channels) = audio.decode()?;
+                OutputAudioRawFrame::new(audio, sample_rate, num_channels).into()
+            }
+            WireIn::MessageInput { message } => InputTransportMessageFrame::new(message).into(),
+            WireIn::MessageOutput { message } => OutputTransportMessageFrame::new(message).into(),
+            WireIn::Start {
+                audio_in_sample_rate,
+                audio_out_sample_rate,
+                allow_interruptions,
+                enable_metrics,
+            } => StartFrame::new(
+                audio_in_sample_rate,
+                audio_out_sample_rate,
+                allow_interruptions,
+                enable_metrics,
             )
-        }
-        other => {
-            warn!("JsonFrameSerializer: unknown frame type '{}'", other);
-            None
-        }
+            .into(),
+            WireIn::End => EndFrame::new().into(),
+            WireIn::Cancel { reason } => CancelFrame::new(reason).into(),
+            WireIn::Error {
+                error,
+                fatal,
+                category,
+            } => ErrorFrame::new(error, fatal).with_category(category).into(),
+            WireIn::Unknown => return Ok(Deserialized::default()),
+        };
+        Ok(Deserialized::frame(frame))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serializers::testing::{decode, decode_text, text};
 
     /// Helper to serialize and then deserialize a frame through the serializer.
     fn roundtrip(serializer: &JsonFrameSerializer, frame: &FrameEnum) -> FrameEnum {
         let serialized = serializer.serialize(frame).unwrap();
-        let bytes = match &serialized {
-            SerializedFrame::Text(t) => t.as_bytes(),
-            SerializedFrame::Binary(b) => b.as_slice(),
-        };
-        serializer.deserialize(bytes).unwrap()
+        decode(&mut JsonFrameSerializer::new(), (&serialized).into()).unwrap()
     }
 
     #[test]
@@ -585,14 +496,97 @@ mod tests {
 
     #[test]
     fn test_unknown_frame_type_returns_none() {
-        let serializer = JsonFrameSerializer::new();
-        let data = br#"{"type": "unknown_type", "foo": "bar"}"#;
-        assert!(serializer.deserialize(data).is_none());
+        let mut serializer = JsonFrameSerializer::new();
+        let data = r#"{"type": "unknown_type", "foo": "bar"}"#;
+        assert!(decode_text(&mut serializer, data).is_none());
     }
 
     #[test]
     fn test_malformed_json_returns_none() {
+        let mut serializer = JsonFrameSerializer::new();
+        assert!(matches!(
+            serializer.deserialize(WireData::Text("not json")),
+            Err(SerializerError::Json(_))
+        ));
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(r#"{"type":"text"}"#)),
+            Err(SerializerError::Json(_))
+        ));
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(
+                r#"{"type":"audio_input","audio":"!!!","sample_rate":16000,"num_channels":1}"#
+            )),
+            Err(SerializerError::Base64)
+        ));
+        assert!(matches!(
+            serializer.deserialize(WireData::Binary(&[0xFF, 0xFE])),
+            Err(SerializerError::Utf8(_))
+        ));
+    }
+
+    #[test]
+    fn binary_messages_holding_json_are_decoded() {
+        let mut serializer = JsonFrameSerializer::new();
+        let frame = decode(&mut serializer, WireData::Binary(br#"{"type":"end"}"#));
+        assert!(matches!(frame, Some(FrameEnum::End(_))));
+    }
+
+    #[test]
+    fn wire_output_is_byte_exact() {
         let serializer = JsonFrameSerializer::new();
-        assert!(serializer.deserialize(b"not json").is_none());
+        let wire = |frame: FrameEnum| text(serializer.serialize(&frame));
+
+        let mut transcription =
+            TranscriptionFrame::new("hi".to_string(), "u1".to_string(), "t0".to_string());
+        assert_eq!(
+            wire(transcription.clone().into()),
+            r#"{"type":"transcription","text":"hi","timestamp":"t0","user_id":"u1"}"#
+        );
+        transcription.language = Some("en".into());
+        assert_eq!(
+            wire(transcription.into()),
+            r#"{"type":"transcription","language":"en","text":"hi","timestamp":"t0","user_id":"u1"}"#
+        );
+        assert_eq!(
+            wire(TextFrame::new("he\"llo").into()),
+            r#"{"text":"he\"llo","type":"text"}"#
+        );
+        assert_eq!(
+            wire(InputAudioRawFrame::new(vec![1, 2, 3, 4], 16000, 1).into()),
+            r#"{"type":"audio_input","audio":"AQIDBA==","num_channels":1,"sample_rate":16000}"#
+        );
+        assert_eq!(
+            wire(OutputAudioRawFrame::new(vec![1, 2, 3, 4], 24000, 2).into()),
+            r#"{"type":"audio_output","audio":"AQIDBA==","num_channels":2,"sample_rate":24000}"#
+        );
+        assert_eq!(
+            wire(InputTransportMessageFrame::new(serde_json::json!({"b": 1, "a": [1, 2]})).into()),
+            r#"{"type":"message_input","message":{"a":[1,2],"b":1}}"#
+        );
+        assert_eq!(
+            wire(OutputTransportMessageFrame::new(serde_json::json!({"b": 1, "a": null})).into()),
+            r#"{"type":"message_output","message":{"a":null,"b":1}}"#
+        );
+        assert_eq!(
+            wire(StartFrame::new(16000, 24000, true, false).into()),
+            r#"{"type":"start","allow_interruptions":true,"audio_in_sample_rate":16000,"audio_out_sample_rate":24000,"enable_metrics":false}"#
+        );
+        assert_eq!(wire(EndFrame::new().into()), r#"{"type":"end"}"#);
+        assert_eq!(
+            wire(CancelFrame::new(None).into()),
+            r#"{"reason":null,"type":"cancel"}"#
+        );
+        assert_eq!(
+            wire(CancelFrame::new(Some("why".into())).into()),
+            r#"{"reason":"why","type":"cancel"}"#
+        );
+        assert_eq!(
+            wire(ErrorFrame::new("boom", true).into()),
+            r#"{"error":"boom","fatal":true,"type":"error"}"#
+        );
+        assert_eq!(
+            wire(ErrorFrame::new("boom", false).into()),
+            r#"{"error":"boom","fatal":false,"type":"error"}"#
+        );
     }
 }

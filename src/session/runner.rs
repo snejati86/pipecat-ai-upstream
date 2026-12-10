@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{Sink, Stream};
@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::task::JoinSet;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use super::websocket::{run_session, Payload, RtviOptions, RtviSessionOptions, WireMessage};
+use super::websocket::{run_session, RtviOptions, RtviSessionOptions};
 use super::SessionParams;
 use crate::processors::Processor;
 use crate::serializers::upstream_protobuf::UpstreamProtobufFrameSerializer;
@@ -236,17 +236,6 @@ where
     (router, sessions)
 }
 
-impl WireMessage for Message {
-    fn payload(&self) -> Payload<'_> {
-        match self {
-            Self::Text(text) => Payload::Data(text.as_bytes()),
-            Self::Binary(bytes) => Payload::Data(bytes),
-            Self::Close(_) => Payload::Close,
-            _ => Payload::Control,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use futures_util::{SinkExt, StreamExt};
@@ -255,7 +244,7 @@ mod tests {
 
     use super::*;
     use crate::frames::{FrameEnum, OutputTransportMessageFrame};
-    use crate::serializers::{FrameSerializer, SerializedFrame};
+    use crate::serializers::{FrameSerializer, SerializedFrame, WireData};
 
     #[tokio::test]
     async fn shutdown_ends_in_flight_sessions_and_refuses_new_ones() {
@@ -271,7 +260,7 @@ mod tests {
 
         timeout(Duration::from_secs(10), async {
             let (mut client, _) = connect_async(&url).await.unwrap();
-            let codec = UpstreamProtobufFrameSerializer::new();
+            let mut codec = UpstreamProtobufFrameSerializer::new();
             let ready = OutputTransportMessageFrame::new(json!({
                 "label": "rtvi-ai", "type": "client-ready", "id": "1", "data": {"version": "2.4.0"}
             }));
@@ -282,10 +271,11 @@ mod tests {
                 .send(tungstenite::Message::Binary(bytes))
                 .await
                 .unwrap();
-            let reply = client.next().await.unwrap().unwrap();
+            let reply = client.next().await.unwrap().unwrap().into_data();
+            let decoded = codec.deserialize(WireData::Binary(&reply)).unwrap();
             assert!(matches!(
-                codec.deserialize(&reply.into_data()),
-                Some(FrameEnum::InputTransportMessage(reply)) if reply.message["type"] == "bot-ready"
+                decoded.frames.as_slice(),
+                [FrameEnum::InputTransportMessage(reply)] if reply.message["type"] == "bot-ready"
             ));
             assert_eq!(sessions.active(), 1);
 

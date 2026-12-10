@@ -9,7 +9,7 @@ use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParam
 use webrtc::sdp::description::{common::Attribute, media::MediaDescription};
 use webrtc::Error;
 
-use crate::audio::g711::ulaw_to_pcm;
+use crate::audio::codec::ulaw_to_pcm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Codec {

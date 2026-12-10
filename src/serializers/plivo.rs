@@ -11,7 +11,7 @@
 //! # Wire format (Plivo -> Pipecat)
 //!
 //! ```json
-//! { "event": "start",  "streamId": "...", ... }
+//! { "event": "start",  "start": { "streamId": "...", ... }, ... }
 //! { "event": "media",  "media": { "payload": "<base64 mu-law>" }, ... }
 //! { "event": "stop",   ... }
 //! ```
@@ -19,142 +19,68 @@
 //! # Wire format (Pipecat -> Plivo)
 //!
 //! ```json
-//! { "event": "playAudio", "streamId": "...", "media": { "contentType": "audio/x-mulaw", "sampleRate": 8000, "payload": "<base64>" } }
+//! { "event": "playAudio", "media": { "contentType": "audio/x-mulaw", "payload": "<base64>", "sampleRate": 8000 }, "streamId": "..." }
 //! { "event": "clearAudio", "streamId": "..." }
 //! ```
+//!
+//! # Frames
+//!
+//! `start` is consumed by the serializer, which learns the stream identifier
+//! from it. `media` becomes `InputAudioRawFrame` and `stop` `EndFrame`.
 
-use serde::Deserialize;
-use tracing::warn;
+use serde::{Deserialize, Serialize};
+use tracing::debug;
 
-use crate::frames::*;
-use crate::serializers::{FrameSerializer, SerializedFrame};
-use crate::utils::helpers::{decode_base64, encode_base64};
+use super::wire::{self, MediaIn};
+use crate::frames::{EndFrame, FrameEnum};
+use crate::serializers::{
+    Deserialized, FrameSerializer, SerializedFrame, SerializerError, WireData,
+};
 
-// ---------------------------------------------------------------------------
-// G.711 mu-law codec (ITU-T standard)
-// ---------------------------------------------------------------------------
-
-/// Bias added before mu-law compression (ITU-T G.711).
-const MULAW_BIAS: i32 = 0x84; // 132
-/// Maximum linear magnitude before clipping.
-const MULAW_CLIP: i32 = 32635;
-
-/// Encode a single 16-bit linear PCM sample to mu-law (ITU-T G.711).
-///
-/// This is the standard CCITT G.711 mu-law companding algorithm.
-fn linear_to_ulaw(sample: i16) -> u8 {
-    // Get the sign and absolute value
-    let sign: i32;
-    let mut pcm_val = sample as i32;
-    if pcm_val < 0 {
-        sign = 0x80;
-        pcm_val = -pcm_val;
-    } else {
-        sign = 0;
-    }
-
-    // Clip
-    if pcm_val > MULAW_CLIP {
-        pcm_val = MULAW_CLIP;
-    }
-
-    // Add bias for encoding
-    pcm_val += MULAW_BIAS;
-
-    // Find the segment (exponent) - count leading bits in the biased value
-    // by searching from the top bit down
-    let mut exponent: i32 = 7;
-    let mut mask: i32 = 0x4000;
-    while exponent > 0 && (pcm_val & mask) == 0 {
-        exponent -= 1;
-        mask >>= 1;
-    }
-
-    // Grab the 4 mantissa bits
-    let mantissa = (pcm_val >> (exponent + 3)) & 0x0F;
-
-    // Combine and complement
-    let ulaw_byte = sign | (exponent << 4) | mantissa;
-    !(ulaw_byte) as u8
-}
-
-/// Decode a single mu-law byte to a 16-bit linear PCM sample (ITU-T G.711).
-fn ulaw_to_linear(byte: u8) -> i16 {
-    // Complement the byte
-    let byte = !byte as i32;
-    let sign = byte & 0x80;
-    let exponent = (byte >> 4) & 0x07;
-    let mantissa = byte & 0x0F;
-
-    // Reconstruct magnitude: shift mantissa, add half-step, shift by exponent, subtract bias
-    let mut sample = (mantissa << 3) + MULAW_BIAS;
-    sample <<= exponent;
-    sample -= MULAW_BIAS;
-
-    if sign != 0 {
-        -(sample as i16)
-    } else {
-        sample as i16
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Linear resampling (simple, low-latency)
-// ---------------------------------------------------------------------------
-
-/// Resample PCM samples (as i16 slice) from `from_rate` to `to_rate` using
-/// linear interpolation.  Returns a new Vec of samples at the target rate.
-fn resample_linear(samples: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
-    if from_rate == to_rate || samples.is_empty() {
-        return samples.to_vec();
-    }
-
-    let ratio = from_rate as f64 / to_rate as f64;
-    let out_len = ((samples.len() as f64) / ratio).ceil() as usize;
-    let mut output = Vec::with_capacity(out_len);
-
-    for i in 0..out_len {
-        let src_pos = i as f64 * ratio;
-        let idx = src_pos as usize;
-        let frac = src_pos - idx as f64;
-
-        let sample = if idx + 1 < samples.len() {
-            let a = samples[idx] as f64;
-            let b = samples[idx + 1] as f64;
-            (a + frac * (b - a)) as i16
-        } else if idx < samples.len() {
-            samples[idx]
-        } else {
-            0
-        };
-        output.push(sample);
-    }
-    output
-}
-
-// ---------------------------------------------------------------------------
-// Plivo wire-format structs (deserialization)
-// ---------------------------------------------------------------------------
-
-/// Top-level envelope for all inbound Plivo messages.
+/// A message Plivo sends on an audio stream.
 #[derive(Deserialize)]
-struct PlivoMessage {
-    event: String,
-    #[serde(default)]
-    media: Option<PlivoMedia>,
+#[serde(tag = "event", rename_all = "lowercase")]
+enum PlivoEvent<'a> {
+    Start {
+        start: PlivoStart,
+    },
+    Media {
+        #[serde(borrow)]
+        media: MediaIn<'a>,
+    },
+    Stop,
+    #[serde(other)]
+    Unknown,
 }
 
-/// Media payload inside a Plivo `media` event.
+/// `start` object of the start event.
 #[derive(Deserialize)]
-struct PlivoMedia {
-    /// Base64-encoded mu-law audio bytes.
-    #[serde(default)]
-    payload: Option<String>,
+#[serde(rename_all = "camelCase")]
+struct PlivoStart {
+    stream_id: String,
 }
 
-// ---------------------------------------------------------------------------
-// PlivoFrameSerializer
-// ---------------------------------------------------------------------------
+/// A message sent to Plivo.
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+enum PlivoMessage<'a> {
+    #[serde(rename_all = "camelCase")]
+    PlayAudio {
+        media: PlivoMediaOut<'a>,
+        stream_id: &'a str,
+    },
+    #[serde(rename_all = "camelCase")]
+    ClearAudio { stream_id: &'a str },
+}
+
+/// `media` object of a `playAudio` message.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlivoMediaOut<'a> {
+    content_type: &'static str,
+    payload: &'a str,
+    sample_rate: u32,
+}
 
 /// Serializer for the Plivo Audio Streaming WebSocket protocol.
 ///
@@ -163,28 +89,21 @@ struct PlivoMedia {
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```
 /// use pipecat::serializers::plivo::PlivoFrameSerializer;
 ///
 /// let serializer = PlivoFrameSerializer::new("stream-123");
+/// assert_eq!(serializer.stream_id(), Some("stream-123"));
 /// ```
+#[derive(Debug)]
 pub struct PlivoFrameSerializer {
-    /// The Plivo stream identifier, included in outbound messages.
-    stream_id: String,
+    /// The Plivo stream identifier, included in outbound messages. Nothing
+    /// is sent to Plivo until it is known.
+    stream_id: Option<String>,
     /// Sample rate used by Plivo (always 8000 Hz).
     plivo_sample_rate: u32,
     /// Pipeline sample rate for PCM audio.
     pipeline_sample_rate: u32,
-}
-
-impl std::fmt::Debug for PlivoFrameSerializer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PlivoFrameSerializer")
-            .field("stream_id", &self.stream_id)
-            .field("plivo_sample_rate", &self.plivo_sample_rate)
-            .field("pipeline_sample_rate", &self.pipeline_sample_rate)
-            .finish()
-    }
 }
 
 impl PlivoFrameSerializer {
@@ -193,7 +112,16 @@ impl PlivoFrameSerializer {
     /// Uses Plivo's default 8 kHz mu-law rate and a 16 kHz pipeline rate.
     pub fn new(stream_id: impl Into<String>) -> Self {
         Self {
-            stream_id: stream_id.into(),
+            stream_id: Some(stream_id.into()),
+            ..Self::awaiting_start()
+        }
+    }
+
+    /// Create a serializer for a stream whose identifier arrives in the
+    /// "start" event.
+    pub fn awaiting_start() -> Self {
+        Self {
+            stream_id: None,
             plivo_sample_rate: 8000,
             pipeline_sample_rate: 16000,
         }
@@ -213,281 +141,62 @@ impl PlivoFrameSerializer {
         self
     }
 
-    // -- internal helpers ---------------------------------------------------
-
-    /// Decode mu-law bytes to 16-bit PCM, then resample to the pipeline rate.
-    fn decode_and_resample(&self, ulaw_bytes: &[u8]) -> Vec<u8> {
-        // 1. mu-law -> linear PCM samples at Plivo rate
-        let pcm_samples: Vec<i16> = ulaw_bytes.iter().map(|&b| ulaw_to_linear(b)).collect();
-
-        // 2. Resample from Plivo rate to pipeline rate
-        let resampled = resample_linear(
-            &pcm_samples,
-            self.plivo_sample_rate,
-            self.pipeline_sample_rate,
-        );
-
-        // 3. Convert i16 samples -> LE bytes
-        let mut bytes = Vec::with_capacity(resampled.len() * 2);
-        for s in &resampled {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        bytes
-    }
-
-    /// Resample PCM bytes from the pipeline rate to Plivo rate, then encode to mu-law.
-    fn resample_and_encode(&self, pcm_bytes: &[u8]) -> Vec<u8> {
-        // 1. LE bytes -> i16 samples
-        let samples: Vec<i16> = pcm_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes)
-            .collect();
-
-        // 2. Resample from pipeline rate to Plivo rate
-        let resampled =
-            resample_linear(&samples, self.pipeline_sample_rate, self.plivo_sample_rate);
-
-        // 3. Encode to mu-law
-        resampled.iter().map(|&s| linear_to_ulaw(s)).collect()
+    /// The stream identifier, given at construction or learned from the
+    /// "start" event.
+    pub fn stream_id(&self) -> Option<&str> {
+        self.stream_id.as_deref()
     }
 }
 
-// ---------------------------------------------------------------------------
-// FrameSerializer implementation
-// ---------------------------------------------------------------------------
-
 impl FrameSerializer for PlivoFrameSerializer {
     fn serialize(&self, frame: &FrameEnum) -> Option<SerializedFrame> {
+        let stream_id = self.stream_id.as_deref()?;
         match frame {
-            // InterruptionFrame -> clearAudio
-            FrameEnum::Interruption(_) => {
-                let json = serde_json::json!({
-                    "event": "clearAudio",
-                    "streamId": &self.stream_id,
-                });
-                serde_json::to_string(&json).ok().map(SerializedFrame::Text)
-            }
-            // OutputAudioRawFrame -> playAudio with mu-law payload
-            FrameEnum::OutputAudioRaw(audio_frame) => {
-                let ulaw_data = self.resample_and_encode(&audio_frame.audio.audio);
-                if ulaw_data.is_empty() {
-                    return None;
-                }
-                let payload = encode_base64(&ulaw_data);
-                let json = serde_json::json!({
-                    "event": "playAudio",
-                    "streamId": &self.stream_id,
-                    "media": {
-                        "contentType": "audio/x-mulaw",
-                        "sampleRate": self.plivo_sample_rate,
-                        "payload": payload,
+            FrameEnum::Interruption(_) => wire::json_text(&PlivoMessage::ClearAudio { stream_id }),
+            FrameEnum::OutputAudioRaw(audio) => {
+                let payload = wire::ulaw_payload(
+                    &audio.audio.audio,
+                    audio.audio.sample_rate,
+                    self.plivo_sample_rate,
+                )?;
+                wire::json_text(&PlivoMessage::PlayAudio {
+                    media: PlivoMediaOut {
+                        content_type: "audio/x-mulaw",
+                        payload: &payload,
+                        sample_rate: self.plivo_sample_rate,
                     },
-                });
-                serde_json::to_string(&json).ok().map(SerializedFrame::Text)
+                    stream_id,
+                })
             }
-            // EndFrame / CancelFrame -> return None (no wire message)
-            FrameEnum::End(_) | FrameEnum::Cancel(_) => None,
-            // Unhandled frame types
             _ => None,
         }
     }
 
-    fn deserialize(&self, data: &[u8]) -> Option<FrameEnum> {
-        let text = std::str::from_utf8(data).ok()?;
-        let msg: PlivoMessage = serde_json::from_str(text).ok()?;
-
-        match msg.event.as_str() {
-            "start" => {
-                // Plivo stream started -- store stream_id if needed, produce StartFrame
-                // The serializer is already configured with stream_id at construction,
-                // so we just acknowledge with a StartFrame at the pipeline rate.
-                Some(FrameEnum::Start(StartFrame::new(
-                    self.pipeline_sample_rate,
-                    self.pipeline_sample_rate,
-                    false,
-                    false,
-                )))
+    fn deserialize(&mut self, data: WireData<'_>) -> Result<Deserialized, SerializerError> {
+        match wire::parse_json(data)? {
+            PlivoEvent::Start { start } => {
+                debug!(stream_id = %start.stream_id, "Plivo: stream started");
+                self.stream_id = Some(start.stream_id);
+                Ok(Deserialized::default())
             }
-            "media" => {
-                let media = msg.media?;
-                let payload_b64 = media.payload.as_deref()?;
-                if payload_b64.is_empty() {
-                    return None;
-                }
-                let ulaw_bytes = decode_base64(payload_b64)?;
-                if ulaw_bytes.is_empty() {
-                    return None;
-                }
-
-                let pcm_bytes = self.decode_and_resample(&ulaw_bytes);
-                if pcm_bytes.is_empty() {
-                    return None;
-                }
-
-                Some(FrameEnum::InputAudioRaw(InputAudioRawFrame::new(
-                    pcm_bytes,
-                    self.pipeline_sample_rate,
-                    1, // mono
-                )))
-            }
-            "stop" => {
-                // Plivo stream ended -- produce EndFrame
-                Some(FrameEnum::End(EndFrame::new()))
-            }
-            other => {
-                warn!("PlivoFrameSerializer: unknown event type '{}'", other);
-                None
-            }
+            PlivoEvent::Media { media } => wire::ulaw_payload_audio(
+                &media.payload,
+                self.plivo_sample_rate,
+                self.pipeline_sample_rate,
+            ),
+            PlivoEvent::Stop => Ok(Deserialized::frame(EndFrame::new())),
+            PlivoEvent::Unknown => Ok(Deserialized::default()),
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // -----------------------------------------------------------------------
-    // mu-law codec unit tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_ulaw_silence_roundtrip() {
-        // Silence (0) should survive a roundtrip with minimal error.
-        let encoded = linear_to_ulaw(0);
-        let decoded = ulaw_to_linear(encoded);
-        // mu-law maps 0 to a small quantization offset; allow +/-33.
-        assert!(
-            decoded.abs() <= 33,
-            "silence roundtrip error too large: {}",
-            decoded
-        );
-    }
-
-    #[test]
-    fn test_ulaw_positive_roundtrip() {
-        // A moderate positive sample should roundtrip within ~2% or 100 LSB.
-        let original: i16 = 10000;
-        let encoded = linear_to_ulaw(original);
-        let decoded = ulaw_to_linear(encoded);
-        let error = (original as i32 - decoded as i32).unsigned_abs();
-        assert!(
-            error < 400,
-            "positive roundtrip error too large: {} (original={}, decoded={})",
-            error,
-            original,
-            decoded
-        );
-    }
-
-    #[test]
-    fn test_ulaw_negative_roundtrip() {
-        // A moderate negative sample.
-        let original: i16 = -10000;
-        let encoded = linear_to_ulaw(original);
-        let decoded = ulaw_to_linear(encoded);
-        let error = (original as i32 - decoded as i32).unsigned_abs();
-        assert!(
-            error < 400,
-            "negative roundtrip error too large: {} (original={}, decoded={})",
-            error,
-            original,
-            decoded
-        );
-    }
-
-    #[test]
-    fn test_ulaw_clipping() {
-        // Values at the extremes should not panic and should round-trip to max magnitude.
-        let encoded_max = linear_to_ulaw(i16::MAX);
-        let decoded_max = ulaw_to_linear(encoded_max);
-        assert!(
-            decoded_max > 30000,
-            "max clipped value too low: {}",
-            decoded_max
-        );
-
-        let encoded_min = linear_to_ulaw(i16::MIN + 1); // avoid abs overflow on MIN
-        let decoded_min = ulaw_to_linear(encoded_min);
-        assert!(
-            decoded_min < -30000,
-            "min clipped value too high: {}",
-            decoded_min
-        );
-    }
-
-    #[test]
-    fn test_ulaw_all_codepoints_decodable() {
-        // Every possible mu-law byte (0..255) should decode without panicking.
-        for byte in 0..=255u8 {
-            let _ = ulaw_to_linear(byte);
-        }
-    }
-
-    #[test]
-    fn test_ulaw_sign_preservation() {
-        // Positive input -> positive output (or small offset at zero)
-        for val in [100i16, 1000, 5000, 15000, 30000] {
-            let decoded = ulaw_to_linear(linear_to_ulaw(val));
-            assert!(
-                decoded > 0,
-                "sign lost for positive {}: got {}",
-                val,
-                decoded
-            );
-        }
-        // Negative input -> negative output
-        for val in [-100i16, -1000, -5000, -15000, -30000] {
-            let decoded = ulaw_to_linear(linear_to_ulaw(val));
-            assert!(
-                decoded < 0,
-                "sign lost for negative {}: got {}",
-                val,
-                decoded
-            );
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Resampling tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_resample_identity() {
-        let samples = vec![0i16, 100, 200, 300, 400];
-        let result = resample_linear(&samples, 8000, 8000);
-        assert_eq!(result, samples);
-    }
-
-    #[test]
-    fn test_resample_upsample_2x() {
-        // 8kHz -> 16kHz should roughly double the number of samples.
-        let samples = vec![0i16, 1000, 2000, 3000];
-        let result = resample_linear(&samples, 8000, 16000);
-        assert_eq!(result.len(), 8); // 4 samples * 2
-                                     // First and last samples should be preserved (or close).
-        assert_eq!(result[0], 0);
-    }
-
-    #[test]
-    fn test_resample_downsample_2x() {
-        // 16kHz -> 8kHz should roughly halve the number of samples.
-        let samples: Vec<i16> = (0..8).map(|i| (i * 1000) as i16).collect();
-        let result = resample_linear(&samples, 16000, 8000);
-        assert_eq!(result.len(), 4);
-    }
-
-    #[test]
-    fn test_resample_empty() {
-        let result = resample_linear(&[], 8000, 16000);
-        assert!(result.is_empty());
-    }
+    use crate::audio::codec::linear_to_ulaw;
+    use crate::frames::*;
+    use crate::serializers::testing::{decode_text, text};
+    use crate::utils::helpers::{decode_base64, encode_base64};
 
     // -----------------------------------------------------------------------
     // Serializer: deserialization tests
@@ -499,28 +208,26 @@ mod tests {
 
     #[test]
     fn test_deserialize_start_event() {
-        let serializer = make_serializer();
-        let json = r#"{"event":"start","streamId":"test-stream-id"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
-        let start = match &frame {
-            FrameEnum::Start(inner) => inner,
-            other => panic!("expected StartFrame, got {other}"),
-        };
-        assert_eq!(start.audio_in_sample_rate, 16000);
-        assert_eq!(start.audio_out_sample_rate, 16000);
+        let mut serializer = PlivoFrameSerializer::awaiting_start();
+        assert_eq!(serializer.stream_id(), None);
+        let json = r#"{"event":"start","start":{"callId":"c1","streamId":"stream-42","tracks":["inbound"]},"sequenceNumber":0}"#;
+
+        // The start event is consumed: the serializer learns the stream from it.
+        assert!(decode_text(&mut serializer, json).is_none());
+        assert_eq!(serializer.stream_id(), Some("stream-42"));
     }
 
     #[test]
     fn test_deserialize_stop_event() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"stop","streamId":"test-stream-id"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         assert!(matches!(&frame, FrameEnum::End(_)));
     }
 
     #[test]
     fn test_deserialize_media_event() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
 
         // Create a small mu-law payload (silence = 0xFF in mu-law)
         let ulaw_silence = vec![0xFFu8; 160]; // 20ms at 8kHz
@@ -534,7 +241,7 @@ mod tests {
         });
         let data = serde_json::to_string(&json).unwrap();
 
-        let frame = serializer.deserialize(data.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, &data).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -549,7 +256,7 @@ mod tests {
 
     #[test]
     fn test_deserialize_media_event_with_real_audio() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
 
         // Encode a known PCM signal to mu-law, then base64
         let pcm_samples: Vec<i16> = (0..80).map(|i| (i * 400) as i16).collect();
@@ -562,7 +269,7 @@ mod tests {
         });
         let data = serde_json::to_string(&json).unwrap();
 
-        let frame = serializer.deserialize(data.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, &data).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -575,43 +282,55 @@ mod tests {
 
     #[test]
     fn test_deserialize_media_empty_payload() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"media","media":{"payload":""}}"#;
-        assert!(serializer.deserialize(json.as_bytes()).is_none());
+        assert!(decode_text(&mut serializer, json).is_none());
     }
 
     #[test]
     fn test_deserialize_media_missing_payload() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"media","media":{}}"#;
-        assert!(serializer.deserialize(json.as_bytes()).is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_media_missing_media() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"media"}"#;
-        assert!(serializer.deserialize(json.as_bytes()).is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_unknown_event() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"unknown","streamId":"test"}"#;
-        assert!(serializer.deserialize(json.as_bytes()).is_none());
+        assert!(decode_text(&mut serializer, json).is_none());
     }
 
     #[test]
     fn test_deserialize_invalid_json() {
-        let serializer = make_serializer();
-        assert!(serializer.deserialize(b"not json at all").is_none());
+        let mut serializer = make_serializer();
+        assert!(matches!(
+            serializer.deserialize(WireData::Text("not json at all")),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_invalid_base64() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"media","media":{"payload":"!!!not-base64!!!"}}"#;
-        assert!(serializer.deserialize(json.as_bytes()).is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Base64)
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -693,7 +412,7 @@ mod tests {
 
     #[test]
     fn test_audio_roundtrip_preserves_signal() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
 
         // Generate a simple ramp signal at pipeline rate.
         let original_samples: Vec<i16> = (0..320).map(|i| ((i * 100) % 20000) as i16).collect();
@@ -720,7 +439,7 @@ mod tests {
             }
         });
         let media_str = serde_json::to_string(&media_msg).unwrap();
-        let result = serializer.deserialize(media_str.as_bytes()).unwrap();
+        let result = decode_text(&mut serializer, &media_str).unwrap();
         let audio = match &result {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -771,7 +490,7 @@ mod tests {
 
     #[test]
     fn test_deserialize_media_at_24khz_pipeline_rate() {
-        let serializer = PlivoFrameSerializer::new("s").with_pipeline_sample_rate(24000);
+        let mut serializer = PlivoFrameSerializer::new("s").with_pipeline_sample_rate(24000);
 
         let ulaw_data = vec![0xFFu8; 80]; // 80 samples = 10ms at 8kHz
         let payload_b64 = encode_base64(&ulaw_data);
@@ -782,7 +501,7 @@ mod tests {
         });
         let data = serde_json::to_string(&json).unwrap();
 
-        let frame = serializer.deserialize(data.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, &data).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -825,17 +544,17 @@ mod tests {
 
     #[test]
     fn test_deserialize_start_event_with_extra_fields() {
-        let serializer = make_serializer();
-        let json = r#"{"event":"start","streamId":"sid","extra":"ignored","version":"2.0"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
-        assert!(matches!(&frame, FrameEnum::Start(_)));
+        let mut serializer = make_serializer();
+        let json = r#"{"event":"start","start":{"streamId":"sid","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000}},"extra_headers":"{}"}"#;
+        assert!(decode_text(&mut serializer, json).is_none());
+        assert_eq!(serializer.stream_id(), Some("sid"));
     }
 
     #[test]
     fn test_deserialize_stop_event_with_extra_fields() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"event":"stop","streamId":"sid","reason":"caller_hangup"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         assert!(matches!(&frame, FrameEnum::End(_)));
     }
 
@@ -849,8 +568,54 @@ mod tests {
 
     #[test]
     fn test_deserialize_non_utf8_returns_none() {
+        let mut serializer = make_serializer();
+        assert!(matches!(
+            serializer.deserialize(WireData::Binary(&[0xFF, 0xFE, 0xFD])),
+            Err(SerializerError::Utf8(_))
+        ));
+    }
+
+    #[test]
+    fn nothing_is_sent_before_the_stream_is_known() {
+        let mut serializer = PlivoFrameSerializer::awaiting_start();
+        let audio = FrameEnum::from(OutputAudioRawFrame::new(vec![0; 640], 16000, 1));
+        assert!(serializer.serialize(&audio).is_none());
+        assert!(serializer
+            .serialize(&InterruptionFrame::new().into())
+            .is_none());
+
+        let start = r#"{"event":"start","start":{"streamId":"s"}}"#;
+        assert!(decode_text(&mut serializer, start).is_none());
+        assert_eq!(
+            text(serializer.serialize(&InterruptionFrame::new().into())),
+            r#"{"event":"clearAudio","streamId":"s"}"#
+        );
+    }
+
+    #[test]
+    fn outbound_messages_are_wire_exact() {
+        let serializer = PlivoFrameSerializer::new("s").with_pipeline_sample_rate(8000);
+        let pcm: Vec<u8> = [0i16, 1000, -1000, i16::MAX, i16::MIN]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        assert_eq!(
+            text(serializer.serialize(&OutputAudioRawFrame::new(pcm, 8000, 1).into())),
+            r#"{"event":"playAudio","media":{"contentType":"audio/x-mulaw","payload":"/85OgAA=","sampleRate":8000},"streamId":"s"}"#
+        );
+    }
+
+    #[test]
+    fn audio_with_a_zero_sample_rate_is_dropped() {
         let serializer = make_serializer();
-        let bad_bytes: Vec<u8> = vec![0xFF, 0xFE, 0xFD]; // invalid UTF-8
-        assert!(serializer.deserialize(&bad_bytes).is_none());
+        let frame = FrameEnum::from(OutputAudioRawFrame::new(vec![0; 640], 0, 1));
+        assert!(serializer.serialize(&frame).is_none());
+
+        let mut zero_rate = PlivoFrameSerializer::new("s").with_pipeline_sample_rate(0);
+        let json = format!(
+            r#"{{"event":"media","media":{{"payload":"{}"}}}}"#,
+            encode_base64(&[0xFF; 160])
+        );
+        assert!(decode_text(&mut zero_rate, &json).is_none());
     }
 }

@@ -10,6 +10,7 @@ use pipecat::{
     },
     serializers::{
         upstream_protobuf::UpstreamProtobufFrameSerializer, FrameSerializer, SerializedFrame,
+        WireData,
     },
     services::openai::OpenAILLMService,
     session::websocket::{
@@ -227,7 +228,7 @@ async fn receive(ws: &mut Socket) -> Value {
     loop {
         let bytes = ws.next().await.unwrap().unwrap().into_data();
         if let Some(FrameEnum::InputTransportMessage(message)) =
-            UpstreamProtobufFrameSerializer::new().deserialize(&bytes)
+            decode(&mut UpstreamProtobufFrameSerializer::new(), &bytes)
         {
             return message.message;
         }
@@ -408,4 +409,13 @@ async fn official_rtvi_file_client_reaches_openai() {
         );
     })
     .await;
+}
+
+/// Decode a wire message that carries a single frame.
+fn decode(serializer: &mut UpstreamProtobufFrameSerializer, bytes: &[u8]) -> Option<FrameEnum> {
+    serializer
+        .deserialize(WireData::Binary(bytes))
+        .ok()?
+        .frames
+        .pop()
 }

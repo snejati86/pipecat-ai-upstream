@@ -9,6 +9,7 @@ use pipecat::{
     frames::{FrameEnum, OutputTransportMessageFrame, TextFrame},
     serializers::{
         upstream_protobuf::UpstreamProtobufFrameSerializer, FrameSerializer, SerializedFrame,
+        WireData,
     },
     services::{cartesia::CartesiaTTSService, shared::tts_text::expand_percentages},
     session::{websocket::run_rtvi_websocket_session, SessionParams},
@@ -130,7 +131,7 @@ async fn verify_cartesia_playback(
         .unwrap();
     };
     let client = async move {
-        let serializer = UpstreamProtobufFrameSerializer::new();
+        let mut serializer = UpstreamProtobufFrameSerializer::new();
         let (mut ws, _) = connect_async(url).await.unwrap();
         let ready = OutputTransportMessageFrame::new(
             json!({"label":"rtvi-ai","type":"client-ready","id":"1","data":{"version":"2.3.0"}}),
@@ -140,7 +141,7 @@ async fn verify_cartesia_playback(
         };
         ws.send(Message::Binary(bytes)).await.unwrap();
         let msg = ws.next().await.unwrap().unwrap().into_data();
-        let Some(FrameEnum::InputTransportMessage(reply)) = serializer.deserialize(&msg) else {
+        let Some(FrameEnum::InputTransportMessage(reply)) = decode(&mut serializer, &msg) else {
             panic!("expected ready reply")
         };
         assert_eq!(reply.message["type"], "bot-ready");
@@ -172,7 +173,7 @@ async fn verify_cartesia_playback(
             let Message::Binary(bytes) = message else {
                 continue;
             };
-            match serializer.deserialize(&bytes) {
+            match decode(&mut serializer, &bytes) {
                 Some(FrameEnum::InputAudioRaw(f)) => {
                     assert_eq!(f.audio.audio, vec![1; 6400]);
                     assert!(
@@ -233,4 +234,13 @@ async fn verify_cartesia_playback(
     })
     .await
     .unwrap();
+}
+
+/// Decode a wire message that carries a single frame.
+fn decode(serializer: &mut UpstreamProtobufFrameSerializer, bytes: &[u8]) -> Option<FrameEnum> {
+    serializer
+        .deserialize(WireData::Binary(bytes))
+        .ok()?
+        .frames
+        .pop()
 }

@@ -4,7 +4,6 @@
 //! Audio processing subsystem: VAD, codecs, resampling, utilities.
 
 pub mod codec;
-pub mod g711;
 pub mod resampler;
 pub mod utils;
 pub mod vad;
