@@ -12,8 +12,9 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::BackendEvent;
-use crate::worker::{JobEventKind, JobHandlers, JobRequest};
+use super::updates::{Handshake, MessageAck};
+use super::{BackendActivity, BackendCapabilities, BackendEvent};
+use crate::worker::{JobError, JobEventKind, JobHandlers, JobRequest};
 
 /// One message accepted by a native backend. Emit events from the handler as
 /// work progresses. The backend signals idle after its last request finishes.
@@ -57,11 +58,12 @@ impl Drop for Attached {
 /// while the callback processes requests in arrival order, with 64 queued
 /// requests in addition to the running one. Detaching drops the callback's
 /// running future and the queued requests. This backend advertises progress
-/// and sequential execution (`steering=false`).
+/// and sequential execution (`steering=false`). An error the callback returns
+/// reaches the frontend as an error event carrying its message.
 pub fn backend_jobs<F, Fut>(handler: F) -> JobHandlers
 where
     F: Fn(BackendRequest) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(), String>> + Send + 'static,
+    Fut: Future<Output = Result<(), JobError>> + Send + 'static,
 {
     let slot: Slot = Arc::new(Mutex::new(None));
     let callback = Arc::new(handler);
@@ -87,11 +89,15 @@ where
                 slot: current,
                 detached: CancellationToken::new(),
             };
-            job.emit(
-                JobEventKind::Update,
-                json!({"type":"attached","capabilities":{"steering":false,"progress":true}}),
-            )
-            .await;
+            let capabilities = BackendCapabilities {
+                steering: false,
+                progress: true,
+                ..Default::default()
+            };
+            let handshake = Handshake::Attached {
+                capabilities: Some(capabilities),
+            };
+            job.emit(JobEventKind::Update, json!(handshake)).await;
             while let Some(text) = received.recv().await {
                 let request = BackendRequest {
                     text,
@@ -99,11 +105,14 @@ where
                     detached: attachment.detached.clone(),
                 };
                 if let Err(error) = callback(request).await {
-                    job.emit(JobEventKind::Update, json!({"type":"error","error":error}))
-                        .await;
+                    let event = BackendEvent::Error {
+                        error: error.to_string(),
+                    };
+                    job.emit(JobEventKind::Update, json!(event)).await;
                 }
                 if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    job.emit(JobEventKind::Update, json!({"type":"idle"})).await;
+                    job.emit(JobEventKind::Update, json!(BackendEvent::Idle))
+                        .await;
                 }
             }
             Ok(Value::Null)
@@ -131,7 +140,12 @@ where
                 .map_err(|_| "backend message queue is unavailable or full")?;
             let prior = inbox.outstanding.fetch_add(1, Ordering::AcqRel);
             permit.send(text.to_owned());
-            Ok(json!({"backend":if prior==0 {"idle"} else {"working"}}))
+            let activity = if prior == 0 {
+                BackendActivity::Idle
+            } else {
+                BackendActivity::Working
+            };
+            Ok(json!(MessageAck::new(activity)))
         }
     });
     handlers

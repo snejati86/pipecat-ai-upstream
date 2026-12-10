@@ -4,7 +4,10 @@
 use std::time::Duration;
 
 use pipecat::prelude::*;
-use pipecat::worker::{HeartbeatOptions, WorkerBus, WorkerError, WorkerEvent, WorkerOptions};
+use pipecat::worker::{
+    HeartbeatOptions, JobCancellation, JobDispatch, JobError, JobFailure, JobGroupOptions,
+    OnJobError, WorkerBus, WorkerError, WorkerEvent, WorkerOptions,
+};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -143,8 +146,10 @@ async fn named_job_groups_collect_results_and_share_ids() {
             &["right", "left", "missing"],
             "echo",
             json!(123),
-            None,
-            false,
+            JobGroupOptions {
+                on_error: OnJobError::Continue,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -203,11 +208,21 @@ async fn failing_group_cancels_running_siblings() {
             &["a", "b"],
             "group",
             json!(null),
-            Some(Duration::from_secs(2)),
-            true,
+            JobGroupOptions {
+                timeout: Some(Duration::from_secs(2)),
+                on_error: OnJobError::CancelGroup,
+                ..Default::default()
+            },
         )
         .await;
-    assert!(matches!(result, Err(WorkerError::Job(ref reason)) if reason.contains("rejected")));
+    let Err(WorkerError::Job(JobFailure::Worker { worker, source })) = result else {
+        panic!("expected the failing worker's error, got {result:?}");
+    };
+    assert_eq!(worker, "b");
+    assert_eq!(
+        *source,
+        WorkerError::Job(JobFailure::Handler(JobError::new("rejected")))
+    );
     tokio::time::timeout(Duration::from_secs(2), dropped.notified())
         .await
         .unwrap();
@@ -281,7 +296,10 @@ async fn job_deadline_includes_waiting_for_worker_readiness() {
             "blocked-start",
             "queued",
             json!(null),
-            Some(Duration::from_millis(25)),
+            JobGroupOptions {
+                timeout: Some(Duration::from_millis(25)),
+                ..Default::default()
+            },
         )
         .await;
     assert_eq!(result, Err(WorkerError::JobTimeout));
@@ -292,7 +310,7 @@ async fn job_deadline_includes_waiting_for_worker_readiness() {
 
 #[tokio::test]
 async fn streaming_job_events_reach_the_requester_before_completion() {
-    use pipecat::worker::{JobEventKind, JobGroupOptions};
+    use pipecat::worker::JobEventKind;
     let bus = WorkerBus::default();
     let mut options = WorkerOptions::default();
     options.jobs.insert("stream", |request| async move {
@@ -308,7 +326,7 @@ async fn streaming_job_events_reach_the_requester_before_completion() {
     });
     let worker = bus.start("streamer", filter(false), options).unwrap();
     let (events, mut receiver) = tokio::sync::mpsc::channel(1);
-    let request = bus.request_group(
+    let request = bus.job_group(
         &["streamer"],
         "stream",
         json!(null),
@@ -345,24 +363,24 @@ async fn streaming_job_events_reach_the_requester_before_completion() {
 
 #[tokio::test]
 async fn external_job_cancellation_honors_the_cancellable_flag_and_retires_ids() {
-    use pipecat::worker::JobGroupOptions;
     let bus = WorkerBus::default();
     let mut options = WorkerOptions::default();
     options.jobs.insert("never", |_| std::future::pending());
     let worker = bus.start("target", filter(false), options).unwrap();
-    for cancellable in [true, false] {
+    for cancellation in [JobCancellation::ById, JobCancellation::OwnerOnly] {
         let handle = bus
             .start_job_group(
                 &["target"],
                 "never",
                 json!(null),
                 JobGroupOptions {
-                    cancellable,
+                    cancellation,
                     ..Default::default()
                 },
             )
             .unwrap();
         let id = handle.id;
+        let cancellable = cancellation == JobCancellation::ById;
         assert_eq!(bus.request_cancel_job(id), cancellable);
         if !cancellable {
             handle.cancel();
@@ -558,7 +576,7 @@ async fn named_bridge_routes_both_ways_and_extends_foreign_flush_deadline() {
 
 #[tokio::test]
 async fn solicited_urgent_updates_preempt_queued_stream_events() {
-    use pipecat::worker::{JobEventKind, JobGroupOptions};
+    use pipecat::worker::JobEventKind;
     let bus = WorkerBus::default();
     let queued = Arc::new(Notify::new());
     let started = queued.clone();
@@ -752,8 +770,6 @@ async fn watches_discover_ready_workers_before_or_after_registration_and_on_rest
 
 #[tokio::test]
 async fn discovered_group_waits_for_every_target_and_includes_registration_in_deadline() {
-    use pipecat::worker::JobGroupOptions;
-
     let bus = WorkerBus::default();
     let invoked = Arc::new(Notify::new());
     let mut handlers = WorkerOptions::default();
@@ -765,7 +781,7 @@ async fn discovered_group_waits_for_every_target_and_includes_registration_in_de
     let mut first = bus.start("first", filter(false), handlers).unwrap();
     first.wait_ready().await.unwrap();
     let group_options = || JobGroupOptions {
-        wait_for_workers: true,
+        dispatch: JobDispatch::WhenAllReady,
         ..Default::default()
     };
     let make_group = |options| {
@@ -836,7 +852,8 @@ async fn inactive_workers_remain_discoverable_and_only_accept_bus_work_after_act
     })
     .await;
     assert_eq!(
-        bus.job("review", "echo", json!(1), None).await,
+        bus.job("review", "echo", json!(1), JobGroupOptions::default())
+            .await,
         Err(WorkerError::Inactive("review".into()))
     );
     let args = serde_json::Map::from_iter([("language".into(), json!("en"))]);
@@ -851,7 +868,9 @@ async fn inactive_workers_remain_discoverable_and_only_accept_bus_work_after_act
         matches!(&*events.recv().await.unwrap(), WorkerEvent::ActivationChanged(WorkerActivation::Active { args: actual }) if actual.as_ref() == Some(&args))
     );
     assert_eq!(
-        bus.job("review", "echo", json!(2), None).await.unwrap(),
+        bus.job("review", "echo", json!(2), JobGroupOptions::default())
+            .await
+            .unwrap(),
         json!(2)
     );
     bus.queue_frame(

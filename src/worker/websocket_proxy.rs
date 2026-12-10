@@ -7,7 +7,7 @@ mod client;
 use client::Connection;
 pub use client::WebSocketProxyClient;
 
-use std::{io, time::Duration};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -21,8 +21,37 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{bus_text, BusBridgeProcessor, WorkerBus};
+use super::{bus_text, BusBridgeProcessor, CodecError, WorkerBus};
 use crate::pipeline::DirectedFrame;
+
+/// Why a WebSocket worker proxy could not be created, connected or served.
+#[derive(Debug, thiserror::Error)]
+pub enum ProxyError {
+    #[error(transparent)]
+    WebSocket(#[from] Error),
+    #[error(transparent)]
+    Codec(#[from] CodecError),
+    #[error("proxy and worker names must be nonempty and distinct")]
+    InvalidNames,
+    /// The local worker did not take frames as fast as the peer sent them.
+    #[error("WebSocket worker bridge input is full")]
+    InboundFull,
+    #[error("WebSocket worker proxy write timed out")]
+    WriteTimeout,
+    #[error("WebSocket proxy handshake timed out")]
+    HandshakeTimeout,
+    #[error("WebSocket worker proxy is active")]
+    AlreadyActive,
+    /// The pipeline that held this proxy's bridge has ended.
+    #[error("local worker bridge is closed")]
+    BridgeClosed,
+    #[error("WebSocket worker proxy is inactive")]
+    Inactive,
+    #[error("WebSocket worker proxy closed")]
+    Closed,
+    #[error("WebSocket worker proxy task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
 
 /// One accepted connection, paired with a bridge in the named local worker's
 /// pipeline. The application owns the WebSocket upgrade and authentication.
@@ -56,7 +85,7 @@ impl WorkerBus {
         proxy: &str,
         local_worker: &str,
         remote_worker: &str,
-    ) -> io::Result<(BusBridgeProcessor, WebSocketProxyServer)> {
+    ) -> Result<(BusBridgeProcessor, WebSocketProxyServer), ProxyError> {
         self.make_proxy(
             proxy,
             local_worker,
@@ -71,7 +100,7 @@ impl WorkerBus {
         proxy: &str,
         local_worker: &str,
         remote_worker: &str,
-    ) -> io::Result<(BusBridgeProcessor, WebSocketProxyServer)> {
+    ) -> Result<(BusBridgeProcessor, WebSocketProxyServer), ProxyError> {
         self.make_proxy(proxy, local_worker, remote_worker, bus_text::keep_local)
     }
 
@@ -81,7 +110,7 @@ impl WorkerBus {
         local_worker: &str,
         remote_worker: &str,
         keep_local: fn(&crate::frames::FrameEnum) -> bool,
-    ) -> io::Result<(BusBridgeProcessor, WebSocketProxyServer)> {
+    ) -> Result<(BusBridgeProcessor, WebSocketProxyServer), ProxyError> {
         let (route, from_peer) = ProxyRoute::new(proxy, local_worker, remote_worker, keep_local)?;
         let (to_peer, outbound) = mpsc::channel(64);
         let bridge = BusBridgeProcessor::endpoint(self, local_worker, proxy, to_peer, from_peer)
@@ -108,12 +137,13 @@ impl WebSocketProxyServer {
 
     /// Serve binary JSON messages until peer close, bridge cleanup, or stop.
     /// Closing the socket leaves the application-owned local worker running.
-    /// A full inbound mailbox terminates the connection with WouldBlock.
+    /// A full inbound mailbox terminates the connection with
+    /// [`ProxyError::InboundFull`].
     pub async fn serve<S>(
         self,
         socket: WebSocketStream<S>,
         stop: CancellationToken,
-    ) -> Result<(), Error>
+    ) -> Result<(), ProxyError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -137,7 +167,7 @@ impl ProxyRoute {
         local_worker: &str,
         remote_worker: &str,
         keep_local: fn(&crate::frames::FrameEnum) -> bool,
-    ) -> io::Result<(Self, mpsc::Receiver<DirectedFrame>)> {
+    ) -> Result<(Self, mpsc::Receiver<DirectedFrame>), ProxyError> {
         if proxy.is_empty()
             || local_worker.is_empty()
             || remote_worker.is_empty()
@@ -145,10 +175,7 @@ impl ProxyRoute {
             || proxy == local_worker
             || proxy == remote_worker
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "proxy and worker names must be nonempty and distinct",
-            ));
+            return Err(ProxyError::InvalidNames);
         }
         let (inbound, receiver) = mpsc::channel(64);
         Ok((
@@ -168,7 +195,7 @@ impl ProxyRoute {
         stop: CancellationToken,
         mut outbound: mpsc::Receiver<DirectedFrame>,
         registry: Registry<'_>,
-    ) -> Result<(), Error>
+    ) -> Result<(), ProxyError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -205,14 +232,11 @@ impl ProxyRoute {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Closed(_)) => break,
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            return Err(Error::Io(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "WebSocket worker bridge input is full",
-                            )))
+                            return Err(ProxyError::InboundFull)
                         }
                     }
                 }
-                Ok(())
+                Ok::<(), ProxyError>(())
             };
             let send = async {
                 if let Registry::Advertise { bus, proxy } = registry {
@@ -228,7 +252,8 @@ impl ProxyRoute {
                 while let Some(frame) = outbound.recv().await {
                     match bus_text::encode_frame(local, remote, &frame.frame, frame.direction) {
                         Ok(bytes) => write(&mut writer, bytes).await?,
-                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+                        // The bridge forwards only frames the bus can carry.
+                        Err(CodecError::UnsupportedFrame) => {}
                         Err(error) => {
                             tracing::warn!(worker = %local, %error, "skipping unencodable proxy frame")
                         }
@@ -251,13 +276,9 @@ impl ProxyRoute {
 async fn write<S: futures_util::Sink<Message, Error = Error> + Unpin>(
     writer: &mut S,
     data: Vec<u8>,
-) -> Result<(), Error> {
+) -> Result<(), ProxyError> {
     timeout(Duration::from_secs(3), writer.send(Message::Binary(data)))
         .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "WebSocket worker proxy write timed out",
-            )
-        })?
+        .map_err(|_| ProxyError::WriteTimeout)??;
+    Ok(())
 }

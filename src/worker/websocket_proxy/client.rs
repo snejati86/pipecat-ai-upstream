@@ -1,22 +1,19 @@
 // Copyright (c) 2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-use std::{io, time::Duration};
+use std::time::Duration;
 
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
     time::timeout,
 };
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{client::IntoClientRequest, Error},
-};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::client::IntoClientRequest};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    bus_text, BusBridgeProcessor, DirectedFrame, ProxyRoute, Registry, WebSocketProxyServer,
-    WorkerBus,
+    bus_text, BusBridgeProcessor, DirectedFrame, ProxyError, ProxyRoute, Registry,
+    WebSocketProxyServer, WorkerBus,
 };
 use crate::worker::WorkerReadyData;
 
@@ -35,7 +32,7 @@ pub struct WebSocketProxyClient {
     outgoing: watch::Sender<Option<mpsc::Sender<DirectedFrame>>>,
     state: watch::Sender<Connection>,
     stop: CancellationToken,
-    task: Option<JoinHandle<Result<(), Error>>>,
+    task: Option<JoinHandle<Result<(), ProxyError>>>,
 }
 
 impl WorkerBus {
@@ -46,7 +43,7 @@ impl WorkerBus {
         proxy: &str,
         local_worker: &str,
         remote_worker: &str,
-    ) -> io::Result<(BusBridgeProcessor, WebSocketProxyClient)> {
+    ) -> Result<(BusBridgeProcessor, WebSocketProxyClient), ProxyError> {
         self.make_proxy_client(
             proxy,
             local_worker,
@@ -61,7 +58,7 @@ impl WorkerBus {
         proxy: &str,
         local_worker: &str,
         remote_worker: &str,
-    ) -> io::Result<(BusBridgeProcessor, WebSocketProxyClient)> {
+    ) -> Result<(BusBridgeProcessor, WebSocketProxyClient), ProxyError> {
         self.make_proxy_client(proxy, local_worker, remote_worker, bus_text::keep_local)
     }
 
@@ -71,7 +68,7 @@ impl WorkerBus {
         local_worker: &str,
         remote_worker: &str,
         keep_local: fn(&crate::frames::FrameEnum) -> bool,
-    ) -> io::Result<(BusBridgeProcessor, WebSocketProxyClient)> {
+    ) -> Result<(BusBridgeProcessor, WebSocketProxyClient), ProxyError> {
         let (route, incoming) = ProxyRoute::new(proxy, local_worker, remote_worker, keep_local)?;
         let (outgoing, active) = watch::channel(None);
         let bridge =
@@ -94,13 +91,13 @@ impl WebSocketProxyClient {
     /// Open a ws/wss connection with a ten-second handshake deadline. Pass a
     /// URL or a complete WebSocket handshake request to include custom headers.
     /// A peer disconnect requires another explicit activation.
-    pub async fn activate(&mut self, request: impl IntoClientRequest + Unpin) -> Result<(), Error> {
+    pub async fn activate(
+        &mut self,
+        request: impl IntoClientRequest + Unpin,
+    ) -> Result<(), ProxyError> {
         if let Some(task) = &self.task {
             if !task.is_finished() && !matches!(*self.state.borrow(), Connection::Inactive) {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "WebSocket worker proxy is active",
-                )));
+                return Err(ProxyError::AlreadyActive);
             }
             if let Err(error) = self.shutdown().await {
                 tracing::debug!(%error, "previous WebSocket worker proxy connection ended");
@@ -110,8 +107,10 @@ impl WebSocketProxyClient {
             connect_async_with_config(request, Some(WebSocketProxyServer::socket_config()), false);
         let (socket, _) = tokio::select! {
             biased;
-            _ = self.route.inbound.closed() => return Err(Error::Io(io::Error::new(io::ErrorKind::BrokenPipe, "local worker bridge is closed"))),
-            result = timeout(Duration::from_secs(10), connect) => result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket proxy handshake timed out"))??,
+            _ = self.route.inbound.closed() => return Err(ProxyError::BridgeClosed),
+            result = timeout(Duration::from_secs(10), connect) => {
+                result.map_err(|_| ProxyError::HandshakeTimeout)??
+            }
         };
         let (sender, outbound) = mpsc::channel(64);
         self.stop = CancellationToken::new();
@@ -142,35 +141,28 @@ impl WebSocketProxyClient {
 
     /// Wait for the official registry on an activated connection. Returns an
     /// error if the connection closes before the configured worker is ready.
-    pub async fn wait_for_worker(&self) -> io::Result<WorkerReadyData> {
+    pub async fn wait_for_worker(&self) -> Result<WorkerReadyData, ProxyError> {
         let mut state = self.state.subscribe();
         loop {
             match &*state.borrow_and_update() {
                 Connection::Ready(worker) => return Ok(worker.clone()),
-                Connection::Inactive => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "WebSocket worker proxy is inactive",
-                    ))
-                }
+                Connection::Inactive => return Err(ProxyError::Inactive),
                 Connection::Connected => {}
             }
-            state.changed().await.map_err(|_| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "WebSocket worker proxy closed")
-            })?;
+            state.changed().await.map_err(|_| ProxyError::Closed)?;
         }
     }
 
     /// Close this connection, withdraw its readiness, and reap the socket task.
     /// The same client can be activated again while its local bridge exists.
-    pub async fn shutdown(&mut self) -> Result<(), Error> {
+    pub async fn shutdown(&mut self) -> Result<(), ProxyError> {
         self.outgoing.send_replace(None);
         self.stop.cancel();
         if let Some(task) = self.task.as_mut() {
             let result = task.await;
             self.task = None;
             self.state.send_replace(Connection::Inactive);
-            result.map_err(io::Error::other)??;
+            result??;
         }
         Ok(())
     }
@@ -201,11 +193,26 @@ mod tests {
     {
         timeout(Duration::from_secs(10), async {
             let bus = WorkerBus::new("local-runner");
-            let (bridge, mut client) = bus.websocket_text_proxy_client("local-proxy", "local", "remote")?;
-            let mut worker = bus.start("local", ChannelPipeline::new(vec![Box::new(bridge)]), WorkerOptions::default())?;
+            let (bridge, mut client) =
+                bus.websocket_text_proxy_client("local-proxy", "local", "remote")?;
+            let mut worker = bus.start(
+                "local",
+                ChannelPipeline::new(vec![Box::new(bridge)]),
+                WorkerOptions::default(),
+            )?;
             worker.wait_ready().await?;
-            assert_eq!(client.wait_for_worker().await.unwrap_err().kind(), io::ErrorKind::NotConnected);
-            for _ in 0..70 {bus.queue_frame("local", TextFrame::new("old").into(), FrameDirection::Downstream).await?;}
+            assert!(matches!(
+                client.wait_for_worker().await,
+                Err(ProxyError::Inactive)
+            ));
+            for _ in 0..70 {
+                bus.queue_frame(
+                    "local",
+                    TextFrame::new("old").into(),
+                    FrameDirection::Downstream,
+                )
+                .await?;
+            }
             bus.flush("local", Duration::from_secs(3)).await?;
             let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
             let url = format!("ws://{}", listener.local_addr()?);
@@ -219,56 +226,103 @@ mod tests {
                 checked.send(()).unwrap();
                 proceed.await?;
                 let ready = bus_text::proxy_registry("remote-proxy", "remote-runner", "remote")?;
-                socket.send(Message::Text(String::from_utf8(ready)?)).await?;
+                socket
+                    .send(Message::Text(String::from_utf8(ready)?))
+                    .await?;
                 let data = socket.next().await.unwrap()?.into_data();
-                let (source, target, crate::frames::FrameEnum::Text(text), direction) = bus_text::decode(&data).unwrap() else {panic!("expected text")};
-                assert_eq!((source.as_str(), target.as_str(), text.text.as_str(), direction), ("local", "remote", "current", FrameDirection::Upstream));
+                let (source, target, crate::frames::FrameEnum::Text(text), direction) =
+                    bus_text::decode(&data).unwrap()
+                else {
+                    panic!("expected text")
+                };
+                assert_eq!(
+                    (
+                        source.as_str(),
+                        target.as_str(),
+                        text.text.as_str(),
+                        direction
+                    ),
+                    ("local", "remote", "current", FrameDirection::Upstream)
+                );
                 socket.close(None).await?;
-                assert!(matches!(socket.next().await.transpose()?, None | Some(Message::Close(_))));
-                Ok::<_,TestError>(listener)
+                assert!(matches!(
+                    socket.next().await.transpose()?,
+                    None | Some(Message::Close(_))
+                ));
+                Ok::<_, TestError>(listener)
             });
             client.activate(url.as_str()).await?;
-            assert!(matches!(client.activate(url.as_str()).await, Err(Error::Io(ref e)) if e.kind()==io::ErrorKind::AlreadyExists));
+            assert!(matches!(
+                client.activate(url.as_str()).await,
+                Err(ProxyError::AlreadyActive)
+            ));
             waiting.await?;
-            assert!(timeout(Duration::from_millis(20), client.wait_for_worker()).await.is_err());
+            assert!(timeout(Duration::from_millis(20), client.wait_for_worker())
+                .await
+                .is_err());
             release.send(()).unwrap();
             assert_eq!(client.wait_for_worker().await?.runner, "remote-runner");
-            bus.queue_frame("local", TextFrame::new("current").into(), FrameDirection::Upstream).await?;
+            bus.queue_frame(
+                "local",
+                TextFrame::new("current").into(),
+                FrameDirection::Upstream,
+            )
+            .await?;
             let listener = peer.await??;
             let mut state = client.state.subscribe();
-            state.wait_for(|s| matches!(s, Connection::Inactive)).await?;
+            state
+                .wait_for(|s| matches!(s, Connection::Inactive))
+                .await?;
             assert!(client.ready_worker().is_none());
-            assert!(timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+            assert!(timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err());
             client.shutdown().await?;
             bus.end("local").await?;
             worker.join().await?;
             Ok(())
-        }).await?
+        })
+        .await?
     }
 
     #[tokio::test]
     async fn ending_local_worker_closes_socket_before_remote_readiness() -> Result<(), TestError> {
         timeout(Duration::from_secs(10), async {
             let bus = WorkerBus::default();
-            let (bridge, mut client) = bus.websocket_text_proxy_client("proxy", "local", "remote")?;
-            let mut worker = bus.start("local", ChannelPipeline::new(vec![Box::new(bridge)]), WorkerOptions::default())?;
+            let (bridge, mut client) =
+                bus.websocket_text_proxy_client("proxy", "local", "remote")?;
+            let mut worker = bus.start(
+                "local",
+                ChannelPipeline::new(vec![Box::new(bridge)]),
+                WorkerOptions::default(),
+            )?;
             worker.wait_ready().await?;
-            let listener = TcpListener::bind(("127.0.0.1",0)).await?;
-            let url = format!("ws://{}",listener.local_addr()?);
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = format!("ws://{}", listener.local_addr()?);
             let peer = tokio::spawn(async move {
-                let (stream,_) = listener.accept().await?;
+                let (stream, _) = listener.accept().await?;
                 let mut socket = accept_async(stream).await?;
-                assert!(matches!(socket.next().await.transpose()?,Some(Message::Close(_))));
-                Ok::<_,TestError>(())
+                assert!(matches!(
+                    socket.next().await.transpose()?,
+                    Some(Message::Close(_))
+                ));
+                Ok::<_, TestError>(())
             });
             client.activate(url.as_str()).await?;
             bus.end("local").await?;
             worker.join().await?;
-            assert_eq!(client.wait_for_worker().await.unwrap_err().kind(), io::ErrorKind::NotConnected);
+            assert!(matches!(
+                client.wait_for_worker().await,
+                Err(ProxyError::Inactive)
+            ));
             client.shutdown().await?;
             peer.await??;
-            assert!(matches!(client.activate(url.as_str()).await, Err(Error::Io(ref e)) if e.kind()==io::ErrorKind::BrokenPipe));
+            assert!(matches!(
+                client.activate(url.as_str()).await,
+                Err(ProxyError::BridgeClosed)
+            ));
             Ok(())
-        }).await?
+        })
+        .await?
     }
 }

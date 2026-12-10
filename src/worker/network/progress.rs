@@ -1,16 +1,15 @@
 // Copyright (c) 2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-use std::{
-    io,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
 };
 
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
+
+use crate::worker::BusError;
 
 /// Progress from the remote worker serving one remote job.
 #[derive(Debug, PartialEq, Eq)]
@@ -52,12 +51,9 @@ pub(super) struct UpdateSender {
 }
 
 impl UpdateSender {
-    pub fn channel(capacity: usize) -> io::Result<(Self, JobUpdates)> {
+    pub fn channel(capacity: usize) -> Result<(Self, JobUpdates), BusError> {
         if !(1..=64).contains(&capacity) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "job update capacity must be between 1 and 64 per lane",
-            ));
+            return Err(BusError::InvalidUpdateCapacity(capacity));
         }
         let (data_tx, data) = mpsc::channel(capacity);
         let (urgent_tx, urgent) = mpsc::channel(capacity);
@@ -97,8 +93,12 @@ mod tests {
 
     #[tokio::test]
     async fn full_progress_lanes_are_independent_and_drain_before_closure() {
-        assert!(UpdateSender::channel(0).is_err());
-        assert!(UpdateSender::channel(65).is_err());
+        for capacity in [0, 65] {
+            assert!(matches!(
+                UpdateSender::channel(capacity),
+                Err(BusError::InvalidUpdateCapacity(rejected)) if rejected == capacity
+            ));
+        }
         let (sender, mut updates) = UpdateSender::channel(1).unwrap();
         for urgent in [false, false, true, true] {
             sender.send(JobUpdate {

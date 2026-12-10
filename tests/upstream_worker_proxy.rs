@@ -3,7 +3,6 @@
 
 use std::{
     error::Error,
-    io,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,7 +13,7 @@ use pipecat::{
         async_trait, impl_processor, obj_id, ChannelPipeline, FrameDirection, FrameEnum, Processor,
         ProcessorContext, TextFrame,
     },
-    worker::{PipelineWorker, WebSocketProxyServer, WorkerBus, WorkerOptions},
+    worker::{PipelineWorker, ProxyError, WebSocketProxyServer, WorkerBus, WorkerOptions},
 };
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, process::Command, time::timeout};
@@ -74,7 +73,7 @@ fn pipeline(
     bus: &WorkerBus,
     llm: bool,
     hits: Arc<Mutex<Vec<FrameDirection>>>,
-) -> io::Result<(ChannelPipeline, WebSocketProxyServer)> {
+) -> Result<(ChannelPipeline, WebSocketProxyServer), ProxyError> {
     let (bridge, proxy) = if llm {
         bus.websocket_llm_proxy("rs-proxy", "rs-worker", "py-worker")?
     } else {
@@ -300,10 +299,10 @@ async fn native_client_reactivates_against_official_python_proxy_server() -> Res
 
         for sequence in 1..=2 {
             assert!(client.ready_worker().is_none());
-            assert_eq!(
-                client.wait_for_worker().await.unwrap_err().kind(),
-                io::ErrorKind::NotConnected
-            );
+            assert!(matches!(
+                client.wait_for_worker().await,
+                Err(ProxyError::Inactive)
+            ));
             let mut request = url.into_client_request()?;
             request
                 .headers_mut()

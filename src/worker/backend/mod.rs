@@ -4,30 +4,55 @@
 //! Frontend sessions for Pipecat's attached backend worker protocol.
 
 mod native;
-pub use native::{backend_jobs, BackendRequest};
 mod transport;
 mod updates;
-use crate::worker::{WorkerBus, WorkerError};
-use std::{collections::BTreeMap, io, time::Duration};
+
+pub use native::{backend_jobs, BackendRequest};
+pub(in crate::worker) use transport::{AttachJob, Route};
+pub use updates::{BackendActivity, BackendCapabilities, BackendEvent, ToolPhase};
+
+use std::{sync::Arc, time::Duration};
+
+use futures_util::{stream::BoxStream, StreamExt};
+use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use transport::{AttachJob, Route, Updates};
-use updates::Update;
-pub use updates::{BackendEvent, ToolPhase};
 
-pub type BackendError = Box<dyn std::error::Error + Send + Sync>;
+use crate::worker::{BusError, JobStatus, WorkerBus, WorkerError};
+use transport::LocalRoute;
+use updates::{MessageAck, Update};
 
-/// Work the backend had in hand when it accepted a message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendActivity {
-    Idle,
-    Working,
+/// Why a backend attachment, or a message sent over it, failed.
+#[derive(Debug, thiserror::Error)]
+pub enum BackendError {
+    #[error(transparent)]
+    Worker(#[from] WorkerError),
+    #[error(transparent)]
+    Bus(#[from] BusError),
+    /// The attachment ended before the message was acknowledged.
+    #[error("backend attachment ended")]
+    Detached,
+    #[error("backend attachment timed out")]
+    AttachTimeout,
+    #[error("backend ended or sent events before acknowledging attachment")]
+    Unacknowledged,
+    #[error("undecodable backend update: {0}")]
+    Decode(#[from] serde_json::Error),
+    #[error("backend progress subscription overflowed")]
+    ProgressOverflow,
+    /// A remote backend answered a job with a status other than completed.
+    #[error("backend job {status:?}: {reason}")]
+    Rejected { status: JobStatus, reason: String },
+    #[error("missing attachment result")]
+    MissingResult,
+    #[error("backend attachment monitor failed: {0}")]
+    Monitor(#[from] tokio::task::JoinError),
 }
 
 /// Clone this sender to steer the backend while another task reads events.
 #[derive(Clone)]
 pub struct BackendSender {
-    route: Route,
+    route: Arc<dyn Route>,
     target: String,
     timeout: Option<Duration>,
     ended: CancellationToken,
@@ -36,20 +61,12 @@ pub struct BackendSender {
 impl BackendSender {
     /// Send an independent, short `message` job and await its acknowledgement.
     pub async fn send(&self, request: &str) -> Result<BackendActivity, BackendError> {
-        let result = tokio::select! {
+        let acknowledgement = tokio::select! {
             biased;
-            _ = self.ended.cancelled() => {
-                return Err(io::Error::new(io::ErrorKind::NotConnected, "backend attachment ended").into());
-            }
+            _ = self.ended.cancelled() => return Err(BackendError::Detached),
             result = self.route.message(&self.target, request, self.timeout) => result?,
         };
-        match result.get("backend").and_then(|value| value.as_str()) {
-            None | Some("idle") => Ok(BackendActivity::Idle),
-            Some("working") => Ok(BackendActivity::Working),
-            Some(_) => {
-                Err(io::Error::new(io::ErrorKind::InvalidData, "unknown backend activity").into())
-            }
-        }
+        Ok(MessageAck::decode(acknowledgement)?)
     }
 }
 
@@ -58,8 +75,8 @@ impl BackendSender {
 /// backend finishes or the frontend detaches. Dropping the session cancels it.
 pub struct BackendSession {
     sender: BackendSender,
-    capabilities: BTreeMap<String, bool>,
-    updates: Option<Updates>,
+    capabilities: BackendCapabilities,
+    updates: Option<BoxStream<'static, Result<Value, BackendError>>>,
     cancel: CancellationToken,
     monitor: Option<JoinHandle<Result<(), BackendError>>>,
 }
@@ -72,31 +89,13 @@ impl WorkerBus {
         target: &str,
         timeout: Option<Duration>,
     ) -> Result<BackendSession, BackendError> {
-        BackendSession::open(Route::Local(self.clone()), target, timeout).await
+        BackendSession::open(Arc::new(LocalRoute(self.clone())), target, timeout).await
     }
 }
 
 impl BackendSession {
-    #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
-    pub(super) async fn network(
-        jobs: super::network_requester::RequestedJobs,
-        source: &str,
-        target: &str,
-        timeout: Option<Duration>,
-    ) -> Result<Self, BackendError> {
-        Self::open(
-            Route::Network {
-                jobs,
-                source: source.into(),
-            },
-            target,
-            timeout,
-        )
-        .await
-    }
-
-    async fn open(
-        route: Route,
+    pub(in crate::worker) async fn open(
+        route: Arc<dyn Route>,
         target: &str,
         timeout: Option<Duration>,
     ) -> Result<Self, BackendError> {
@@ -120,36 +119,29 @@ impl BackendSession {
                     timeout,
                     ended,
                 },
-                capabilities: BTreeMap::new(),
+                capabilities: BackendCapabilities::default(),
                 updates: Some(updates),
                 cancel,
                 monitor: Some(monitor),
             };
             match session.update().await? {
                 Some(Update::Attached(capabilities)) => session.capabilities = capabilities,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "backend ended or sent events before acknowledging attachment",
-                    )
-                    .into())
-                }
+                _ => return Err(BackendError::Unacknowledged),
             }
             Ok(session)
         };
         match timeout {
             Some(duration) => tokio::time::timeout(duration, handshake)
                 .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "backend attachment timed out")
-                })?,
+                .map_err(|_| BackendError::AttachTimeout)?,
             None => handshake.await,
         }
     }
 
-    pub fn capabilities(&self) -> &BTreeMap<String, bool> {
+    pub fn capabilities(&self) -> &BackendCapabilities {
         &self.capabilities
     }
+
     pub fn sender(&self) -> BackendSender {
         self.sender.clone()
     }
@@ -159,7 +151,7 @@ impl BackendSession {
     pub async fn next_event(&mut self) -> Result<Option<BackendEvent>, BackendError> {
         loop {
             match self.update().await {
-                Ok(Some(Update::Attached(caps))) => self.capabilities = caps,
+                Ok(Some(Update::Attached(capabilities))) => self.capabilities = capabilities,
                 Ok(Some(Update::Event(event))) => return Ok(Some(event)),
                 Ok(None) => return Ok(None),
                 Err(error) => {
@@ -181,7 +173,7 @@ impl BackendSession {
             // when the backend completed before the application polled it.
             let final_result = tokio::select! {
                 biased;
-                next = updates.recv() => match next? {
+                next = updates.next() => match next.transpose()? {
                     Some(value) => {
                         if let Some(event) = updates::decode(value)? {
                             return Ok(Some(event));
@@ -203,19 +195,17 @@ impl BackendSession {
     pub async fn close(mut self) -> Result<(), BackendError> {
         self.sender.ended.cancel();
         self.cancel.cancel();
-        if let Some(monitor) = self.monitor.take() {
-            match monitor.await? {
-                Err(error)
-                    if error
-                        .downcast_ref::<WorkerError>()
-                        .is_some_and(|e| matches!(e, WorkerError::JobCancelled(_)))
-                        || error
-                            .downcast_ref::<io::Error>()
-                            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) => {}
-                result => result?,
-            }
+        let Some(monitor) = self.monitor.take() else {
+            return Ok(());
+        };
+        match monitor.await? {
+            // The attachment ends by the cancellation requested above.
+            Err(
+                BackendError::Worker(WorkerError::JobCancelled(_))
+                | BackendError::Bus(BusError::Cancelled),
+            ) => Ok(()),
+            result => result,
         }
-        Ok(())
     }
 }
 

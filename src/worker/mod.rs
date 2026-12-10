@@ -5,7 +5,7 @@
 //!
 //! ```
 //! # use pipecat::pipeline::ChannelPipeline;
-//! # use pipecat::worker::{WorkerBus, WorkerError, WorkerOptions};
+//! # use pipecat::worker::{JobGroupOptions, WorkerBus, WorkerError, WorkerOptions};
 //! # use serde_json::json;
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), WorkerError> {
@@ -14,49 +14,36 @@
 //! options.jobs.insert("echo", |request| async move { Ok(request.payload) });
 //! let mut worker = bus.start("assistant", ChannelPipeline::new(vec![]), options)?;
 //! worker.wait_ready().await?;
-//! let reply = bus.job("assistant", "echo", json!("hello"), None).await?;
+//! let reply = bus
+//!     .job("assistant", "echo", json!("hello"), JobGroupOptions::default())
+//!     .await?;
 //! assert_eq!(reply, json!("hello"));
 //! bus.end("assistant").await?;
 //! worker.join().await
 //! # }
 //! ```
 
-#[cfg(feature = "pgmq-bus")]
-mod pgmq_bus;
-#[cfg(feature = "redis-bus")]
-mod redis_bus;
-#[cfg(feature = "pgmq-bus")]
-pub use pgmq_bus::{
-    PgmqJob, PgmqJobResponse, PgmqJobStatus, PgmqJobUpdate, PgmqJobUpdates, PgmqWorkerBus,
-    PgmqWorkerError,
-};
-#[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
-mod network_jobs;
-#[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
-mod network_progress;
-#[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
-mod network_requester;
-#[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
-#[path = "redis_bus/wire.rs"]
-mod network_wire;
-#[cfg(feature = "redis-bus")]
-pub use redis_bus::{
-    RedisJob, RedisJobResponse, RedisJobStatus, RedisJobUpdate, RedisJobUpdates, RedisWorkerBus,
-    RedisWorkerError,
-};
-mod registry;
-pub use registry::{WorkerReadyData, WorkerReadyWatch};
-mod bus_text;
-mod websocket_proxy;
-pub use websocket_proxy::{WebSocketProxyClient, WebSocketProxyServer};
 pub mod backend;
 mod bridge;
-pub use bridge::BusBridgeProcessor;
+mod bus_text;
+mod error;
 mod jobs;
+#[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
+mod network;
+mod registry;
+mod websocket_proxy;
+
+pub use bridge::BusBridgeProcessor;
+pub use bus_text::JobStatus;
+pub use error::{BusError, CodecError, JobError, JobFailure, WorkerError};
 pub use jobs::{
-    JobEvent, JobEventKind, JobEvents, JobGroup, JobGroupOptions, JobHandlers, JobRequest,
-    RtviUiJobHandle, RunningJobGroup,
+    JobCancellation, JobDispatch, JobEvent, JobEventKind, JobEvents, JobGroup, JobGroupOptions,
+    JobHandlers, JobRequest, OnJobError, RtviUiJobHandle, RunningJobGroup,
 };
+#[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
+pub use network::*;
+pub use registry::{WorkerReadyData, WorkerReadyWatch};
+pub use websocket_proxy::{ProxyError, WebSocketProxyClient, WebSocketProxyServer};
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -69,61 +56,12 @@ use crate::frames::{
     CancelFrame, EndFrame, HeartbeatFrame, InterruptionFrame, PipelineFlushFrame, StartFrame,
     StopFrame,
 };
-use crate::pipeline::{
-    ChannelPipeline, DirectedFrame, FlushError, PipelineSetupError, PriorityReceiver,
-};
+use crate::pipeline::{ChannelPipeline, DirectedFrame, FlushError, PriorityReceiver};
 use crate::processors::FrameDirection;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkerError {
-    Duplicate(String),
-    Unavailable(String),
-    Inactive(String),
-    MissingOutput,
-    InvalidHeartbeat,
-    Setup(PipelineSetupError),
-    StartTimeout,
-    Flush(FlushError),
-    Cancelled,
-    Pipeline(String),
-    Job(String),
-    JobTimeout,
-    JobCancelled(u64),
-}
-
-impl std::fmt::Display for WorkerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Duplicate(name) => write!(f, "worker already registered: {name}"),
-            Self::Unavailable(name) => write!(f, "worker unavailable: {name}"),
-            Self::Inactive(name) => write!(f, "worker inactive: {name}"),
-            Self::MissingOutput => f.write_str("both pipeline output receivers must be available"),
-            Self::InvalidHeartbeat => f.write_str("heartbeat period and timeout must be positive"),
-            Self::Flush(error) => write!(f, "worker flush: {error}"),
-            Self::Setup(error) => write!(f, "{error}"),
-            Self::StartTimeout => {
-                f.write_str("start frame did not reach the pipeline output before its deadline")
-            }
-            Self::Cancelled => f.write_str("worker cancelled"),
-            Self::Pipeline(error) => write!(f, "pipeline stopped: {error}"),
-            Self::Job(error) => write!(f, "worker job failed: {error}"),
-            Self::JobCancelled(id) => write!(f, "job {id} cancelled"),
-            Self::JobTimeout => f.write_str("job timed out"),
-        }
-    }
-}
-
-impl std::error::Error for WorkerError {}
-
-impl From<PipelineSetupError> for WorkerError {
-    fn from(error: PipelineSetupError) -> Self {
-        Self::Setup(error)
-    }
-}
 
 pub struct HeartbeatOptions {
     pub period: Duration,
@@ -169,6 +107,9 @@ impl Default for WorkerOptions {
 pub enum WorkerActivation {
     Inactive,
     Active {
+        /// Arguments the activating application chose. The bus does not
+        /// interpret them; it hands them unchanged to whoever observes
+        /// the activation.
         args: Option<serde_json::Map<String, serde_json::Value>>,
     },
 }
@@ -229,7 +170,7 @@ struct Route {
 /// the mailbox so a busy or stalled pipeline can still be stopped.
 #[derive(Clone)]
 pub struct WorkerBus {
-    #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
+    /// Signals each change to the set of ready workers or to their activation.
     registry_changes: watch::Sender<()>,
     runner: Arc<str>,
     directory: Arc<Mutex<registry::Directory>>,
@@ -285,7 +226,6 @@ impl WorkerBus {
             output,
             upstream,
             signals: WorkerSignals {
-                #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
                 registry_changes: self.registry_changes.clone(),
                 events: events_tx,
                 activation,
@@ -305,7 +245,6 @@ impl WorkerBus {
             };
             if let Some(route) = bus.directory.lock().unwrap().routes.get_mut(&name) {
                 route.ready = false;
-                #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
                 bus.registry_changes.send_replace(());
             }
             // Closing the two boundary receivers also releases processors blocked
@@ -328,9 +267,7 @@ impl WorkerBus {
                 tokio::join!(jobs.shutdown(), pipeline.shutdown());
             })
             .await;
-            let result = result.and_then(|()| {
-                cleaned.map_err(|_| WorkerError::Pipeline("cleanup timed out".into()))
-            });
+            let result = result.and_then(|()| cleaned.map_err(|_| WorkerError::CleanupTimeout));
             bus.directory.lock().unwrap().routes.remove(&name);
             state.send_replace(State::Finished(result.clone()));
             let _ = signals
@@ -546,7 +483,6 @@ impl Drop for PipelineWorker {
 }
 
 struct WorkerSignals {
-    #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
     registry_changes: watch::Sender<()>,
     events: broadcast::Sender<Arc<WorkerEvent>>,
     activation: watch::Sender<WorkerActivation>,
@@ -555,7 +491,6 @@ struct WorkerSignals {
 impl WorkerSignals {
     fn set_activation(&self, state: WorkerActivation) {
         self.activation.send_replace(state.clone());
-        #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
         self.registry_changes.send_replace(());
         let _ = self
             .events
@@ -682,7 +617,7 @@ async fn receive(
     upstream: &mut PriorityReceiver,
 ) -> Result<DirectedFrame, WorkerError> {
     tokio::select! { frame = output.recv() => frame, frame = upstream.recv() => frame }
-        .ok_or_else(|| WorkerError::Pipeline("pipeline boundary closed".into()))
+        .ok_or(WorkerError::BoundaryClosed)
 }
 
 enum BoundaryAction {

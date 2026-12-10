@@ -12,8 +12,12 @@ use pipecat::{
     },
     pipeline::ChannelPipeline,
     processors::FrameDirection,
-    worker::{JobEventKind, PgmqWorkerBus, PgmqWorkerError, WorkerBus, WorkerEvent, WorkerOptions},
+    worker::{
+        BusError, JobEventKind, NetworkJobOptions, PgmqWorkerBus, WorkerBus, WorkerEvent,
+        WorkerOptions,
+    },
 };
+use serde_json::{Map, Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
@@ -21,21 +25,33 @@ use tokio::{
 };
 use tokio_postgres::{Client, Config, NoTls};
 
+type TestError = Box<dyn std::error::Error + Send + Sync>;
+
+fn job_options(
+    payload: Option<Map<String, Value>>,
+    timeout: Option<Duration>,
+) -> NetworkJobOptions {
+    NetworkJobOptions {
+        payload,
+        timeout,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires local PGHOST/PGPORT/PGUSER/PGDATABASE with pgmq installed, and python3 with pipecat-ai[pgmq]==1.18.0"]
 async fn official_runner_discovers_late_native_worker_and_echoes_addressed_text(
-) -> Result<(), PgmqWorkerError> {
+) -> Result<(), TestError> {
     timeout(Duration::from_secs(35), exchange(false, Mode::Direct)).await?
 }
 
 #[tokio::test]
 #[ignore = "requires local PGHOST/PGPORT/PGUSER/PGDATABASE with pgmq installed, and python3 with pipecat-ai[pgmq]==1.18.0"]
-async fn native_runner_advertises_existing_worker_to_late_official_peer(
-) -> Result<(), PgmqWorkerError> {
+async fn native_runner_advertises_existing_worker_to_late_official_peer() -> Result<(), TestError> {
     timeout(Duration::from_secs(35), exchange(true, Mode::Direct)).await?
 }
 
-fn database() -> Result<Config, PgmqWorkerError> {
+fn database() -> Result<Config, TestError> {
     let mut config = Config::new();
     config
         .host(&std::env::var("PGHOST")?)
@@ -76,7 +92,7 @@ enum Mode {
 }
 
 impl Mode {
-    fn config(self) -> Result<Config, PgmqWorkerError> {
+    fn config(self) -> Result<Config, TestError> {
         let mut config = database()?;
         if self == Self::Isolated {
             config.dbname(&std::env::var("PIPECAT_PGMQ_ISOLATED_DATABASE")?);
@@ -88,7 +104,7 @@ impl Mode {
         Ok(config)
     }
 
-    fn peer(self, channel: &str) -> Result<Command, PgmqWorkerError> {
+    fn peer(self, channel: &str) -> Result<Command, TestError> {
         let mut command = official_peer(channel);
         if self == Self::Isolated {
             command
@@ -110,18 +126,20 @@ impl Mode {
         local: WorkerBus,
         writer: Arc<Client>,
         channel: &str,
-    ) -> Result<PgmqWorkerBus, PgmqWorkerError> {
+    ) -> Result<PgmqWorkerBus, TestError> {
         match self {
-            Self::Direct => PgmqWorkerBus::attach(local, writer, channel).await,
+            Self::Direct => Ok(PgmqWorkerBus::attach(local, writer, channel).await?),
             Self::Isolated => {
                 let (reader, task) = self.config()?.connect(NoTls).await?;
                 tokio::spawn(task);
-                PgmqWorkerBus::attach_isolated(local, Arc::new(reader), writer, channel).await
+                let bus = PgmqWorkerBus::attach_isolated(local, Arc::new(reader), writer, channel)
+                    .await?;
+                Ok(bus)
             }
         }
     }
 
-    async fn check_cleanup(self, db: &Client, channel: &str) -> Result<(), PgmqWorkerError> {
+    async fn check_cleanup(self, db: &Client, channel: &str) -> Result<(), TestError> {
         if self == Self::Direct {
             let count: i64 = db
                 .query_one(
@@ -155,7 +173,7 @@ impl Mode {
                     } else {
                         false
                     };
-                    Ok::<_, PgmqWorkerError>((count, self_delivery))
+                    Ok::<_, TestError>((count, self_delivery))
                 }
                 .await;
             db.execute("SELECT public.bus_leave($1, $2)", &[&observer, &channel])
@@ -173,11 +191,11 @@ impl Mode {
 
 #[tokio::test]
 #[ignore = "requires PIPECAT_PGMQ_ISOLATED_DATABASE/USER with the five gateway functions and pipecat-ai[pgmq]==1.18.0"]
-async fn isolated_official_peer_discovers_and_echoes_text() -> Result<(), PgmqWorkerError> {
+async fn isolated_official_peer_discovers_and_echoes_text() -> Result<(), TestError> {
     timeout(Duration::from_secs(35), exchange(false, Mode::Isolated)).await?
 }
 
-async fn exchange(native_first: bool, mode: Mode) -> Result<(), PgmqWorkerError> {
+async fn exchange(native_first: bool, mode: Mode) -> Result<(), TestError> {
     let (client, connection) = mode.config()?.connect(NoTls).await?;
     let connection = tokio::spawn(connection);
     let db = Arc::new(client);
@@ -299,17 +317,17 @@ async fn exchange(native_first: bool, mode: Mode) -> Result<(), PgmqWorkerError>
 #[tokio::test]
 #[ignore = "requires local PostgreSQL with pgmq and python3 with pipecat-ai[pgmq]==1.18.0"]
 async fn official_pgmq_worker_requests_progress_and_cancels_native_named_jobs(
-) -> Result<(), PgmqWorkerError> {
+) -> Result<(), TestError> {
     incoming_jobs(Mode::Direct).await
 }
 
 #[tokio::test]
 #[ignore = "requires PIPECAT_PGMQ_ISOLATED_DATABASE/USER and the official isolated PGMQ peer"]
-async fn isolated_official_peer_requests_and_cancels_native_jobs() -> Result<(), PgmqWorkerError> {
+async fn isolated_official_peer_requests_and_cancels_native_jobs() -> Result<(), TestError> {
     incoming_jobs(Mode::Isolated).await
 }
 
-async fn incoming_jobs(mode: Mode) -> Result<(), PgmqWorkerError> {
+async fn incoming_jobs(mode: Mode) -> Result<(), TestError> {
     use serde_json::{json, Value};
     use tokio_util::sync::CancellationToken;
 
@@ -386,22 +404,19 @@ async fn incoming_jobs(mode: Mode) -> Result<(), PgmqWorkerError> {
 
 #[tokio::test]
 #[ignore = "requires local PostgreSQL with pgmq and python3 with pipecat-ai[pgmq]==1.18.0"]
-async fn native_pgmq_requester_runs_and_cancels_official_python_jobs() -> Result<(), PgmqWorkerError>
-{
+async fn native_pgmq_requester_runs_and_cancels_official_python_jobs() -> Result<(), TestError> {
     outgoing_jobs(Mode::Direct).await
 }
 
 #[tokio::test]
 #[ignore = "requires PIPECAT_PGMQ_ISOLATED_DATABASE/USER and the official isolated PGMQ peer"]
-async fn isolated_native_requester_runs_and_cancels_official_jobs() -> Result<(), PgmqWorkerError> {
+async fn isolated_native_requester_runs_and_cancels_official_jobs() -> Result<(), TestError> {
     outgoing_jobs(Mode::Isolated).await
 }
 
-async fn outgoing_jobs(mode: Mode) -> Result<(), PgmqWorkerError> {
-    use std::io::{Error, ErrorKind};
-
+async fn outgoing_jobs(mode: Mode) -> Result<(), TestError> {
     use pipecat::worker::PgmqJobStatus;
-    use serde_json::{json, Map, Value};
+    use serde_json::json;
     use tokio::io::AsyncWriteExt;
 
     timeout(Duration::from_secs(90), async {
@@ -451,7 +466,12 @@ async fn outgoing_jobs(mode: Mode) -> Result<(), PgmqWorkerError> {
             ("cancelled", None, PgmqJobStatus::Cancelled, Value::Null),
         ] {
             let result = bus
-                .start_job("rs-worker", "py-worker", name, payload, deadline)
+                .start_job(
+                    "rs-worker",
+                    "py-worker",
+                    name,
+                    job_options(payload, deadline),
+                )
                 .await?
                 .wait()
                 .await?;
@@ -460,7 +480,16 @@ async fn outgoing_jobs(mode: Mode) -> Result<(), PgmqWorkerError> {
         }
 
         let (job, mut updates) = bus
-            .start_job_with_updates("rs-worker", "py-worker", "progress", None, deadline, 4)
+            .start_job_with_updates(
+                "rs-worker",
+                "py-worker",
+                "progress",
+                NetworkJobOptions {
+                    timeout: deadline,
+                    update_capacity: 4,
+                    ..Default::default()
+                },
+            )
             .await?;
         for (urgent, expected) in [(false, json!({"phase":"started"})), (true, Value::Null)] {
             let update = updates.recv().await.expect("official worker's progress");
@@ -478,38 +507,47 @@ async fn outgoing_jobs(mode: Mode) -> Result<(), PgmqWorkerError> {
         for path in ["explicit", "drop", "timeout"] {
             let deadline = (path == "timeout").then_some(Duration::from_secs(3));
             let job = bus
-                .start_job("rs-worker", "py-worker", "hang", None, deadline)
+                .start_job(
+                    "rs-worker",
+                    "py-worker",
+                    "hang",
+                    job_options(None, deadline),
+                )
                 .await?;
             let id = job.id().to_owned();
             assert_eq!(lines.next_line().await?, Some(format!("START {id}")));
             if path == "drop" {
                 drop(job);
             } else {
-                let expected = if path == "explicit" {
+                let explicit = path == "explicit";
+                if explicit {
                     job.cancel();
-                    ErrorKind::Interrupted
-                } else {
-                    ErrorKind::TimedOut
-                };
+                }
                 let error = job.wait().await.expect_err("local cancellation");
-                assert_eq!(
-                    error.downcast_ref::<Error>().map(Error::kind),
-                    Some(expected)
+                assert!(
+                    match error {
+                        BusError::Cancelled => explicit,
+                        BusError::JobTimeout => !explicit,
+                        _ => false,
+                    },
+                    "{path}: {error}"
                 );
             }
             assert_eq!(lines.next_line().await?, Some(format!("CANCEL {id}")));
         }
         let job = bus
-            .start_job("rs-worker", "py-worker", "hang", None, None)
+            .start_job(
+                "rs-worker",
+                "py-worker",
+                "hang",
+                NetworkJobOptions::default(),
+            )
             .await?;
         let id = job.id().to_owned();
         assert_eq!(lines.next_line().await?, Some(format!("START {id}")));
         bus.shutdown().await?;
         let error = job.wait().await.expect_err("local adapter closed");
-        assert_eq!(
-            error.downcast_ref::<Error>().map(Error::kind),
-            Some(ErrorKind::NotConnected)
-        );
+        assert!(matches!(error, BusError::Disconnected), "{error}");
         assert_eq!(lines.next_line().await?, Some(format!("CANCEL {id}")));
         peer.stdin.take().unwrap().write_all(b"QUIT\n").await?;
         assert!(peer.wait().await?.success());
@@ -527,7 +565,7 @@ async fn outgoing_jobs(mode: Mode) -> Result<(), PgmqWorkerError> {
 #[tokio::test]
 #[ignore = "requires local PostgreSQL with pgmq"]
 async fn native_pgmq_jobs_dispatch_immediately_after_runner_or_source_discovery(
-) -> Result<(), PgmqWorkerError> {
+) -> Result<(), TestError> {
     use pipecat::worker::PgmqJobStatus;
     use serde_json::{json, Map};
 
@@ -552,7 +590,7 @@ async fn native_pgmq_jobs_dispatch_immediately_after_runner_or_source_discovery(
 
         // The caller starts discovery before the responder's queue exists.
         let (job, adapter) = tokio::try_join!(
-            caller.start_job("source", "responder", "echo", None, deadline),
+            caller.start_job("source", "responder", "echo", job_options(None, deadline)),
             PgmqWorkerBus::attach(remote.clone(), Arc::new(right.0), &channel),
         )?;
         assert_eq!(job.wait().await?.status, PgmqJobStatus::Completed);
@@ -564,7 +602,12 @@ async fn native_pgmq_jobs_dispatch_immediately_after_runner_or_source_discovery(
             late.wait_ready().await?;
             let payload = Map::from_iter([("generation".to_owned(), json!(generation))]);
             let job = caller
-                .start_job("late", "responder", "echo", Some(payload.clone()), deadline)
+                .start_job(
+                    "late",
+                    "responder",
+                    "echo",
+                    job_options(Some(payload.clone()), deadline),
+                )
                 .await?;
             let response = job.wait().await?;
             assert_eq!(response.status, PgmqJobStatus::Completed);
@@ -588,8 +631,8 @@ async fn native_pgmq_jobs_dispatch_immediately_after_runner_or_source_discovery(
 
 #[tokio::test]
 #[ignore = "requires PIPECAT_PGMQ_ISOLATED_DATABASE/USER with the five gateway functions"]
-async fn isolated_opaque_channels_keep_similar_names_separate() -> Result<(), PgmqWorkerError> {
-    async fn attach(bus: WorkerBus, channel: &str) -> Result<PgmqWorkerBus, PgmqWorkerError> {
+async fn isolated_opaque_channels_keep_similar_names_separate() -> Result<(), TestError> {
+    async fn attach(bus: WorkerBus, channel: &str) -> Result<PgmqWorkerBus, TestError> {
         let (writer, task) = Mode::Isolated.config()?.connect(NoTls).await?;
         tokio::spawn(task);
         Mode::Isolated.attach(bus, Arc::new(writer), channel).await

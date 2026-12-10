@@ -56,7 +56,6 @@ impl WorkerBus {
     pub fn new(runner_name: impl Into<String>) -> Self {
         Self {
             runner: Arc::from(runner_name.into()),
-            #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
             registry_changes: tokio::sync::watch::channel(()).0,
             directory: Default::default(),
             active_jobs: Default::default(),
@@ -122,7 +121,6 @@ impl WorkerBus {
         if std::mem::replace(&mut route.ready, true) {
             return;
         }
-        #[cfg(any(feature = "redis-bus", feature = "pgmq-bus"))]
         self.registry_changes.send_replace(());
         if let Some(watchers) = directory.watchers.get(name) {
             let data = self.worker_identity(name);
