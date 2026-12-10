@@ -796,13 +796,13 @@ impl<P: LlmProtocol> crate::processors::aggregators::summary::SummaryModel
         &self,
         messages: &[serde_json::Value],
         max_tokens: usize,
-    ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+    ) -> futures_util::future::BoxFuture<'static, Result<String, LlmError>> {
         let service = self.protocol.service_name();
         let mut params = CompletionParams::new(&self.model, messages);
         params.max_tokens = Some(max_tokens as u64);
         let mut body = self.protocol.build_body(params, ResponseMode::Complete);
         if let Err(reason) = finalize_request(&self.protocol, &self.base_url, &mut body) {
-            return Box::pin(async move { Err(reason.to_string()) });
+            return Box::pin(async move { Err(reason.into()) });
         }
         let url = self.protocol.inference_url(&self.base_url, &self.model);
         let request = self
@@ -810,14 +810,10 @@ impl<P: LlmProtocol> crate::processors::aggregators::summary::SummaryModel
             .apply_auth(self.client.post(url), &self.api_key)
             .json(&body);
         Box::pin(async move {
-            let summarize = async {
-                let text = fetch_body(service, request).await?;
-                let response = serde_json::from_str(&text)
-                    .map_err(|source| LlmError::Decode { service, source })?;
-                Ok::<_, LlmError>(first_choice_text(response).unwrap_or_default())
-            };
-            // The summary trait carries failures as text.
-            summarize.await.map_err(|error| error.to_string())
+            let text = fetch_body(service, request).await?;
+            let response = serde_json::from_str(&text)
+                .map_err(|source| LlmError::Decode { service, source })?;
+            Ok(first_choice_text(response).unwrap_or_default())
         })
     }
 }

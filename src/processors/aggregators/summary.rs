@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 
 use super::llm_context::LLMContext;
 use crate::frames::{LLMContextSummaryRequestFrame, LLMContextSummaryResultFrame};
+use crate::services::shared::llm_protocol::LlmError;
 use crate::utils::id::obj_id;
 
 /// Isolated, non-streaming inference used to compress a conversation.
@@ -34,7 +35,20 @@ pub trait SummaryModel: Debug + Send + Sync {
         &self,
         messages: &[Value],
         max_tokens: usize,
-    ) -> BoxFuture<'static, Result<String, String>>;
+    ) -> BoxFuture<'static, Result<String, LlmError>>;
+}
+
+/// Why a summary request produced no summary.
+#[derive(Debug, thiserror::Error)]
+pub enum SummaryError {
+    #[error("No messages to summarize")]
+    NoMessages,
+    #[error("The LLM returned an empty summary")]
+    EmptySummary,
+    #[error("Summary inference timed out")]
+    TimedOut,
+    #[error(transparent)]
+    Model(#[from] LlmError),
 }
 
 /// Counts for a successfully applied summary, after checking the original context.
@@ -388,16 +402,21 @@ pub(crate) fn generate(
     });
     Box::pin(async move {
         let mut result = LLMContextSummaryResultFrame::new(request.request_id, String::new(), 0);
-        let Some((call, last)) = inference else {
-            result.error = Some("No messages to summarize".into());
-            return result;
+        let summary = async {
+            let (call, last) = inference.ok_or(SummaryError::NoMessages)?;
+            result.last_summarized_index = last;
+            let text = tokio::time::timeout(request.summarization_timeout, call)
+                .await
+                .map_err(|_| SummaryError::TimedOut)??;
+            match text.trim() {
+                "" => Err(SummaryError::EmptySummary),
+                text => Ok(text.to_owned()),
+            }
         };
-        result.last_summarized_index = last;
-        match tokio::time::timeout(request.summarization_timeout, call).await {
-            Ok(Ok(text)) if !text.trim().is_empty() => result.summary = text.trim().to_owned(),
-            Ok(Ok(_)) => result.error = Some("The LLM returned an empty summary".into()),
-            Ok(Err(error)) => result.error = Some(error),
-            Err(_) => result.error = Some("Summary inference timed out".into()),
+        match summary.await {
+            Ok(summary) => result.summary = summary,
+            // The result frame reports failures as text.
+            Err(error) => result.error = Some(error.to_string()),
         }
         result
     })
@@ -547,7 +566,7 @@ mod tests {
                 &self,
                 messages: &[Value],
                 max_tokens: usize,
-            ) -> BoxFuture<'static, Result<String, String>> {
+            ) -> BoxFuture<'static, Result<String, LlmError>> {
                 assert_eq!(max_tokens, 42);
                 assert_eq!(messages[0]["content"], "Facts");
                 Box::pin(async { Ok("Alice.".into()) })
