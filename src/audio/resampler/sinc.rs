@@ -4,28 +4,9 @@
 //! PCM16 mono resampling compatible with Pipecat 1.18 and pipecat-resampler 0.2.
 
 use std::f64::consts::PI;
-use std::fmt;
 
-/// Invalid PCM input or a sample rate pair that cannot be converted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResampleError {
-    InvalidRate,
-    IncompleteSample,
-    FilterTooLarge,
-    RateChanged,
-}
-
-impl fmt::Display for ResampleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidRate => "sample rates must be positive",
-            Self::IncompleteSample => "mono PCM16 data must contain whole samples",
-            Self::FilterTooLarge => "the sample rate ratio requires too large a filter",
-            Self::RateChanged => "a streaming resampler cannot change its sample rate pair",
-        })
-    }
-}
-impl std::error::Error for ResampleError {}
+use super::ResampleError;
+use crate::audio::utils::pcm16_samples;
 
 fn validate(audio: &[u8], input_rate: u32, output_rate: u32) -> Result<(), ResampleError> {
     if input_rate == 0 || output_rate == 0 {
@@ -143,15 +124,6 @@ impl Filter {
     }
 }
 
-fn pcm16(audio: &[u8]) -> impl Iterator<Item = i16> + '_ {
-    audio
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(i16::from_le_bytes)
-}
-
 /// Resample complete, independent mono PCM16 LE clips, aligned to the first
 /// input sample. The output length is rounded to the nearest sample.
 #[derive(Default)]
@@ -182,7 +154,7 @@ impl SincAudioResampler {
         let count =
             ((frames as u128 * f.up as u128 + (f.down / 2) as u128) / f.down as u128) as usize;
         let mut input = vec![0; f.width - 1];
-        input.extend(pcm16(audio));
+        input.extend(pcm16_samples(audio));
         input.resize(input.len() + f.width, 0);
         Ok(f.render(&input, f.center, count))
     }
@@ -228,7 +200,7 @@ impl SincStreamAudioResampler {
         if audio.is_empty() {
             return Ok(Vec::new());
         }
-        self.history.extend(pcm16(audio));
+        self.history.extend(pcm16_samples(audio));
         self.pending = true;
         Ok(self.process(audio.len() / 2))
     }
@@ -278,7 +250,7 @@ mod tests {
     // pipecat-resampler 0.2.0 scalar/SIMD reductions can differ by one PCM unit.
     fn check_samples(audio: &[u8], expected: &[i16]) {
         assert_eq!(audio.len(), expected.len() * 2);
-        for (sample, &reference) in pcm16(audio).zip(expected) {
+        for (sample, &reference) in pcm16_samples(audio).zip(expected) {
             assert!(sample.abs_diff(reference) <= 1, "{sample} != {reference}");
         }
     }
@@ -346,23 +318,23 @@ mod tests {
         let mut resampler = SincStreamAudioResampler::new();
         assert_eq!(resampler.resample(&[1], 48000, 48000).unwrap(), [1]);
         assert!(resampler.flush().is_empty());
-        assert_eq!(
+        assert!(matches!(
             resampler.resample(&[], 0, 16000),
             Err(ResampleError::InvalidRate)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             resampler.resample(&[1], 8000, 16000),
             Err(ResampleError::IncompleteSample)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             resampler.resample(&[], 44099, 48000),
             Err(ResampleError::FilterTooLarge)
-        );
+        ));
         resampler.resample(&[1, 0], 8000, 16000).unwrap();
-        assert_eq!(
+        assert!(matches!(
             resampler.resample(&[], 44100, 16000),
             Err(ResampleError::RateChanged)
-        );
+        ));
         assert_eq!(resampler.flush().len() / 2, 116);
     }
 }

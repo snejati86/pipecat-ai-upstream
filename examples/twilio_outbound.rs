@@ -228,7 +228,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     // Smart Turn: neural turn completion detection
     #[cfg(feature = "smart-turn")]
     {
-        let smart_turn = SmartTurnProcessor::new(None);
+        let smart_turn = SmartTurnProcessor::new();
         processors.push(Box::new(smart_turn));
         tracing::info!("Smart Turn v3 enabled");
     }

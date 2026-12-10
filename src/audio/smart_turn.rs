@@ -23,8 +23,14 @@ pub enum SmartTurnError {
     Ort(#[from] ort::Error),
     #[error("Model file not found: {0}")]
     ModelNotFound(PathBuf),
-    #[error("Invalid input: {0}")]
-    InvalidInput(String),
+    #[error("Model loading task failed: {0}")]
+    LoadTask(#[from] tokio::task::JoinError),
+    #[error("Feature shape error: {0}")]
+    Shape(#[from] ndarray::ShapeError),
+    #[error("Model has no outputs")]
+    MissingOutput,
+    #[error("Model returned an invalid probability: {0}")]
+    InvalidProbability(f32),
 }
 
 /// Smart Turn v3 neural turn completion detector.
@@ -34,10 +40,22 @@ pub struct SmartTurn {
 }
 
 impl SmartTurn {
+    /// Load a model on the blocking thread pool: the file at `model_path`,
+    /// or the one in the default cache directory when `None`.
+    pub async fn load(model_path: Option<PathBuf>) -> Result<Self, SmartTurnError> {
+        tokio::task::spawn_blocking(move || match model_path {
+            Some(path) => Self::from_path(&path),
+            None => Self::from_cache(),
+        })
+        .await?
+    }
+
     /// Create a Smart Turn instance from a model file path.
     ///
     /// Expects a Smart Turn v3 model with a probability output, such as
-    /// `smart-turn-v3.2-cpu.onnx` shipped with Python Pipecat 1.18.
+    /// `smart-turn-v3.2-cpu.onnx` shipped with Python Pipecat 1.18. This
+    /// reads and optimizes the model on the calling thread; async callers
+    /// should use [`load`](Self::load).
     pub fn from_path(model_path: &Path) -> Result<Self, SmartTurnError> {
         if !model_path.exists() {
             return Err(SmartTurnError::ModelNotFound(model_path.to_path_buf()));
@@ -76,11 +94,8 @@ impl SmartTurn {
         let (n_mels, n_frames) = mel.dim();
 
         // Reshape to [1, 80, 800] for model input
-        let input = mel
-            .into_shape_with_order((1, n_mels, n_frames))
-            .map_err(|e| SmartTurnError::InvalidInput(format!("Shape error: {}", e)))?;
-
-        let input_value = Tensor::from_array(input).map_err(SmartTurnError::Ort)?;
+        let input = mel.into_shape_with_order((1, n_mels, n_frames))?;
+        let input_value = Tensor::from_array(input)?;
 
         // Run inference
         let outputs = self
@@ -88,11 +103,13 @@ impl SmartTurn {
             .run(ort::inputs!["input_features" => input_value])?;
 
         // The Smart Turn v3 graph already applies the sigmoid.
-        let probability = outputs[0].try_extract_scalar::<f32>()?;
+        let output = outputs
+            .values()
+            .next()
+            .ok_or(SmartTurnError::MissingOutput)?;
+        let probability = output.try_extract_scalar::<f32>()?;
         if !(0.0..=1.0).contains(&probability) {
-            return Err(SmartTurnError::InvalidInput(format!(
-                "Model returned an invalid probability: {probability}"
-            )));
+            return Err(SmartTurnError::InvalidProbability(probability));
         }
         Ok(probability)
     }
