@@ -11,7 +11,7 @@ use futures_util::{pin_mut, Sink, SinkExt, Stream, StreamExt};
 use std::time::Duration;
 use tokio::time::{sleep_until, Instant};
 
-use super::rtvi::{RtviOptions, RtviSessionOptions};
+use super::rtvi::{RtviOptions, RtviSessionOptions, ServerMessage};
 use super::{prepare_session, SessionParams};
 use crate::frames::{
     BotStartedSpeakingFrame, BotStoppedSpeakingFrame, CancelFrame, ClientConnectedFrame, EndFrame,
@@ -106,6 +106,8 @@ pub(super) async fn run_with_outcome<E, M, O: SessionOutput>(
     event_message: impl Fn(serde_json::Value) -> Option<M>,
     output: (impl Sink<M, Error = E>, impl FnOnce(PriorityReceiver) -> O),
 ) -> Result<DriverExit, E> {
+    // RTVI messages stay typed until they are encoded for the transport here.
+    let event_message = |event: ServerMessage<'_>| event_message(event.to_value());
     let (connected, reader) = input;
     let (writer, adapt_output) = output;
     pin_mut!(reader, writer);

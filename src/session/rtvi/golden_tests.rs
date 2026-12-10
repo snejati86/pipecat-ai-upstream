@@ -14,7 +14,7 @@ use crate::frames::{
     AggregatedTextFrame, AggregatedTextProgressFrame, BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame, ErrorFrame, FatalErrorFrame, FileSource, FunctionCallCancelFrame,
     FunctionCallFromLLM, FunctionCallInProgressFrame, FunctionCallResultProperties,
-    FunctionCallsStartedFrame, InputTransportMessageFrame, InterimTranscriptionFrame,
+    FunctionCallsStartedFrame, InputAudioRawFrame, InterimTranscriptionFrame,
     LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMMarkerResponseFrame, LLMTextFrame,
     MetricsFrame, RtviFlowNode, RtviFlowNodeEnteredFrame, TTSAudioRawFrame, TTSStartedFrame,
     TTSStoppedFrame, TranscriptionFrame, UserBackchannelFrame, UserMuteStartedFrame,
@@ -100,7 +100,11 @@ impl Session {
 
     /// The messages the session emits when `frame` reaches the transport.
     fn events(&self, frame: &FrameEnum) -> Vec<Value> {
-        self.rtvi.output_events(frame)
+        self.rtvi
+            .output_events(frame)
+            .iter()
+            .map(ServerMessage::to_value)
+            .collect()
     }
 
     async fn close(self) {
@@ -287,6 +291,7 @@ async fn client_ready_negotiates_the_reply_version_and_reports_capabilities() {
         json!({"version": 2}),
         json!({}),
         json!("2.4.0"),
+        json!(["2.4.0"]),
         Value::Null,
     ] {
         assert_eq!(
@@ -759,6 +764,7 @@ async fn dtmf_and_function_call_results() {
             "dtmf requires a nonempty list of buttons",
         ),
         (Value::Null, "dtmf requires a nonempty list of buttons"),
+        (json!([["1"]]), "dtmf requires a nonempty list of buttons"),
         (json!({"buttons": ["1", "A"]}), "invalid dtmf button"),
         (json!({"buttons": [1]}), "invalid dtmf button"),
         (json!({"buttons": ["12"]}), "invalid dtmf button"),
@@ -785,6 +791,7 @@ async fn dtmf_and_function_call_results() {
     for data in [
         json!({}),
         Value::Null,
+        json!(["lookup", "c", {}, "x"]),
         json!({"function_name": "lookup", "tool_call_id": "c", "arguments": {}}),
         json!({"function_name": "lookup", "tool_call_id": "c", "arguments": {}, "result": 5}),
         json!({"function_name": "lookup", "tool_call_id": "c", "arguments": {}, "result": null}),
@@ -815,7 +822,13 @@ async fn client_messages_and_ui_envelopes() {
         session.envelope(custom.clone()).await,
         forwarded(json!({"envelope": custom}))
     );
-    for data in [json!({}), json!({"t": 5}), json!({"d": {}}), Value::Null] {
+    for data in [
+        json!({}),
+        json!({"t": 5}),
+        json!({"d": {}}),
+        json!(["get-weather"]),
+        Value::Null,
+    ] {
         assert_eq!(
             session.client("client-message", "bad", data).await,
             sent(&[error_response("bad", "Missing client-message type")])
@@ -1478,6 +1491,7 @@ fn application_message_builders() {
         json!({"label": "rtvi-ai", "type": "client-message", "data": {"t": "x"}}),
         json!({"label": "rtvi-ai", "type": "client-message", "id": 4, "data": {"t": "x"}}),
         json!({"label": "rtvi-ai", "type": "client-message", "id": "c", "data": {}}),
+        json!({"label": "rtvi-ai", "type": "client-message", "id": "c", "data": ["x"]}),
         json!({"label": "rtvi-ai", "type": "client-message", "id": "c"}),
         json!("client-message"),
     ] {
@@ -1506,10 +1520,10 @@ fn application_message_builders() {
         event("ui-command", json!({"command": "refresh"}))
     );
 
-    let completed = |status: &str, response: Option<Value>| RtviUiJobGroup::JobCompleted {
+    let completed = |status, response: Option<Value>| RtviUiJobGroup::JobCompleted {
         job_id: "j".into(),
         worker_name: "w".into(),
-        status: status.into(),
+        status,
         response,
         at: 3,
     };
@@ -1559,21 +1573,21 @@ fn application_message_builders() {
             json!({"kind": "job_update", "job_id": "j", "worker_name": "w", "at": 2}),
         ),
         (
-            completed("completed", Some(json!({"ok": true}))),
+            completed(RtviUiJobStatus::Completed, Some(json!({"ok": true}))),
             json!({
                 "kind": "job_completed", "job_id": "j", "worker_name": "w",
                 "status": "completed", "response": {"ok": true}, "at": 3,
             }),
         ),
         (
-            completed("cancelled", None),
+            completed(RtviUiJobStatus::Cancelled, None),
             json!({
                 "kind": "job_completed", "job_id": "j", "worker_name": "w",
                 "status": "cancelled", "at": 3,
             }),
         ),
         (
-            completed("error", Some(json!({"error": "boom"}))),
+            completed(RtviUiJobStatus::Error, Some(json!({"error": "boom"}))),
             json!({
                 "kind": "job_completed", "job_id": "j", "worker_name": "w",
                 "status": "error", "response": {"error": "boom"}, "at": 3,

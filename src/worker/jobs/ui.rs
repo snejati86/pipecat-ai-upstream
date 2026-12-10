@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use super::{JobEventKind, JobGroup, JobGroupOptions, RunningJobGroup, WorkerBus, WorkerError};
-use crate::{frames::RtviUiCancelJobGroupFrame, session::websocket::RtviUiJobGroup};
+use crate::{
+    frames::RtviUiCancelJobGroupFrame,
+    session::websocket::{RtviUiJobGroup, RtviUiJobStatus},
+};
 
 const PROGRESS_CAPACITY: usize = 64;
 
@@ -131,7 +134,7 @@ impl UiReporter {
         match kind {
             JobEventKind::Update | JobEventKind::UrgentUpdate => {}
             JobEventKind::StreamEnd => {
-                self.terminal(worker, "completed", Some(data.clone()));
+                self.terminal(worker, RtviUiJobStatus::Completed, Some(data.clone()));
                 return;
             }
             _ => return,
@@ -164,13 +167,17 @@ impl UiReporter {
         match result {
             Ok(value) => self.terminal(
                 worker,
-                "completed",
+                RtviUiJobStatus::Completed,
                 (!value.is_null()).then(|| value.clone()),
             ),
             Err(WorkerError::Cancelled | WorkerError::JobCancelled(_)) => {
-                self.terminal(worker, "cancelled", None)
+                self.terminal(worker, RtviUiJobStatus::Cancelled, None)
             }
-            Err(error) => self.terminal(worker, "error", Some(json!({"error": error.to_string()}))),
+            Err(error) => self.terminal(
+                worker,
+                RtviUiJobStatus::Error,
+                Some(json!({"error": error.to_string()})),
+            ),
         }
     }
 
@@ -178,7 +185,7 @@ impl UiReporter {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         self.progress.close();
         for worker in pending {
-            self.send_terminal(worker, "cancelled", None);
+            self.send_terminal(worker, RtviUiJobStatus::Cancelled, None);
         }
         self.send(RtviUiJobGroup::GroupCompleted {
             job_id: self.job_id.clone(),
@@ -186,18 +193,18 @@ impl UiReporter {
         });
     }
 
-    fn terminal(&self, worker: &str, status: &'static str, response: Option<Value>) {
+    fn terminal(&self, worker: &str, status: RtviUiJobStatus, response: Option<Value>) {
         let mut pending = self.pending.lock().unwrap();
         if let Some(worker) = pending.take(worker) {
             self.send_terminal(worker, status, response);
         }
     }
 
-    fn send_terminal(&self, worker_name: String, status: &'static str, response: Option<Value>) {
+    fn send_terminal(&self, worker_name: String, status: RtviUiJobStatus, response: Option<Value>) {
         self.send(RtviUiJobGroup::JobCompleted {
             job_id: self.job_id.clone(),
             worker_name,
-            status: status.into(),
+            status,
             response,
             at: now_ms(),
         });
@@ -260,10 +267,10 @@ mod tests {
             ).unwrap();
             assert!(matches!(group.recv().await, Some(RtviUiJobGroup::GroupStarted { label: Some(label), .. }) if label == "render"));
             assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobUpdate { data: Some(data), .. }) if data == json!({"ready": true})));
-            assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobCompleted { worker_name, status, response: Some(response), .. }) if worker_name == "good" && status == "completed" && response == json!({"source": "stream"})));
+            assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobCompleted { worker_name, status, response: Some(response), .. }) if worker_name == "good" && status == RtviUiJobStatus::Completed && response == json!({"source": "stream"})));
             gate.notify_one();
-            assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobCompleted { worker_name, status, .. }) if worker_name == "failed" && status == "error"));
-            assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobCompleted { worker_name, status, .. }) if worker_name == "slow" && status == "cancelled"));
+            assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobCompleted { worker_name, status, .. }) if worker_name == "failed" && status == RtviUiJobStatus::Error));
+            assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobCompleted { worker_name, status, .. }) if worker_name == "slow" && status == RtviUiJobStatus::Cancelled));
             assert!(matches!(group.recv().await, Some(RtviUiJobGroup::GroupCompleted { .. })));
             assert_eq!(group.recv().await, None);
             assert!(matches!(group.wait().await, Err(WorkerError::Job(_))));
@@ -312,7 +319,7 @@ mod tests {
             for index in 0..PROGRESS_CAPACITY {
                 assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobUpdate { data: Some(data), .. }) if data == json!(index)));
             }
-            assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobCompleted { status, .. }) if status == "cancelled"));
+            assert!(matches!(group.recv().await, Some(RtviUiJobGroup::JobCompleted { status, .. }) if status == RtviUiJobStatus::Cancelled));
             assert!(matches!(group.recv().await, Some(RtviUiJobGroup::GroupCompleted { .. })));
             assert_eq!(group.recv().await, None);
             assert_eq!(group.wait().await.unwrap_err(), WorkerError::JobCancelled(id));
