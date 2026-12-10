@@ -115,7 +115,8 @@ async fn livekit_three_participant_audio_rtvi_and_routing() {
                 info["url"].as_str().unwrap(),
                 info["token"].as_str().unwrap(),
                 vec![Box::new(processor)],
-                params
+                params,
+                Default::default(),
             ),
             peer.wait(),
         );

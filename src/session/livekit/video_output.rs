@@ -61,7 +61,7 @@ impl LiveKitVideoOutput {
             || self.height > 4096
             || u64::from(self.width) * u64::from(self.height) > 4096 * 2160
         {
-            return Err("unsupported LiveKit output video dimensions".into());
+            return Err(LiveKitError::UnsupportedVideoDimensions);
         }
         Ok(())
     }

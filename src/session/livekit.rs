@@ -6,12 +6,14 @@
 
 mod camera;
 mod dtmf;
+mod error;
 mod mixer;
 mod video_output;
 use camera::LiveKitVideoSource as Source;
 pub use camera::{
     LiveKitCameraMode, LiveKitVideoCapture, LiveKitVideoInputMode, LiveKitVideoSource,
 };
+pub use error::LiveKitError;
 pub use video_output::{LiveKitVideoFormat, LiveKitVideoOutput};
 
 use ::livekit::{
@@ -30,9 +32,9 @@ use futures_util::{
     future::{AbortHandle, AbortRegistration},
     sink,
     stream::{self, Abortable, BoxStream, SelectAll},
-    StreamExt,
+    Sink, Stream, StreamExt,
 };
-use std::{borrow::Cow, collections::HashMap, error::Error, time::Duration};
+use std::{borrow::Cow, collections::HashMap, time::Duration};
 use tokio::{sync::mpsc, time::Instant};
 
 pub use super::rtvi::RtviOptions;
@@ -44,7 +46,6 @@ use crate::frames::{
 };
 use crate::processors::Processor;
 
-pub type LiveKitError = Box<dyn Error + Send + Sync>;
 const TRACK_RATE: u32 = 48_000;
 
 // A cancelled session future still needs to disconnect its SDK participant.
@@ -82,7 +83,7 @@ impl RoomInput {
             || (publication.kind() == TrackKind::Video
                 && self
                     .video_inputs
-                    .subscribes(Source::from_publication(publication.source())))
+                    .subscribes(camera::published_source(publication.source())))
         {
             publication.set_subscribed(true);
         }
@@ -208,11 +209,11 @@ impl RoomInput {
                     participant,
                 } if self
                     .video_inputs
-                    .subscribes(Source::from_publication(publication.source())) =>
+                    .subscribes(camera::published_source(publication.source())) =>
                 {
                     self.video_inputs.attach(
                         participant.identity().to_string(),
-                        Source::from_publication(publication.source()),
+                        camera::published_source(publication.source()),
                         track,
                         publication.is_muted(),
                     );
@@ -223,7 +224,7 @@ impl RoomInput {
                 } if publication.kind() == TrackKind::Video => {
                     self.video_inputs.set_muted(
                         participant.identity().to_string(),
-                        Source::from_publication(publication.source()),
+                        camera::published_source(publication.source()),
                         &publication.sid(),
                         true,
                     );
@@ -234,7 +235,7 @@ impl RoomInput {
                 } if publication.kind() == TrackKind::Video => {
                     self.video_inputs.set_muted(
                         participant.identity().to_string(),
-                        Source::from_publication(publication.source()),
+                        camera::published_source(publication.source()),
                         &publication.sid(),
                         false,
                     );
@@ -253,7 +254,7 @@ impl RoomInput {
                     if publication.kind() == TrackKind::Video {
                         self.video_inputs.remove_track(
                             participant.identity().to_string(),
-                            Source::from_publication(publication.source()),
+                            camera::published_source(publication.source()),
                             &publication.sid(),
                         );
                     }
@@ -290,15 +291,23 @@ impl RoomInput {
     }
 }
 
-struct RoomOutput<'a> {
-    room: &'a Room,
-    microphone: NativeAudioSource,
-    video: Option<video_output::VideoOutput>,
+/// The published microphone. The native source holds 100 ms of audio and
+/// accepts more at playback speed, which paces the pipeline's output.
+struct Microphone {
+    source: NativeAudioSource,
     resampler: SincStreamAudioResampler,
     input_rate: Option<u32>,
 }
 
-impl RoomOutput<'_> {
+impl Microphone {
+    fn new() -> Self {
+        Self {
+            source: NativeAudioSource::new(Default::default(), TRACK_RATE, 1, 100),
+            resampler: SincStreamAudioResampler::new(),
+            input_rate: None,
+        }
+    }
+
     async fn capture(&self, bytes: &[u8]) -> Result<(), LiveKitError> {
         // Bound the temporary conversion and preserve sample order for long TTS frames.
         for chunk in bytes.chunks((TRACK_RATE as usize / 10) * 2) {
@@ -309,7 +318,7 @@ impl RoomOutput<'_> {
                 .copied()
                 .map(i16::from_le_bytes)
                 .collect();
-            self.microphone
+            self.source
                 .capture_frame(&AudioFrame {
                     sample_rate: TRACK_RATE,
                     num_channels: 1,
@@ -324,18 +333,34 @@ impl RoomOutput<'_> {
     async fn flush(&mut self) -> Result<(), LiveKitError> {
         let tail = self.resampler.flush();
         self.capture(&tail).await?;
-        self.resampler = SincStreamAudioResampler::new();
-        self.input_rate = None;
+        self.reset();
         Ok(())
     }
 
-    async fn audio(&mut self, input: &AudioRawData) -> Result<(), LiveKitError> {
+    fn reset(&mut self) {
+        self.resampler = SincStreamAudioResampler::new();
+        self.input_rate = None;
+    }
+
+    /// Drop the audio that has not been sent to the room yet.
+    fn interrupt(&mut self) {
+        self.source.clear_buffer();
+        self.reset();
+    }
+
+    async fn write(&mut self, input: &AudioRawData) -> Result<(), LiveKitError> {
         let channels = input.num_channels as usize;
-        if input.sample_rate == 0
-            || channels == 0
-            || !input.audio.len().is_multiple_of(channels * 2)
-        {
-            return Err("invalid LiveKit PCM16 audio frame".into());
+        if input.sample_rate == 0 || channels == 0 {
+            return Err(LiveKitError::InvalidAudio);
+        }
+        let (frames, partial) = input
+            .audio
+            .split_at(input.audio.len() - input.audio.len() % (channels * 2));
+        if !partial.is_empty() {
+            tracing::debug!(
+                bytes = partial.len(),
+                "dropping an incomplete trailing LiveKit PCM16 sample"
+            );
         }
         if self
             .input_rate
@@ -345,9 +370,9 @@ impl RoomOutput<'_> {
         }
         self.input_rate = Some(input.sample_rate);
         let mono = if channels == 1 {
-            Cow::Borrowed(input.audio.as_slice())
+            Cow::Borrowed(frames)
         } else {
-            Cow::Owned(mix_channels(&input.audio, channels))
+            Cow::Owned(mix_channels(frames, channels))
         };
         if input.sample_rate == TRACK_RATE {
             return self.capture(&mono).await;
@@ -357,7 +382,15 @@ impl RoomOutput<'_> {
             .resample(&mono, input.sample_rate, TRACK_RATE)?;
         self.capture(&bytes).await
     }
+}
 
+struct RoomOutput<'a> {
+    room: &'a Room,
+    microphone: Microphone,
+    video: Option<video_output::VideoOutput>,
+}
+
+impl RoomOutput<'_> {
     async fn message(
         &self,
         value: &serde_json::Value,
@@ -366,7 +399,7 @@ impl RoomOutput<'_> {
         let payload = match value {
             serde_json::Value::Object(_) => serde_json::to_vec(value)?,
             serde_json::Value::String(text) => text.as_bytes().to_vec(),
-            _ => return Err("LiveKit transport messages must contain an object or string".into()),
+            _ => return Err(LiveKitError::InvalidMessage),
         };
         self.room
             .local_participant()
@@ -382,8 +415,8 @@ impl RoomOutput<'_> {
 
     async fn send(&mut self, frame: FrameEnum) -> Result<(), LiveKitError> {
         match frame {
-            FrameEnum::OutputAudioRaw(f) => self.audio(&f.audio).await?,
-            FrameEnum::TTSAudioRaw(f) => self.audio(&f.audio).await?,
+            FrameEnum::OutputAudioRaw(f) => self.microphone.write(&f.audio).await?,
+            FrameEnum::TTSAudioRaw(f) => self.microphone.write(&f.audio).await?,
             FrameEnum::OutputDTMF(f) => {
                 if let Some(event) = dtmf::event(f.button) {
                     // Upstream treats an individual publication failure as nonfatal.
@@ -403,12 +436,8 @@ impl RoomOutput<'_> {
             FrameEnum::OutputTransportMessageUrgent(f) => {
                 self.message(&f.message, f.transport_destination()).await?
             }
-            FrameEnum::TTSStopped(_) => self.flush().await?,
-            FrameEnum::Interruption(_) => {
-                self.microphone.clear_buffer();
-                self.resampler = SincStreamAudioResampler::new();
-                self.input_rate = None;
-            }
+            FrameEnum::TTSStopped(_) => self.microphone.flush().await?,
+            FrameEnum::Interruption(_) => self.microphone.interrupt(),
             _ => {}
         }
         Ok(())
@@ -446,40 +475,38 @@ impl Default for LiveKitOptions {
     }
 }
 
-/// Join a LiveKit room, publish bot audio, and run a pipeline until it ends or the room disconnects.
-/// Incoming audio and JSON frames carry their participant identity in `transport_source`.
-/// Set `transport_destination` on outbound messages to address one participant.
-pub async fn run_livekit_session(
-    url: &str,
-    token: &str,
-    processors: Vec<Box<dyn Processor>>,
-    params: SessionParams,
-) -> Result<(), LiveKitError> {
-    run_livekit_session_with_options(url, token, processors, params, RtviOptions::default()).await
-}
-
-pub async fn run_livekit_session_with_options(
-    url: &str,
-    token: &str,
+/// Run the pipeline between a room's input frames and its writer. The writer
+/// receives long audio in packet-sized pieces, so an interruption is not
+/// queued behind an utterance that the microphone is still pacing.
+async fn drive(
     processors: Vec<Box<dyn Processor>>,
     params: SessionParams,
     options: RtviOptions,
+    input: (
+        FrameEnum,
+        impl Stream<Item = Result<FrameEnum, LiveKitError>>,
+    ),
+    writer: impl Sink<FrameEnum, Error = LiveKitError>,
 ) -> Result<(), LiveKitError> {
-    run_livekit_session_with_params(
-        url,
-        token,
+    super::driver::run_with_outcome(
         processors,
         params,
-        LiveKitOptions {
-            rtvi: options,
-            ..Default::default()
-        },
+        Some(options),
+        input,
+        Some,
+        |message| Some(OutputTransportMessageUrgentFrame::new(message).into()),
+        (writer, crate::session::packet_output::PacketOutput::new),
     )
     .await
+    .map(|_| ())
 }
 
-/// Join with explicit participant audio routing. A mixed input frame has no individual transport_source.
-pub async fn run_livekit_session_with_params(
+/// Join a LiveKit room, publish bot audio, and run a pipeline until it ends or the room disconnects.
+/// Incoming audio and JSON frames carry their participant identity in `transport_source`.
+/// Set `transport_destination` on outbound messages to address one participant.
+/// With `LiveKitOptions::audio_in_user_tracks` off, a mixed input frame has no
+/// individual `transport_source`.
+pub async fn run_livekit_session(
     url: &str,
     token: &str,
     mut processors: Vec<Box<dyn Processor>>,
@@ -497,7 +524,7 @@ pub async fn run_livekit_session_with_params(
     } = config;
     let rate = params.pipeline_sample_rate;
     if rate == 0 {
-        return Err("LiveKit input audio sample rate must be positive".into());
+        return Err(LiveKitError::InvalidSampleRate);
     }
     options.capabilities.audio_in.get_or_insert(true);
     options.capabilities.audio_out.get_or_insert(true);
@@ -524,10 +551,10 @@ pub async fn run_livekit_session_with_params(
     let mut joined = JoinedRoom(Some(room));
     let room = joined.0.as_ref().expect("joined room");
     let result = async {
-        let microphone = NativeAudioSource::new(Default::default(), TRACK_RATE, 1, 100);
+        let microphone = Microphone::new();
         let track = LocalAudioTrack::create_audio_track(
             "pipecat-microphone",
-            RtcAudioSource::Native(microphone.clone()),
+            RtcAudioSource::Native(microphone.source.clone()),
         );
         room.local_participant()
             .publish_track(
@@ -577,20 +604,16 @@ pub async fn run_livekit_session_with_params(
             room,
             microphone,
             video,
-            resampler: SincStreamAudioResampler::new(),
-            input_rate: None,
         };
         let sink = sink::unfold(output, |mut output, frame| async move {
             output.send(frame).await?;
             Ok::<_, LiveKitError>(output)
         });
-        let drive = super::driver::run_with_connection(
+        let drive = drive(
             processors,
             params,
-            Some(options),
+            options,
             (BotConnectedFrame::with_elapsed(joined_at).into(), frames),
-            Some,
-            |message| Some(OutputTransportMessageUrgentFrame::new(message).into()),
             sink,
         );
         tokio::pin!(drive);
@@ -605,5 +628,130 @@ pub async fn run_livekit_session_with_params(
     match closed {
         Ok(()) | Err(RoomError::AlreadyClosed) => result,
         Err(error) => result.and(Err(error.into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frames::{EndFrame, InterruptionFrame, OutputAudioRawFrame};
+    use crate::processors::{FrameDirection, ProcessorContext};
+    use tokio::sync::watch;
+
+    struct LongSpeech {
+        id: u64,
+        name: &'static str,
+        cut: watch::Sender<Option<Instant>>,
+    }
+
+    crate::impl_processor!(LongSpeech);
+
+    #[async_trait::async_trait]
+    impl Processor for LongSpeech {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn id(&self) -> u64 {
+            self.id
+        }
+
+        async fn process(
+            &mut self,
+            frame: FrameEnum,
+            direction: FrameDirection,
+            ctx: &ProcessorContext,
+        ) {
+            if matches!(frame, FrameEnum::BotConnected(_)) {
+                let speech =
+                    OutputAudioRawFrame::new(vec![1; TRACK_RATE as usize * 2 * 5], TRACK_RATE, 1);
+                ctx.send_downstream(speech.into());
+                let downstream = ctx.downstream_sender();
+                let cut = self.cut.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    cut.send_replace(Some(Instant::now()));
+                    let _ = downstream.send(InterruptionFrame::new().into());
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let _ = downstream.send(EndFrame::new().into());
+                });
+            }
+            ctx.send(frame, direction);
+        }
+    }
+
+    #[tokio::test]
+    async fn interruption_preempts_a_long_frame_on_the_paced_microphone() {
+        let (cut, cut_at) = watch::channel(None);
+        let processors: Vec<Box<dyn Processor>> = vec![Box::new(LongSpeech {
+            id: crate::utils::id::obj_id(),
+            name: "LongSpeech",
+            cut,
+        })];
+        let params = SessionParams {
+            enable_mute: false,
+            ..Default::default()
+        };
+        let (written, mut writes) = mpsc::unbounded_channel();
+        let writer = sink::unfold(
+            (Microphone::new(), written),
+            |(mut microphone, written), frame| async move {
+                match frame {
+                    FrameEnum::OutputAudioRaw(f) => {
+                        microphone.write(&f.audio).await?;
+                        let _ = written.send(Instant::now());
+                    }
+                    FrameEnum::Interruption(_) => microphone.interrupt(),
+                    _ => {}
+                }
+                Ok::<_, LiveKitError>((microphone, written))
+            },
+        );
+        let connected = BotConnectedFrame::with_elapsed(Duration::ZERO).into();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            drive(
+                processors,
+                params,
+                RtviOptions::default(),
+                (connected, stream::pending()),
+                writer,
+            ),
+        )
+        .await
+        .expect("the session ends with the pipeline")
+        .unwrap();
+        let cut_at = cut_at.borrow().expect("the pipeline was interrupted");
+        let mut ends = Vec::new();
+        while let Ok(end) = writes.try_recv() {
+            ends.push(end);
+        }
+        let overrun = ends
+            .last()
+            .expect("audio reached the microphone")
+            .saturating_duration_since(cut_at);
+        assert!(
+            overrun < Duration::from_millis(300),
+            "the microphone accepted speech for {overrun:?} after the interruption"
+        );
+        let before = ends.iter().filter(|end| **end < cut_at).count();
+        assert!(before >= 10, "only {before} writes preceded the cut");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_trailing_sample_is_dropped_and_unusable_formats_are_refused() {
+        let mut microphone = Microphone::new();
+        for (bytes, rate, channels) in [(961, TRACK_RATE, 1), (1923, TRACK_RATE, 2), (1, 16_000, 1)]
+        {
+            let audio = AudioRawData::new(vec![0; bytes], rate, channels);
+            microphone.write(&audio).await.unwrap();
+        }
+        for (rate, channels) in [(0, 1), (TRACK_RATE, 0)] {
+            let audio = AudioRawData::new(vec![0; 960], rate, channels);
+            assert!(matches!(
+                microphone.write(&audio).await,
+                Err(LiveKitError::InvalidAudio)
+            ));
+        }
     }
 }

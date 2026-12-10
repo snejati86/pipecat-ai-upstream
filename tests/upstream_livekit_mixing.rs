@@ -14,7 +14,7 @@ use livekit::{
     },
 };
 use pipecat::prelude::*;
-use pipecat::session::livekit::{run_livekit_session_with_params, LiveKitOptions};
+use pipecat::session::livekit::{run_livekit_session, LiveKitOptions};
 use serde_json::{json, Value};
 use std::{borrow::Cow, collections::HashMap, f64::consts::TAU, process::Stdio, time::Duration};
 use tokio::{
@@ -167,7 +167,7 @@ async fn verify_publishers(info: Value, per: bool) {
             enable_mute: false,
             ..Default::default()
         };
-        run_livekit_session_with_params(
+        run_livekit_session(
             &room_url,
             &bot,
             vec![Box::new(Analyze {

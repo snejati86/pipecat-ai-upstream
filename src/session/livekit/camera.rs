@@ -56,28 +56,17 @@ impl From<LiveKitVideoInputMode> for VideoInputMode {
 /// Existing camera configuration uses the same per-source capture modes.
 pub use LiveKitVideoInputMode as LiveKitCameraMode;
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub enum LiveKitVideoSource {
-    Camera,
-    Screen,
-}
+/// A remote participant's camera or screen share.
+pub use crate::session::video_sampling::VideoSource as LiveKitVideoSource;
 
 use LiveKitVideoSource as Source;
 
-impl LiveKitVideoSource {
-    pub(super) fn from_publication(source: TrackSource) -> Self {
-        if source == TrackSource::Screenshare {
-            Self::Screen
-        } else {
-            Self::Camera
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Camera => "camera",
-            Self::Screen => "screenVideo",
-        }
+/// Every published video track other than a screen share is captured as a camera.
+pub(super) fn published_source(source: TrackSource) -> Source {
+    if source == TrackSource::Screenshare {
+        Source::Screen
+    } else {
+        Source::Camera
     }
 }
 
@@ -98,7 +87,7 @@ impl Modes {
     fn for_track(&self, key: &TrackKey) -> LiveKitVideoInputMode {
         self.overrides
             .as_ref()
-            .and_then(|overrides| overrides.lock().unwrap().get(key).copied())
+            .and_then(|overrides| overrides.mode(key))
             .unwrap_or_else(|| self.get(key.1))
     }
 }
@@ -112,7 +101,7 @@ struct InputTrack {
 
 impl InputTrack {
     fn reject_pending(&mut self, source: Source, pending: &mut VecDeque<FrameEnum>) {
-        let message = format!("The participant stopped sending {} video", source.name());
+        let message = format!("The participant stopped sending {} video", source.as_str());
         pending.extend(
             self.requests
                 .drain(..)
@@ -158,20 +147,16 @@ impl Processor for VideoRequests {
     ) {
         match (direction, frame) {
             (FrameDirection::Upstream, FrameEnum::UserImageRequest(mut request)) => {
-                let source = match request
+                let Ok(source) = request
                     .video_source
-                    .get_or_insert_with(|| "camera".into())
-                    .as_str()
-                {
-                    "camera" => Source::Camera,
-                    "screenVideo" => Source::Screen,
-                    _ => {
-                        ctx.send_downstream(request_error(
-                            &request,
-                            "Unsupported LiveKit video source",
-                        ));
-                        return;
-                    }
+                    .get_or_insert_with(|| Source::Camera.as_str().into())
+                    .parse::<Source>()
+                else {
+                    ctx.send_downstream(request_error(
+                        &request,
+                        "Unsupported LiveKit video source",
+                    ));
+                    return;
                 };
                 let mut sources = self.sources.lock().unwrap();
                 let key = (request.user_id.clone(), source);
@@ -179,9 +164,9 @@ impl Processor for VideoRequests {
                     _ if self.modes.for_track(&key) == LiveKitVideoInputMode::Disabled => {
                         "Unsupported LiveKit video source".into()
                     }
-                    None => format!("The participant is not sending {} video", source.name()),
+                    None => format!("The participant is not sending {} video", source.as_str()),
                     Some(track) if track.requests.len() >= 64 => {
-                        format!("Too many pending {} image requests", source.name())
+                        format!("Too many pending {} image requests", source.as_str())
                     }
                     Some(track) => {
                         track.requests.push_back(request);
@@ -294,7 +279,7 @@ impl VideoInput {
             self.remove(&key, None);
             self.schedules.remove(&key);
             if let Some(overrides) = &self.modes.overrides {
-                overrides.lock().unwrap().remove(&key);
+                overrides.forget(&key);
             }
         }
     }
@@ -350,7 +335,7 @@ impl VideoInput {
             match rgb(&frame) {
                 Some(image) => {
                     let mut result = UserImageRawFrame::new(image, key.0);
-                    result.set_transport_source(Some(key.1.name().into()));
+                    result.set_transport_source(Some(key.1.as_str().into()));
                     if let Some(request) = request {
                         result.text.clone_from(&request.text);
                         result.append_to_context = request.append_to_context;
@@ -502,9 +487,9 @@ mod tests {
             LiveKitVideoInputMode::Disabled,
             LiveKitVideoInputMode::Continuous,
         );
-        assert!(input.enabled(Source::from_publication(TrackSource::Screenshare)));
-        assert!(!input.enabled(Source::from_publication(TrackSource::Camera)));
-        assert!(!input.enabled(Source::from_publication(TrackSource::Unknown)));
+        assert!(input.enabled(published_source(TrackSource::Screenshare)));
+        assert!(!input.enabled(published_source(TrackSource::Camera)));
+        assert!(!input.enabled(published_source(TrackSource::Unknown)));
     }
 
     #[tokio::test]
