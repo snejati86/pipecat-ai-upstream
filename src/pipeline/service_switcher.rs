@@ -25,11 +25,17 @@ pub enum ServiceSwitcherStrategy {
     Failover,
 }
 
+/// One configured service and what the switcher knows about it.
+struct Slot {
+    id: u64,
+    name: String,
+    usable: bool,
+    /// The service's latest metadata frame, replayed when it becomes active.
+    metadata: Option<FrameEnum>,
+}
+
 struct Route {
-    ids: Vec<u64>,
-    names: Vec<String>,
-    usable: Vec<bool>,
-    metadata: Vec<Option<FrameEnum>>,
+    slots: Vec<Slot>,
     active: Option<usize>,
     strategy: ServiceSwitcherStrategy,
 }
@@ -44,12 +50,28 @@ impl Route {
             return Vec::new();
         };
         let mut updates =
-            vec![ServiceSwitchedFrame::new(self.ids[previous], self.ids[index]).into()];
-        if let Some(mut metadata) = self.metadata[index].as_ref().and_then(FrameEnum::try_clone) {
+            vec![ServiceSwitchedFrame::new(self.slots[previous].id, self.slots[index].id).into()];
+        if let Some(mut metadata) = self.slots[index]
+            .metadata
+            .as_ref()
+            .and_then(FrameEnum::try_clone)
+        {
             *metadata.fields_mut() = FrameFields::new();
             updates.push(metadata);
         }
         updates
+    }
+
+    fn position(&self, service_id: u64) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.id == service_id)
+    }
+
+    /// The next usable service after `index`, wrapping around.
+    fn next_usable(&self, index: usize) -> Option<usize> {
+        let count = self.slots.len();
+        (1..count)
+            .map(|offset| (index + offset) % count)
+            .find(|&candidate| self.slots[candidate].usable)
     }
 }
 
@@ -64,17 +86,17 @@ impl ServiceSwitcherHandle {
 
     pub fn active_service_id(&self) -> Option<u64> {
         let route = self.route();
-        route.active.map(|index| route.ids[index])
+        route.active.map(|index| route.slots[index].id)
     }
 
     /// Set health information for a service. To select a recovered standby,
     /// send a `ManuallySwitchServiceFrame` through the switcher.
     pub fn set_usable(&self, service_id: u64, usable: bool) -> bool {
         let mut route = self.route();
-        let Some(index) = route.ids.iter().position(|&id| id == service_id) else {
+        let Some(index) = route.position(service_id) else {
             return false;
         };
-        route.usable[index] = usable;
+        route.slots[index].usable = usable;
         true
     }
 }
@@ -105,16 +127,18 @@ crate::impl_processor!(ServiceSwitcher);
 
 impl ServiceSwitcher {
     pub fn new(services: Vec<Box<dyn Processor>>, strategy: ServiceSwitcherStrategy) -> Self {
-        let ids: Vec<_> = services.iter().map(|service| service.id()).collect();
+        let slots: Vec<_> = services
+            .iter()
+            .map(|service| Slot {
+                id: service.id(),
+                name: service.name().to_owned(),
+                usable: true,
+                metadata: None,
+            })
+            .collect();
         let route = Route {
-            names: services
-                .iter()
-                .map(|service| service.name().to_owned())
-                .collect(),
-            usable: vec![true; ids.len()],
-            metadata: std::iter::repeat_with(|| None).take(ids.len()).collect(),
-            active: (!ids.is_empty()).then_some(0),
-            ids,
+            active: (!slots.is_empty()).then_some(0),
+            slots,
             strategy,
         };
         Self {
@@ -149,43 +173,43 @@ impl ServiceSwitcher {
                     FrameEnum::STTMetadata(metadata) => Some(&metadata.service_name),
                     _ => None,
                 };
-                if metadata_source == Some(&route.names[index]) {
-                    route.metadata[index] = frame.frame.try_clone();
+                if metadata_source == Some(&route.slots[index].name) {
+                    route.slots[index].metadata = frame.frame.try_clone();
                 }
-                let failed = match &frame.frame {
-                    FrameEnum::Error(error) => {
-                        !error.fatal && (error.category.is_permanent() || !route.usable[index])
+                let failure = match &frame.frame {
+                    FrameEnum::Error(error)
+                        if !error.fatal
+                            && (error.category.is_permanent() || !route.slots[index].usable) =>
+                    {
+                        Some(error)
                     }
-                    _ => false,
+                    _ => None,
                 };
-                if failed {
-                    route.usable[index] = false;
+                if let Some(error) = failure {
+                    route.slots[index].usable = false;
                     if route.active != Some(index) {
                         return;
                     }
-                    if route.strategy == ServiceSwitcherStrategy::Failover {
-                        if let Some(next) = (1..route.ids.len())
-                            .map(|offset| (index + offset) % route.ids.len())
-                            .find(|&candidate| route.usable[candidate])
-                        {
+                    let standby = (route.strategy == ServiceSwitcherStrategy::Failover)
+                        .then(|| route.next_usable(index))
+                        .flatten();
+                    match standby {
+                        Some(next) => {
                             for update in route.select(next) {
                                 forward(DirectedFrame {
                                     frame: update,
                                     direction: FrameDirection::Downstream,
                                 });
                             }
-                            return;
                         }
-                    }
-                    if let FrameEnum::Error(error) = &frame.frame {
-                        forward(DirectedFrame {
+                        None => forward(DirectedFrame {
                             frame: ErrorFrame::non_fatal(format!(
                                 "{} can no longer do its job: {}",
-                                route.names[index], error.error
+                                route.slots[index].name, error.error
                             ))
                             .into(),
                             direction: frame.direction,
-                        });
+                        }),
                     }
                     return;
                 }
@@ -200,10 +224,9 @@ impl ServiceSwitcher {
     fn activate(&self, service_id: u64) -> Result<Vec<FrameEnum>, ErrorFrame> {
         let mut route = self.routing.route();
         let Some(index) = route
-            .ids
+            .slots
             .iter()
-            .zip(&route.usable)
-            .position(|(&id, &usable)| id == service_id && usable)
+            .position(|slot| slot.id == service_id && slot.usable)
         else {
             return Err(ErrorFrame::non_fatal(format!(
                 "Service {service_id} is unavailable"
@@ -307,7 +330,8 @@ impl Processor for ServiceSwitcher {
         };
         let flush = matches!(frame, FrameEnum::PipelineFlush(_));
         let lifecycle = lifecycle_frame(&frame);
-        if matches!(target(&frame), Target::All) || flush {
+        let target = target(&frame);
+        if matches!(target, Target::All) || flush {
             let dispatch = self
                 .services
                 .iter()
@@ -343,10 +367,10 @@ impl Processor for ServiceSwitcher {
 
         let selected = {
             let route = self.routing.route();
-            match target(&frame) {
-                Target::Active => route.active,
-                Target::Service(id) => route.ids.iter().position(|&service| service == id),
-                Target::All => unreachable!("broadcast targets were dispatched above"),
+            match target {
+                Target::Service(id) => route.position(id),
+                // Broadcasts returned above; everything else goes to the active service.
+                Target::Active | Target::All => route.active,
             }
         };
         if let Some(index) = selected {
