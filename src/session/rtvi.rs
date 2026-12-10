@@ -5,6 +5,8 @@
 
 mod audio_level;
 mod file;
+#[cfg(test)]
+mod golden_tests;
 mod ui;
 use audio_level::AudioLevelReporter;
 pub use audio_level::RtviAudioLevelOptions;
