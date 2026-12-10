@@ -50,7 +50,7 @@ use pipecat::prelude::*;
 use pipecat::processors::aggregators::sentence::SentenceAggregator;
 use pipecat::serializers::twilio::enable_debug_audio;
 use pipecat::services::deepgram::DeepgramSTTService;
-use pipecat::services::elevenlabs::ElevenLabsTTSService;
+use pipecat::services::elevenlabs::{ElevenLabsOutputFormat, ElevenLabsTTSService};
 use pipecat::services::openai::OpenAILLMService;
 use serde_json::json;
 
@@ -187,7 +187,7 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
 
     let tts = ElevenLabsTTSService::new(&state.elevenlabs_api_key, &state.elevenlabs_voice_id)
         .with_model("eleven_turbo_v2_5")
-        .with_output_format("pcm_8000")
+        .with_output_format(ElevenLabsOutputFormat::Pcm8000)
         .with_optimize_streaming_latency(3)
         .with_chunk_length_schedule(vec![120]);
 
