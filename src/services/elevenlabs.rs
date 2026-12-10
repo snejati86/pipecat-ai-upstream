@@ -57,7 +57,7 @@ use crate::services::{
     collect_utterance, connect_ws, endpoint_url, lock, AIService, Collected, ServiceError,
     TTSMetrics, TTSService, TaskGuard, TtsBinding, TtsError, TtsOutputs, WsStream,
 };
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 fn reads_phoneme_tags(model: &str) -> bool {
     matches!(model, "eleven_flash_v2" | "eleven_turbo_v2")
