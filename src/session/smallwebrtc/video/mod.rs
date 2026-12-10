@@ -350,35 +350,14 @@ impl VideoTracks {
 }
 
 pub(super) fn advertise_capabilities(
-    frame: &mut FrameEnum,
+    capabilities: &mut crate::session::rtvi::BotCapabilities,
     video: Option<&Arc<VideoTracks>>,
     policy: (bool, bool, bool),
 ) {
-    let FrameEnum::OutputTransportMessageUrgent(msg) = frame else {
-        return;
-    };
-    if msg.message["label"] != "rtvi-ai" || msg.message["type"] != "bot-ready" {
-        return;
-    }
-    if let Some(caps) = msg
-        .message
-        .pointer_mut("/data/capabilities")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        let camera = video.and_then(|v| v.camera.as_ref());
-        caps.insert(
-            "video_in".into(),
-            (policy.0 && camera.is_some_and(|c| c.offer.can_receive)).into(),
-        );
-        caps.insert(
-            "video_out".into(),
-            (policy.1 && camera.is_some_and(|c| c.offer.can_send)).into(),
-        );
-        caps.insert(
-            "screen_in".into(),
-            (policy.2 && video.is_some_and(|v| v.screen.is_some())).into(),
-        );
-    }
+    let camera = video.and_then(|v| v.camera.as_ref());
+    capabilities.video_in = Some(policy.0 && camera.is_some_and(|c| c.offer.can_receive));
+    capabilities.video_out = Some(policy.1 && camera.is_some_and(|c| c.offer.can_send));
+    capabilities.screen_in = Some(policy.2 && video.is_some_and(|v| v.screen.is_some()));
 }
 
 async fn encode_video(

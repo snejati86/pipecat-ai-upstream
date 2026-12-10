@@ -11,7 +11,7 @@ use futures_util::{pin_mut, Sink, SinkExt, Stream, StreamExt};
 use std::time::Duration;
 use tokio::time::{sleep_until, Instant};
 
-use super::rtvi::{RtviOptions, RtviSessionOptions};
+use super::rtvi::{RtviOptions, RtviSessionOptions, ServerMessage};
 use super::{prepare_session, SessionParams};
 use crate::frames::{
     BotStartedSpeakingFrame, BotStoppedSpeakingFrame, CancelFrame, ClientConnectedFrame, EndFrame,
@@ -106,6 +106,8 @@ pub(super) async fn run_with_outcome<E, M, O: SessionOutput>(
     event_message: impl Fn(serde_json::Value) -> Option<M>,
     output: (impl Sink<M, Error = E>, impl FnOnce(PriorityReceiver) -> O),
 ) -> Result<DriverExit, E> {
+    // RTVI messages stay typed until they are encoded for the transport here.
+    let event_message = |event: ServerMessage<'_>| event_message(event.to_value());
     let (connected, reader) = input;
     let (writer, adapt_output) = output;
     pin_mut!(reader, writer);
@@ -282,11 +284,11 @@ mod connection_tests {
     use std::sync::Arc;
 
     use futures_util::{sink, stream, StreamExt};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, Semaphore};
     use tokio::time::timeout;
 
     use super::*;
-    use crate::frames::BotConnectedFrame;
+    use crate::frames::{BotConnectedFrame, OutputAudioRawFrame};
     use crate::observers::StartupTimingObserver;
     use crate::pipeline::PipelineOptions;
 
@@ -329,6 +331,79 @@ mod connection_tests {
             .unwrap();
             assert_eq!(exit, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn interruption_overtakes_output_queued_behind_a_slow_transport() {
+        let (client, incoming) = mpsc::channel::<FrameEnum>(8);
+        let reader = stream::unfold(incoming, |mut input| async move {
+            input.recv().await.map(|frame| (frame, input))
+        })
+        .map(Ok::<_, std::io::Error>);
+        // The transport accepts one audio frame per permit.
+        let gate = Arc::new(Semaphore::new(0));
+        let (written, mut transport) = mpsc::unbounded_channel();
+        let writer = sink::unfold(
+            (gate.clone(), written),
+            |(gate, written), frame: FrameEnum| async move {
+                let audio = matches!(frame, FrameEnum::OutputAudioRaw(_));
+                written.send((frame.id(), false)).unwrap();
+                if audio {
+                    gate.acquire().await.unwrap().forget();
+                    written.send((frame.id(), true)).unwrap();
+                }
+                Ok::<_, std::io::Error>((gate, written))
+            },
+        );
+        let params = SessionParams {
+            enable_mute: false,
+            ..Default::default()
+        };
+        let drive = tokio::spawn(run(
+            Vec::new(),
+            params,
+            None,
+            reader,
+            Some,
+            |_| None,
+            writer,
+        ));
+
+        let audio: Vec<FrameEnum> = (0..3)
+            .map(|_| OutputAudioRawFrame::new(vec![0; 320], 8000, 1).into())
+            .collect();
+        let ids: Vec<u64> = audio.iter().map(|frame| frame.id()).collect();
+        let interruption: FrameEnum = InterruptionFrame::new().into();
+        let interruption_id = interruption.id();
+        let mut audio = audio.into_iter();
+        timeout(Duration::from_secs(5), async {
+            client.send(audio.next().unwrap()).await.unwrap();
+            // Wait until the transport is busy with the first audio frame.
+            while transport.recv().await.unwrap() != (ids[0], false) {}
+            for frame in audio.chain([interruption]) {
+                client.send(frame).await.unwrap();
+            }
+            while client.capacity() < client.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+            gate.add_permits(3);
+            let mut order = Vec::new();
+            while order.len() < 4 {
+                let (id, _) = transport.recv().await.unwrap();
+                if (id == interruption_id || ids.contains(&id)) && order.last() != Some(&id) {
+                    order.push(id);
+                }
+            }
+            assert_eq!(order, [ids[0], interruption_id, ids[1], ids[2]]);
+        })
+        .await
+        .unwrap();
+        drop(client);
+        timeout(Duration::from_secs(3), drive)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

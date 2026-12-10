@@ -16,7 +16,7 @@ use crate::serializers::{FrameSerializer, SerializedFrame};
 
 pub use super::rtvi::{
     BotCapabilities, RtviAudioLevelOptions, RtviClientMessage, RtviOptions, RtviSessionOptions,
-    RtviUiCommand, RtviUiJobGroup, RTVI_FILE_REQUEST_ID,
+    RtviUiCommand, RtviUiJobGroup, RtviUiJobStatus, RTVI_FILE_REQUEST_ID,
 };
 use super::SessionParams;
 

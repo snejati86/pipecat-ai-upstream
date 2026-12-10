@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use super::LABEL;
+use super::messages::ServerMessage;
 use crate::frames::{
     FrameEnum, FrameFields, OutputTransportMessageUrgentFrame, RtviA11ySnapshot,
     RtviUiCancelJobGroupFrame, RtviUiEventFrame, RtviUiSnapshotFrame,
@@ -22,10 +22,17 @@ impl RtviUiCommand {
     /// Build a priority transport frame. A transport that supports addressing
     /// can use the frame's destination to send it to a specific participant.
     pub fn into_frame(self) -> OutputTransportMessageUrgentFrame {
-        OutputTransportMessageUrgentFrame::new(
-            json!({"label": LABEL, "type": "ui-command", "data": self}),
-        )
+        ServerMessage::UiCommand(&self).into_frame()
     }
+}
+
+/// How one worker's job in a UI job group ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtviUiJobStatus {
+    Completed,
+    Cancelled,
+    Error,
 }
 
 /// The four client-facing phases of an RTVI UI job group. `at` is the event
@@ -52,7 +59,7 @@ pub enum RtviUiJobGroup {
     JobCompleted {
         job_id: String,
         worker_name: String,
-        status: String,
+        status: RtviUiJobStatus,
         #[serde(skip_serializing_if = "Option::is_none")]
         response: Option<Value>,
         at: i64,
@@ -65,65 +72,59 @@ pub enum RtviUiJobGroup {
 
 impl RtviUiJobGroup {
     pub fn into_frame(self) -> OutputTransportMessageUrgentFrame {
-        OutputTransportMessageUrgentFrame::new(
-            json!({"label": LABEL, "type": "ui-job-group", "data": self}),
-        )
+        ServerMessage::UiJobGroup(&self).into_frame()
     }
 }
 
 #[derive(Deserialize)]
-struct EventData {
+pub(super) struct EventData {
     event: String,
     payload: Option<Value>,
 }
 
 #[derive(Deserialize)]
-struct SnapshotData {
+pub(super) struct SnapshotData {
     tree: Box<RtviA11ySnapshot>,
 }
 
 #[derive(Deserialize)]
-struct CancelData {
+pub(super) struct CancelData {
     job_id: String,
     reason: Option<String>,
 }
 
-pub(super) fn input_frame(
-    kind: &str,
-    msg_id: String,
-    data: Value,
-    fields: FrameFields,
-) -> Result<FrameEnum, serde_json::Error> {
-    match kind {
-        "ui-event" => {
-            let EventData { event, payload } = serde_json::from_value(data)?;
-            Ok(RtviUiEventFrame {
+/// A decoded request from the client's UI.
+pub(super) enum UiRequest {
+    Event(EventData),
+    Snapshot(SnapshotData),
+    CancelJobGroup(CancelData),
+}
+
+impl UiRequest {
+    /// Build the typed frame, keeping the identity and addressing of the
+    /// transport frame the request arrived in.
+    pub(super) fn into_frame(self, msg_id: String, fields: FrameFields) -> FrameEnum {
+        match self {
+            Self::Event(EventData { event, payload }) => RtviUiEventFrame {
                 fields,
                 msg_id,
                 event,
                 payload,
             }
-            .into())
-        }
-        "ui-snapshot" => {
-            let SnapshotData { tree } = serde_json::from_value(data)?;
-            Ok(RtviUiSnapshotFrame {
+            .into(),
+            Self::Snapshot(SnapshotData { tree }) => RtviUiSnapshotFrame {
                 fields,
                 msg_id,
                 tree,
             }
-            .into())
-        }
-        "ui-cancel-job-group" => {
-            let CancelData { job_id, reason } = serde_json::from_value(data)?;
-            Ok(RtviUiCancelJobGroupFrame {
+            .into(),
+            Self::CancelJobGroup(CancelData { job_id, reason }) => RtviUiCancelJobGroupFrame {
                 fields,
                 msg_id,
                 job_id,
                 reason,
             }
-            .into())
+            .into(),
         }
-        _ => unreachable!("only inbound UI message types enter this parser"),
     }
 }
