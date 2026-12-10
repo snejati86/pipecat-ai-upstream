@@ -12,42 +12,29 @@
 //! - [`CartesiaHttpTTSService`]: HTTP-based TTS using `POST /tts/bytes`. Simpler
 //!   integration but higher latency since it waits for the complete audio response.
 //!
-//! # Dependencies
-//!
-//! These services require the following crate dependencies (already in Cargo.toml):
-//! - `reqwest` with the `json` and `stream` features (HTTP client)
-//! - `tokio-tungstenite` with `native-tls` (WebSocket client)
-//! - `futures-util` (stream utilities for WebSocket messages)
-//! - `serde` / `serde_json` (JSON serialization)
-//! - `base64` (decoding audio payloads from WebSocket messages)
-//!
 //! # Example
 //!
 //! ```no_run
 //! use pipecat::services::cartesia::{CartesiaHttpTTSService, CartesiaTTSService};
-//! use pipecat::services::TTSService;
+//! use pipecat::services::{TTSService, TtsError};
 //!
-//! # async fn example() {
+//! # async fn example() -> Result<(), TtsError> {
 //! // HTTP-based (simpler, higher latency)
-//! let mut http_tts = CartesiaHttpTTSService::new(
-//!     "your-api-key",
-//!     "voice-id-here",
-//! );
-//! let frames = http_tts.run_tts("Hello, world!").await;
+//! let mut http_tts = CartesiaHttpTTSService::new("your-api-key", "voice-id-here");
+//! let frames = http_tts.run_tts("Hello, world!").await?;
 //!
-//! // WebSocket-based (streaming, lower latency)
-//! let mut ws_tts = CartesiaTTSService::new(
-//!     "your-api-key",
-//!     "voice-id-here",
-//! );
-//! ws_tts.connect().await;
-//! let frames = ws_tts.run_tts("Hello, world!").await;
+//! // WebSocket-based (streaming, lower latency). The connection opens on the
+//! // first request and is reused by later ones.
+//! let mut ws_tts = CartesiaTTSService::new("your-api-key", "voice-id-here");
+//! let frames = ws_tts.run_tts("Hello, world!").await?;
+//! # Ok(())
 //! # }
 //! ```
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -55,18 +42,16 @@ use base64::Engine;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use tracing;
 
 use crate::frames::frame_enum::FrameEnum;
 use crate::frames::{
-    AggregatedTextFrame, AggregatedTextProgressFrame, ErrorFrame, MetricsFrame,
-    OutputAudioRawFrame, TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame,
+    AggregatedTextFrame, AggregatedTextProgressFrame, MetricsFrame, OutputAudioRawFrame,
+    TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame,
 };
 use crate::metrics::{MetricRecord, TTFBMetricsData};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
@@ -74,7 +59,10 @@ use crate::processors::FrameDirection;
 use crate::services::shared::tts_text::{
     PronunciationProvider, SpeechProgressMap, TtsTextTransforms,
 };
-use crate::services::{AIService, TTSService};
+use crate::services::{
+    collect_utterance, connect_ws, endpoint_url, lock, AIService, Collected, ServiceError,
+    TTSMetrics, TTSService, TaskGuard, TtsBinding, TtsError, TtsOutputs, WsStream,
+};
 use crate::utils::id::obj_id;
 
 /// Generate a unique context ID using the shared utility.
@@ -82,17 +70,48 @@ fn generate_context_id() -> String {
     crate::utils::helpers::generate_unique_id("cartesia-ctx")
 }
 
+/// How long a one-shot synthesis may take before it is abandoned.
+const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the reader may take to observe a close the service requested.
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
 // ---------------------------------------------------------------------------
 // Configuration types
 // ---------------------------------------------------------------------------
 
 /// Voice speed presets for non-Sonic-3 models.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CartesiaSpeed {
     Slow,
     Normal,
     Fast,
+}
+
+/// Sample encoding of the audio Cartesia returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum CartesiaEncoding {
+    /// Signed 16-bit little-endian PCM.
+    #[serde(rename = "pcm_s16le")]
+    PcmS16le,
+    /// 32-bit little-endian float PCM.
+    #[serde(rename = "pcm_f32le")]
+    PcmF32le,
+    /// 8-bit G.711 mu-law.
+    #[serde(rename = "pcm_mulaw")]
+    PcmMulaw,
+    /// 8-bit G.711 A-law.
+    #[serde(rename = "pcm_alaw")]
+    PcmAlaw,
+}
+
+/// Container wrapped around the audio Cartesia returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CartesiaContainer {
+    Raw,
+    Wav,
+    Mp3,
 }
 
 /// Generation configuration for Sonic-3 models.
@@ -112,99 +131,286 @@ pub struct GenerationConfig {
     pub emotion: Option<String>,
 }
 
-/// Input parameters for configuring a Cartesia TTS service.
+/// Synthesis settings shared by the WebSocket and HTTP services.
 #[derive(Debug, Clone)]
-pub struct CartesiaInputParams {
-    /// Language code (e.g., "en", "fr", "de"). Defaults to "en".
-    pub language: Option<String>,
-    /// Voice speed preset for non-Sonic-3 models.
-    pub speed: Option<CartesiaSpeed>,
-    /// Emotion controls for non-Sonic-3 models (deprecated in favor of `generation_config`).
-    pub emotion: Option<Vec<String>>,
-    /// Generation configuration for Sonic-3 models.
-    pub generation_config: Option<GenerationConfig>,
-    /// ID of a custom pronunciation dictionary.
-    pub pronunciation_dict_id: Option<String>,
+struct CartesiaConfig {
+    api_key: String,
+    voice_id: String,
+    model: String,
+    sample_rate: u32,
+    encoding: CartesiaEncoding,
+    container: CartesiaContainer,
+    language: Option<String>,
+    cartesia_version: String,
+    speed: Option<CartesiaSpeed>,
+    emotion: Vec<String>,
+    generation_config: Option<GenerationConfig>,
+    pronunciation_dict_id: Option<String>,
 }
 
-impl Default for CartesiaInputParams {
-    fn default() -> Self {
+impl CartesiaConfig {
+    fn new(api_key: String, voice_id: String, cartesia_version: &str) -> Self {
         Self {
+            api_key,
+            voice_id,
+            model: "sonic-2".to_string(),
+            sample_rate: 24000,
+            encoding: CartesiaEncoding::PcmS16le,
+            container: CartesiaContainer::Raw,
             language: Some("en".to_string()),
+            cartesia_version: cartesia_version.to_string(),
             speed: None,
-            emotion: None,
+            emotion: Vec::new(),
             generation_config: None,
             pronunciation_dict_id: None,
         }
     }
+
+    fn voice(&self) -> CartesiaVoiceConfig<'_> {
+        CartesiaVoiceConfig {
+            mode: "id",
+            id: &self.voice_id,
+            __experimental_controls: (!self.emotion.is_empty()).then_some(
+                CartesiaExperimentalControls {
+                    emotion: &self.emotion,
+                },
+            ),
+        }
+    }
+
+    fn output_format(&self) -> CartesiaOutputFormat {
+        CartesiaOutputFormat {
+            container: self.container,
+            encoding: self.encoding,
+            sample_rate: self.sample_rate,
+        }
+    }
+
+    /// Whether the audio is raw 16-bit PCM, which word alignment requires.
+    fn is_raw_pcm16(&self) -> bool {
+        self.encoding == CartesiaEncoding::PcmS16le && self.container == CartesiaContainer::Raw
+    }
+
+    fn ws_request<'a>(
+        &'a self,
+        transcript: &'a str,
+        context_id: &'a str,
+        add_timestamps: bool,
+    ) -> CartesiaWsRequest<'a> {
+        CartesiaWsRequest {
+            transcript,
+            continue_transcript: false,
+            context_id,
+            model_id: &self.model,
+            voice: self.voice(),
+            output_format: self.output_format(),
+            add_timestamps,
+            language: self.language.as_deref(),
+            speed: self.speed,
+            generation_config: self.generation_config.as_ref(),
+            pronunciation_dict_id: self.pronunciation_dict_id.as_deref(),
+        }
+    }
+
+    fn http_request<'a>(&'a self, transcript: &'a str) -> CartesiaHttpRequest<'a> {
+        CartesiaHttpRequest {
+            model_id: &self.model,
+            transcript,
+            voice: self.voice(),
+            output_format: self.output_format(),
+            language: self.language.as_deref(),
+            speed: self.speed,
+            generation_config: self.generation_config.as_ref(),
+            pronunciation_dict_id: self.pronunciation_dict_id.as_deref(),
+        }
+    }
 }
 
-/// Metrics collected during TTS generation.
-#[derive(Debug, Clone)]
-pub struct TTSMetrics {
-    /// Time to first byte of audio, in milliseconds.
-    pub ttfb_ms: f64,
-    /// Number of characters in the input text.
-    pub character_count: usize,
+/// Builder methods for the settings both Cartesia services share.
+macro_rules! cartesia_builders {
+    ($service:ty) => {
+        impl $service {
+            /// Configure transforms applied to the text sent to Cartesia.
+            pub fn text_transforms(&self) -> TtsTextTransforms {
+                self.text_transforms.clone()
+            }
+
+            /// Builder method: set the TTS model (e.g., "sonic-2", "sonic-3").
+            pub fn with_model(mut self, model: impl Into<String>) -> Self {
+                self.config.model = model.into();
+                self
+            }
+
+            /// Builder method: set the voice identifier.
+            pub fn with_voice_id(mut self, voice_id: impl Into<String>) -> Self {
+                self.config.voice_id = voice_id.into();
+                self
+            }
+
+            /// Builder method: set the audio sample rate in Hz.
+            pub fn with_sample_rate(mut self, sample_rate: u32) -> Self {
+                self.config.sample_rate = sample_rate;
+                self
+            }
+
+            /// Builder method: set the audio sample encoding.
+            pub fn with_encoding(mut self, encoding: CartesiaEncoding) -> Self {
+                self.config.encoding = encoding;
+                self
+            }
+
+            /// Builder method: set the audio container format.
+            pub fn with_container(mut self, container: CartesiaContainer) -> Self {
+                self.config.container = container;
+                self
+            }
+
+            /// Builder method: set the language code (e.g., "en", "fr", "de").
+            pub fn with_language(mut self, language: impl Into<String>) -> Self {
+                self.config.language = Some(language.into());
+                self
+            }
+
+            /// Builder method: set the Cartesia API version string.
+            pub fn with_cartesia_version(mut self, version: impl Into<String>) -> Self {
+                self.config.cartesia_version = version.into();
+                self
+            }
+
+            /// Builder method: set the voice speed preset for non-Sonic-3 models.
+            pub fn with_speed(mut self, speed: CartesiaSpeed) -> Self {
+                self.config.speed = Some(speed);
+                self
+            }
+
+            /// Builder method: set emotion controls for non-Sonic-3 models.
+            pub fn with_emotion(
+                mut self,
+                emotion: impl IntoIterator<Item = impl Into<String>>,
+            ) -> Self {
+                self.config.emotion = emotion.into_iter().map(Into::into).collect();
+                self
+            }
+
+            /// Builder method: set the generation configuration for Sonic-3 models.
+            pub fn with_generation_config(mut self, generation_config: GenerationConfig) -> Self {
+                self.config.generation_config = Some(generation_config);
+                self
+            }
+
+            /// Builder method: set the ID of a custom pronunciation dictionary.
+            pub fn with_pronunciation_dict_id(mut self, id: impl Into<String>) -> Self {
+                self.config.pronunciation_dict_id = Some(id.into());
+                self
+            }
+        }
+    };
+}
+
+fn encode<T: Serialize>(message: &T) -> Result<String, ServiceError> {
+    serde_json::to_string(message).map_err(ServiceError::Encode)
 }
 
 // ---------------------------------------------------------------------------
-// WebSocket message types (Cartesia protocol)
+// Wire types (Cartesia protocol)
 // ---------------------------------------------------------------------------
 
 /// JSON message sent to the Cartesia WebSocket API.
 #[derive(Debug, Serialize)]
-struct CartesiaWsRequest {
-    transcript: String,
+struct CartesiaWsRequest<'a> {
+    transcript: &'a str,
     #[serde(rename = "continue")]
     continue_transcript: bool,
-    context_id: String,
-    model_id: String,
-    voice: CartesiaVoiceConfig,
+    context_id: &'a str,
+    model_id: &'a str,
+    voice: CartesiaVoiceConfig<'a>,
     output_format: CartesiaOutputFormat,
     add_timestamps: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    language: Option<String>,
+    language: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     speed: Option<CartesiaSpeed>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    generation_config: Option<GenerationConfig>,
+    generation_config: Option<&'a GenerationConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pronunciation_dict_id: Option<String>,
+    pronunciation_dict_id: Option<&'a str>,
+}
+
+/// JSON body for the Cartesia HTTP `POST /tts/bytes` endpoint.
+#[derive(Debug, Serialize)]
+struct CartesiaHttpRequest<'a> {
+    model_id: &'a str,
+    transcript: &'a str,
+    voice: CartesiaVoiceConfig<'a>,
+    output_format: CartesiaOutputFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<CartesiaSpeed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_config: Option<&'a GenerationConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pronunciation_dict_id: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
-struct CartesiaVoiceConfig {
-    mode: String,
-    id: String,
+struct CartesiaVoiceConfig<'a> {
+    mode: &'static str,
+    id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    __experimental_controls: Option<CartesiaExperimentalControls>,
+    __experimental_controls: Option<CartesiaExperimentalControls<'a>>,
 }
 
 #[derive(Debug, Serialize)]
-struct CartesiaExperimentalControls {
-    emotion: Vec<String>,
+struct CartesiaExperimentalControls<'a> {
+    emotion: &'a [String],
 }
 
 #[derive(Debug, Serialize)]
 struct CartesiaOutputFormat {
-    container: String,
-    encoding: String,
+    container: CartesiaContainer,
+    encoding: CartesiaEncoding,
     sample_rate: u32,
+}
+
+/// Cancel message sent to terminate an in-flight WebSocket context.
+#[derive(Debug, Serialize)]
+struct CartesiaWsCancelRequest<'a> {
+    context_id: &'a str,
+    cancel: bool,
 }
 
 /// JSON message received from the Cartesia WebSocket API.
 #[derive(Debug, Deserialize)]
-struct CartesiaWsResponse {
-    context_id: String,
-    #[serde(rename = "type")]
-    msg_type: String,
-    /// Base64-encoded audio data (present when msg_type == "chunk").
-    data: Option<String>,
-    /// Error details (present when msg_type == "error").
-    #[serde(default)]
-    error: Option<String>,
-    word_timestamps: Option<WordTimestamps>,
+#[serde(tag = "type", rename_all = "lowercase")]
+enum CartesiaWsResponse<'a> {
+    /// Base64-encoded audio for a context.
+    Chunk {
+        #[serde(borrow)]
+        context_id: Cow<'a, str>,
+        #[serde(borrow)]
+        data: Cow<'a, str>,
+    },
+    /// The context produced all of its audio.
+    Done {
+        #[serde(borrow)]
+        context_id: Cow<'a, str>,
+    },
+    /// A context, or the connection when no context is named, failed.
+    Error {
+        #[serde(borrow, default)]
+        context_id: Option<Cow<'a, str>>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Start times of words in a context's audio.
+    Timestamps {
+        #[serde(borrow)]
+        context_id: Cow<'a, str>,
+        word_timestamps: Option<WordTimestamps>,
+    },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Deserialize)]
@@ -318,45 +524,79 @@ struct SynthesisContext {
     alignment: Option<Alignment>,
 }
 
-/// Cancel message sent to terminate an in-flight WebSocket context.
-#[derive(Debug, Serialize)]
-struct CartesiaWsCancelRequest {
-    context_id: String,
-    cancel: bool,
-}
-
 /// A pre-built TTS request waiting to be sent over the WebSocket.
 struct PendingTtsRequest {
     json: String,
     context: SynthesisContext,
 }
 
-/// Shared state for serializing TTS requests between `process()` and `ws_reader_loop`.
+/// Whether the connection a [`Shared`] belongs to can still carry requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkPhase {
+    Open,
+    /// The service asked for the connection to close.
+    Closing,
+    /// The reader stopped because the connection failed or the provider
+    /// closed it. The next request opens a new connection.
+    Lost,
+}
+
+/// State shared between the service and the reader task of one connection.
 ///
-/// Ensures only one TTS request is in-flight at a time. When Cartesia signals
-/// completion ("done"), the next queued request is sent. This prevents audio
-/// interleaving when multiple sentences arrive in quick succession.
-struct TtsQueueState {
+/// Only one request is in flight at a time. When Cartesia reports a context
+/// as done, the reader sends the next queued request, so audio from
+/// consecutive sentences never interleaves.
+struct Shared {
+    phase: LinkPhase,
     pending: VecDeque<PendingTtsRequest>,
     active: Option<SynthesisContext>,
     ttfb: RequestTtfb,
 }
 
+impl Shared {
+    fn new(ttfb: RequestTtfb) -> Self {
+        Self {
+            phase: LinkPhase::Open,
+            pending: VecDeque::new(),
+            active: None,
+            ttfb,
+        }
+    }
+
+    /// Forget every request, returning the context that was in flight.
+    fn abandon(&mut self, phase: LinkPhase) -> Option<SynthesisContext> {
+        self.phase = phase;
+        self.pending.clear();
+        self.ttfb.started = None;
+        self.active.take()
+    }
+}
+
+/// Measures the delay between dispatching a request and its first audio.
 #[derive(Default)]
 struct RequestTtfb {
+    /// Whether measurements are published as `MetricsFrame`s.
     enabled: bool,
     initial_only: bool,
     model: Option<String>,
     started: Option<Instant>,
+    /// The measurement for the most recently dispatched request, published
+    /// or not. `None` until that request produces audio.
+    last: Option<Duration>,
 }
 
 impl RequestTtfb {
     fn dispatch(&mut self) {
-        self.started = self.enabled.then(Instant::now);
+        self.started = Some(Instant::now());
+        self.last = None;
     }
 
     fn first_audio(&mut self, processor: &str) -> Option<MetricsFrame> {
         let elapsed = self.started.take()?.elapsed();
+        self.last = Some(elapsed);
+        if !self.enabled {
+            return None;
+        }
         if self.initial_only {
             self.enabled = false;
         }
@@ -370,15 +610,16 @@ impl RequestTtfb {
     }
 }
 
+/// Send `json` if its context is still the active one.
 async fn dispatch(
-    sender: &Mutex<CartesiaWsSink>,
-    state: &std::sync::Mutex<TtsQueueState>,
+    sink: &Mutex<CartesiaWsSink>,
+    shared: &StdMutex<Shared>,
     id: &str,
     json: String,
-) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    let mut sink = sender.lock().await;
+) -> Result<(), WsError> {
+    let mut sink = sink.lock().await;
     {
-        let mut state = state.lock().expect("queue_state poisoned");
+        let mut state = lock(shared);
         if state.active.as_ref().is_none_or(|c| c.id != id) {
             return Ok(());
         }
@@ -387,110 +628,217 @@ async fn dispatch(
     sink.send(WsMessage::Text(json)).await
 }
 
-// ---------------------------------------------------------------------------
-// HTTP request/response types
-// ---------------------------------------------------------------------------
+type CartesiaWsSink = SplitSink<WsStream, WsMessage>;
+type CartesiaWsReadStream = SplitStream<WsStream>;
 
-/// JSON body for the Cartesia HTTP `POST /tts/bytes` endpoint.
-#[derive(Debug, Serialize)]
-struct CartesiaHttpRequest {
-    model_id: String,
-    transcript: String,
-    voice: CartesiaVoiceConfig,
-    output_format: CartesiaOutputFormat,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    language: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    speed: Option<CartesiaSpeed>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generation_config: Option<GenerationConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pronunciation_dict_id: Option<String>,
+/// An open WebSocket and the task reading it.
+struct Link {
+    sink: Arc<Mutex<CartesiaWsSink>>,
+    shared: Arc<StdMutex<Shared>>,
+    outputs: TtsOutputs,
+    /// Receives what the reader produces for one-shot synthesis.
+    collector: Option<Collected>,
+    reader: TaskGuard,
 }
 
-// ---------------------------------------------------------------------------
-// Type alias for the WebSocket stream
-// ---------------------------------------------------------------------------
+enum Connection {
+    Closed,
+    Open(Link),
+}
 
-type CartesiaWsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
-type CartesiaWsReadStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
+/// Reads one connection and turns provider messages into frames.
+struct Reader {
+    name: String,
+    sample_rate: u32,
+    shared: Arc<StdMutex<Shared>>,
+    sink: Arc<Mutex<CartesiaWsSink>>,
+    outputs: TtsOutputs,
+}
+
+impl Reader {
+    async fn run(self, mut stream: CartesiaWsReadStream) {
+        let reason = loop {
+            let text = match stream.next().await {
+                Some(Ok(WsMessage::Text(text))) => text,
+                Some(Ok(WsMessage::Close(_))) | None => break ServiceError::Closed,
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => break ServiceError::Receive(Box::new(error)),
+            };
+            let response = match serde_json::from_str::<CartesiaWsResponse>(&text) {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!(service = %self.name, "Failed to parse WS message: {error}");
+                    continue;
+                }
+            };
+            let next = match response {
+                CartesiaWsResponse::Chunk { context_id, data } => {
+                    if !self.audio(&context_id, &data) {
+                        tracing::warn!(service = %self.name, "Receiver dropped, stopping reader");
+                        return;
+                    }
+                    None
+                }
+                CartesiaWsResponse::Done { context_id } => self.finish(&context_id, None),
+                CartesiaWsResponse::Error {
+                    context_id: Some(context_id),
+                    error,
+                } => self.finish(&context_id, Some(provider_error(error))),
+                CartesiaWsResponse::Error {
+                    context_id: None,
+                    error,
+                } => {
+                    self.outputs.error(provider_error(error), "Cartesia error");
+                    None
+                }
+                CartesiaWsResponse::Timestamps {
+                    context_id,
+                    word_timestamps,
+                } => {
+                    self.timestamps(&context_id, word_timestamps);
+                    None
+                }
+                CartesiaWsResponse::Other => {
+                    tracing::warn!(service = %self.name, "Unknown Cartesia message type");
+                    None
+                }
+            };
+            if let Some((id, json)) = next {
+                if let Err(error) = dispatch(&self.sink, &self.shared, &id, json).await {
+                    break ServiceError::Send(Box::new(error));
+                }
+            }
+        };
+
+        // The connection is gone: end the context that can no longer finish
+        // and let the next request open a new connection.
+        let interrupted = {
+            let mut state = lock(&self.shared);
+            if state.phase == LinkPhase::Closing {
+                return;
+            }
+            state.abandon(LinkPhase::Lost)
+        };
+        tracing::warn!(service = %self.name, error = %reason, "Cartesia connection lost");
+        if let Some(context) = interrupted {
+            self.outputs
+                .frame(TTSStoppedFrame::new(Some(context.id)).into());
+        }
+        self.outputs.error(reason, "Cartesia connection lost");
+    }
+
+    /// Publish audio for the active context. Returns `false` once nothing is
+    /// listening.
+    fn audio(&self, context_id: &str, data: &str) -> bool {
+        let audio = match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(audio) => audio,
+            Err(error) => {
+                tracing::warn!(service = %self.name, "Failed to decode base64 audio: {error}");
+                return true;
+            }
+        };
+        let mut state = lock(&self.shared);
+        let Some(active) = state.active.as_mut().filter(|c| c.id == context_id) else {
+            return true;
+        };
+        let has_audio = !audio.is_empty();
+        let mut cues = Vec::new();
+        let frame = if let Some(alignment) = &mut active.alignment {
+            if audio.is_empty() || !audio.len().is_multiple_of(2) {
+                return true;
+            }
+            alignment.received_audio = true;
+            cues = std::mem::take(&mut alignment.early);
+            let mut frame = TTSAudioRawFrame::new(audio, self.sample_rate, 1);
+            frame.context_id = Some(active.id.clone());
+            frame.into()
+        } else {
+            OutputAudioRawFrame::new(audio, self.sample_rate, 1).into()
+        };
+        if has_audio {
+            if let Some(metric) = state.ttfb.first_audio(&self.name) {
+                self.outputs.frame(metric.into());
+            }
+        }
+        if !self.outputs.frame(frame) {
+            return false;
+        }
+        for cue in cues {
+            self.outputs.frame(cue.into());
+        }
+        true
+    }
+
+    /// End the active context and promote the next queued request, which the
+    /// caller must dispatch.
+    fn finish(&self, context_id: &str, failure: Option<ServiceError>) -> Option<(String, String)> {
+        let mut state = lock(&self.shared);
+        if state.active.as_ref().is_none_or(|c| c.id != context_id) {
+            return None;
+        }
+        tracing::debug!(service = %self.name, context_id, "TTS generation complete");
+        if let Some(error) = failure {
+            self.outputs.error(error, "Cartesia error");
+        }
+        self.outputs
+            .frame(TTSStoppedFrame::new(Some(context_id.to_owned())).into());
+        state.active = None;
+        let next = state.pending.pop_front()?;
+        self.outputs
+            .frame(TTSStartedFrame::new(Some(next.context.id.clone())).into());
+        let id = next.context.id.clone();
+        state.active = Some(next.context);
+        Some((id, next.json))
+    }
+
+    fn timestamps(&self, context_id: &str, words: Option<WordTimestamps>) {
+        let mut state = lock(&self.shared);
+        let alignment = state
+            .active
+            .as_mut()
+            .filter(|c| c.id == context_id)
+            .and_then(|c| c.alignment.as_mut());
+        if let (Some(alignment), Some(words)) = (alignment, words) {
+            for cue in alignment.observe(words, context_id) {
+                self.outputs.frame(cue.into());
+            }
+        }
+    }
+}
+
+fn provider_error(detail: Option<String>) -> ServiceError {
+    ServiceError::Provider(detail.unwrap_or_else(|| "unknown provider error".to_owned()))
+}
 
 // ---------------------------------------------------------------------------
 // CartesiaTTSService (WebSocket streaming)
 // ---------------------------------------------------------------------------
-
-/// Connection state for [`CartesiaTTSService`].
-///
-/// Tracks the WebSocket connection lifecycle and associated channel resources.
-/// Transitions:
-/// - `Disconnected` -> `PipelinePending` (when process() captures pipeline senders)
-/// - `PipelinePending` -> `Pipeline` (when WebSocket connects in pipeline mode)
-/// - `Disconnected` -> `Standalone` (when connect() is called without pipeline senders)
-/// - `Pipeline` | `Standalone` | `PipelinePending` -> `Disconnected` (on disconnect/cleanup)
-enum CartesiaConnection {
-    /// Not connected. Initial state.
-    Disconnected,
-    /// Pipeline senders captured from ProcessorContext, but WebSocket not yet connected.
-    /// This state occurs between the first `process()` call and the actual WebSocket connect.
-    PipelinePending {
-        down_tx: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-        up_tx: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-    },
-    /// Connected in pipeline mode -- WS reader pushes directly to pipeline channels.
-    ///
-    /// The `down_tx`/`up_tx` fields are retained to keep the sender halves alive
-    /// for the duration of the connection (the reader task holds its own clones,
-    /// but we keep these so the channel stays open if the task exits early).
-    Pipeline {
-        ws_sender: Arc<Mutex<CartesiaWsSink>>,
-        ws_reader_task: JoinHandle<()>,
-        #[allow(dead_code)]
-        down_tx: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-        #[allow(dead_code)]
-        up_tx: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-    },
-    /// Connected in standalone mode -- WS reader pushes to a local channel.
-    Standalone {
-        ws_sender: Arc<Mutex<CartesiaWsSink>>,
-        ws_reader_task: JoinHandle<()>,
-        rx: tokio::sync::mpsc::UnboundedReceiver<FrameEnum>,
-    },
-}
 
 /// Cartesia TTS service using WebSocket streaming.
 ///
 /// Connects to Cartesia's WebSocket API and streams audio chunks as they are
 /// generated, providing low-latency audio delivery with incremental results.
 ///
-/// The service maintains a persistent WebSocket connection and supports
-/// context-based audio management for handling interruptions and cancellations.
+/// The service keeps one WebSocket open and gives every utterance its own
+/// context, so an interruption cancels exactly the audio in flight. A
+/// connection that fails or is closed by Cartesia is reported upstream and
+/// replaced on the next request.
 pub struct CartesiaTTSService {
     id: u64,
     name: String,
-    api_key: String,
-    voice_id: String,
-    model: String,
-    sample_rate: u32,
-    encoding: String,
-    container: String,
-    language: Option<String>,
-    cartesia_version: String,
+    config: CartesiaConfig,
     ws_url: String,
-    params: CartesiaInputParams,
-
-    /// WebSocket connection state (disconnected, pipeline, or standalone).
-    connection: CartesiaConnection,
-
-    // -- TTS request serialization --
-    // Shared with ws_reader_loop so it can send the next queued request on "done".
-    queue_state: Arc<std::sync::Mutex<TtsQueueState>>,
-    sentence_count_in_turn: u32,
+    connection: Connection,
+    /// TTFB reporting policy, carried from one connection to the next.
+    ttfb: RequestTtfb,
     word_timestamps: bool,
     text_transforms: TtsTextTransforms,
 
-    /// Last metrics collected (available after `run_tts` completes).
+    /// Timing of the most recent `run_tts` call.
     pub last_metrics: Option<TTSMetrics>,
 }
+
+cartesia_builders!(CartesiaTTSService);
 
 impl CartesiaTTSService {
     /// Create a new Cartesia WebSocket TTS service.
@@ -506,39 +854,14 @@ impl CartesiaTTSService {
         Self {
             id: obj_id(),
             name: "CartesiaTTSService".to_string(),
-            api_key: api_key.into(),
-            voice_id: voice_id.into(),
-            model: "sonic-2".to_string(),
-            sample_rate: 24000,
-            encoding: "pcm_s16le".to_string(),
-            container: "raw".to_string(),
-            language: Some("en".to_string()),
-            cartesia_version: "2025-04-16".to_string(),
+            config: CartesiaConfig::new(api_key.into(), voice_id.into(), "2025-04-16"),
             ws_url: "wss://api.cartesia.ai/tts/websocket".to_string(),
-            params: CartesiaInputParams::default(),
-            connection: CartesiaConnection::Disconnected,
-            queue_state: Arc::new(std::sync::Mutex::new(TtsQueueState {
-                pending: VecDeque::new(),
-                active: None,
-                ttfb: RequestTtfb::default(),
-            })),
-            sentence_count_in_turn: 0,
+            connection: Connection::Closed,
+            ttfb: RequestTtfb::default(),
             word_timestamps: false,
             text_transforms: TtsTextTransforms::for_provider(PronunciationProvider::Cartesia, true),
             last_metrics: None,
         }
-    }
-
-    /// Builder method: set the TTS model (e.g., "sonic-2", "sonic-3").
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = model.into();
-        self
-    }
-
-    /// Builder method: set the voice identifier.
-    pub fn with_voice_id(mut self, voice_id: impl Into<String>) -> Self {
-        self.voice_id = voice_id.into();
-        self
     }
 
     /// Request word alignment for raw PCM16 pipeline synthesis. Each sentence
@@ -550,565 +873,152 @@ impl CartesiaTTSService {
         self
     }
 
-    /// Configure transforms applied to the text sent to Cartesia.
-    pub fn text_transforms(&self) -> TtsTextTransforms {
-        self.text_transforms.clone()
-    }
-
-    /// Builder method: set the audio sample rate in Hz.
-    pub fn with_sample_rate(mut self, sample_rate: u32) -> Self {
-        self.sample_rate = sample_rate;
-        self
-    }
-
-    /// Builder method: set the audio encoding (e.g., "pcm_s16le", "pcm_f32le").
-    pub fn with_encoding(mut self, encoding: impl Into<String>) -> Self {
-        self.encoding = encoding.into();
-        self
-    }
-
-    /// Builder method: set the audio container format (e.g., "raw").
-    pub fn with_container(mut self, container: impl Into<String>) -> Self {
-        self.container = container.into();
-        self
-    }
-
-    /// Builder method: set the language code (e.g., "en", "fr", "de").
-    pub fn with_language(mut self, language: impl Into<String>) -> Self {
-        self.language = Some(language.into());
-        self
-    }
-
-    /// Builder method: set the Cartesia API version string.
-    pub fn with_cartesia_version(mut self, version: impl Into<String>) -> Self {
-        self.cartesia_version = version.into();
-        self
-    }
-
     /// Builder method: set the WebSocket URL.
     pub fn with_ws_url(mut self, url: impl Into<String>) -> Self {
         self.ws_url = url.into();
         self
     }
 
-    /// Configure additional input parameters (language, speed, emotion, etc.).
-    pub fn with_params(mut self, mut params: CartesiaInputParams) -> Self {
-        self.language = std::mem::take(&mut params.language);
-        self.params = params;
-        self
+    /// Build the WebSocket URL, which carries the credentials Cartesia expects.
+    fn build_ws_url(&self) -> Result<reqwest::Url, ServiceError> {
+        let mut url = endpoint_url(&self.ws_url, &[])?;
+        url.query_pairs_mut()
+            .append_pair("api_key", &self.config.api_key)
+            .append_pair("cartesia_version", &self.config.cartesia_version);
+        Ok(url)
     }
 
-    /// Returns true if a WebSocket connection is currently established.
-    fn is_connected(&self) -> bool {
-        matches!(
-            self.connection,
-            CartesiaConnection::Pipeline { .. } | CartesiaConnection::Standalone { .. }
-        )
+    /// Whether an open connection already serves `binding`.
+    fn serves(&self, binding: &TtsBinding<'_>) -> bool {
+        let Connection::Open(link) = &self.connection else {
+            return false;
+        };
+        let one_shot = matches!(binding, TtsBinding::OneShot);
+        link.collector.is_some() == one_shot && lock(&link.shared).phase == LinkPhase::Open
     }
 
-    /// Returns a clone of the WebSocket sender if connected (Pipeline or Standalone).
-    fn ws_sender(&self) -> Option<Arc<Mutex<CartesiaWsSink>>> {
-        match &self.connection {
-            CartesiaConnection::Pipeline { ws_sender, .. }
-            | CartesiaConnection::Standalone { ws_sender, .. } => Some(ws_sender.clone()),
-            _ => None,
+    /// Make sure a live connection delivers to `binding`, opening one if the
+    /// current connection is closed, lost or bound elsewhere.
+    async fn ensure_link(&mut self, binding: TtsBinding<'_>) -> Result<(), ServiceError> {
+        if self.serves(&binding) {
+            return Ok(());
         }
-    }
+        self.disconnect().await;
 
-    /// Internal connect: establishes WebSocket and spawns reader task.
-    ///
-    /// Returns `(ws_sender, ws_reader_task)` on success. Callers construct
-    /// the appropriate `CartesiaConnection` variant from these resources.
-    async fn open_websocket(
-        &self,
-        down_tx: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-        up_tx: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-    ) -> Result<(Arc<Mutex<CartesiaWsSink>>, JoinHandle<()>), String> {
-        let url = format!(
-            "{}?api_key={}&cartesia_version={}",
-            self.ws_url, self.api_key, self.cartesia_version
-        );
-
+        let url = self.build_ws_url()?;
         tracing::debug!(service = %self.name, "Connecting to Cartesia WebSocket");
+        let (sink, stream) = connect_ws(&url, &[]).await?.split();
+        tracing::info!(service = %self.name, "Connected to Cartesia WebSocket");
 
-        let ws_result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            tokio_tungstenite::connect_async(&url),
-        )
-        .await;
-        let ws_stream = match ws_result {
-            Ok(Ok((stream, _response))) => {
-                tracing::info!(service = %self.name, "Connected to Cartesia WebSocket");
-                stream
-            }
-            Ok(Err(e)) => {
-                let msg = format!("Failed to connect to Cartesia WebSocket: {e}");
-                tracing::error!(service = %self.name, "{}", msg);
-                return Err(msg);
-            }
-            Err(_) => {
-                let msg = "Cartesia WebSocket connection timed out after 10s".to_string();
-                tracing::error!(service = %self.name, "{}", msg);
-                return Err(msg);
-            }
+        let (outputs, collector) = TtsOutputs::bind(&binding);
+        let sink = Arc::new(Mutex::new(sink));
+        let shared = Arc::new(StdMutex::new(Shared::new(std::mem::take(&mut self.ttfb))));
+        let reader = Reader {
+            name: self.name.clone(),
+            sample_rate: self.config.sample_rate,
+            shared: shared.clone(),
+            sink: sink.clone(),
+            outputs: outputs.clone(),
         };
-
-        let (sink, stream) = ws_stream.split();
-        let ws_sender = Arc::new(Mutex::new(sink));
-
-        let name = self.name.clone();
-        let sample_rate = self.sample_rate;
-        let queue_state = self.queue_state.clone();
-        let ws_sender_for_reader = ws_sender.clone();
-        let ws_reader_task = tokio::spawn(async move {
-            Self::ws_reader_loop(
-                stream,
-                down_tx,
-                up_tx,
-                name,
-                sample_rate,
-                queue_state,
-                ws_sender_for_reader,
-            )
-            .await;
+        self.connection = Connection::Open(Link {
+            sink,
+            shared,
+            outputs,
+            collector,
+            reader: TaskGuard::spawn(reader.run(stream)),
         });
-
-        Ok((ws_sender, ws_reader_task))
-    }
-
-    /// Connect using pipeline context channels (for use within process()).
-    ///
-    /// Requires the connection to be in `PipelinePending` state (pipeline senders
-    /// captured from ProcessorContext on first process() call).
-    async fn connect_pipeline(&mut self) -> Result<(), String> {
-        if self.is_connected() {
-            return Ok(());
-        }
-        // Take pipeline senders from PipelinePending state.
-        let (down_tx, up_tx) =
-            match std::mem::replace(&mut self.connection, CartesiaConnection::Disconnected) {
-                CartesiaConnection::PipelinePending { down_tx, up_tx } => (down_tx, up_tx),
-                CartesiaConnection::Pipeline { .. } | CartesiaConnection::Standalone { .. } => {
-                    // Already connected -- should not reach here due to is_connected() guard.
-                    return Ok(());
-                }
-                CartesiaConnection::Disconnected => {
-                    return Err(
-                        "connect_pipeline called before pipeline senders captured".to_string()
-                    );
-                }
-            };
-
-        match self.open_websocket(down_tx.clone(), up_tx.clone()).await {
-            Ok((ws_sender, ws_reader_task)) => {
-                self.connection = CartesiaConnection::Pipeline {
-                    ws_sender,
-                    ws_reader_task,
-                    down_tx,
-                    up_tx,
-                };
-                Ok(())
-            }
-            Err(e) => {
-                // Restore PipelinePending so senders aren't lost.
-                self.connection = CartesiaConnection::PipelinePending { down_tx, up_tx };
-                Err(e)
-            }
-        }
-    }
-
-    /// Establish the WebSocket connection to Cartesia.
-    ///
-    /// In pipeline mode (after process() has captured context senders), routes
-    /// audio directly to the pipeline. In standalone mode (before any process()
-    /// call), creates a local channel for use with `run_tts()`.
-    pub async fn connect(&mut self) -> Result<(), String> {
-        if self.is_connected() {
-            return Ok(());
-        }
-        if matches!(
-            self.connection,
-            CartesiaConnection::PipelinePending { .. } | CartesiaConnection::Pipeline { .. }
-        ) {
-            return self.connect_pipeline().await;
-        }
-        // Standalone mode: create temporary channels.
-        // Clone down_tx as the up_tx so errors also arrive on standalone rx
-        // (there's no pipeline to propagate upstream to).
-        let (down_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let up_tx = down_tx.clone();
-        let (ws_sender, ws_reader_task) = self.open_websocket(down_tx, up_tx).await?;
-        self.connection = CartesiaConnection::Standalone {
-            ws_sender,
-            ws_reader_task,
-            rx,
-        };
         Ok(())
     }
 
-    /// Disconnect the WebSocket connection and stop the reader task.
-    ///
-    /// Transitions from any connected state to `Disconnected`.
+    /// Open the WebSocket ahead of the first one-shot synthesis. Optional:
+    /// `run_tts` connects on demand.
+    pub async fn connect(&mut self) -> Result<(), ServiceError> {
+        self.ensure_link(TtsBinding::OneShot).await
+    }
+
+    /// Close the WebSocket and stop its reader task. Requests that were
+    /// queued or in flight are abandoned.
     pub async fn disconnect(&mut self) {
-        // Take ownership of the current connection state.
-        let prev = std::mem::replace(&mut self.connection, CartesiaConnection::Disconnected);
-
-        // Extract ws_sender and ws_reader_task from connected variants.
-        let (ws_sender, ws_reader_task) = match prev {
-            CartesiaConnection::Pipeline {
-                ws_sender,
-                ws_reader_task,
-                ..
-            } => (Some(ws_sender), Some(ws_reader_task)),
-            CartesiaConnection::Standalone {
-                ws_sender,
-                ws_reader_task,
-                ..
-            } => (Some(ws_sender), Some(ws_reader_task)),
-            CartesiaConnection::PipelinePending { .. } | CartesiaConnection::Disconnected => {
-                (None, None)
-            }
+        let Connection::Open(link) = std::mem::replace(&mut self.connection, Connection::Closed)
+        else {
+            return;
         };
-
-        if let Some(sender) = ws_sender {
+        let was_open = {
+            let mut state = lock(&link.shared);
+            let was_open = state.phase == LinkPhase::Open;
+            state.abandon(LinkPhase::Closing);
+            self.ttfb = std::mem::take(&mut state.ttfb);
+            was_open
+        };
+        if was_open {
             tracing::debug!(service = %self.name, "Disconnecting from Cartesia WebSocket");
-            let mut sink = sender.lock().await;
-            if let Err(e) = sink.close().await {
-                tracing::debug!(service = %self.name, "Error closing Cartesia WebSocket sink: {e}");
+            if let Err(error) = link.sink.lock().await.close().await {
+                tracing::debug!(service = %self.name, "Error closing Cartesia WebSocket: {error}");
             }
-        }
-
-        if let Some(handle) = ws_reader_task {
-            let abort_handle = handle.abort_handle();
-            let timeout_result =
-                tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
-            match timeout_result {
-                Ok(Ok(())) => {
-                    tracing::debug!(service = %self.name, "Reader task finished cleanly");
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(service = %self.name, "Reader task panicked: {e}");
-                }
-                Err(_) => {
-                    tracing::warn!(service = %self.name, "Reader task timed out, aborting");
-                    abort_handle.abort();
-                }
-            }
-        }
-
-        {
-            let mut state = self.queue_state.lock().expect("queue_state poisoned");
-            state.pending.clear();
-            state.active = None;
-            state.ttfb.started = None;
-        }
-        self.sentence_count_in_turn = 0;
-        tracing::debug!(service = %self.name, "Disconnected from Cartesia WebSocket");
-    }
-
-    /// Cancel an active WebSocket context (e.g., on interruption).
-    async fn send_cancel(&self, context_id: &str) {
-        if let Some(sender) = self.ws_sender() {
-            let cancel = CartesiaWsCancelRequest {
-                context_id: context_id.to_string(),
-                cancel: true,
-            };
-            if let Ok(json) = serde_json::to_string(&cancel) {
-                let mut sink = sender.lock().await;
-                if let Err(e) = sink.send(WsMessage::Text(json)).await {
-                    tracing::warn!(
-                        service = %self.name,
-                        "Failed to send cancel request over WebSocket: {e}"
-                    );
-                }
-            }
+            link.reader.finish(CLOSE_GRACE).await;
         }
     }
 
-    /// Build a voice configuration from the current settings.
-    fn build_voice_config(&self) -> CartesiaVoiceConfig {
-        let experimental = self.params.emotion.as_ref().and_then(|emotions| {
-            if emotions.is_empty() {
-                None
-            } else {
-                Some(CartesiaExperimentalControls {
-                    emotion: emotions.clone(),
-                })
-            }
-        });
-
-        CartesiaVoiceConfig {
-            mode: "id".to_string(),
-            id: self.voice_id.clone(),
-            __experimental_controls: experimental,
+    /// Cancel everything queued or in flight (e.g., on interruption).
+    async fn cancel_requests(&mut self) {
+        let Connection::Open(link) = &self.connection else {
+            return;
+        };
+        let Some(cancelled) = lock(&link.shared).abandon(LinkPhase::Open) else {
+            return;
+        };
+        let request = CartesiaWsCancelRequest {
+            context_id: &cancelled.id,
+            cancel: true,
+        };
+        let sent = match encode(&request) {
+            Ok(json) => link
+                .sink
+                .lock()
+                .await
+                .send(WsMessage::Text(json))
+                .await
+                .map_err(|error| ServiceError::Send(Box::new(error))),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
+            tracing::warn!(service = %self.name, %error, "Failed to cancel Cartesia context");
         }
     }
 
-    /// Build the output format configuration.
-    fn build_output_format(&self) -> CartesiaOutputFormat {
-        CartesiaOutputFormat {
-            container: self.container.clone(),
-            encoding: self.encoding.clone(),
-            sample_rate: self.sample_rate,
-        }
-    }
-
-    /// Background task that reads messages from the Cartesia WebSocket and
-    /// pushes frames directly to pipeline channels.
+    /// Queue one utterance on a connection that delivers to `binding` and
+    /// return its context ID. This is the only way a request reaches
+    /// Cartesia: `process` and `run_tts` differ only in the binding.
     ///
-    /// Audio and TTSStopped go to `down_tx` (downstream); errors go to `up_tx`.
-    /// In pipeline mode, `down_tx` is the pipeline's context channel, so audio
-    /// appears downstream immediately without waiting for process() to drain.
-    async fn ws_reader_loop(
-        mut stream: CartesiaWsReadStream,
-        down_tx: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-        up_tx: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-        name: String,
-        sample_rate: u32,
-        queue_state: Arc<std::sync::Mutex<TtsQueueState>>,
-        ws_sender: Arc<Mutex<CartesiaWsSink>>,
-    ) {
-        while let Some(msg_result) = stream.next().await {
-            let msg = match msg_result {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::error!(service = %name, "WebSocket read error: {e}");
-                    let _ = up_tx.send(FrameEnum::Error(ErrorFrame::new(
-                        format!("Cartesia WebSocket read error: {e}"),
-                        false,
-                    )));
-                    break;
-                }
-            };
-
-            match msg {
-                WsMessage::Text(text) => {
-                    let response: CartesiaWsResponse = match serde_json::from_str(&text) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::warn!(service = %name, "Failed to parse WS message: {e}");
-                            continue;
-                        }
-                    };
-
-                    match response.msg_type.as_str() {
-                        "chunk" => {
-                            if let Some(ref data) = response.data {
-                                match base64::engine::general_purpose::STANDARD.decode(data) {
-                                    Ok(audio_bytes) => {
-                                        let mut state =
-                                            queue_state.lock().expect("queue_state poisoned");
-                                        let Some(active) = state
-                                            .active
-                                            .as_mut()
-                                            .filter(|c| c.id == response.context_id)
-                                        else {
-                                            continue;
-                                        };
-                                        let has_audio = !audio_bytes.is_empty();
-                                        let mut cues = Vec::new();
-                                        let frame = if let Some(alignment) = &mut active.alignment {
-                                            if audio_bytes.is_empty()
-                                                || !audio_bytes.len().is_multiple_of(2)
-                                            {
-                                                continue;
-                                            }
-                                            alignment.received_audio = true;
-                                            cues = std::mem::take(&mut alignment.early);
-                                            let mut f =
-                                                TTSAudioRawFrame::new(audio_bytes, sample_rate, 1);
-                                            f.context_id = Some(active.id.clone());
-                                            f.into()
-                                        } else {
-                                            OutputAudioRawFrame::new(audio_bytes, sample_rate, 1)
-                                                .into()
-                                        };
-                                        if has_audio {
-                                            if let Some(metric) = state.ttfb.first_audio(&name) {
-                                                let _ = down_tx.send(metric.into());
-                                            }
-                                        }
-                                        if down_tx.send(frame).is_err() {
-                                            tracing::warn!(
-                                                service = %name,
-                                                "Pipeline receiver dropped, stopping reader"
-                                            );
-                                            break;
-                                        }
-                                        for cue in cues {
-                                            let _ = down_tx.send(cue.into());
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            service = %name,
-                                            "Failed to decode base64 audio: {e}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        "done" | "error" => {
-                            tracing::debug!(
-                                service = %name,
-                                context_id = %response.context_id,
-                                "TTS generation complete"
-                            );
-                            let next = {
-                                let mut state = queue_state.lock().expect("queue_state poisoned");
-                                if !state
-                                    .active
-                                    .as_ref()
-                                    .is_some_and(|c| c.id == response.context_id)
-                                {
-                                    continue;
-                                }
-                                if response.msg_type == "error" {
-                                    let detail = response
-                                        .error
-                                        .as_deref()
-                                        .unwrap_or("unknown provider error");
-                                    let _ = up_tx.send(
-                                        ErrorFrame::new(format!("Cartesia error: {detail}"), false)
-                                            .into(),
-                                    );
-                                }
-                                let _ = down_tx
-                                    .send(TTSStoppedFrame::new(Some(response.context_id)).into());
-                                state.active = None;
-                                state.pending.pop_front().map(|req| {
-                                    let _ = down_tx.send(
-                                        TTSStartedFrame::new(Some(req.context.id.clone())).into(),
-                                    );
-                                    let id = req.context.id.clone();
-                                    state.active = Some(req.context);
-                                    (id, req.json)
-                                })
-                            };
-                            if let Some((id, json)) = next {
-                                if let Err(e) = dispatch(&ws_sender, &queue_state, &id, json).await
-                                {
-                                    let mut state =
-                                        queue_state.lock().expect("queue_state poisoned");
-                                    if let Some(active) = state.active.take() {
-                                        let _ = down_tx
-                                            .send(TTSStoppedFrame::new(Some(active.id)).into());
-                                    }
-                                    state.pending.clear();
-                                    let _ = up_tx.send(
-                                        ErrorFrame::new(
-                                            format!("Cartesia queued request failed: {e}"),
-                                            false,
-                                        )
-                                        .into(),
-                                    );
-                                }
-                            }
-                        }
-                        "timestamps" => {
-                            let mut state = queue_state.lock().expect("queue_state poisoned");
-                            let alignment = state
-                                .active
-                                .as_mut()
-                                .filter(|c| c.id == response.context_id)
-                                .and_then(|c| c.alignment.as_mut());
-                            if let (Some(alignment), Some(words)) =
-                                (alignment, response.word_timestamps)
-                            {
-                                for cue in alignment.observe(words, &response.context_id) {
-                                    let _ = down_tx.send(cue.into());
-                                }
-                            }
-                        }
-                        other => {
-                            tracing::warn!(
-                                service = %name,
-                                msg_type = %other,
-                                "Unknown Cartesia message type"
-                            );
-                        }
-                    }
-                }
-                WsMessage::Close(_) => {
-                    tracing::debug!(service = %name, "WebSocket closed by server");
-                    break;
-                }
-                _ => {}
-            }
-        }
-        tracing::debug!(service = %name, "Cartesia WebSocket reader loop ended");
-    }
-
-    /// Send a TTS request over the WebSocket (non-blocking).
-    ///
-    /// Builds the request, sends it via the split sink, and emits
-    /// TTSStartedFrame synchronously. Audio frames arrive via the background
-    /// reader task and flow directly to the pipeline (no drain needed).
-    async fn send_tts_request(
+    /// `source` is the text as written and `speech` the text to synthesize.
+    /// With `timed`, the source is announced as a segment and Cartesia is
+    /// asked for the word timestamps that report progress through it.
+    async fn speak(
         &mut self,
         source: &str,
         speech: &str,
         append_to_context: bool,
-        ctx: &ProcessorContext,
-    ) {
-        // Auto-connect if needed (pipeline mode).
-        if !self.is_connected() {
-            if let Err(e) = self.connect_pipeline().await {
-                ctx.send_upstream(FrameEnum::Error(ErrorFrame::new(
-                    format!("Failed to auto-connect Cartesia WebSocket: {e}"),
-                    false,
-                )));
-                return;
-            }
-        }
+        timed: bool,
+        binding: TtsBinding<'_>,
+    ) -> Result<String, ServiceError> {
+        self.ensure_link(binding).await?;
+        let Connection::Open(link) = &self.connection else {
+            return Err(ServiceError::Closed);
+        };
 
-        // Each sentence gets a fresh context_id.
+        // Each utterance gets a fresh context.
         let context_id = generate_context_id();
-        self.sentence_count_in_turn += 1;
-
-        let timed = self.word_timestamps && self.encoding == "pcm_s16le" && self.container == "raw";
-        let request = CartesiaWsRequest {
-            transcript: speech.to_string(),
-            continue_transcript: false,
-            context_id: context_id.clone(),
-            model_id: self.model.clone(),
-            voice: self.build_voice_config(),
-            output_format: self.build_output_format(),
-            add_timestamps: timed,
-            language: self.language.clone(),
-            speed: self.params.speed.clone(),
-            generation_config: self.params.generation_config.clone(),
-            pronunciation_dict_id: self.params.pronunciation_dict_id.clone(),
-        };
-
-        let request_json = match serde_json::to_string(&request) {
-            Ok(json) => json,
-            Err(e) => {
-                ctx.send_upstream(FrameEnum::Error(ErrorFrame::new(
-                    format!("Failed to serialize Cartesia request: {e}"),
-                    false,
-                )));
-                return;
-            }
-        };
-
-        let Some(sender) = self.ws_sender() else {
-            ctx.send_upstream(
-                ErrorFrame::new("Cartesia WebSocket disconnected before send", false).into(),
-            );
-            return;
-        };
+        let json = encode(&self.config.ws_request(speech, &context_id, timed))?;
         let alignment = timed.then(|| {
             let mut segment = AggregatedTextFrame::new(source.into(), "sentence".into(), true);
             segment.append_to_context = append_to_context;
-            ctx.send_downstream(segment.clone().into());
-            let synthesized = (source != speech).then(|| SynthesizedText {
-                map: SpeechProgressMap::new(source, speech),
-                text: request.transcript,
-            });
+            link.outputs.frame(segment.clone().into());
             Alignment {
                 segment,
-                synthesized,
+                synthesized: (source != speech).then(|| SynthesizedText {
+                    map: SpeechProgressMap::new(source, speech),
+                    text: speech.to_owned(),
+                }),
                 cursor: 0,
                 last_offset: Duration::ZERO,
                 received_audio: false,
@@ -1120,36 +1030,49 @@ impl CartesiaTTSService {
             alignment,
         };
         {
-            let mut state = self.queue_state.lock().expect("queue_state poisoned");
+            let mut state = lock(&link.shared);
+            if state.phase != LinkPhase::Open {
+                return Err(ServiceError::Closed);
+            }
             if state.active.is_some() {
-                state.pending.push_back(PendingTtsRequest {
-                    json: request_json,
-                    context,
-                });
-                return;
+                state.pending.push_back(PendingTtsRequest { json, context });
+                return Ok(context_id);
             }
             state.active = Some(context);
-            ctx.send_downstream(TTSStartedFrame::new(Some(context_id.clone())).into());
+            link.outputs
+                .frame(TTSStartedFrame::new(Some(context_id.clone())).into());
         }
-        let send_result = dispatch(&sender, &self.queue_state, &context_id, request_json).await;
 
-        if let Err(e) = send_result {
-            tracing::error!(service = %self.name, "Failed to send TTS request: {e}");
+        if let Err(error) = dispatch(&link.sink, &link.shared, &context_id, json).await {
+            tracing::error!(service = %self.name, "Failed to send TTS request: {error}");
+            link.outputs
+                .frame(TTSStoppedFrame::new(Some(context_id)).into());
             self.disconnect().await;
-            ctx.send_downstream(TTSStoppedFrame::new(Some(context_id)).into());
-            ctx.send_upstream(FrameEnum::Error(ErrorFrame::new(
-                format!("Failed to send TTS request over WebSocket: {e}"),
-                false,
-            )));
-            return;
+            return Err(ServiceError::Send(Box::new(error)));
         }
+        tracing::debug!(service = %self.name, %context_id, "Sent TTS request over WebSocket");
+        Ok(context_id)
+    }
 
-        tracing::debug!(
-            service = %self.name,
-            context_id = %context_id,
-            sentence = self.sentence_count_in_turn,
-            "Sent TTS request over WebSocket"
-        );
+    /// Gather the frames of one-shot context `context_id` up to its end.
+    async fn collect(&mut self, context_id: &str) -> Result<Vec<FrameEnum>, ServiceError> {
+        let Connection::Open(Link {
+            collector: Some(collected),
+            ..
+        }) = &mut self.connection
+        else {
+            return Err(ServiceError::Closed);
+        };
+        collect_utterance(collected, context_id, ONE_SHOT_TIMEOUT).await
+    }
+
+    /// The delay to first audio of the most recent request, in milliseconds.
+    fn last_ttfb_ms(&self) -> f64 {
+        let last = match &self.connection {
+            Connection::Open(link) => lock(&link.shared).ttfb.last,
+            Connection::Closed => self.ttfb.last,
+        };
+        last.map_or(0.0, |ttfb| ttfb.as_secs_f64() * 1000.0)
     }
 }
 
@@ -1158,11 +1081,11 @@ impl fmt::Debug for CartesiaTTSService {
         f.debug_struct("CartesiaTTSService")
             .field("id", &self.id)
             .field("name", &self.name)
-            .field("voice_id", &self.voice_id)
-            .field("model", &self.model)
-            .field("sample_rate", &self.sample_rate)
-            .field("encoding", &self.encoding)
-            .field("connected", &self.is_connected())
+            .field("voice_id", &self.config.voice_id)
+            .field("model", &self.config.model)
+            .field("sample_rate", &self.config.sample_rate)
+            .field("encoding", &self.config.encoding)
+            .field("connected", &matches!(self.connection, Connection::Open(_)))
             .finish()
     }
 }
@@ -1187,91 +1110,67 @@ impl Processor for CartesiaTTSService {
         ProcessorWeight::Heavy
     }
 
-    /// Process incoming frames (non-blocking TTS, no drain needed).
+    /// Process incoming frames. Synthesis does not block: the reader task
+    /// pushes audio into the pipeline as Cartesia produces it.
     ///
-    /// Audio from the WS reader flows directly to the pipeline via context
-    /// channels — no drain_reader_frames() or block-wait required.
-    ///
-    /// - `FrameEnum::Text`: Sends TTS request via WebSocket (non-blocking).
-    /// - `FrameEnum::LLMFullResponseStart`: Signals new LLM turn.
-    /// - `FrameEnum::LLMFullResponseEnd`: Resets context for next turn.
-    /// - `FrameEnum::Interruption`: Cancels in-flight TTS and resets context.
-    /// - `FrameEnum::Start`: Establishes WebSocket connection.
-    /// - `FrameEnum::End` / `FrameEnum::Cancel`: Disconnects.
-    /// - All other frames: Passed through in the same direction.
+    /// - `FrameEnum::Text`: queues the text for synthesis and forwards it.
+    /// - `FrameEnum::Interruption`: cancels queued and in-flight synthesis.
+    /// - `FrameEnum::Start`: establishes the WebSocket connection.
+    /// - `FrameEnum::End` / `FrameEnum::Cancel`: disconnects.
+    /// - All other frames: passed through in the same direction.
     async fn process(
         &mut self,
         frame: FrameEnum,
         direction: FrameDirection,
         ctx: &ProcessorContext,
     ) {
-        // Capture pipeline senders on first call so WS reader can push
-        // audio directly into the pipeline without going through process().
-        if matches!(
-            self.connection,
-            CartesiaConnection::Disconnected | CartesiaConnection::Standalone { .. }
-        ) {
-            let down_tx = ctx.downstream_sender();
-            let up_tx = ctx.upstream_sender();
-            // If already connected with standalone senders, disconnect first
-            // so the WS reader will use pipeline channels on reconnect.
-            if self.is_connected() {
-                self.disconnect().await;
-            }
-            self.connection = CartesiaConnection::PipelinePending { down_tx, up_tx };
-        }
-
         match frame {
             FrameEnum::Text(mut text)
                 if direction == FrameDirection::Downstream
                     && !text.text.is_empty()
                     && text.skip_tts != Some(true) =>
             {
-                if let Some(speech) = self
+                let prepared = self
                     .text_transforms
                     .prepare_pipeline(&text.text, "sentence", ctx)
-                    .await
-                {
-                    self.send_tts_request(&text.text, &speech, text.append_to_context, ctx)
-                        .await;
-                } else {
-                    text.skip_tts = Some(true);
+                    .await;
+                match prepared {
+                    Some(speech) => {
+                        let timed = self.word_timestamps && self.config.is_raw_pcm16();
+                        let spoken = self
+                            .speak(
+                                &text.text,
+                                &speech,
+                                text.append_to_context,
+                                timed,
+                                TtsBinding::Pipeline(ctx),
+                            )
+                            .await;
+                        if let Err(error) = spoken {
+                            ctx.send_upstream(
+                                error.error_frame("Cartesia synthesis failed").into(),
+                            );
+                        }
+                    }
+                    None => text.skip_tts = Some(true),
                 }
                 ctx.send_downstream(text.into());
             }
-            FrameEnum::LLMFullResponseStart(_) => {
-                ctx.send_downstream(frame);
-            }
-            FrameEnum::LLMFullResponseEnd(_) => {
-                self.sentence_count_in_turn = 0;
-                ctx.send_downstream(frame);
-            }
             FrameEnum::Interruption(_) => {
-                let cid = {
-                    let mut state = self.queue_state.lock().expect("queue_state poisoned");
-                    state.pending.clear();
-                    state.active.take().map(|c| c.id)
-                };
-                if let Some(cid) = cid {
-                    self.send_cancel(&cid).await;
-                }
-                self.sentence_count_in_turn = 0;
+                self.cancel_requests().await;
                 ctx.send_downstream(frame);
             }
             FrameEnum::Start(ref start) => {
-                self.queue_state.lock().expect("queue_state poisoned").ttfb = RequestTtfb {
+                self.disconnect().await;
+                self.ttfb = RequestTtfb {
                     enabled: start.enable_metrics,
                     initial_only: start.report_only_initial_ttfb,
-                    model: Some(self.model.clone()),
+                    model: Some(self.config.model.clone()),
                     started: None,
+                    last: None,
                 };
-                if !self.is_connected() {
-                    if let Err(e) = self.connect_pipeline().await {
-                        ctx.send_upstream(FrameEnum::Error(ErrorFrame::new(
-                            format!("Cartesia connection failed: {e}"),
-                            false,
-                        )));
-                    }
+                if let Err(error) = self.ensure_link(TtsBinding::Pipeline(ctx)).await {
+                    ctx.send_upstream(error.error_frame("Cartesia connection failed").into());
                 }
                 ctx.send_downstream(frame);
             }
@@ -1279,221 +1178,59 @@ impl Processor for CartesiaTTSService {
                 self.disconnect().await;
                 ctx.send_downstream(frame);
             }
-            other => match direction {
-                FrameDirection::Downstream => ctx.send_downstream(other),
-                FrameDirection::Upstream => ctx.send_upstream(other),
-            },
+            other => ctx.send(other, direction),
         }
     }
 
     async fn cleanup(&mut self) {
         self.disconnect().await;
-        // disconnect() already transitions to Disconnected, clearing all
-        // connection resources including pipeline senders.
     }
 }
 
 #[async_trait]
 impl AIService for CartesiaTTSService {
     fn model(&self) -> Option<&str> {
-        Some(&self.model)
+        Some(&self.config.model)
     }
 
     async fn stop(&mut self) {
-        self.disconnect().await;
-    }
-
-    async fn cancel(&mut self) {
         self.disconnect().await;
     }
 }
 
 #[async_trait]
 impl TTSService for CartesiaTTSService {
-    /// Synthesize speech from text using Cartesia's WebSocket streaming API.
-    ///
-    /// Connects in standalone mode if needed, sends the request via the split
-    /// sink, then polls the standalone receiver until TTSStoppedFrame arrives.
-    async fn run_tts(&mut self, text: &str) -> Vec<FrameEnum> {
+    async fn run_tts(&mut self, text: &str) -> Result<Vec<FrameEnum>, TtsError> {
         self.run_tts_with_text_type(text, "sentence").await
     }
 
-    async fn run_tts_with_text_type(&mut self, source: &str, text_type: &str) -> Vec<FrameEnum> {
-        let text = match self.text_transforms.prepare(source, text_type).await {
-            Ok(Some(text)) => text,
-            Ok(None) => return Vec::new(),
-            Err(error) => return vec![error.into()],
+    /// Synthesize `source` over the WebSocket and return the utterance once
+    /// Cartesia reports it complete.
+    async fn run_tts_with_text_type(
+        &mut self,
+        source: &str,
+        text_type: &str,
+    ) -> Result<Vec<FrameEnum>, TtsError> {
+        let prepared = self.text_transforms.prepare(source, text_type).await;
+        let Some(text) = prepared.map_err(|frame| TtsError::TextTransform(frame.error))? else {
+            return Ok(Vec::new());
         };
         tracing::debug!(service = %self.name, text = %text, "Generating TTS (WebSocket)");
 
-        // Ensure connected in standalone mode with a local channel.
-        if !matches!(self.connection, CartesiaConnection::Standalone { .. }) {
-            self.disconnect().await;
-            let (down_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            let up_tx = down_tx.clone();
-            match self.open_websocket(down_tx, up_tx).await {
-                Ok((ws_sender, ws_reader_task)) => {
-                    self.connection = CartesiaConnection::Standalone {
-                        ws_sender,
-                        ws_reader_task,
-                        rx,
-                    };
-                }
-                Err(e) => {
-                    return vec![
-                        FrameEnum::TTSStarted(TTSStartedFrame::new(None)),
-                        FrameEnum::Error(ErrorFrame::new(
-                            format!("Cartesia connection failed: {e}"),
-                            false,
-                        )),
-                        FrameEnum::TTSStopped(TTSStoppedFrame::new(None)),
-                    ];
-                }
-            }
-        }
-
-        let context_id = generate_context_id();
-        let request = CartesiaWsRequest {
-            transcript: text.to_string(),
-            continue_transcript: false,
-            context_id: context_id.clone(),
-            model_id: self.model.clone(),
-            voice: self.build_voice_config(),
-            output_format: self.build_output_format(),
-            add_timestamps: false,
-            language: self.language.clone(),
-            speed: self.params.speed.clone(),
-            generation_config: self.params.generation_config.clone(),
-            pronunciation_dict_id: self.params.pronunciation_dict_id.clone(),
-        };
-
-        let request_json = match serde_json::to_string(&request) {
-            Ok(json) => json,
-            Err(e) => {
-                return vec![
-                    FrameEnum::TTSStarted(TTSStartedFrame::new(Some(context_id.clone()))),
-                    FrameEnum::Error(ErrorFrame::new(
-                        format!("Failed to serialize request: {e}"),
-                        false,
-                    )),
-                    FrameEnum::TTSStopped(TTSStoppedFrame::new(Some(context_id))),
-                ];
-            }
-        };
-
-        // Send via sink
-        let sender = match self.ws_sender() {
-            Some(s) => s,
-            None => {
-                return vec![
-                    FrameEnum::TTSStarted(TTSStartedFrame::new(Some(context_id.clone()))),
-                    FrameEnum::Error(ErrorFrame::new(
-                        "Cartesia WebSocket disconnected before send".to_string(),
-                        false,
-                    )),
-                    FrameEnum::TTSStopped(TTSStoppedFrame::new(Some(context_id))),
-                ];
-            }
-        };
-        self.queue_state
-            .lock()
-            .expect("queue_state poisoned")
-            .active = Some(SynthesisContext {
-            id: context_id.clone(),
-            alignment: None,
-        });
-        let send_result = {
-            let mut sink = sender.lock().await;
-            sink.send(WsMessage::Text(request_json)).await
-        };
-        if let Err(e) = send_result {
-            self.disconnect().await;
-            return vec![
-                FrameEnum::TTSStarted(TTSStartedFrame::new(Some(context_id.clone()))),
-                FrameEnum::Error(ErrorFrame::new(
-                    format!("WebSocket send failed: {e}"),
-                    false,
-                )),
-                FrameEnum::TTSStopped(TTSStoppedFrame::new(Some(context_id))),
-            ];
-        }
-
-        let mut frames: Vec<FrameEnum> = Vec::new();
-        frames.push(FrameEnum::TTSStarted(TTSStartedFrame::new(Some(
-            context_id.clone(),
-        ))));
-
-        // Poll standalone_rx until TTSStoppedFrame arrives.
-        // Extract rx from the Standalone variant. If not in Standalone state
-        // (should not happen given the check above), log and return error.
-        let rx = match &mut self.connection {
-            CartesiaConnection::Standalone { rx, .. } => rx,
-            _ => {
-                tracing::error!(
-                    service = %self.name,
-                    "run_tts: expected Standalone connection state"
-                );
-                return vec![
-                    FrameEnum::TTSStarted(TTSStartedFrame::new(Some(context_id.clone()))),
-                    FrameEnum::Error(ErrorFrame::new(
-                        "Internal error: not in standalone connection state".to_string(),
-                        false,
-                    )),
-                    FrameEnum::TTSStopped(TTSStoppedFrame::new(Some(context_id))),
-                ];
-            }
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(frame_enum)) => {
-                    let is_stopped = matches!(&frame_enum, FrameEnum::TTSStopped(_));
-                    let is_error = matches!(&frame_enum, FrameEnum::Error(_));
-                    frames.push(frame_enum);
-                    if is_stopped {
-                        break;
-                    }
-                    if is_error {
-                        frames.push(FrameEnum::TTSStopped(TTSStoppedFrame::new(Some(
-                            context_id.clone(),
-                        ))));
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    frames.push(FrameEnum::Error(ErrorFrame::new(
-                        "Reader channel closed unexpectedly".to_string(),
-                        false,
-                    )));
-                    frames.push(FrameEnum::TTSStopped(TTSStoppedFrame::new(Some(
-                        context_id.clone(),
-                    ))));
-                    break;
-                }
-                Err(_) => {
-                    frames.push(FrameEnum::Error(ErrorFrame::new(
-                        "TTS generation timed out after 30s".to_string(),
-                        false,
-                    )));
-                    frames.push(FrameEnum::TTSStopped(TTSStoppedFrame::new(Some(
-                        context_id.clone(),
-                    ))));
-                    break;
-                }
-            }
-        }
-
-        if frames.iter().any(|f| matches!(f, FrameEnum::Error(_))) {
-            // A late chunk or stop from a failed synthesis cannot belong to
-            // the next standalone call.
-            self.disconnect().await;
-        }
+        let context_id = self
+            .speak(source, &text, true, false, TtsBinding::OneShot)
+            .await?;
+        let collected = self.collect(&context_id).await;
         self.last_metrics = Some(TTSMetrics {
-            ttfb_ms: 0.0,
+            ttfb_ms: self.last_ttfb_ms(),
             character_count: text.len(),
         });
-
-        frames
+        if collected.is_err() {
+            // A late chunk or stop from a failed synthesis cannot belong to
+            // the next call.
+            self.disconnect().await;
+        }
+        Ok(collected?)
     }
 }
 
@@ -1510,22 +1247,16 @@ impl TTSService for CartesiaTTSService {
 pub struct CartesiaHttpTTSService {
     id: u64,
     name: String,
-    api_key: String,
-    voice_id: String,
-    model: String,
-    sample_rate: u32,
-    encoding: String,
-    container: String,
-    language: Option<String>,
-    cartesia_version: String,
+    config: CartesiaConfig,
     base_url: String,
-    params: CartesiaInputParams,
     client: reqwest::Client,
     text_transforms: TtsTextTransforms,
 
-    /// Last metrics collected (available after `run_tts` completes).
+    /// Timing of the most recent `run_tts` call.
     pub last_metrics: Option<TTSMetrics>,
 }
+
+cartesia_builders!(CartesiaHttpTTSService);
 
 impl CartesiaHttpTTSService {
     /// Create a new Cartesia HTTP TTS service.
@@ -1541,16 +1272,8 @@ impl CartesiaHttpTTSService {
         Self {
             id: obj_id(),
             name: "CartesiaHttpTTSService".to_string(),
-            api_key: api_key.into(),
-            voice_id: voice_id.into(),
-            model: "sonic-2".to_string(),
-            sample_rate: 24000,
-            encoding: "pcm_s16le".to_string(),
-            container: "raw".to_string(),
-            language: Some("en".to_string()),
-            cartesia_version: "2024-11-13".to_string(),
+            config: CartesiaConfig::new(api_key.into(), voice_id.into(), "2024-11-13"),
             base_url: "https://api.cartesia.ai".to_string(),
-            params: CartesiaInputParams::default(),
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .connect_timeout(std::time::Duration::from_secs(10))
@@ -1561,183 +1284,50 @@ impl CartesiaHttpTTSService {
         }
     }
 
-    /// Configure transforms applied to the text sent to Cartesia.
-    pub fn text_transforms(&self) -> TtsTextTransforms {
-        self.text_transforms.clone()
-    }
-
-    /// Builder method: set the TTS model (e.g., "sonic-2", "sonic-3").
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = model.into();
-        self
-    }
-
-    /// Builder method: set the voice identifier.
-    pub fn with_voice_id(mut self, voice_id: impl Into<String>) -> Self {
-        self.voice_id = voice_id.into();
-        self
-    }
-
-    /// Builder method: set the audio sample rate in Hz.
-    pub fn with_sample_rate(mut self, sample_rate: u32) -> Self {
-        self.sample_rate = sample_rate;
-        self
-    }
-
-    /// Builder method: set the audio encoding (e.g., "pcm_s16le", "pcm_f32le").
-    pub fn with_encoding(mut self, encoding: impl Into<String>) -> Self {
-        self.encoding = encoding.into();
-        self
-    }
-
-    /// Builder method: set the audio container format (e.g., "raw").
-    pub fn with_container(mut self, container: impl Into<String>) -> Self {
-        self.container = container.into();
-        self
-    }
-
-    /// Builder method: set the language code (e.g., "en", "fr", "de").
-    pub fn with_language(mut self, language: impl Into<String>) -> Self {
-        self.language = Some(language.into());
-        self
-    }
-
-    /// Builder method: set the Cartesia API version string.
-    pub fn with_cartesia_version(mut self, version: impl Into<String>) -> Self {
-        self.cartesia_version = version.into();
-        self
-    }
-
     /// Builder method: set the base URL for the Cartesia HTTP API.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
         self
     }
 
-    /// Configure additional input parameters (language, speed, emotion, etc.).
-    pub fn with_params(mut self, mut params: CartesiaInputParams) -> Self {
-        self.language = std::mem::take(&mut params.language);
-        self.params = params;
-        self
-    }
-
-    /// Build a voice configuration from the current settings.
-    fn build_voice_config(&self) -> CartesiaVoiceConfig {
-        let experimental = self.params.emotion.as_ref().and_then(|emotions| {
-            if emotions.is_empty() {
-                None
-            } else {
-                Some(CartesiaExperimentalControls {
-                    emotion: emotions.clone(),
-                })
-            }
-        });
-
-        CartesiaVoiceConfig {
-            mode: "id".to_string(),
-            id: self.voice_id.clone(),
-            __experimental_controls: experimental,
-        }
-    }
-
-    /// Build the output format configuration.
-    fn build_output_format(&self) -> CartesiaOutputFormat {
-        CartesiaOutputFormat {
-            container: self.container.clone(),
-            encoding: self.encoding.clone(),
-            sample_rate: self.sample_rate,
-        }
-    }
-
-    /// Perform a TTS request via the HTTP API.
-    async fn run_tts_http(&mut self, text: &str) -> Vec<FrameEnum> {
-        let context_id = generate_context_id();
-        let mut frames: Vec<FrameEnum> = Vec::new();
-
-        let request_body = CartesiaHttpRequest {
-            model_id: self.model.clone(),
-            transcript: text.to_string(),
-            voice: self.build_voice_config(),
-            output_format: self.build_output_format(),
-            language: self.language.clone(),
-            speed: self.params.speed.clone(),
-            generation_config: self.params.generation_config.clone(),
-            pronunciation_dict_id: self.params.pronunciation_dict_id.clone(),
-        };
-
-        let url = format!("{}/tts/bytes", self.base_url);
-        let ttfb_start = Instant::now();
-
-        // Push TTSStartedFrame.
-        frames.push(FrameEnum::TTSStarted(TTSStartedFrame::new(Some(
-            context_id.clone(),
-        ))));
-
+    /// Request the complete audio for `text` and wrap it as one utterance.
+    async fn synthesize(&mut self, text: &str) -> Result<Vec<FrameEnum>, ServiceError> {
+        let url = endpoint_url(&self.base_url, &["tts", "bytes"])?;
+        let sent = Instant::now();
         let response = self
             .client
-            .post(&url)
-            .header("Cartesia-Version", &self.cartesia_version)
-            .header("X-API-Key", &self.api_key)
+            .post(url)
+            .header("Cartesia-Version", &self.config.cartesia_version)
+            .header("X-API-Key", &self.config.api_key)
             .header("Content-Type", "application/json")
-            .json(&request_body)
+            .json(&self.config.http_request(text))
             .send()
-            .await;
-
-        match response {
-            Ok(resp) => {
-                let ttfb = ttfb_start.elapsed();
-                tracing::debug!(
-                    service = %self.name,
-                    ttfb_ms = %ttfb.as_millis(),
-                    status = %resp.status(),
-                    "Received HTTP response"
-                );
-
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let error_text = resp.text().await.unwrap_or_else(|_| "unknown".to_string());
-                    let error_msg = format!("Cartesia API returned status {status}: {error_text}");
-                    tracing::error!(service = %self.name, "{}", error_msg);
-                    frames.push(FrameEnum::Error(ErrorFrame::new(error_msg, false)));
-                } else {
-                    match resp.bytes().await {
-                        Ok(audio_data) => {
-                            self.last_metrics = Some(TTSMetrics {
-                                ttfb_ms: ttfb.as_secs_f64() * 1000.0,
-                                character_count: text.len(),
-                            });
-
-                            tracing::debug!(
-                                service = %self.name,
-                                audio_bytes = audio_data.len(),
-                                "Received TTS audio"
-                            );
-
-                            let audio_frame =
-                                OutputAudioRawFrame::new(audio_data.to_vec(), self.sample_rate, 1);
-                            frames.push(FrameEnum::OutputAudioRaw(audio_frame));
-                        }
-                        Err(e) => {
-                            let error_msg = format!("Failed to read audio response body: {e}");
-                            tracing::error!(service = %self.name, "{}", error_msg);
-                            frames.push(FrameEnum::Error(ErrorFrame::new(error_msg, false)));
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                let error_msg = format!("HTTP request to Cartesia failed: {e}");
-                tracing::error!(service = %self.name, "{}", error_msg);
-                frames.push(FrameEnum::Error(ErrorFrame::new(error_msg, false)));
-            }
+            .await?;
+        let ttfb = sent.elapsed();
+        let status = response.status();
+        tracing::debug!(
+            service = %self.name,
+            ttfb_ms = %ttfb.as_millis(),
+            %status,
+            "Received HTTP response"
+        );
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ServiceError::http(status.as_u16(), body));
         }
+        let audio = response.bytes().await?;
+        self.last_metrics = Some(TTSMetrics {
+            ttfb_ms: ttfb.as_secs_f64() * 1000.0,
+            character_count: text.len(),
+        });
+        tracing::debug!(service = %self.name, audio_bytes = audio.len(), "Received TTS audio");
 
-        // Push TTSStoppedFrame.
-        frames.push(FrameEnum::TTSStopped(TTSStoppedFrame::new(Some(
-            context_id,
-        ))));
-
-        frames
+        let context_id = generate_context_id();
+        Ok(vec![
+            TTSStartedFrame::new(Some(context_id.clone())).into(),
+            OutputAudioRawFrame::new(audio.into(), self.config.sample_rate, 1).into(),
+            TTSStoppedFrame::new(Some(context_id)).into(),
+        ])
     }
 }
 
@@ -1746,10 +1336,10 @@ impl fmt::Debug for CartesiaHttpTTSService {
         f.debug_struct("CartesiaHttpTTSService")
             .field("id", &self.id)
             .field("name", &self.name)
-            .field("voice_id", &self.voice_id)
-            .field("model", &self.model)
-            .field("sample_rate", &self.sample_rate)
-            .field("encoding", &self.encoding)
+            .field("voice_id", &self.config.voice_id)
+            .field("model", &self.config.model)
+            .field("sample_rate", &self.config.sample_rate)
+            .field("encoding", &self.config.encoding)
             .field("base_url", &self.base_url)
             .finish()
     }
@@ -1764,29 +1354,30 @@ impl fmt::Display for CartesiaHttpTTSService {
 #[async_trait]
 impl AIService for CartesiaHttpTTSService {
     fn model(&self) -> Option<&str> {
-        Some(&self.model)
+        Some(&self.config.model)
     }
 }
 
 #[async_trait]
 impl TTSService for CartesiaHttpTTSService {
-    /// Synthesize speech from text using Cartesia's HTTP REST API.
-    ///
-    /// Makes a `POST` request to `/tts/bytes` and returns the complete audio
-    /// as a single `TTSAudioRawFrame`, bracketed by `TTSStartedFrame` and
-    /// `TTSStoppedFrame`. If an error occurs, an `ErrorFrame` is included.
-    async fn run_tts(&mut self, text: &str) -> Vec<FrameEnum> {
+    async fn run_tts(&mut self, text: &str) -> Result<Vec<FrameEnum>, TtsError> {
         self.run_tts_with_text_type(text, "sentence").await
     }
 
-    async fn run_tts_with_text_type(&mut self, source: &str, text_type: &str) -> Vec<FrameEnum> {
-        let text = match self.text_transforms.prepare(source, text_type).await {
-            Ok(Some(text)) => text,
-            Ok(None) => return Vec::new(),
-            Err(error) => return vec![error.into()],
+    /// Synthesize `source` with `POST /tts/bytes` and return the complete
+    /// audio as one `OutputAudioRawFrame` between `TTSStartedFrame` and
+    /// `TTSStoppedFrame`.
+    async fn run_tts_with_text_type(
+        &mut self,
+        source: &str,
+        text_type: &str,
+    ) -> Result<Vec<FrameEnum>, TtsError> {
+        let prepared = self.text_transforms.prepare(source, text_type).await;
+        let Some(text) = prepared.map_err(|frame| TtsError::TextTransform(frame.error))? else {
+            return Ok(Vec::new());
         };
         tracing::debug!(service = %self.name, text = %text, "Generating TTS (HTTP)");
-        self.run_tts_http(&text).await
+        Ok(self.synthesize(&text).await?)
     }
 }
 
@@ -1817,25 +1408,38 @@ mod tests {
     }
 
     #[test]
+    fn ttfb_is_measured_even_when_it_is_not_published() {
+        let mut timing = RequestTtfb::default();
+        assert!(timing.last.is_none());
+        timing.dispatch();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(timing.first_audio("Cartesia").is_none());
+        assert!(timing.last.unwrap() >= Duration::from_millis(5));
+        // A request that produces no audio has no measurement.
+        timing.dispatch();
+        assert!(timing.last.is_none());
+    }
+
+    #[test]
     fn test_cartesia_http_tts_default_config() {
         let service = CartesiaHttpTTSService::new("test-key", "test-voice");
-        assert_eq!(service.model, "sonic-2");
-        assert_eq!(service.sample_rate, 24000);
-        assert_eq!(service.encoding, "pcm_s16le");
-        assert_eq!(service.container, "raw");
+        assert_eq!(service.config.model, "sonic-2");
+        assert_eq!(service.config.sample_rate, 24000);
+        assert_eq!(service.config.encoding, CartesiaEncoding::PcmS16le);
+        assert_eq!(service.config.container, CartesiaContainer::Raw);
         assert_eq!(service.base_url, "https://api.cartesia.ai");
-        assert_eq!(service.language, Some("en".to_string()));
+        assert_eq!(service.config.language, Some("en".to_string()));
     }
 
     #[test]
     fn test_cartesia_ws_tts_default_config() {
         let service = CartesiaTTSService::new("test-key", "test-voice");
-        assert_eq!(service.model, "sonic-2");
-        assert_eq!(service.sample_rate, 24000);
-        assert_eq!(service.encoding, "pcm_s16le");
-        assert_eq!(service.container, "raw");
+        assert_eq!(service.config.model, "sonic-2");
+        assert_eq!(service.config.sample_rate, 24000);
+        assert_eq!(service.config.encoding, CartesiaEncoding::PcmS16le);
+        assert_eq!(service.config.container, CartesiaContainer::Raw);
         assert_eq!(service.ws_url, "wss://api.cartesia.ai/tts/websocket");
-        assert_eq!(service.language, Some("en".to_string()));
+        assert_eq!(service.config.language, Some("en".to_string()));
     }
 
     #[test]
@@ -1843,14 +1447,14 @@ mod tests {
         let service = CartesiaHttpTTSService::new("key", "voice")
             .with_model("sonic-3")
             .with_sample_rate(16000)
-            .with_encoding("pcm_f32le")
+            .with_encoding(CartesiaEncoding::PcmF32le)
             .with_language("fr")
             .with_base_url("https://custom.api.com");
 
-        assert_eq!(service.model, "sonic-3");
-        assert_eq!(service.sample_rate, 16000);
-        assert_eq!(service.encoding, "pcm_f32le");
-        assert_eq!(service.language, Some("fr".to_string()));
+        assert_eq!(service.config.model, "sonic-3");
+        assert_eq!(service.config.sample_rate, 16000);
+        assert_eq!(service.config.encoding, CartesiaEncoding::PcmF32le);
+        assert_eq!(service.config.language, Some("fr".to_string()));
         assert_eq!(service.base_url, "https://custom.api.com");
     }
 
@@ -1861,15 +1465,38 @@ mod tests {
             .with_sample_rate(16000)
             .with_ws_url("wss://custom.ws.com/tts");
 
-        assert_eq!(service.model, "sonic-3");
-        assert_eq!(service.sample_rate, 16000);
+        assert_eq!(service.config.model, "sonic-3");
+        assert_eq!(service.config.sample_rate, 16000);
         assert_eq!(service.ws_url, "wss://custom.ws.com/tts");
+    }
+
+    #[test]
+    fn ws_url_encodes_credentials_as_query_parameters() {
+        let service = CartesiaTTSService::new("key with&reserved=chars", "voice")
+            .with_cartesia_version("2025-04-16")
+            .with_ws_url("wss://custom.ws.com/tts/websocket");
+        let url = service.build_ws_url().unwrap();
+        assert_eq!(url.path(), "/tts/websocket");
+        let query: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            query,
+            [
+                ("api_key".to_owned(), "key with&reserved=chars".to_owned()),
+                ("cartesia_version".to_owned(), "2025-04-16".to_owned()),
+            ]
+        );
+        assert!(matches!(
+            CartesiaTTSService::new("key", "voice")
+                .with_ws_url("not a url")
+                .build_ws_url(),
+            Err(ServiceError::Config(_))
+        ));
     }
 
     #[test]
     fn test_voice_config_without_emotions() {
         let service = CartesiaHttpTTSService::new("key", "voice-123");
-        let config = service.build_voice_config();
+        let config = service.config.voice();
         assert_eq!(config.mode, "id");
         assert_eq!(config.id, "voice-123");
         assert!(config.__experimental_controls.is_none());
@@ -1877,31 +1504,54 @@ mod tests {
 
     #[test]
     fn test_voice_config_with_emotions() {
-        let params = CartesiaInputParams {
-            emotion: Some(vec!["excited".into(), "happy".into()]),
-            ..Default::default()
-        };
-        let service = CartesiaHttpTTSService::new("key", "voice-123").with_params(params);
-        let config = service.build_voice_config();
+        let service =
+            CartesiaHttpTTSService::new("key", "voice-123").with_emotion(["excited", "happy"]);
+        let config = service.config.voice();
         assert_eq!(config.mode, "id");
         assert_eq!(config.id, "voice-123");
         let controls = config
             .__experimental_controls
             .expect("expected experimental controls to be set");
-        assert_eq!(controls.emotion, vec!["excited", "happy"]);
+        assert_eq!(controls.emotion, ["excited", "happy"]);
     }
 
     #[test]
     fn test_output_format() {
         let service = CartesiaHttpTTSService::new("key", "voice")
             .with_sample_rate(44100)
-            .with_encoding("pcm_f32le")
-            .with_container("wav");
+            .with_encoding(CartesiaEncoding::PcmF32le)
+            .with_container(CartesiaContainer::Wav);
 
-        let format = service.build_output_format();
-        assert_eq!(format.container, "wav");
-        assert_eq!(format.encoding, "pcm_f32le");
-        assert_eq!(format.sample_rate, 44100);
+        let format = serde_json::to_value(service.config.output_format()).unwrap();
+        assert_eq!(
+            format,
+            serde_json::json!({"container": "wav", "encoding": "pcm_f32le", "sample_rate": 44100})
+        );
+    }
+
+    #[test]
+    fn encodings_and_containers_serialize_to_provider_names() {
+        for (encoding, name) in [
+            (CartesiaEncoding::PcmS16le, "pcm_s16le"),
+            (CartesiaEncoding::PcmF32le, "pcm_f32le"),
+            (CartesiaEncoding::PcmMulaw, "pcm_mulaw"),
+            (CartesiaEncoding::PcmAlaw, "pcm_alaw"),
+        ] {
+            assert_eq!(serde_json::to_value(encoding).unwrap(), name);
+        }
+        for (container, name) in [
+            (CartesiaContainer::Raw, "raw"),
+            (CartesiaContainer::Wav, "wav"),
+            (CartesiaContainer::Mp3, "mp3"),
+        ] {
+            assert_eq!(serde_json::to_value(container).unwrap(), name);
+        }
+        let service = CartesiaTTSService::new("key", "voice");
+        assert!(service.config.is_raw_pcm16());
+        assert!(!service
+            .with_container(CartesiaContainer::Wav)
+            .config
+            .is_raw_pcm16());
     }
 
     #[test]
@@ -1933,18 +1583,7 @@ mod tests {
     #[test]
     fn test_http_request_serialization() {
         let service = CartesiaHttpTTSService::new("key", "voice-id");
-        let request = CartesiaHttpRequest {
-            model_id: service.model.clone(),
-            transcript: "Hello world".to_string(),
-            voice: service.build_voice_config(),
-            output_format: service.build_output_format(),
-            language: service.language.clone(),
-            speed: None,
-            generation_config: None,
-            pronunciation_dict_id: None,
-        };
-
-        let json = serde_json::to_string(&request).unwrap();
+        let json = serde_json::to_string(&service.config.http_request("Hello world")).unwrap();
         assert!(json.contains("\"model_id\":\"sonic-2\""));
         assert!(json.contains("\"transcript\":\"Hello world\""));
         assert!(json.contains("\"sample_rate\":24000"));
@@ -1955,21 +1594,81 @@ mod tests {
     }
 
     #[test]
+    fn ws_and_http_requests_share_the_configured_settings() {
+        let ws = CartesiaTTSService::new("key", "voice-id")
+            .with_speed(CartesiaSpeed::Fast)
+            .with_emotion(["curiosity"])
+            .with_pronunciation_dict_id("dict-1");
+        let request = serde_json::to_value(ws.config.ws_request("Hi", "ctx-1", true)).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({
+                "transcript": "Hi",
+                "continue": false,
+                "context_id": "ctx-1",
+                "model_id": "sonic-2",
+                "voice": {"mode": "id", "id": "voice-id",
+                    "__experimental_controls": {"emotion": ["curiosity"]}},
+                "output_format": {"container": "raw", "encoding": "pcm_s16le", "sample_rate": 24000},
+                "add_timestamps": true,
+                "language": "en",
+                "speed": "fast",
+                "pronunciation_dict_id": "dict-1",
+            })
+        );
+        let http = CartesiaHttpTTSService::new("key", "voice-id")
+            .with_speed(CartesiaSpeed::Fast)
+            .with_emotion(["curiosity"])
+            .with_pronunciation_dict_id("dict-1");
+        let body = serde_json::to_value(http.config.http_request("Hi")).unwrap();
+        for field in [
+            "model_id",
+            "voice",
+            "output_format",
+            "language",
+            "speed",
+            "pronunciation_dict_id",
+        ] {
+            assert_eq!(body[field], request[field], "{field}");
+        }
+    }
+
+    #[test]
     fn test_params_with_generation_config() {
-        let gen_config = GenerationConfig {
-            volume: Some(1.0),
-            speed: Some(1.0),
-            emotion: Some("neutral".into()),
-        };
-        let params = CartesiaInputParams {
-            generation_config: Some(gen_config),
-            ..Default::default()
-        };
-        let service = CartesiaHttpTTSService::new("key", "voice").with_params(params);
-        assert!(service.params.generation_config.is_some());
-        let gc = service.params.generation_config.unwrap();
+        let service =
+            CartesiaHttpTTSService::new("key", "voice").with_generation_config(GenerationConfig {
+                volume: Some(1.0),
+                speed: Some(1.0),
+                emotion: Some("neutral".into()),
+            });
+        let gc = service.config.generation_config.unwrap();
         assert_eq!(gc.volume, Some(1.0));
         assert_eq!(gc.emotion, Some("neutral".into()));
+    }
+
+    #[test]
+    fn responses_parse_by_type_without_copying_audio() {
+        let text =
+            r#"{"type":"chunk","context_id":"c","data":"AQI=","done":false,"status_code":206}"#;
+        match serde_json::from_str(text).unwrap() {
+            CartesiaWsResponse::Chunk { context_id, data } => {
+                assert_eq!(context_id, "c");
+                assert!(matches!(data, Cow::Borrowed("AQI=")));
+            }
+            other => panic!("expected a chunk, got {other:?}"),
+        }
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"done","context_id":"c"}"#).unwrap(),
+            CartesiaWsResponse::Done { context_id } if context_id == "c"
+        ));
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"error","error":"quota"}"#).unwrap(),
+            CartesiaWsResponse::Error { context_id: None, error: Some(error) } if error == "quota"
+        ));
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"flush_done","context_id":"c"}"#).unwrap(),
+            CartesiaWsResponse::Other
+        ));
     }
 
     #[test]
@@ -2006,27 +1705,199 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_http_tts_run_returns_started_and_stopped() {
-        // Without a real API key, the HTTP request will fail, but we should
-        // still get TTSStartedFrame, ErrorFrame, and TTSStoppedFrame.
+    async fn test_http_tts_run_reports_request_failure() {
+        // Nothing listens on this port, so the request cannot be sent.
         let mut service =
-            CartesiaHttpTTSService::new("invalid-key", "voice").with_base_url("http://localhost:1"); // unreachable port
+            CartesiaHttpTTSService::new("invalid-key", "voice").with_base_url("http://localhost:1");
 
-        let frames = service.run_tts("test").await;
+        let error = service.run_tts("test").await.unwrap_err();
+        assert!(matches!(error, TtsError::Service(ServiceError::Request(_))));
+        assert_eq!(
+            error.category(),
+            crate::utils::errors::ErrorCategory::Connectivity
+        );
+        assert!(service.last_metrics.is_none());
+    }
+}
 
-        // Should have at least TTSStartedFrame and TTSStoppedFrame.
-        assert!(frames.len() >= 2);
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use crate::frames::{StartFrame, TextFrame};
+    use serde_json::{json, Value};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+    use tokio_tungstenite::{accept_async, WebSocketStream};
+    use tokio_util::sync::CancellationToken;
 
-        // First frame should be TTSStartedFrame.
-        let first = frames.first().unwrap();
-        assert!(matches!(first, FrameEnum::TTSStarted(_)));
+    type Peer = WebSocketStream<TcpStream>;
 
-        // Last frame should be TTSStoppedFrame.
-        let last = frames.last().unwrap();
-        assert!(matches!(last, FrameEnum::TTSStopped(_)));
+    async fn accept(listener: &TcpListener) -> Peer {
+        accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap()
+    }
 
-        // There should be an error frame in between (connection refused).
-        let has_error = frames.iter().any(|f| matches!(f, FrameEnum::Error(_)));
-        assert!(has_error);
+    async fn request(peer: &mut Peer) -> Value {
+        let text = peer.next().await.unwrap().unwrap().into_text().unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn reply(peer: &mut Peer, message: Value) {
+        peer.send(WsMessage::Text(message.to_string()))
+            .await
+            .unwrap();
+    }
+
+    fn chunk(context: &Value, pcm: &[u8]) -> Value {
+        json!({"type":"chunk","context_id":context,
+            "data": base64::engine::general_purpose::STANDARD.encode(pcm)})
+    }
+
+    fn done(context: &Value) -> Value {
+        json!({"type":"done","context_id":context})
+    }
+
+    struct Harness {
+        tts: CartesiaTTSService,
+        ctx: ProcessorContext,
+        out: mpsc::UnboundedReceiver<FrameEnum>,
+        errors: mpsc::UnboundedReceiver<FrameEnum>,
+    }
+
+    impl Harness {
+        fn new(listener: &TcpListener) -> Self {
+            let url = format!("ws://{}/tts/websocket", listener.local_addr().unwrap());
+            let (down, out) = mpsc::unbounded_channel();
+            let (up, errors) = mpsc::unbounded_channel();
+            Self {
+                tts: CartesiaTTSService::new("key", "voice").with_ws_url(url),
+                ctx: ProcessorContext::new(down, up, CancellationToken::new(), 1),
+                out,
+                errors,
+            }
+        }
+
+        async fn send(&mut self, frame: FrameEnum) {
+            self.tts
+                .process(frame, FrameDirection::Downstream, &self.ctx)
+                .await;
+        }
+
+        /// Audio bytes received up to the next `TTSStoppedFrame`.
+        async fn utterance(&mut self) -> Vec<u8> {
+            let mut audio = Vec::new();
+            loop {
+                match self.out.recv().await.unwrap() {
+                    FrameEnum::OutputAudioRaw(frame) => audio.extend(frame.audio.audio),
+                    FrameEnum::TTSStopped(_) => return audio,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn server_close_after_an_utterance_is_reported_and_the_next_request_reconnects() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut harness = Harness::new(&listener);
+        let server = async {
+            let mut peer = accept(&listener).await;
+            let first = request(&mut peer).await;
+            assert_eq!(first["transcript"], "first");
+            reply(&mut peer, chunk(&first["context_id"], &[1, 1])).await;
+            reply(&mut peer, done(&first["context_id"])).await;
+            peer.close(None).await.unwrap();
+            drop(peer);
+
+            let mut peer = accept(&listener).await;
+            let second = request(&mut peer).await;
+            assert_eq!(second["transcript"], "second");
+            reply(&mut peer, chunk(&second["context_id"], &[2, 2])).await;
+            reply(&mut peer, done(&second["context_id"])).await;
+            peer
+        };
+        let client = async {
+            harness.send(StartFrame::default().into()).await;
+            harness.send(TextFrame::new("first").into()).await;
+            assert_eq!(harness.utterance().await, [1, 1]);
+            let FrameEnum::Error(error) = harness.errors.recv().await.unwrap() else {
+                panic!("expected the closed connection to be reported upstream");
+            };
+            assert!(!error.fatal);
+            harness.send(TextFrame::new("second").into()).await;
+            assert_eq!(harness.utterance().await, [2, 2]);
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("synthesis stalled after the provider closed the socket");
+        assert!(harness.errors.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn server_close_mid_utterance_ends_the_context_and_later_requests_still_run() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut harness = Harness::new(&listener);
+        let (closed, first_closed) = oneshot::channel();
+        let server = async {
+            let mut peer = accept(&listener).await;
+            let first = request(&mut peer).await;
+            reply(&mut peer, chunk(&first["context_id"], &[1, 1])).await;
+            // No "done": the socket goes away while the context is active.
+            drop(peer);
+            closed.send(first["context_id"].clone()).unwrap();
+
+            let mut peer = accept(&listener).await;
+            let second = request(&mut peer).await;
+            assert_eq!(second["transcript"], "second");
+            reply(&mut peer, chunk(&second["context_id"], &[2, 2])).await;
+            reply(&mut peer, done(&second["context_id"])).await;
+            peer
+        };
+        let client = async {
+            harness.send(StartFrame::default().into()).await;
+            harness.send(TextFrame::new("first").into()).await;
+            let interrupted = first_closed.await.unwrap();
+            let stopped = loop {
+                if let FrameEnum::TTSStopped(stop) = harness.out.recv().await.unwrap() {
+                    break stop;
+                }
+            };
+            assert_eq!(json!(stopped.context_id), interrupted);
+            assert!(matches!(
+                harness.errors.recv().await.unwrap(),
+                FrameEnum::Error(error) if !error.fatal
+            ));
+            harness.send(TextFrame::new("second").into()).await;
+            assert_eq!(harness.utterance().await, [2, 2]);
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("requests queued forever behind a context that can no longer finish");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_service_closes_its_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut harness = Harness::new(&listener);
+        let (mut peer, ()) = tokio::join!(
+            accept(&listener),
+            harness.send(StartFrame::default().into())
+        );
+        drop(harness);
+        timeout(Duration::from_secs(2), async {
+            while let Some(Ok(message)) = peer.next().await {
+                if message.is_close() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the reader task outlived the dropped service");
     }
 }

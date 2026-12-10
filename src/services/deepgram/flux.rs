@@ -1,29 +1,80 @@
 // Copyright (c) 2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-use super::{now_iso8601, DeepgramSTTService, ErrorFrame, FrameEnum, Message, WsStream};
+use super::{now_iso8601, DeepgramSTTService, FrameEnum, Message};
 use crate::frames::{
     EagerTranscriptionFrame, InterimTranscriptionFrame, TranscriptionFrame,
     UserStartedSpeakingFrame, UserStoppedSpeakingFrame, UserTurnResponseCancelFrame,
 };
+use crate::services::{endpoint_url, ServiceError, WsStream};
 use crate::turns::eager::tag_stt_stream;
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// How long the provider may take to confirm a new connection.
+const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A message on the Flux (`/v2/listen`) stream.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum FluxMessage {
+    Connected,
+    TurnInfo(TurnInfo),
+    Error(ProviderError),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+struct TurnInfo {
+    event: TurnEvent,
+    #[serde(default)]
+    transcript: String,
+    #[serde(default)]
+    languages: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+enum TurnEvent {
+    StartOfTurn,
+    Update,
+    EagerEndOfTurn,
+    TurnResumed,
+    EndOfTurn,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProviderError {
+    code: Option<String>,
+    description: Option<String>,
+}
+
+impl From<ProviderError> for ServiceError {
+    fn from(error: ProviderError) -> Self {
+        ServiceError::Provider(format!(
+            "[{}] {}",
+            error.code.as_deref().unwrap_or("unknown"),
+            error.description.as_deref().unwrap_or("unknown error")
+        ))
+    }
+}
+
 pub(super) fn listen_url(
     service: &DeepgramSTTService,
-    mut url: reqwest::Url,
+    host: &str,
     eager: bool,
-) -> Result<reqwest::Url, String> {
+) -> Result<reqwest::Url, ServiceError> {
     if service.channels != 1 || service.encoding != "linear16" || service.sample_rate == 0 {
-        return Err("Deepgram Flux requires mono linear16 PCM with a positive sample rate".into());
+        return Err(ServiceError::Config(
+            "Deepgram Flux requires mono linear16 PCM with a positive sample rate".into(),
+        ));
     }
-    url.path_segments_mut()
-        .map_err(|_| "invalid Deepgram base URL")?
-        .pop_if_empty()
-        .extend(["v2", "listen"]);
+    let mut url = endpoint_url(host, &["v2", "listen"])?;
     {
         let mut query = url.query_pairs_mut();
         query
@@ -56,42 +107,39 @@ pub(super) fn listen_url(
     Ok(url)
 }
 
+/// Wait for the provider to accept the stream's settings.
 pub(super) async fn wait_for_connected(
     stream: &mut WsStream,
     cancelled: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), ServiceError> {
     let read = async {
         while let Some(packet) = stream.next().await {
-            let packet = packet.map_err(|e| format!("Flux confirmation failed: {e}"))?;
+            let packet = packet.map_err(|error| ServiceError::Receive(Box::new(error)))?;
             let raw = match &packet {
                 Message::Text(text) => text.as_bytes(),
                 Message::Binary(bytes) => bytes,
                 Message::Close(_) => break,
                 _ => continue,
             };
-            if let Ok(message) = serde_json::from_slice::<Value>(raw) {
-                match message["type"].as_str() {
-                    Some("Connected") => return Ok(()),
-                    Some("Error") => return Err(provider_error(&message)),
-                    _ => {}
-                }
+            match serde_json::from_slice(raw) {
+                Ok(FluxMessage::Connected) => return Ok(()),
+                Ok(FluxMessage::Error(error)) => return Err(error.into()),
+                Ok(FluxMessage::TurnInfo(_) | FluxMessage::Other) | Err(_) => {}
             }
         }
-        Err("Flux closed before confirming the connection".to_owned())
+        Err(ServiceError::Handshake(
+            "Flux closed before confirming the connection".into(),
+        ))
     };
     tokio::select! {
-        _ = cancelled.cancelled() => Err("Flux connection cancelled".to_owned()),
-        result = tokio::time::timeout(Duration::from_secs(10), read) =>
-            result.map_err(|_| "Flux did not send Connected within 10s".to_owned())?,
+        _ = cancelled.cancelled() => Err(ServiceError::Cancelled),
+        result = tokio::time::timeout(CONFIRMATION_TIMEOUT, read) => result.unwrap_or_else(|_| {
+            Err(ServiceError::Handshake(format!(
+                "Flux did not send Connected within {}s",
+                CONFIRMATION_TIMEOUT.as_secs()
+            )))
+        }),
     }
-}
-
-fn provider_error(message: &Value) -> String {
-    format!(
-        "Deepgram Flux error [{}]: {}",
-        message["code"].as_str().unwrap_or("unknown"),
-        message["description"].as_str().unwrap_or("unknown error")
-    )
 }
 
 /// Owns the turn state for one confirmed provider connection.
@@ -114,26 +162,36 @@ impl Turns {
         }
     }
 
-    /// A provider packet produces at most a final transcript and a stop.
-    pub(super) fn receive(&mut self, raw: &[u8], user_id: &str) -> Vec<FrameEnum> {
+    /// A provider packet produces at most a final transcript and a stop. An
+    /// error reported by the provider ends the connection.
+    pub(super) fn receive(
+        &mut self,
+        raw: &[u8],
+        user_id: &str,
+    ) -> Result<Vec<FrameEnum>, ServiceError> {
+        // The raw packet travels with each transcript, so parse the bytes
+        // once and read the typed view out of the parsed tree.
         let Ok(data) = serde_json::from_slice::<Value>(raw) else {
             tracing::warn!("Deepgram Flux: malformed response");
-            return vec![];
+            return Ok(vec![]);
         };
-        match data["type"].as_str() {
-            Some("Error") => return vec![ErrorFrame::new(provider_error(&data), true).into()],
-            Some("TurnInfo") => {}
-            _ => return vec![],
-        }
-        let text = data["transcript"].as_str().unwrap_or("");
-        let language = data["languages"]
-            .as_array()
-            .and_then(|langs| langs.first())
-            .and_then(Value::as_str)
-            .or(self.english_model.then_some("en"))
-            .map(str::to_owned);
-        match data["event"].as_str() {
-            Some("StartOfTurn") => {
+        let info = match FluxMessage::deserialize(&data) {
+            Ok(FluxMessage::TurnInfo(info)) => info,
+            Ok(FluxMessage::Error(error)) => return Err(error.into()),
+            Ok(FluxMessage::Connected | FluxMessage::Other) => return Ok(vec![]),
+            Err(_) => {
+                tracing::warn!("Deepgram Flux: malformed response");
+                return Ok(vec![]);
+            }
+        };
+        let text = info.transcript;
+        let language = info
+            .languages
+            .into_iter()
+            .next()
+            .or_else(|| self.english_model.then(|| "en".to_owned()));
+        let frames = match info.event {
+            TurnEvent::StartOfTurn => {
                 self.active = true;
                 let mut start = UserStartedSpeakingFrame::new();
                 if self.eager {
@@ -141,13 +199,13 @@ impl Turns {
                 }
                 vec![start.into()]
             }
-            Some("Update") if self.active && !text.is_empty() => {
+            TurnEvent::Update if self.active && !text.is_empty() => {
                 let mut frame = InterimTranscriptionFrame::new(text, user_id, now_iso8601());
                 frame.language = language;
                 frame.result = Some(data);
                 vec![frame.into()]
             }
-            Some("EagerEndOfTurn") if self.active && self.eager => {
+            TurnEvent::EagerEndOfTurn if self.active && self.eager => {
                 let mut frame = EagerTranscriptionFrame::new(text, user_id, now_iso8601());
                 tag_stt_stream(&mut frame.fields, self.stream);
                 self.prediction = Some(frame.fields.id);
@@ -155,8 +213,8 @@ impl Turns {
                 frame.result = Some(data);
                 vec![frame.into()]
             }
-            Some("TurnResumed") => self.withdraw().into_iter().collect(),
-            Some("EndOfTurn") if self.active => {
+            TurnEvent::TurnResumed => self.withdraw().into_iter().collect(),
+            TurnEvent::EndOfTurn if self.active => {
                 self.active = false;
                 self.prediction = None;
                 let mut frame = TranscriptionFrame::new(text, user_id, now_iso8601());
@@ -165,8 +223,12 @@ impl Turns {
                 frame.result = Some(data);
                 vec![frame.into(), UserStoppedSpeakingFrame::new().into()]
             }
-            _ => vec![],
-        }
+            TurnEvent::Update
+            | TurnEvent::EagerEndOfTurn
+            | TurnEvent::EndOfTurn
+            | TurnEvent::Other => vec![],
+        };
+        Ok(frames)
     }
 
     pub(super) fn withdraw(&mut self) -> Option<FrameEnum> {
@@ -176,48 +238,6 @@ impl Turns {
             cancel.into()
         })
     }
-}
-
-pub(super) async fn read(
-    mut stream: WsStream,
-    down: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-    up: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-    user_id: String,
-    transforms: crate::services::shared::transcription::TranscriptionTransforms,
-    mut turns: Turns,
-    stop: CancellationToken,
-) {
-    let error = 'receive: loop {
-        let packet = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return,
-            packet = stream.next() => packet,
-        };
-        let raw = match packet {
-            Some(Ok(Message::Text(ref text))) => text.as_bytes(),
-            Some(Ok(Message::Binary(ref bytes))) => bytes.as_slice(),
-            Some(Ok(Message::Close(_))) | None => {
-                break ErrorFrame::new("Deepgram Flux connection closed", true)
-            }
-            Some(Err(e)) => {
-                break ErrorFrame::new(format!("Deepgram Flux connection failed: {e}"), true)
-            }
-            _ => continue,
-        };
-        for mut frame in turns.receive(raw, &user_id) {
-            if let FrameEnum::Error(error) = frame {
-                break 'receive error;
-            }
-            transforms.apply(&mut frame).await;
-            if down.send(frame).is_err() {
-                return;
-            }
-        }
-    };
-    if let Some(cancel) = turns.withdraw() {
-        let _ = down.send(cancel);
-    }
-    let _ = up.send(error.into());
 }
 
 #[cfg(test)]
@@ -246,7 +266,9 @@ mod tests {
             );
             for event in run["events"].as_array().unwrap() {
                 let input = &event[0];
-                let frames = turns.receive(&serde_json::to_vec(input).unwrap(), "");
+                let frames = turns
+                    .receive(&serde_json::to_vec(input).unwrap(), "")
+                    .unwrap();
                 let observed: Vec<_> = frames
                     .into_iter()
                     .map(|frame| {

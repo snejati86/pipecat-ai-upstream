@@ -33,7 +33,13 @@ async fn main() {
     // Step 2: Generate speech
     let text = "Hello! This is a test of Cartesia Sonic three text to speech.";
     println!("2. Generating TTS for: \"{text}\"");
-    let frames = tts.run_tts(text).await;
+    let frames = match tts.run_tts(text).await {
+        Ok(frames) => frames,
+        Err(e) => {
+            eprintln!("   FAILED to synthesize: {e}");
+            return;
+        }
+    };
 
     println!("   Got {} frames back\n", frames.len());
 

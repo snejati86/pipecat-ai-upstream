@@ -9,10 +9,10 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::Serialize;
 
-use crate::frames::{ErrorFrame, FrameEnum, OutputAudioRawFrame, TTSStartedFrame, TTSStoppedFrame};
+use crate::frames::{FrameEnum, OutputAudioRawFrame, TTSStartedFrame, TTSStoppedFrame};
 use crate::processors::{FrameDirection, Processor, ProcessorContext, ProcessorWeight};
 use crate::services::shared::tts_text::{PronunciationProvider, TtsTextTransforms};
-use crate::services::{AIService, TTSService};
+use crate::services::{endpoint_url, AIService, ServiceError, TTSService, TtsError};
 use crate::utils::id::obj_id;
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,12 +132,8 @@ impl PlivoHttpTTSService {
         &self,
         text: &str,
         mut emit: impl FnMut(FrameEnum) + Send,
-    ) -> Result<(), String> {
-        let mut url = reqwest::Url::parse(&self.base_url).map_err(|err| err.to_string())?;
-        url.path_segments_mut()
-            .map_err(|_| "invalid Plivo base URL")?
-            .pop_if_empty()
-            .extend(["v1", "Account", &self.auth_id, "TTS"]);
+    ) -> Result<(), ServiceError> {
+        let url = endpoint_url(&self.base_url, &["v1", "Account", &self.auth_id, "TTS"])?;
         let sample_rate = self.sample_rate.unwrap_or(self.pipeline_sample_rate);
         let output_format = OutputFormat {
             container: "raw",
@@ -156,9 +152,9 @@ impl PlivoHttpTTSService {
         if let Some(client_ref) = &self.client_ref {
             request = request.header("client-ref", client_ref);
         }
-        let response = request.send().await.map_err(|err| err.to_string())?;
-        if !response.status().is_success() {
-            let status = response.status();
+        let response = request.send().await?;
+        let status = response.status();
+        if !status.is_success() {
             let api_id = response
                 .headers()
                 .get("api-id")
@@ -166,15 +162,16 @@ impl PlivoHttpTTSService {
                 .unwrap_or("unknown")
                 .to_owned();
             let reason = response.text().await.unwrap_or_default();
-            return Err(format!(
-                "Plivo returned {status} (request {api_id}): {reason}"
+            return Err(ServiceError::http(
+                status.as_u16(),
+                format!("request {api_id}: {reason}"),
             ));
         }
 
         let mut chunks = response.bytes_stream();
         let mut trailing_byte = None;
         while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(|err| err.to_string())?;
+            let chunk = chunk?;
             let mut audio = Vec::with_capacity(chunk.len() + 1);
             audio.extend(trailing_byte.take());
             audio.extend_from_slice(&chunk);
@@ -186,7 +183,9 @@ impl PlivoHttpTTSService {
             }
         }
         if trailing_byte.is_some() {
-            return Err("Plivo ended the PCM stream mid-sample".into());
+            return Err(ServiceError::Protocol(
+                "Plivo ended the PCM stream mid-sample".into(),
+            ));
         }
         Ok(())
     }
@@ -201,23 +200,24 @@ impl AIService for PlivoHttpTTSService {
 
 #[async_trait]
 impl TTSService for PlivoHttpTTSService {
-    async fn run_tts(&mut self, text: &str) -> Vec<FrameEnum> {
+    async fn run_tts(&mut self, text: &str) -> Result<Vec<FrameEnum>, TtsError> {
         self.run_tts_with_text_type(text, "sentence").await
     }
 
-    async fn run_tts_with_text_type(&mut self, source: &str, text_type: &str) -> Vec<FrameEnum> {
-        let text = match self.text_transforms.prepare(source, text_type).await {
-            Ok(Some(text)) => text,
-            Ok(None) => return Vec::new(),
-            Err(error) => return vec![error.into()],
+    async fn run_tts_with_text_type(
+        &mut self,
+        source: &str,
+        text_type: &str,
+    ) -> Result<Vec<FrameEnum>, TtsError> {
+        let prepared = self.text_transforms.prepare(source, text_type).await;
+        let Some(text) = prepared.map_err(|frame| TtsError::TextTransform(frame.error))? else {
+            return Ok(Vec::new());
         };
         let context_id = obj_id().to_string();
         let mut frames = vec![TTSStartedFrame::new(Some(context_id.clone())).into()];
-        if let Err(err) = self.stream_audio(&text, |audio| frames.push(audio)).await {
-            frames.push(ErrorFrame::new(err, false).into());
-        }
+        self.stream_audio(&text, |audio| frames.push(audio)).await?;
         frames.push(TTSStoppedFrame::new(Some(context_id)).into());
-        frames
+        Ok(frames)
     }
 }
 
@@ -280,8 +280,8 @@ impl Processor for PlivoHttpTTSService {
             _ = ctx.cancel_token().cancelled() => return,
             result = self.stream_audio(&text, |frame| ctx.send_downstream(frame)) => result,
         };
-        if let Err(err) = result {
-            ctx.send_upstream(ErrorFrame::new(err, false).into());
+        if let Err(error) = result {
+            ctx.send_upstream(error.error_frame("Plivo synthesis failed").into());
         }
         ctx.send_downstream(TTSStoppedFrame::new(Some(context_id)).into());
     }

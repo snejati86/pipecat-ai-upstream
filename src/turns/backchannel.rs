@@ -252,6 +252,13 @@ impl BotBackchannelTts {
                         _=job.interruption.cancelled(), if job.frame.interruptible=>continue,
                         output=service.run_tts_with_text_type(&job.frame.text, "backchannel")=>output,
                     };
+                    let frames = match frames {
+                        Ok(frames) => frames,
+                        Err(error) => {
+                            let _ = upstream.send(error.error_frame().into());
+                            continue;
+                        }
+                    };
                     let mut announce = true;
                     for mut f in frames {
                         let has_audio = match &mut f {
@@ -270,10 +277,6 @@ impl BotBackchannelTts {
                             FrameEnum::TTSStopped(a) => {
                                 a.interruptible = job.frame.interruptible;
                                 false
-                            }
-                            FrameEnum::Error(_) => {
-                                let _ = upstream.send(f);
-                                continue;
                             }
                             _ => false,
                         };

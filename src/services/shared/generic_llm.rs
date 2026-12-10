@@ -1056,10 +1056,6 @@ impl<P: LlmProtocol> AIService for GenericLlmService<P> {
         self.messages.clear();
         self.tool_context = ToolContext::default();
     }
-
-    async fn cancel(&mut self) {
-        debug!("{}LLMService cancelled", self.protocol.service_name());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,14 +1064,10 @@ impl<P: LlmProtocol> AIService for GenericLlmService<P> {
 
 #[async_trait]
 impl<P: LlmProtocol> LLMService for GenericLlmService<P> {
-    async fn run_inference(&mut self, messages: &[serde_json::Value]) -> Option<String> {
-        match self.complete(messages).await {
-            Ok(text) => text,
-            Err(error) => {
-                error!(%error, "run_inference failed");
-                None
-            }
-        }
+    async fn run_inference(&mut self, messages: &[serde_json::Value]) -> Result<String, LlmError> {
+        self.complete(messages)
+            .await?
+            .ok_or(LlmError::EmptyResponse)
     }
 }
 

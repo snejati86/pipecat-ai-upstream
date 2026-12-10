@@ -774,7 +774,8 @@ async fn ipa_dictionaries_reach_http_tts_peers_in_provider_markup() {
             for mut service in services {
                 let frames = service
                     .run_tts_with_text_type("**HEART**", "sentence")
-                    .await;
+                    .await
+                    .unwrap();
                 assert!(frames
                     .iter()
                     .any(|f| matches!(f, FrameEnum::OutputAudioRaw(_))));
@@ -843,7 +844,7 @@ async fn ipa_dictionaries_control_elevenlabs_websocket_requests() {
                     .text_transforms()
                     .add_pronunciations("*", [("heart", "hɑrt")])
                     .unwrap();
-                let frames = service.run_tts("HEART").await;
+                let frames = service.run_tts("HEART").await.unwrap();
                 assert!(frames
                     .iter()
                     .any(|f| matches!(f, FrameEnum::OutputAudioRaw(_))));

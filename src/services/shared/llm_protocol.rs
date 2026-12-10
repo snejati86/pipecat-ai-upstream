@@ -75,6 +75,9 @@ pub enum LlmError {
         service: &'static str,
         source: serde_json::Error,
     },
+    /// A one-shot response carried no text.
+    #[error("LLM response contained no text")]
+    EmptyResponse,
     /// The model produced tool-call arguments that are not valid JSON.
     #[error("Tool call {function_name} has malformed arguments: {source}")]
     ToolArguments {
@@ -96,9 +99,10 @@ impl LlmError {
             Self::Provider { code, .. } => {
                 code.map_or(ErrorCategory::Unknown, ErrorCategory::from_http_status)
             }
-            Self::Sse(_) | Self::Decode { .. } | Self::ToolArguments { .. } => {
-                ErrorCategory::Unknown
-            }
+            Self::Sse(_)
+            | Self::Decode { .. }
+            | Self::EmptyResponse
+            | Self::ToolArguments { .. } => ErrorCategory::Unknown,
         }
     }
 }

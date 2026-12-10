@@ -399,7 +399,7 @@ impl Processor for SemanticTurnClassifier {
                 })
                 .await
                 .ok()
-                .flatten();
+                .and_then(Result::ok);
                 let marker = result
                     .as_deref()
                     .and_then(|s| s.trim_start().chars().next());
