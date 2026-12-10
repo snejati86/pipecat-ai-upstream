@@ -201,13 +201,6 @@ pub trait LLMService: AIService {
     async fn run_inference(&mut self, messages: &[serde_json::Value]) -> Result<String, LlmError>;
 }
 
-/// Trait for Speech-to-Text services.
-#[async_trait]
-pub trait STTService: AIService {
-    /// Process audio data and return transcription frames.
-    async fn run_stt(&mut self, audio: &[u8]) -> Vec<FrameEnum>;
-}
-
 /// One-shot speech synthesis outside the pipeline's streaming path.
 #[async_trait]
 pub trait TTSService: AIService {

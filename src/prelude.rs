@@ -32,8 +32,10 @@ pub use crate::processors::aggregators::sentence::SentenceAggregator;
 pub use crate::processors::audio::input_mute::UserInputMuteProcessor;
 pub use crate::processors::tools::{ToolExecutor, ToolOptions};
 pub use crate::processors::{FrameDirection, Processor, ProcessorContext, ProcessorWeight};
-pub use crate::serializers::{FrameSerializer, SerializedFrame};
-pub use crate::services::{AIService, LLMService, STTService, TTSService};
+pub use crate::serializers::{
+    Deserialized, FrameSerializer, SerializedFrame, SerializerError, WireData,
+};
+pub use crate::services::{AIService, LLMService, LlmError, ServiceError, TTSService, TtsError};
 pub use crate::session::SessionParams;
 pub use crate::turns::user_start::vad_strategy::VADUserTurnStartStrategy;
 pub use crate::turns::user_start::wake_phrase::WakePhraseUserTurnStartStrategy;
