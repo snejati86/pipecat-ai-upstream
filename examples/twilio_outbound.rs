@@ -232,13 +232,16 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
         tracing::info!("Smart Turn v3 enabled");
     }
 
-    processors.push(Box::new(stt));
-    processors.push(Box::new(VADUserTurnStartStrategy::new()));
-    processors.push(Box::new(pair.user_aggregator));
-    processors.push(Box::new(llm));
-    processors.push(Box::new(SentenceAggregator::new()));
-    processors.push(Box::new(pair.assistant_aggregator));
-    processors.push(Box::new(tts));
+    let core: [Box<dyn Processor>; 7] = [
+        Box::new(stt),
+        Box::new(VADUserTurnStartStrategy::new()),
+        Box::new(pair.user_aggregator),
+        Box::new(llm),
+        Box::new(SentenceAggregator::new()),
+        Box::new(pair.assistant_aggregator),
+        Box::new(tts),
+    ];
+    processors.extend(core);
 
     // Step 3: Run the session (handles reader/writer tasks, lifecycle, shutdown)
     let params = SessionParams {
