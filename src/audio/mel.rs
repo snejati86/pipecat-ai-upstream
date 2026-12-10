@@ -10,9 +10,12 @@
 //! - Hann window
 //! - Log-scaled and normalized
 
+use std::mem;
+use std::sync::Arc;
+
 use ndarray::Array2;
 use rustfft::num_complex::Complex;
-use rustfft::FftPlanner;
+use rustfft::{Fft, FftPlanner};
 
 /// FFT window size (25ms at 16kHz).
 const N_FFT: usize = 400;
@@ -74,19 +77,34 @@ fn mel_filterbank() -> Vec<Vec<(usize, f64)>> {
 }
 
 /// Mel spectrogram computation engine.
+///
+/// The working buffers are kept between calls, so repeated calls allocate
+/// only the returned array.
 pub struct MelSpectrogram {
-    fft_planner: FftPlanner<f64>,
+    fft: Arc<dyn Fft<f64>>,
     hann: Vec<f64>,
     filterbank: Vec<Vec<(usize, f64)>>,
+    /// A short clip left-padded with silence to the Smart Turn window.
+    clip: Vec<f32>,
+    /// Normalized samples with reflect padding on both sides.
+    padded: Vec<f64>,
+    /// One windowed frame, transformed in place.
+    spectrum: Vec<Complex<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
 }
 
 impl MelSpectrogram {
     /// Create a new mel spectrogram engine.
     pub fn new() -> Self {
+        let fft = FftPlanner::new().plan_fft_forward(N_FFT);
         Self {
-            fft_planner: FftPlanner::new(),
             hann: hann_window(N_FFT),
             filterbank: mel_filterbank(),
+            clip: Vec::new(),
+            padded: Vec::new(),
+            spectrum: vec![Complex::default(); N_FFT],
+            fft_scratch: vec![Complex::default(); fft.get_inplace_scratch_len()],
+            fft,
         }
     }
 
@@ -110,9 +128,13 @@ impl MelSpectrogram {
         if audio.len() >= WINDOW_SAMPLES {
             return self.features(&audio[audio.len() - WINDOW_SAMPLES..], MAX_FRAMES);
         }
-        let mut padded = vec![0.0; WINDOW_SAMPLES];
-        padded[WINDOW_SAMPLES - audio.len()..].copy_from_slice(audio);
-        self.features(&padded, MAX_FRAMES)
+        let mut clip = mem::take(&mut self.clip);
+        clip.clear();
+        clip.resize(WINDOW_SAMPLES - audio.len(), 0.0);
+        clip.extend_from_slice(audio);
+        let features = self.features(&clip, MAX_FRAMES);
+        self.clip = clip;
+        features
     }
 
     fn features(&mut self, audio: &[f32], num_frames: usize) -> Array2<f32> {
@@ -124,36 +146,34 @@ impl MelSpectrogram {
             .sum::<f64>()
             / count) as f32;
         let scale = (variance + 1e-7).sqrt();
-        let normalized: Vec<_> = audio
-            .iter()
-            .map(|x| f64::from((x - mean) / scale))
-            .collect();
 
         // Center each FFT window on a hop boundary. Reflect padding excludes the
         // endpoints, just like NumPy's reflect mode, including for short clips.
-        let last = normalized.len() - 1;
+        let last = audio.len() - 1;
         let period = 2 * last.max(1);
-        let padded: Vec<_> = (0..normalized.len() + N_FFT)
-            .map(|i| {
-                let distance = i.abs_diff(N_FFT / 2) % period;
-                normalized[distance.min(period - distance).min(last)]
-            })
-            .collect();
+        self.padded.clear();
+        self.padded.extend((0..audio.len() + N_FFT).map(|i| {
+            let distance = i.abs_diff(N_FFT / 2) % period;
+            let sample = audio[distance.min(period - distance).min(last)];
+            f64::from((sample - mean) / scale)
+        }));
 
-        let fft = self.fft_planner.plan_fft_forward(N_FFT);
-        let mut window = vec![Complex::default(); N_FFT];
-        let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
         let mut power = [0.0; N_FFT / 2 + 1];
         let mut log_mel = Array2::zeros((N_MELS, num_frames));
         let mut peak = f32::NEG_INFINITY;
         for frame in 0..num_frames {
             let start = frame * HOP_LENGTH;
-            for ((bin, &weight), &sample) in window.iter_mut().zip(&self.hann).zip(&padded[start..])
+            for ((bin, &weight), &sample) in self
+                .spectrum
+                .iter_mut()
+                .zip(&self.hann)
+                .zip(&self.padded[start..])
             {
                 *bin = Complex::new(sample * weight, 0.0);
             }
-            fft.process_with_scratch(&mut window, &mut scratch);
-            for (p, bin) in power.iter_mut().zip(&window) {
+            self.fft
+                .process_with_scratch(&mut self.spectrum, &mut self.fft_scratch);
+            for (p, bin) in power.iter_mut().zip(&self.spectrum) {
                 *p = bin.norm_sqr();
             }
             for (mel, weights) in self.filterbank.iter().enumerate() {
