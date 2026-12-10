@@ -2528,7 +2528,7 @@ mod connection_tests {
             Self {
                 tts: ElevenLabsTTSService::new("key", "voice")
                     .with_ws_url(format!("ws://{address}")),
-                ctx: ProcessorContext::new(down, up, CancellationToken::new(), 1),
+                ctx: ProcessorContext::new(down, up, CancellationToken::new()),
                 out,
                 errors,
             }
@@ -2802,7 +2802,7 @@ mod connection_tests {
             .with_base_url(format!("http://{address}"));
         let (down, _out) = mpsc::unbounded_channel();
         let (up, _errors) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(down, up, CancellationToken::new());
         let interruption = ctx.interruption_token().clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;

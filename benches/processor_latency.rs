@@ -86,7 +86,7 @@ async fn main() {
         let mut proc = UpperCase::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (utx, _urx) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new());
 
         let start = Instant::now();
         for _ in 0..ITERATIONS {

@@ -21,7 +21,7 @@
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -259,9 +259,6 @@ fn priority_channel(data_capacity: usize) -> (PrioritySender, PriorityReceiver) 
 // ChannelPipeline
 // ---------------------------------------------------------------------------
 
-/// Generation counter for pipeline reconfiguration.
-static GENERATION: AtomicU64 = AtomicU64::new(1);
-
 /// Why a pipeline flush could not complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FlushError {
@@ -309,8 +306,6 @@ pub struct ChannelPipeline {
     join_set: JoinSet<()>,
     /// Cancellation token for cooperative shutdown.
     cancel_token: CancellationToken,
-    /// Generation ID for this pipeline instance.
-    generation_id: u64,
     setup_progress: watch::Receiver<SetupProgress>,
 }
 
@@ -346,7 +341,6 @@ impl ChannelPipeline {
         } = options;
         let cancel_token = CancellationToken::new();
         let setup_complete = CancellationToken::new();
-        let generation_id = GENERATION.fetch_add(1, Ordering::Relaxed);
         let mut join_set = JoinSet::new();
         let n = processors.len();
         let time_origin = Instant::now();
@@ -398,7 +392,6 @@ impl ChannelPipeline {
                 upstream_rx: Some(upstream_rx),
                 join_set,
                 cancel_token,
-                generation_id,
                 setup_progress,
             };
         }
@@ -459,8 +452,7 @@ impl ChannelPipeline {
             // channels between process() calls.
             let (output_tx, output) = mpsc::unbounded_channel();
             let (upstream_output_tx, upstream_output) = mpsc::unbounded_channel();
-            let mut ctx =
-                ProcessorContext::new(output_tx, upstream_output_tx, token.clone(), generation_id);
+            let mut ctx = ProcessorContext::new(output_tx, upstream_output_tx, token.clone());
             ctx.tracing_context = tracing_context.clone();
 
             let name: Arc<str> = processor.name().into();
@@ -581,7 +573,6 @@ impl ChannelPipeline {
             upstream_rx: pipeline_upstream_rx,
             join_set,
             cancel_token,
-            generation_id,
             setup_progress,
         }
     }
@@ -628,11 +619,6 @@ impl ChannelPipeline {
     /// Get the cancellation token.
     pub fn cancel_token(&self) -> &CancellationToken {
         &self.cancel_token
-    }
-
-    /// Get the generation ID.
-    pub fn generation_id(&self) -> u64 {
-        self.generation_id
     }
 
     /// Send a frame into the pipeline.
@@ -1264,7 +1250,6 @@ mod tests {
         let pipeline = ChannelPipeline::new(procs);
 
         assert!(!pipeline.cancel_token().is_cancelled());
-        assert!(pipeline.generation_id() > 0);
 
         pipeline.shutdown().await;
         // After shutdown, cancel token is cancelled

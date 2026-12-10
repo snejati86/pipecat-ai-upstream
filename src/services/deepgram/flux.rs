@@ -355,7 +355,7 @@ mod tests {
             });
             let (down_tx, mut down) = mpsc::unbounded_channel();
             let (up_tx, mut up) = mpsc::unbounded_channel();
-            let ctx = ProcessorContext::new(down_tx, up_tx, CancellationToken::new(), 0);
+            let ctx = ProcessorContext::new(down_tx, up_tx, CancellationToken::new());
             let mut stt = DeepgramSTTService::flux("key")
                 .with_eager_end_of_turn(true)
                 .with_base_url(format!("ws://{address}"));

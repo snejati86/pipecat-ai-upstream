@@ -121,7 +121,7 @@ async fn exchange(
 ) -> Exchange {
     let (down, downstream) = mpsc::unbounded_channel();
     let (up, upstream) = mpsc::unbounded_channel();
-    let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+    let ctx = ProcessorContext::new(down, up, CancellationToken::new());
     let turn = LLMMessagesAppendFrame::new(vec![json!({"role":"user","content":"go"})]);
     let (request, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
@@ -366,7 +366,7 @@ async fn an_unreachable_provider_is_a_connectivity_error() {
     let mut service = OpenAILLMService::new("key", "model").with_base_url(url);
     let (down, downstream) = mpsc::unbounded_channel();
     let (up, upstream) = mpsc::unbounded_channel();
-    let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+    let ctx = ProcessorContext::new(down, up, CancellationToken::new());
     let turn = LLMMessagesAppendFrame::new(vec![json!({"role":"user","content":"go"})]);
 
     service
@@ -401,7 +401,7 @@ async fn a_model_chosen_after_construction_names_the_processor_request_and_metri
 
     let (down, _downstream) = mpsc::unbounded_channel();
     let (up, _upstream) = mpsc::unbounded_channel();
-    let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+    let ctx = ProcessorContext::new(down, up, CancellationToken::new());
     let start = StartFrame {
         enable_metrics: true,
         ..StartFrame::default()

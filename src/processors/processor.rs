@@ -74,9 +74,6 @@ pub struct ProcessorContext {
     /// while this processor's process() is running. Processors can use this
     /// in `tokio::select!` inside long-running loops to break out early.
     interruption_token: CancellationToken,
-    /// Generation ID — incremented on pipeline reconfiguration.
-    /// Processors can use this to invalidate cached state.
-    generation_id: u64,
     pub(crate) tracing_context: Option<crate::observers::TracingContext>,
 }
 
@@ -86,14 +83,12 @@ impl ProcessorContext {
         downstream_tx: mpsc::UnboundedSender<FrameEnum>,
         upstream_tx: mpsc::UnboundedSender<FrameEnum>,
         cancel_token: CancellationToken,
-        generation_id: u64,
     ) -> Self {
         Self {
             downstream_tx,
             upstream_tx,
             cancel_token,
             interruption_token: CancellationToken::new(),
-            generation_id,
             tracing_context: None,
         }
     }
@@ -104,7 +99,7 @@ impl ProcessorContext {
         downstream_tx: mpsc::UnboundedSender<FrameEnum>,
         upstream_tx: mpsc::UnboundedSender<FrameEnum>,
     ) -> Self {
-        Self::new(downstream_tx, upstream_tx, CancellationToken::new(), 1)
+        Self::new(downstream_tx, upstream_tx, CancellationToken::new())
     }
 
     /// Send a frame downstream (input → output direction).
@@ -167,11 +162,6 @@ impl ProcessorContext {
         self.interruption_token = token;
     }
 
-    /// Get the current generation ID.
-    pub fn generation_id(&self) -> u64 {
-        self.generation_id
-    }
-
     /// Get a clone of the downstream sender for use by background tasks.
     ///
     /// Background tasks (e.g., WebSocket reader loops) can use this to push
@@ -190,7 +180,6 @@ impl ProcessorContext {
 impl fmt::Debug for ProcessorContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProcessorContext")
-            .field("generation_id", &self.generation_id)
             .field("cancelled", &self.cancel_token.is_cancelled())
             .field("interrupted", &self.interruption_token.is_cancelled())
             .finish()
@@ -292,7 +281,7 @@ mod tests {
     async fn test_context_send_downstream() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_utx, _urx) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(tx, _utx, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(tx, _utx, CancellationToken::new());
 
         ctx.send_downstream(FrameEnum::End(EndFrame::new()));
 
@@ -304,7 +293,7 @@ mod tests {
     async fn test_context_send_upstream() {
         let (_dtx, _drx) = mpsc::unbounded_channel();
         let (utx, mut urx) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(_dtx, utx, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(_dtx, utx, CancellationToken::new());
 
         ctx.send_upstream(FrameEnum::End(EndFrame::new()));
 
@@ -317,10 +306,9 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let (utx, _urx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let ctx = ProcessorContext::new(tx, utx, cancel.clone(), 42);
+        let ctx = ProcessorContext::new(tx, utx, cancel.clone());
 
         assert!(!ctx.is_cancelled());
-        assert_eq!(ctx.generation_id(), 42);
 
         cancel.cancel();
         assert!(ctx.is_cancelled());
@@ -330,10 +318,9 @@ mod tests {
     fn test_context_debug() {
         let (tx, _rx) = mpsc::unbounded_channel::<FrameEnum>();
         let (utx, _urx) = mpsc::unbounded_channel::<FrameEnum>();
-        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new(), 5);
+        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new());
         let debug = format!("{:?}", ctx);
-        assert!(debug.contains("generation_id"));
-        assert!(debug.contains("5"));
+        assert!(debug.contains("cancelled: false"));
     }
 
     // -- Processor trait tests ------------------------------------------------
@@ -394,7 +381,7 @@ mod tests {
         let mut proc = UpperCaseProcessor::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (utx, _urx) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new());
 
         let frame = FrameEnum::Text(TextFrame::new("hello world"));
         proc.process(frame, FrameDirection::Downstream, &ctx).await;
@@ -411,7 +398,7 @@ mod tests {
         let mut proc = UpperCaseProcessor::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (utx, _urx) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new());
 
         let frame = FrameEnum::End(EndFrame::new());
         proc.process(frame, FrameDirection::Downstream, &ctx).await;
@@ -446,7 +433,7 @@ mod tests {
     fn test_context_interruption_token_initial_state() {
         let (tx, _rx) = mpsc::unbounded_channel::<FrameEnum>();
         let (utx, _urx) = mpsc::unbounded_channel::<FrameEnum>();
-        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new());
         assert!(!ctx.is_interrupted());
     }
 
@@ -454,7 +441,7 @@ mod tests {
     fn test_context_interruption_token_cancel() {
         let (tx, _rx) = mpsc::unbounded_channel::<FrameEnum>();
         let (utx, _urx) = mpsc::unbounded_channel::<FrameEnum>();
-        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new());
 
         let token = ctx.interruption_token().clone();
         assert!(!ctx.is_interrupted());
@@ -467,7 +454,7 @@ mod tests {
     fn test_context_set_interruption_token() {
         let (tx, _rx) = mpsc::unbounded_channel::<FrameEnum>();
         let (utx, _urx) = mpsc::unbounded_channel::<FrameEnum>();
-        let mut ctx = ProcessorContext::new(tx, utx, CancellationToken::new(), 1);
+        let mut ctx = ProcessorContext::new(tx, utx, CancellationToken::new());
 
         // Cancel the initial token
         ctx.interruption_token().clone().cancel();
@@ -485,14 +472,13 @@ mod tests {
         let ctx = ProcessorContext::for_test(tx, utx);
         assert!(!ctx.is_cancelled());
         assert!(!ctx.is_interrupted());
-        assert_eq!(ctx.generation_id(), 1);
     }
 
     #[test]
     fn test_context_debug_includes_interrupted() {
         let (tx, _rx) = mpsc::unbounded_channel::<FrameEnum>();
         let (utx, _urx) = mpsc::unbounded_channel::<FrameEnum>();
-        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new(), 5);
+        let ctx = ProcessorContext::new(tx, utx, CancellationToken::new());
         let debug = format!("{:?}", ctx);
         assert!(debug.contains("interrupted"));
     }

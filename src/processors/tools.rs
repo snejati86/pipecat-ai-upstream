@@ -511,7 +511,7 @@ mod tests {
             .contains("ASYNC TOOL CANCELLATION"));
         let (down, _) = mpsc::unbounded_channel();
         let (up, mut received) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(down, up, CancellationToken::new());
         let call = |name: &str, id: &str, args: Value| FunctionCallFromLLM {
             function_name: name.into(),
             tool_call_id: id.into(),

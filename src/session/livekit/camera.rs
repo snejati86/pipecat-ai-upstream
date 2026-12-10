@@ -501,7 +501,7 @@ mod tests {
         let mut processor = input.processor();
         let (down, mut errors) = tokio::sync::mpsc::unbounded_channel();
         let (up, _) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(down, up, tokio_util::sync::CancellationToken::new(), 0);
+        let ctx = ProcessorContext::new(down, up, tokio_util::sync::CancellationToken::new());
         for source in [None, Some("screenVideo".to_owned())] {
             let mut request = UserImageRequestFrame::new("alice".into());
             request.video_source = source;

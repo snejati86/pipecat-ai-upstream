@@ -1036,7 +1036,7 @@ mod tests {
     ) {
         let (dtx, drx) = mpsc::unbounded_channel();
         let (utx, urx) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(dtx, utx, tokio_util::sync::CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(dtx, utx, tokio_util::sync::CancellationToken::new());
         (ctx, drx, urx)
     }
 

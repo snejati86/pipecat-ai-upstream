@@ -432,7 +432,7 @@ mod tests {
             Self {
                 processor,
                 script,
-                ctx: ProcessorContext::new(down_tx, up_tx, CancellationToken::new(), 1),
+                ctx: ProcessorContext::new(down_tx, up_tx, CancellationToken::new()),
                 down,
                 up,
             }

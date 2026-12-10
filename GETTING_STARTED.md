@@ -371,7 +371,7 @@ use pipecat::prelude::*;
 async fn test_upper_case() {
     let (dtx, mut drx) = mpsc::unbounded_channel();
     let (utx, _urx) = mpsc::unbounded_channel();
-    let ctx = ProcessorContext::new(dtx, utx, CancellationToken::new(), 1);
+    let ctx = ProcessorContext::new(dtx, utx, CancellationToken::new());
 
     let mut proc = UpperCaseProcessor::new();
     proc.process(

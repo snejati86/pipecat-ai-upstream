@@ -1308,7 +1308,7 @@ mod supervision_tests {
             .with_base_url(format!("ws://{address}"));
         let (down, mut out) = mpsc::unbounded_channel();
         let (up, mut errors) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(down, up, CancellationToken::new());
         timeout(Duration::from_secs(10), async {
             stt.process(
                 StartFrame::default().into(),
@@ -1365,7 +1365,7 @@ mod supervision_tests {
         let mut stt = DeepgramSTTService::new("fake").with_base_url(format!("ws://{address}"));
         let (down, _out) = mpsc::unbounded_channel();
         let (up, _errors) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(down, up, CancellationToken::new());
         stt.process(
             StartFrame::default().into(),
             FrameDirection::Downstream,

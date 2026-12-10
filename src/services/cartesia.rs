@@ -1773,7 +1773,7 @@ mod connection_tests {
             let (up, errors) = mpsc::unbounded_channel();
             Self {
                 tts: CartesiaTTSService::new("key", "voice").with_ws_url(url),
-                ctx: ProcessorContext::new(down, up, CancellationToken::new(), 1),
+                ctx: ProcessorContext::new(down, up, CancellationToken::new()),
                 out,
                 errors,
             }

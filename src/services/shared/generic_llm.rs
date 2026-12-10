@@ -1006,17 +1006,14 @@ impl<P: LlmProtocol> Processor for GenericLlmService<P> {
                 self.extensions.send(frame, direction, ctx).await;
             }
 
-            FrameEnum::UserStartedSpeaking(_)
-            | FrameEnum::UserStoppedSpeaking(_)
-            | FrameEnum::BotStartedSpeaking(_)
-            | FrameEnum::BotStoppedSpeaking(_) => {
-                match &frame {
-                    FrameEnum::UserStartedSpeaking(_) => self.user_speaking = true,
-                    FrameEnum::UserStoppedSpeaking(_) => self.user_speaking = false,
-                    FrameEnum::BotStartedSpeaking(_) => self.bot_speaking = true,
-                    FrameEnum::BotStoppedSpeaking(_) => self.bot_speaking = false,
-                    _ => unreachable!(),
-                }
+            FrameEnum::UserStartedSpeaking(_) | FrameEnum::UserStoppedSpeaking(_) => {
+                self.user_speaking = matches!(frame, FrameEnum::UserStartedSpeaking(_));
+                self.extensions.send(frame, direction, ctx).await;
+                self.resume_tool_inference(ctx).await;
+            }
+
+            FrameEnum::BotStartedSpeaking(_) | FrameEnum::BotStoppedSpeaking(_) => {
+                self.bot_speaking = matches!(frame, FrameEnum::BotStartedSpeaking(_));
                 self.extensions.send(frame, direction, ctx).await;
                 self.resume_tool_inference(ctx).await;
             }
@@ -1091,7 +1088,7 @@ mod extension_tests {
 
         let (down, mut downstream) = mpsc::unbounded_channel();
         let (up, mut upstream) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(down, up, CancellationToken::new());
         let mut file = UserFileRawFrame::new(
             "application/pdf".into(),
             FileSource::Bytes("data:application/pdf;base64,JVBERg==".into()),
@@ -1175,7 +1172,7 @@ mod extension_tests {
         assert!(!llm.add_extension(Emphasis(events.clone())).await);
         let (down, mut output) = mpsc::unbounded_channel();
         let (up, _) = mpsc::unbounded_channel();
-        let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+        let ctx = ProcessorContext::new(down, up, CancellationToken::new());
         llm.process(
             TextFrame::new("test").into(),
             FrameDirection::Downstream,

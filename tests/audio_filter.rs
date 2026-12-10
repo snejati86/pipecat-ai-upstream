@@ -72,7 +72,7 @@ fn channels() -> (
     let (down, downstream) = mpsc::unbounded_channel();
     let (up, upstream) = mpsc::unbounded_channel();
     (
-        ProcessorContext::new(down, up, CancellationToken::new(), 0),
+        ProcessorContext::new(down, up, CancellationToken::new()),
         downstream,
         upstream,
     )

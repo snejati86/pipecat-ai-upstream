@@ -44,7 +44,7 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 
 - **Processor** (`src/processors/processor.rs`): Core processing trait (`Send`, not `Sync`: a processor is only driven through `&mut self` from its own task). Each processor receives `FrameEnum` frames, processes them, and sends results via `ProcessorContext` channels. Implement `name()`, `id()`, and `process()`.
 
-- **ProcessorContext** (`src/processors/processor.rs`): Carries channel senders (`send_downstream()`, `send_upstream()`, `send()`), cancellation/interruption tokens, and generation ID. Passed to `process()` by reference.
+- **ProcessorContext** (`src/processors/processor.rs`): Carries channel senders (`send_downstream()`, `send_upstream()`, `send()`) and cancellation/interruption tokens. Passed to `process()` by reference.
 
 - **ProcessorWeight** (`src/processors/processor.rs`): Categorizes processor cost — `Light` (< 1ms), `Standard` (1-10ms), `Heavy` (> 10ms, network-bound). Used by the pipeline scheduler for interruption handling.
 
@@ -90,7 +90,7 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 - **Linting**: Use `cargo clippy`
 - **Type hints**: Required for public APIs
 - **Docstrings**: Use `///` doc comments with examples where helpful
-- **Error handling**: Use `thiserror` for error types; no `Result<_, String>` or `Box<dyn Error>` in library code. Push `ErrorFrame` on service failures.
+- **Error handling**: Use `thiserror` for error types; no `Result<_, String>` or `Box<dyn Error>` in library code. Two boundaries are exceptions: a tool handler returns `Result<Value, String>` because its error text is the result the model reads, and `FilterError` erases the error of an application-supplied audio filter. Push `ErrorFrame` on service failures.
 
 ### Writing a Custom Processor
 
@@ -141,7 +141,7 @@ use tokio_util::sync::CancellationToken;
 async fn test_my_processor() {
     let (dtx, mut drx) = mpsc::unbounded_channel();
     let (utx, mut _urx) = mpsc::unbounded_channel();
-    let ctx = ProcessorContext::new(dtx, utx, CancellationToken::new(), 1);
+    let ctx = ProcessorContext::new(dtx, utx, CancellationToken::new());
 
     let mut proc = MyProcessor::new();
     proc.process(
