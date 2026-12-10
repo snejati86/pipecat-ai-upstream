@@ -778,4 +778,60 @@ mod tests {
             matches!(decoded(&ready), Some(Message::Ready { runner, worker }) if runner == "runner" && worker == "child")
         );
     }
+
+    #[test]
+    fn registry_and_job_encoders_emit_pinned_bytes() {
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        let words = Map::from_iter([
+            ("words".to_owned(), json!(["hello", "again"])),
+            ("a".to_owned(), json!(1)),
+        ]);
+        let two = vec![("idle".into(), false), ("active".into(), true)];
+        assert_eq!(
+            text(snapshot("runner", two).unwrap()),
+            r#"{"__data__":{"runner":"runner","source":"runner","target":null,"workers":[{"__data__":{"active":false,"bridged":true,"name":"idle","parent":null,"started_at":null},"__type__":"pipecat.registry.types.WorkerRegistryEntry"},{"__data__":{"active":true,"bridged":true,"name":"active","parent":null,"started_at":null},"__type__":"pipecat.registry.types.WorkerRegistryEntry"}]},"__type__":"pipecat.bus.messages.BusWorkerRegistryMessage"}"#
+        );
+        assert_eq!(
+            text(snapshot("runner", vec![]).unwrap()),
+            r#"{"__data__":{"runner":"runner","source":"runner","target":null,"workers":[]},"__type__":"pipecat.bus.messages.BusWorkerRegistryMessage"}"#
+        );
+        let request =
+            |payload| text(job_request("caller", "worker", "job-9", "summary", payload).unwrap());
+        assert_eq!(
+            request(Some(words.clone())),
+            r#"{"__data__":{"job_id":"job-9","job_name":"summary","payload":{"a":1,"words":["hello","again"]},"source":"caller","target":"worker"},"__type__":"pipecat.bus.messages.BusJobRequestMessage"}"#
+        );
+        assert_eq!(
+            request(None),
+            r#"{"__data__":{"job_id":"job-9","job_name":"summary","payload":null,"source":"caller","target":"worker"},"__type__":"pipecat.bus.messages.BusJobRequestMessage"}"#
+        );
+        assert_eq!(
+            text(job_cancel("caller", "worker", "job-9", "timed out").unwrap()),
+            r#"{"__data__":{"job_id":"job-9","reason":"timed out","source":"caller","target":"worker"},"__type__":"pipecat.bus.messages.BusJobCancelMessage"}"#
+        );
+        let update =
+            |urgent, body| text(job_update("worker", "caller", "job-9", urgent, body).unwrap());
+        assert_eq!(
+            update(false, Some(words.clone())),
+            r#"{"__data__":{"job_id":"job-9","source":"worker","target":"caller","update":{"a":1,"words":["hello","again"]}},"__type__":"pipecat.bus.messages.BusJobUpdateMessage"}"#
+        );
+        assert_eq!(
+            update(true, None),
+            r#"{"__data__":{"job_id":"job-9","source":"worker","target":"caller","update":null},"__type__":"pipecat.bus.messages.BusJobUpdateUrgentMessage"}"#
+        );
+        assert_eq!(
+            text(job_update_request("caller", "worker", "job-9").unwrap()),
+            r#"{"__data__":{"job_id":"job-9","source":"caller","target":"worker"},"__type__":"pipecat.bus.messages.BusJobUpdateRequestMessage"}"#
+        );
+        let response =
+            |status, body| text(job_response("worker", "caller", "job-9", status, body).unwrap());
+        assert_eq!(
+            response(JobStatus::Completed, Some(words)),
+            r#"{"__data__":{"job_id":"job-9","response":{"a":1,"words":["hello","again"]},"source":"worker","status":{"__data__":"COMPLETED","__type__":"pipecat.pipeline.job_context.JobStatus"},"target":"caller"},"__type__":"pipecat.bus.messages.BusJobResponseMessage"}"#
+        );
+        assert_eq!(
+            response(JobStatus::Error, None),
+            r#"{"__data__":{"job_id":"job-9","response":null,"source":"worker","status":{"__data__":"ERROR","__type__":"pipecat.pipeline.job_context.JobStatus"},"target":"caller"},"__type__":"pipecat.bus.messages.BusJobResponseMessage"}"#
+        );
+    }
 }

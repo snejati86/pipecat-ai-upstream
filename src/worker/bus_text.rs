@@ -486,4 +486,46 @@ mod tests {
             io::ErrorKind::Unsupported
         );
     }
+
+    #[test]
+    fn frame_and_proxy_registry_encoders_emit_pinned_bytes() {
+        let encoded = |frame: FrameEnum, direction| {
+            String::from_utf8(encode_frame("sender", "receiver", &frame, direction).unwrap())
+                .unwrap()
+        };
+        let (up, down) = (FrameDirection::Upstream, FrameDirection::Downstream);
+        let mut text = TextFrame::new(" Hei!");
+        text.set_pts(Some(1024));
+        text.metadata_mut().insert("turn".into(), json!(1));
+        text.metadata_mut()
+            .insert("tags".into(), json!(["fi", "en"]));
+        text.set_transport_source(Some("mic".into()));
+        text.set_transport_destination(Some("left".into()));
+        text.skip_tts = Some(false);
+        assert_eq!(
+            encoded(text.into(), up),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"UPSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"append_to_context":true,"includes_inter_frame_spaces":false,"interruptible":true,"metadata":{"tags":["fi","en"],"turn":1},"pts":1024,"skip_tts":false,"text":" Hei!","transport_destination":"left","transport_source":"mic"},"__type__":"pipecat.frames.frames.TextFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            encoded(TextFrame::new("x").into(), down),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"DOWNSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"append_to_context":true,"includes_inter_frame_spaces":false,"interruptible":true,"metadata":{},"pts":null,"skip_tts":null,"text":"x","transport_destination":null,"transport_source":null},"__type__":"pipecat.frames.frames.TextFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            encoded(LLMTextFrame::new(" delta".into()).into(), down),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"DOWNSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"append_to_context":true,"includes_inter_frame_spaces":true,"interruptible":true,"metadata":{},"pts":null,"skip_tts":null,"text":" delta","transport_destination":null,"transport_source":null},"__type__":"pipecat.frames.frames.LLMTextFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            encoded(LLMFullResponseStartFrame::new().into(), down),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"DOWNSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"interruptible":true,"metadata":{},"pts":null,"skip_tts":null,"transport_destination":null,"transport_source":null},"__type__":"pipecat.frames.frames.LLMFullResponseStartFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            encoded(LLMFullResponseEndFrame::new().into(), up),
+            r#"{"__data__":{"bridge":null,"direction":{"__data__":"UPSTREAM","__type__":"pipecat.processors.frame_processor.FrameDirection"},"frame":{"__data__":{"interruptible":true,"metadata":{},"pts":null,"skip_tts":null,"transport_destination":null,"transport_source":null},"__type__":"pipecat.frames.frames.LLMFullResponseEndFrame"},"source":"sender","target":"receiver"},"__type__":"pipecat.bus.messages.BusFrameMessage"}"#
+        );
+        assert_eq!(
+            String::from_utf8(proxy_registry("rs-proxy", "rs-runner", "rs-worker").unwrap())
+                .unwrap(),
+            r#"{"__data__":{"runner":"rs-runner","source":"rs-proxy","target":null,"workers":[{"__data__":{"active":false,"bridged":false,"name":"rs-worker","parent":null,"started_at":null},"__type__":"pipecat.registry.types.WorkerRegistryEntry"}]},"__type__":"pipecat.bus.messages.BusWorkerRegistryMessage"}"#
+        );
+    }
 }
