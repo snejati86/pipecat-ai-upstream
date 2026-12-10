@@ -182,4 +182,22 @@ mod tests {
             Some(0.0)
         );
     }
+
+    #[test]
+    fn a_trailing_half_sample_is_ignored() {
+        let start = Instant::now();
+        let mut odd = tone(8_000, 3_200);
+        odd.audio.push(0x7f);
+        let mut level = AudioLevelReporter::new(Duration::ZERO);
+        let estimate = level.update(&odd, start, true).unwrap();
+        assert!((estimate - 0.9445).abs() < 1e-8);
+
+        // Inputs too short for a measurement report silence.
+        for len in [0, 1, 3] {
+            let short = AudioRawData::new(vec![0x7f; len], 16_000, 1);
+            assert_eq!(level.update(&short, start, true), Some(0.0));
+        }
+        let unsupported = AudioRawData::new(vec![0x7f; 5], 1, 1);
+        assert_eq!(level.update(&unsupported, start, true), None);
+    }
 }
