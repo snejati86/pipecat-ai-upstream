@@ -16,19 +16,13 @@ mod flux;
 pub use super::deepgram_llm::{DeepgramLLMService, DeepgramLlmProtocol, DeepgramReasoningEffort};
 
 use std::fmt;
-use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::net::TcpStream;
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 use tracing;
 
@@ -40,113 +34,329 @@ use crate::frames::{
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
 use crate::services::shared::transcription::TranscriptionTransforms;
-use crate::services::AIService;
+use crate::services::{connect_ws, endpoint_url, AIService, ServiceError, TaskGuard, WsStream};
 
 // ---------------------------------------------------------------------------
 // Deepgram WebSocket JSON response types
 // ---------------------------------------------------------------------------
 
-/// Lightweight envelope to extract just the message type without allocating
-/// a full serde_json::Value tree. Used as the first parse for all messages;
-/// the hot-path "Results" type then gets a second parse into DgResult.
-#[derive(Deserialize)]
-struct DgTypeOnly {
-    #[serde(rename = "type")]
-    msg_type: Option<String>,
+/// A message on the Nova (`/v1/listen`) stream.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum NovaMessage {
+    Results(NovaResults),
+    SpeechStarted,
+    UtteranceEnd,
+    Error(NovaError),
+    #[serde(other)]
+    Other,
 }
 
-/// A single word/token alternative within a transcription result.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct DgWord {
-    word: String,
-    start: f64,
-    end: f64,
-    confidence: f64,
-    #[serde(default)]
-    punctuated_word: Option<String>,
+struct NovaResults {
+    channel: Option<NovaChannel>,
+    is_final: Option<bool>,
+    speech_final: Option<bool>,
 }
 
-/// One alternative transcription for a channel.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct DgAlternative {
+struct NovaChannel {
+    alternatives: Vec<NovaAlternative>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NovaAlternative {
     transcript: String,
-    confidence: f64,
-    #[serde(default)]
-    words: Vec<DgWord>,
     #[serde(default)]
     languages: Vec<String>,
 }
 
-/// A single channel's transcription results.
 #[derive(Debug, Deserialize)]
-struct DgChannel {
-    alternatives: Vec<DgAlternative>,
-}
-
-/// Top-level transcription result message from Deepgram.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct DgResult {
-    #[serde(rename = "type")]
-    msg_type: Option<String>,
-    channel: Option<DgChannel>,
-    is_final: Option<bool>,
-    speech_final: Option<bool>,
-    #[serde(default)]
-    duration: f64,
-    #[serde(default)]
-    start: f64,
-}
-
-/// Deepgram speech-started event.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct DgSpeechStarted {
-    #[serde(rename = "type")]
-    msg_type: String,
-    channel: Option<Vec<usize>>,
-    timestamp: Option<f64>,
-}
-
-/// Deepgram utterance-end event.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct DgUtteranceEnd {
-    #[serde(rename = "type")]
-    msg_type: String,
-    channel: Option<Vec<usize>>,
-    last_word_end: Option<f64>,
-}
-
-/// Deepgram error response.
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct DgError {
-    #[serde(rename = "type")]
-    msg_type: Option<String>,
+struct NovaError {
     description: Option<String>,
     message: Option<String>,
-    variant: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
-// Type aliases for the WebSocket split halves
+// Connection supervision
 // ---------------------------------------------------------------------------
 
-type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
-type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
-
-// ---------------------------------------------------------------------------
-// DeepgramSTTService
-// ---------------------------------------------------------------------------
+/// Sent before closing so Deepgram flushes the results it still holds.
+const CLOSE_STREAM: &str = r#"{"type": "CloseStream"}"#;
+/// How long a closing Nova stream may take to deliver its last results.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// Delay before the first reconnect attempt; doubles per failed attempt.
+const RECONNECT_BASE: Duration = Duration::from_millis(250);
+/// Longest delay between reconnect attempts.
+const RECONNECT_MAX: Duration = Duration::from_secs(8);
+/// Audio packets buffered between the pipeline and the socket.
+const AUDIO_BACKLOG: usize = 64;
 
 #[derive(Clone, Copy)]
 enum Protocol {
     Nova,
     Flux { eager: bool },
 }
+
+/// The service's side of its connection.
+enum Link {
+    /// No connection: before `StartFrame`, after `EndFrame` or `CancelFrame`,
+    /// or after a failure that reconnecting cannot repair.
+    Idle,
+    /// A supervisor task owns the socket and receives audio over `audio`.
+    Supervised {
+        audio: mpsc::Sender<Vec<u8>>,
+        stop: CancellationToken,
+        supervisor: TaskGuard,
+    },
+}
+
+/// Everything needed to open, and reopen, the provider connection.
+struct Endpoint {
+    url: reqwest::Url,
+    api_key: String,
+    protocol: Protocol,
+    model: String,
+}
+
+impl Endpoint {
+    async fn connect(
+        &self,
+        cancelled: &CancellationToken,
+    ) -> Result<(WsStream, Decoder), ServiceError> {
+        let authorization = format!("Token {}", self.api_key);
+        let mut socket = connect_ws(&self.url, &[("authorization", &authorization)]).await?;
+        let decoder = match self.protocol {
+            Protocol::Nova => Decoder::Nova,
+            Protocol::Flux { eager } => {
+                flux::wait_for_connected(&mut socket, cancelled).await?;
+                Decoder::Flux(flux::Turns::new(eager, &self.model))
+            }
+        };
+        Ok((socket, decoder))
+    }
+}
+
+/// Per-connection interpretation of provider messages.
+enum Decoder {
+    Nova,
+    Flux(flux::Turns),
+}
+
+/// The supervisor's view of the socket.
+enum Socket {
+    Open(Box<WsStream>, Decoder),
+    /// The connection was lost; `attempt` failed reconnects have been made.
+    Retrying {
+        attempt: u32,
+    },
+}
+
+/// Why streaming over one socket ended.
+enum StreamEnd {
+    /// The service asked for the connection to close, or the pipeline is gone.
+    Stopped,
+    Lost(ServiceError),
+}
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    RECONNECT_BASE
+        .saturating_mul(1 << attempt.min(16))
+        .min(RECONNECT_MAX)
+}
+
+/// Owns the provider socket: writes audio, publishes transcripts and replaces
+/// a lost Nova connection.
+struct Supervisor {
+    endpoint: Endpoint,
+    audio: mpsc::Receiver<Vec<u8>>,
+    downstream: mpsc::UnboundedSender<FrameEnum>,
+    upstream: mpsc::UnboundedSender<FrameEnum>,
+    stop: CancellationToken,
+    user_id: String,
+    vad_events: bool,
+    transforms: TranscriptionTransforms,
+}
+
+impl Supervisor {
+    async fn run(mut self, mut socket: Socket) {
+        loop {
+            socket = match socket {
+                Socket::Open(mut stream, mut decoder) => {
+                    let error = match self.stream(&mut stream, &mut decoder).await {
+                        StreamEnd::Stopped => return,
+                        StreamEnd::Lost(error) => error,
+                    };
+                    drop(stream);
+                    match decoder {
+                        // Flux turn state lives on the connection, so a lost
+                        // connection ends the session.
+                        Decoder::Flux(mut turns) => {
+                            if let Some(cancel) = turns.withdraw() {
+                                let _ = self.downstream.send(cancel);
+                            }
+                            let frame = ErrorFrame::new(format!("Deepgram Flux: {error}"), true);
+                            let _ = self.upstream.send(frame.into());
+                            return;
+                        }
+                        Decoder::Nova => {
+                            tracing::warn!(%error, "DeepgramSTTService: connection lost, reconnecting");
+                            let frame = error.error_frame("Deepgram connection lost, reconnecting");
+                            if self.upstream.send(frame.into()).is_err() {
+                                return;
+                            }
+                            Socket::Retrying { attempt: 0 }
+                        }
+                    }
+                }
+                Socket::Retrying { attempt } => match self.reconnect(attempt).await {
+                    None => return,
+                    Some(Ok((stream, decoder))) => {
+                        tracing::info!(attempt, "DeepgramSTTService: reconnected");
+                        Socket::Open(Box::new(stream), decoder)
+                    }
+                    Some(Err(error)) if error.category().is_permanent() => {
+                        tracing::error!(%error, "DeepgramSTTService: reconnect refused");
+                        let frame = error.error_frame("Deepgram refused the reconnect");
+                        let _ = self.upstream.send(frame.into());
+                        return;
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, attempt, "DeepgramSTTService: reconnect failed");
+                        Socket::Retrying {
+                            attempt: attempt.saturating_add(1),
+                        }
+                    }
+                },
+            };
+        }
+    }
+
+    /// Pump audio out and transcripts in until the socket fails or the
+    /// service stops.
+    async fn stream(&mut self, socket: &mut WsStream, decoder: &mut Decoder) -> StreamEnd {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => {
+                    self.close(socket, decoder).await;
+                    return StreamEnd::Stopped;
+                }
+                inbound = socket.next() => match inbound {
+                    Some(Ok(Message::Close(_))) | None => {
+                        return StreamEnd::Lost(ServiceError::Closed);
+                    }
+                    Some(Ok(message)) => match self.publish(decoder, &message).await {
+                        Ok(true) => {}
+                        Ok(false) => return StreamEnd::Stopped,
+                        Err(error) => return StreamEnd::Lost(error),
+                    },
+                    Some(Err(error)) => {
+                        return StreamEnd::Lost(ServiceError::Receive(Box::new(error)));
+                    }
+                },
+                chunk = self.audio.recv() => match chunk {
+                    Some(pcm) => {
+                        if let Err(error) = socket.send(Message::Binary(pcm)).await {
+                            return StreamEnd::Lost(ServiceError::Send(Box::new(error)));
+                        }
+                    }
+                    None => {
+                        self.close(socket, decoder).await;
+                        return StreamEnd::Stopped;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Decode one provider message and send the frames it produces. Returns
+    /// `false` once the pipeline no longer accepts frames.
+    async fn publish(
+        &self,
+        decoder: &mut Decoder,
+        message: &Message,
+    ) -> Result<bool, ServiceError> {
+        let frames = match (decoder, message) {
+            (Decoder::Nova, Message::Text(text)) => {
+                DeepgramSTTService::parse_message(text, &self.user_id, self.vad_events)
+                    .into_iter()
+                    .collect()
+            }
+            (Decoder::Flux(turns), Message::Text(text)) => {
+                turns.receive(text.as_bytes(), &self.user_id)?
+            }
+            (Decoder::Flux(turns), Message::Binary(bytes)) => {
+                turns.receive(bytes, &self.user_id)?
+            }
+            _ => Vec::new(),
+        };
+        for mut frame in frames {
+            self.transforms.apply(&mut frame).await;
+            let destination = if matches!(frame, FrameEnum::Error(_)) {
+                &self.upstream
+            } else {
+                &self.downstream
+            };
+            if destination.send(frame).is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Close the stream on request. A Nova stream still delivers the results
+    /// Deepgram flushes before it closes its side.
+    async fn close(&self, socket: &mut WsStream, decoder: &mut Decoder) {
+        if let Err(error) = socket.send(Message::Text(CLOSE_STREAM.to_owned())).await {
+            tracing::debug!(%error, "DeepgramSTTService: error sending CloseStream");
+        }
+        if let Err(error) = socket.close(None).await {
+            tracing::debug!(%error, "DeepgramSTTService: error closing WebSocket");
+        }
+        if matches!(decoder, Decoder::Flux(_)) {
+            return;
+        }
+        let drain = async {
+            while let Some(Ok(message)) = socket.next().await {
+                if !matches!(self.publish(decoder, &message).await, Ok(true)) {
+                    break;
+                }
+            }
+        };
+        if tokio::time::timeout(DRAIN_GRACE, drain).await.is_err() {
+            tracing::warn!("DeepgramSTTService: provider did not close the stream in time");
+        }
+    }
+
+    /// Wait out the backoff and try to connect once. Audio that arrives in
+    /// the meantime is stale by the time a connection exists, so it is
+    /// discarded. Returns `None` when the service stops first.
+    async fn reconnect(
+        &mut self,
+        attempt: u32,
+    ) -> Option<Result<(WsStream, Decoder), ServiceError>> {
+        let connect = async {
+            tokio::time::sleep(reconnect_delay(attempt)).await;
+            self.endpoint.connect(&self.stop).await
+        };
+        tokio::pin!(connect);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return None,
+                result = &mut connect => return Some(result),
+                chunk = self.audio.recv() => {
+                    chunk?;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DeepgramSTTService
+// ---------------------------------------------------------------------------
 
 /// Deepgram real-time speech-to-text service.
 ///
@@ -203,12 +413,7 @@ pub struct DeepgramSTTService {
     /// default `wss://api.deepgram.com`.
     base_url: Option<String>,
 
-    // -- WebSocket state -----------------------------------------------------
-    /// Write half of the WebSocket connection (if connected).
-    ws_sender: Option<Arc<Mutex<WsSink>>>,
-    /// Handle for the background task that reads WebSocket messages.
-    ws_reader_task: Option<JoinHandle<()>>,
-    reader_stop: CancellationToken,
+    link: Link,
 }
 
 impl DeepgramSTTService {
@@ -243,9 +448,7 @@ impl DeepgramSTTService {
             profanity_filter: true,
             user_id: String::new(),
             base_url: None,
-            ws_sender: None,
-            ws_reader_task: None,
-            reader_stop: CancellationToken::new(),
+            link: Link::Idle,
         }
     }
 
@@ -385,16 +588,12 @@ impl DeepgramSTTService {
     // -----------------------------------------------------------------------
 
     /// Build the Deepgram WebSocket URL with query parameters.
-    fn build_ws_url(&self) -> Result<reqwest::Url, String> {
+    fn build_ws_url(&self) -> Result<reqwest::Url, ServiceError> {
         let host = self.base_url.as_deref().unwrap_or("wss://api.deepgram.com");
-        let mut url = reqwest::Url::parse(host).map_err(|error| error.to_string())?;
         if let Protocol::Flux { eager } = self.protocol {
-            return flux::listen_url(self, url, eager);
+            return flux::listen_url(self, host, eager);
         }
-        url.path_segments_mut()
-            .map_err(|_| "invalid Deepgram base URL")?
-            .pop_if_empty()
-            .extend(["v1", "listen"]);
+        let mut url = endpoint_url(host, &["v1", "listen"])?;
         {
             let mut query = url.query_pairs_mut();
             query
@@ -429,122 +628,47 @@ impl DeepgramSTTService {
         Ok(url)
     }
 
-    /// Establish the WebSocket connection and spawn the reader task.
-    async fn connect(&mut self, ctx: &ProcessorContext) -> Result<(), String> {
-        let url_str = self.build_ws_url()?.to_string();
-        tracing::debug!("DeepgramSTTService: connecting to {}", url_str);
-
-        // Build a request with the Authorization header.
-        let mut request = url_str
-            .into_client_request()
-            .map_err(|e| format!("Failed to build WebSocket request: {}", e))?;
-
-        request.headers_mut().insert(
-            "Authorization",
-            HeaderValue::from_str(&format!("Token {}", self.api_key))
-                .map_err(|e| format!("Invalid API key header value: {}", e))?,
-        );
-
-        let ws_result =
-            tokio::time::timeout(std::time::Duration::from_secs(10), connect_async(request)).await;
-        let (ws_stream, _response) = match ws_result {
-            Ok(Ok((stream, resp))) => (stream, resp),
-            Ok(Err(e)) => {
-                return Err(format!("WebSocket connection failed: {}", e));
+    /// Open the connection and hand it to a supervisor task. A Nova
+    /// connection that cannot be opened yet is retried in the background
+    /// unless the provider rejected the request outright.
+    async fn connect(&mut self, ctx: &ProcessorContext) -> Result<(), ServiceError> {
+        let endpoint = Endpoint {
+            url: self.build_ws_url()?,
+            api_key: self.api_key.clone(),
+            protocol: self.protocol,
+            model: self.model.clone(),
+        };
+        tracing::debug!(url = %endpoint.url, "DeepgramSTTService: connecting");
+        let (socket, outcome) = match endpoint.connect(ctx.cancel_token()).await {
+            Ok((stream, decoder)) => (Socket::Open(Box::new(stream), decoder), Ok(())),
+            Err(error)
+                if matches!(self.protocol, Protocol::Nova)
+                    && !error.category().is_permanent()
+                    && !matches!(error, ServiceError::Cancelled) =>
+            {
+                (Socket::Retrying { attempt: 0 }, Err(error))
             }
-            Err(_) => {
-                return Err("WebSocket connection timed out after 10s".to_string());
-            }
+            Err(error) => return Err(error),
         };
 
-        tracing::debug!("DeepgramSTTService: WebSocket connection established");
-
-        let (sink, mut stream) = ws_stream.split();
-        let flux = if let Protocol::Flux { eager } = self.protocol {
-            flux::wait_for_connected(&mut stream, ctx.cancel_token()).await?;
-            Some(flux::Turns::new(eager, &self.model))
-        } else {
-            None
+        let (audio, audio_rx) = mpsc::channel(AUDIO_BACKLOG);
+        let stop = CancellationToken::new();
+        let supervisor = Supervisor {
+            endpoint,
+            audio: audio_rx,
+            downstream: ctx.downstream_sender(),
+            upstream: ctx.upstream_sender(),
+            stop: stop.clone(),
+            user_id: self.user_id.clone(),
+            vad_events: self.vad_events,
+            transforms: self.transforms.clone(),
         };
-        let sender = Arc::new(Mutex::new(sink));
-        self.ws_sender = Some(sender);
-
-        // Spawn the background reader task.
-        let downstream = ctx.downstream_sender();
-        let upstream = ctx.upstream_sender();
-        let user_id = self.user_id.clone();
-        let vad_events = self.vad_events;
-        let transforms = self.transforms.clone();
-
-        self.reader_stop = CancellationToken::new();
-        let stop = self.reader_stop.clone();
-        let reader_handle = tokio::spawn(async move {
-            if let Some(turns) = flux {
-                flux::read(
-                    stream, downstream, upstream, user_id, transforms, turns, stop,
-                )
-                .await;
-            } else {
-                Self::ws_reader_loop(
-                    stream, downstream, upstream, user_id, vad_events, transforms,
-                )
-                .await;
-            }
-        });
-
-        self.ws_reader_task = Some(reader_handle);
-        Ok(())
-    }
-
-    /// Background task that reads messages from the Deepgram WebSocket and
-    /// publishes rewritten transcripts as soon as the provider sends them.
-    async fn ws_reader_loop(
-        mut stream: WsStream,
-        downstream: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-        upstream: tokio::sync::mpsc::UnboundedSender<FrameEnum>,
-        user_id: String,
-        vad_events: bool,
-        transforms: TranscriptionTransforms,
-    ) {
-        while let Some(msg_result) = stream.next().await {
-            let msg = match msg_result {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::error!("DeepgramSTTService: WebSocket read error: {}", e);
-                    break;
-                }
-            };
-
-            match msg {
-                Message::Text(text) => {
-                    if let Some(mut frame) = Self::parse_message(&text, &user_id, vad_events) {
-                        transforms.apply(&mut frame).await;
-                        let destination = if matches!(frame, FrameEnum::Error(_)) {
-                            &upstream
-                        } else {
-                            &downstream
-                        };
-                        if destination.send(frame).is_err() {
-                            break;
-                        }
-                    }
-                }
-                Message::Close(close_frame) => {
-                    tracing::debug!(
-                        "DeepgramSTTService: WebSocket closed by server: {:?}",
-                        close_frame
-                    );
-                    break;
-                }
-                Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => {
-                    // Pings are handled automatically by tungstenite.
-                    // Binary messages from Deepgram are unexpected but harmless.
-                }
-                Message::Frame(_) => {}
-            }
-        }
-
-        tracing::debug!("DeepgramSTTService: WebSocket reader loop ended");
+        self.link = Link::Supervised {
+            audio,
+            stop,
+            supervisor: TaskGuard::spawn(supervisor.run(socket)),
+        };
+        outcome
     }
 
     fn parse_message(text: &str, user_id: &str, vad_events: bool) -> Option<FrameEnum> {
@@ -556,26 +680,25 @@ impl DeepgramSTTService {
                 "Deepgram: malformed response"
             );
         };
-        let envelope: DgTypeOnly = serde_json::from_str(text).map_err(log_error).ok()?;
-        match envelope.msg_type.as_deref()? {
-            "Results" => {
-                let result: DgResult = serde_json::from_str(text).map_err(log_error).ok()?;
-                let alternative = result.channel?.alternatives.into_iter().next()?;
-                let finalized = vad_events
-                    && result.speech_final == Some(true)
-                    && result.is_final == Some(true);
+        // The raw message travels with the transcript, so parse the text once
+        // and read the typed view out of the parsed tree.
+        let raw: serde_json::Value = serde_json::from_str(text).map_err(log_error).ok()?;
+        match NovaMessage::deserialize(&raw).map_err(log_error).ok()? {
+            NovaMessage::Results(results) => {
+                let is_final = results.is_final == Some(true);
+                let alternative = results.channel?.alternatives.into_iter().next()?;
+                let finalized = vad_events && results.speech_final == Some(true) && is_final;
                 if alternative.transcript.is_empty() {
                     return finalized
                         .then(|| TranscriptionFinalizedFrame::new(user_id, now_iso8601()).into());
                 }
                 let language = alternative.languages.into_iter().next();
-                let raw = serde_json::from_str(text).ok();
-                if result.is_final == Some(true) {
+                if is_final {
                     let mut frame =
                         TranscriptionFrame::new(alternative.transcript, user_id, now_iso8601());
                     frame.language = language;
                     frame.finalized = finalized;
-                    frame.result = raw;
+                    frame.result = Some(raw);
                     Some(frame.into())
                 } else {
                     let mut frame = InterimTranscriptionFrame::new(
@@ -584,62 +707,37 @@ impl DeepgramSTTService {
                         now_iso8601(),
                     );
                     frame.language = language;
-                    frame.result = raw;
+                    frame.result = Some(raw);
                     Some(frame.into())
                 }
             }
-            "SpeechStarted" if vad_events => Some(UserStartedSpeakingFrame::new().into()),
-            "UtteranceEnd" if vad_events => Some(UserStoppedSpeakingFrame::new().into()),
-            "Error" => {
-                let error: DgError = serde_json::from_str(text).map_err(log_error).ok()?;
+            NovaMessage::SpeechStarted if vad_events => {
+                Some(UserStartedSpeakingFrame::new().into())
+            }
+            NovaMessage::UtteranceEnd if vad_events => Some(UserStoppedSpeakingFrame::new().into()),
+            NovaMessage::Error(error) => {
                 let description = error
                     .description
                     .or(error.message)
                     .unwrap_or_else(|| "Unknown Deepgram error".to_owned());
                 Some(ErrorFrame::new(format!("Deepgram error: {description}"), false).into())
             }
-            _ => None,
+            NovaMessage::SpeechStarted | NovaMessage::UtteranceEnd | NovaMessage::Other => None,
         }
     }
 
-    /// Send a close message over the WebSocket and tear down the connection.
+    /// Close the connection, letting the supervisor flush pending results.
     async fn disconnect(&mut self) {
-        self.reader_stop.cancel();
-        // Signal the WebSocket to close gracefully.
-        if let Some(sender) = self.ws_sender.take() {
-            let mut sink = sender.lock().await;
-            if let Err(e) = sink
-                .send(Message::Text(r#"{"type": "CloseStream"}"#.to_string()))
-                .await
-            {
-                tracing::debug!("DeepgramSTTService: error sending CloseStream: {}", e);
-            }
-            if let Err(e) = sink.close().await {
-                tracing::debug!("DeepgramSTTService: error closing WebSocket sink: {}", e);
-            }
+        if let Link::Supervised {
+            stop, supervisor, ..
+        } = std::mem::replace(&mut self.link, Link::Idle)
+        {
+            stop.cancel();
+            supervisor
+                .finish(DRAIN_GRACE + Duration::from_secs(1))
+                .await;
+            tracing::debug!("DeepgramSTTService: disconnected");
         }
-
-        // Wait for the reader task to finish.
-        if let Some(handle) = self.ws_reader_task.take() {
-            // Give the reader a short window to finish, then abort.
-            let abort_handle = handle.abort_handle();
-            let timeout_result =
-                tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
-            match timeout_result {
-                Ok(Ok(())) => {
-                    tracing::debug!("DeepgramSTTService: reader task finished cleanly");
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!("DeepgramSTTService: reader task panicked: {}", e);
-                }
-                Err(_) => {
-                    tracing::warn!("DeepgramSTTService: reader task timed out, aborting");
-                    abort_handle.abort();
-                }
-            }
-        }
-
-        tracing::debug!("DeepgramSTTService: disconnected");
     }
 }
 
@@ -664,7 +762,7 @@ impl fmt::Debug for DeepgramSTTService {
             .field("model", &self.model)
             .field("sample_rate", &self.sample_rate)
             .field("encoding", &self.encoding)
-            .field("connected", &self.ws_sender.is_some())
+            .field("connected", &matches!(self.link, Link::Supervised { .. }))
             .finish()
     }
 }
@@ -696,30 +794,27 @@ impl Processor for DeepgramSTTService {
         ctx: &ProcessorContext,
     ) {
         match frame {
-            // -- StartFrame: establish WebSocket connection -------------------
             FrameEnum::Start(ref sf) => {
-                // Extract sample_rate from StartFrame if present.
                 if sf.audio_in_sample_rate > 0 {
                     self.sample_rate = sf.audio_in_sample_rate;
                 }
 
                 ctx.send_downstream(frame);
+                self.disconnect().await;
                 match self.connect(ctx).await {
-                    Ok(()) => {
-                        tracing::info!("DeepgramSTTService: connected successfully");
-                    }
-                    Err(e) => {
-                        tracing::error!("DeepgramSTTService: connection failed: {}", e);
-                        let error_frame = FrameEnum::Error(ErrorFrame::new(
-                            format!("Deepgram connection failed: {}", e),
-                            matches!(self.protocol, Protocol::Flux { .. }),
-                        ));
-                        ctx.send_upstream(error_frame);
+                    Ok(()) => tracing::info!("DeepgramSTTService: connected successfully"),
+                    Err(error) => {
+                        tracing::error!(%error, "DeepgramSTTService: connection failed");
+                        let fatal = matches!(self.protocol, Protocol::Flux { .. });
+                        let frame =
+                            ErrorFrame::new(format!("Deepgram connection failed: {error}"), fatal)
+                                .with_category(error.category());
+                        ctx.send_upstream(frame.into());
                     }
                 }
             }
 
-            // -- InputAudioRawFrame: forward audio to Deepgram ---------------
+            // Audio is consumed here and never forwarded downstream.
             FrameEnum::InputAudioRaw(audio_frame) => {
                 if matches!(self.protocol, Protocol::Flux { .. })
                     && (audio_frame.audio.num_channels != 1
@@ -734,38 +829,20 @@ impl Processor for DeepgramSTTService {
                     );
                     return;
                 }
-                if let Some(ref sender) = self.ws_sender {
-                    let mut sink = sender.lock().await;
-                    // Take ownership of the audio bytes — no clone needed since
-                    // STT consumes the frame (not forwarded downstream).
-                    if let Err(e) = sink.send(Message::Binary(audio_frame.audio.audio)).await {
-                        tracing::error!("DeepgramSTTService: failed to send audio: {}", e);
-                        // Drop the sink lock and clear ws_sender so next frame triggers reconnect.
-                        drop(sink);
-                        self.ws_sender = None;
-                        let error_frame = FrameEnum::Error(ErrorFrame::new(
-                            format!("Failed to send audio to Deepgram: {}", e),
-                            false,
-                        ));
-                        ctx.send_upstream(error_frame);
+                match &self.link {
+                    Link::Supervised { audio, .. } => {
+                        if audio.send(audio_frame.audio.audio).await.is_err() {
+                            // The supervisor reported why it gave up.
+                            self.link = Link::Idle;
+                        }
                     }
-                } else {
-                    tracing::warn!(
+                    Link::Idle => tracing::warn!(
                         "DeepgramSTTService: received audio but WebSocket is not connected"
-                    );
+                    ),
                 }
-                // Audio frames are consumed by the STT service; do NOT push downstream.
             }
 
-            // -- EndFrame: graceful shutdown ----------------------------------
-            FrameEnum::End(_) => {
-                self.disconnect().await;
-                // Pass EndFrame downstream.
-                ctx.send_downstream(frame);
-            }
-
-            // -- CancelFrame: immediate shutdown -----------------------------
-            FrameEnum::Cancel(_) => {
+            FrameEnum::End(_) | FrameEnum::Cancel(_) => {
                 self.disconnect().await;
                 ctx.send_downstream(frame);
             }
@@ -775,10 +852,7 @@ impl Processor for DeepgramSTTService {
                 if direction == FrameDirection::Downstream {
                     self.transforms.apply(&mut other).await;
                 }
-                match direction {
-                    FrameDirection::Downstream => ctx.send_downstream(other),
-                    FrameDirection::Upstream => ctx.send_upstream(other),
-                }
+                ctx.send(other, direction);
             }
         }
     }
@@ -795,10 +869,6 @@ impl AIService for DeepgramSTTService {
     }
 
     async fn stop(&mut self) {
-        self.disconnect().await;
-    }
-
-    async fn cancel(&mut self) {
         self.disconnect().await;
     }
 }
@@ -853,6 +923,21 @@ mod tests {
     }
 
     #[test]
+    fn invalid_base_url_is_a_configuration_error() {
+        let stt = DeepgramSTTService::new("key").with_base_url("not a url");
+        assert!(matches!(stt.build_ws_url(), Err(ServiceError::Config(_))));
+    }
+
+    #[test]
+    fn reconnect_delay_doubles_up_to_its_cap() {
+        assert_eq!(reconnect_delay(0), RECONNECT_BASE);
+        assert_eq!(reconnect_delay(1), RECONNECT_BASE * 2);
+        assert_eq!(reconnect_delay(3), RECONNECT_BASE * 8);
+        assert_eq!(reconnect_delay(12), RECONNECT_MAX);
+        assert_eq!(reconnect_delay(u32::MAX), RECONNECT_MAX);
+    }
+
+    #[test]
     fn test_builder_chain() {
         let stt = DeepgramSTTService::new("key".to_string())
             .with_model("nova-2-general")
@@ -870,6 +955,13 @@ mod tests {
         assert!(!stt.punctuate);
         assert!(!stt.profanity_filter);
         assert_eq!(stt.user_id, "user-123");
+    }
+
+    fn results(message: &str) -> NovaResults {
+        match serde_json::from_str(message).unwrap() {
+            NovaMessage::Results(results) => results,
+            other => panic!("expected Results, got {other:?}"),
+        }
     }
 
     #[test]
@@ -890,12 +982,11 @@ mod tests {
             "start": 0.0
         }"#;
 
-        let result: DgResult = serde_json::from_str(json).unwrap();
-        assert_eq!(result.msg_type.as_deref(), Some("Results"));
-        assert!(result.is_final.unwrap());
+        let result = results(json);
+        assert_eq!(result.is_final, Some(true));
+        assert_eq!(result.speech_final, Some(true));
         let channel = result.channel.unwrap();
         assert_eq!(channel.alternatives[0].transcript, "hello world");
-        assert_eq!(channel.alternatives[0].confidence, 0.98);
         assert_eq!(channel.alternatives[0].languages, vec!["en"]);
     }
 
@@ -916,8 +1007,9 @@ mod tests {
             "start": 0.0
         }"#;
 
-        let result: DgResult = serde_json::from_str(json).unwrap();
-        assert!(!result.is_final.unwrap());
+        let result = results(json);
+        assert_eq!(result.is_final, Some(false));
+        assert_eq!(result.speech_final, None);
         assert_eq!(result.channel.unwrap().alternatives[0].transcript, "hel");
     }
 
@@ -929,9 +1021,10 @@ mod tests {
             "timestamp": 1.23
         }"#;
 
-        let event: DgSpeechStarted = serde_json::from_str(json).unwrap();
-        assert_eq!(event.msg_type, "SpeechStarted");
-        assert_eq!(event.timestamp, Some(1.23));
+        assert!(matches!(
+            serde_json::from_str(json).unwrap(),
+            NovaMessage::SpeechStarted
+        ));
     }
 
     #[test]
@@ -943,9 +1036,26 @@ mod tests {
             "variant": "error"
         }"#;
 
-        let error: DgError = serde_json::from_str(json).unwrap();
+        let NovaMessage::Error(error) = serde_json::from_str(json).unwrap() else {
+            panic!("expected Error");
+        };
         assert_eq!(error.description.as_deref(), Some("Something went wrong"));
         assert_eq!(error.message.as_deref(), Some("Bad request"));
+    }
+
+    #[test]
+    fn unknown_and_untyped_messages_produce_no_frame() {
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"Metadata","request_id":"r"}"#).unwrap(),
+            NovaMessage::Other
+        ));
+        for message in [
+            r#"{"type":"Metadata"}"#,
+            r#"{"transcript":"x"}"#,
+            "nonsense",
+        ] {
+            assert!(DeepgramSTTService::parse_message(message, "user", true).is_none());
+        }
     }
 
     #[test]
@@ -976,6 +1086,11 @@ mod tests {
         assert_eq!(transcription.text, "hello world");
         assert_eq!(transcription.user_id, "user-1");
         assert_eq!(transcription.language, Some("en".to_string()));
+        // The provider payload accompanies the transcript unchanged.
+        assert_eq!(
+            transcription.result,
+            Some(serde_json::from_str(json).unwrap())
+        );
     }
 
     #[test]
@@ -1133,5 +1248,134 @@ mod transforms_test {
             server.await.unwrap();
         }).await.unwrap();
         assert!(errors.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod supervision_tests {
+    use super::*;
+    use crate::frames::{InputAudioRawFrame, StartFrame};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_util::sync::CancellationToken;
+
+    fn audio() -> FrameEnum {
+        InputAudioRawFrame::new(vec![0; 320], 16000, 1).into()
+    }
+
+    #[tokio::test]
+    async fn dropped_socket_reports_once_and_later_audio_reaches_a_new_connection() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (resumed, mut second_connection) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            // The first connection vanishes mid-session without a close handshake.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+            drop(ws);
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut query = String::new();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                socket,
+                |request: &Request, response: Response| {
+                    query = request.uri().query().unwrap_or_default().to_owned();
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Binary(_))) => break,
+                    Some(Ok(_)) => {}
+                    other => panic!("second connection ended early: {other:?}"),
+                }
+            }
+            resumed.send(query).unwrap();
+            let result = serde_json::json!({"type":"Results","is_final":true,"speech_final":true,
+                "channel":{"alternatives":[{"transcript":"after reconnect","confidence":0.9}]}});
+            ws.send(Message::Text(result.to_string())).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let mut stt = DeepgramSTTService::new("fake")
+            .with_model("nova-3")
+            .with_base_url(format!("ws://{address}"));
+        let (down, mut out) = mpsc::unbounded_channel();
+        let (up, mut errors) = mpsc::unbounded_channel();
+        let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+        timeout(Duration::from_secs(10), async {
+            stt.process(
+                StartFrame::default().into(),
+                FrameDirection::Downstream,
+                &ctx,
+            )
+            .await;
+            assert!(matches!(out.recv().await.unwrap(), FrameEnum::Start(_)));
+            stt.process(audio(), FrameDirection::Downstream, &ctx).await;
+
+            let FrameEnum::Error(error) = errors.recv().await.unwrap() else {
+                panic!("expected the lost connection to be reported upstream");
+            };
+            assert!(!error.fatal);
+
+            // Audio keeps arriving while the service reconnects.
+            let query = loop {
+                stt.process(audio(), FrameDirection::Downstream, &ctx).await;
+                match timeout(Duration::from_millis(50), second_connection.recv()).await {
+                    Ok(query) => break query.expect("mock server stopped"),
+                    Err(_) => continue,
+                }
+            };
+            assert!(query.contains("model=nova-3"), "settings lost: {query}");
+            loop {
+                if let FrameEnum::Transcription(transcript) = out.recv().await.unwrap() {
+                    assert_eq!(transcript.text, "after reconnect");
+                    break;
+                }
+            }
+            stt.cleanup().await;
+        })
+        .await
+        .expect("the service never recovered from the dropped socket");
+        assert!(errors.try_recv().is_err(), "one outage reports one error");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dropping_the_service_closes_its_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (closed, socket_closed) = oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                if message.is_close() {
+                    break;
+                }
+            }
+            let _ = closed.send(());
+        });
+        let mut stt = DeepgramSTTService::new("fake").with_base_url(format!("ws://{address}"));
+        let (down, _out) = mpsc::unbounded_channel();
+        let (up, _errors) = mpsc::unbounded_channel();
+        let ctx = ProcessorContext::new(down, up, CancellationToken::new(), 1);
+        stt.process(
+            StartFrame::default().into(),
+            FrameDirection::Downstream,
+            &ctx,
+        )
+        .await;
+        drop(stt);
+        timeout(Duration::from_secs(2), socket_closed)
+            .await
+            .expect("the connection task outlived the dropped service")
+            .unwrap();
     }
 }
