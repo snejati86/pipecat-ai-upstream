@@ -6,9 +6,12 @@
 //! Wraps the Silero VAD v5 ONNX model for single-call speech probability inference.
 //! Input: 512 f32 samples at 16kHz. Output: speech probability [0.0, 1.0].
 
-use ndarray::{Array1, Array2, Array3, Ix3};
-use ort::session::Session;
-use ort::value::Tensor;
+use std::path::{Path, PathBuf};
+
+use ort::session::{Session, SessionOutputs};
+use ort::value::{DynValue, TensorRef};
+
+use crate::audio::vad::state_machine::AnalysisWindow;
 
 /// Number of audio samples per inference call (32ms at 16kHz).
 pub const SILERO_CHUNK_SAMPLES: usize = 512;
@@ -19,21 +22,37 @@ const CONTEXT_SAMPLES: usize = 64;
 /// Total input size: chunk + context.
 const INPUT_SIZE: usize = SILERO_CHUNK_SAMPLES + CONTEXT_SAMPLES; // 576
 
-/// LSTM hidden state size.
-const STATE_SIZE: usize = 128;
+/// Shape of the LSTM state carried between inference calls.
+const STATE_SHAPE: [usize; 3] = [2, 1, 128];
+
+/// Number of values in the LSTM state.
+const STATE_LEN: usize = STATE_SHAPE[0] * STATE_SHAPE[1] * STATE_SHAPE[2];
 
 /// Sample rate for Silero VAD.
 pub const SILERO_SAMPLE_RATE: u32 = 16000;
 
-/// Errors that can occur during Silero VAD inference.
+/// The audio behind each probability [`SileroVAD::process`] returns.
+pub const SILERO_WINDOW: AnalysisWindow =
+    AnalysisWindow::new(SILERO_SAMPLE_RATE, SILERO_CHUNK_SAMPLES as u32)
+        .expect("the Silero window is not empty");
+
+/// Errors that can occur while loading or running Silero VAD.
 #[derive(Debug, thiserror::Error)]
 pub enum SileroError {
     #[error("ONNX Runtime error: {0}")]
     Ort(#[from] ort::Error),
     #[error("Model loading error: {0}")]
     Model(#[from] crate::audio::models::ModelError),
-    #[error("Invalid input: {0}")]
-    InvalidInput(String),
+    #[error("Model loading task failed: {0}")]
+    LoadTask(#[from] tokio::task::JoinError),
+    #[error("Expected {SILERO_CHUNK_SAMPLES} samples, got {0}")]
+    ChunkLength(usize),
+    #[error("Model has no output named `{0}`")]
+    MissingOutput(&'static str),
+    #[error("Model returned an empty probability tensor")]
+    EmptyProbability,
+    #[error("Model returned {0} state values, expected {STATE_LEN}")]
+    StateLength(usize),
 }
 
 /// Silero VAD v5 inference wrapper.
@@ -44,33 +63,44 @@ pub enum SileroError {
 /// speech probability in the range `[0.0, 1.0]`.
 pub struct SileroVAD {
     session: Session,
-    /// LSTM state carried between inference calls — shape `[2, 1, 128]`.
-    state: Array3<f32>,
-    /// Last 64 samples from the previous chunk, used as context.
-    context: Vec<f32>,
+    /// Model input: the last 64 samples of the previous chunk, then the
+    /// current chunk.
+    input: [f32; INPUT_SIZE],
+    /// LSTM state carried between inference calls, in [`STATE_SHAPE`].
+    state: [f32; STATE_LEN],
     /// Sample rate passed to the model (always 16000).
-    sample_rate: i64,
+    sample_rate: [i64; 1],
 }
 
 impl SileroVAD {
     /// Create a new SileroVAD instance, downloading the model if needed.
     ///
-    /// The model is fetched via [`ModelManager::get_silero_vad`] which caches
-    /// it under `~/.cache/pipecat/models/`.
+    /// The model is fetched via
+    /// [`silero_vad_model`](crate::audio::models::silero_vad_model), which
+    /// caches it under `~/.cache/pipecat/models/`.
     pub async fn new() -> Result<Self, SileroError> {
-        let model_path = crate::audio::models::ModelManager::get_silero_vad().await?;
-        Self::from_path(&model_path)
+        let model_path = crate::audio::models::silero_vad_model().await?;
+        Self::load(model_path).await
     }
 
-    /// Create from a local ONNX model path.
-    pub fn from_path(model_path: &std::path::Path) -> Result<Self, SileroError> {
+    /// Create from a local ONNX model, loading it on the blocking thread
+    /// pool.
+    pub async fn load(model_path: impl Into<PathBuf>) -> Result<Self, SileroError> {
+        let model_path = model_path.into();
+        tokio::task::spawn_blocking(move || Self::from_path(&model_path)).await?
+    }
+
+    /// Create from a local ONNX model path. This reads and optimizes the
+    /// model on the calling thread; async callers should use
+    /// [`load`](Self::load).
+    pub fn from_path(model_path: &Path) -> Result<Self, SileroError> {
         let session = crate::audio::models::load_onnx_session(model_path)?;
 
         Ok(Self {
             session,
-            state: Array3::<f32>::zeros((2, 1, STATE_SIZE)),
-            context: vec![0.0f32; CONTEXT_SAMPLES],
-            sample_rate: SILERO_SAMPLE_RATE as i64,
+            input: [0.0; INPUT_SIZE],
+            state: [0.0; STATE_LEN],
+            sample_rate: [i64::from(SILERO_SAMPLE_RATE)],
         })
     }
 
@@ -79,8 +109,8 @@ impl SileroVAD {
     /// Call this between separate audio streams or after a long silence to
     /// avoid stale hidden-state influencing new predictions.
     pub fn reset(&mut self) {
-        self.state = Array3::<f32>::zeros((2, 1, STATE_SIZE));
-        self.context = vec![0.0f32; CONTEXT_SAMPLES];
+        self.input.fill(0.0);
+        self.state.fill(0.0);
     }
 
     /// Run inference on a chunk of audio.
@@ -93,57 +123,39 @@ impl SileroVAD {
     /// Speech probability between 0.0 and 1.0.
     ///
     /// # Errors
-    /// Returns [`SileroError::InvalidInput`] if the chunk length is not 512,
-    /// or [`SileroError::Ort`] on ONNX Runtime failures.
+    /// Returns [`SileroError::ChunkLength`] if the chunk length is not 512,
+    /// [`SileroError::Ort`] on ONNX Runtime failures, and the remaining
+    /// variants when the model does not have Silero's outputs. A failed call
+    /// leaves the LSTM state and context as they were.
     pub fn process(&mut self, audio_chunk: &[f32]) -> Result<f32, SileroError> {
         if audio_chunk.len() != SILERO_CHUNK_SAMPLES {
-            return Err(SileroError::InvalidInput(format!(
-                "Expected {} samples, got {}",
-                SILERO_CHUNK_SAMPLES,
-                audio_chunk.len()
-            )));
+            return Err(SileroError::ChunkLength(audio_chunk.len()));
         }
+        self.input[CONTEXT_SAMPLES..].copy_from_slice(audio_chunk);
 
-        // Build input: context (64 samples) + audio (512 samples) = 576
-        let mut input = Vec::with_capacity(INPUT_SIZE);
-        input.extend_from_slice(&self.context);
-        input.extend_from_slice(audio_chunk);
-
-        // Update context for next call (last 64 samples of current chunk)
-        self.context
-            .copy_from_slice(&audio_chunk[SILERO_CHUNK_SAMPLES - CONTEXT_SAMPLES..]);
-
-        // Create input tensors
-        // input: [1, 576]
-        let input_tensor = Array2::from_shape_vec((1, INPUT_SIZE), input)
-            .map_err(|e| SileroError::InvalidInput(e.to_string()))?;
-        let input_value = Tensor::from_array(input_tensor)?;
-
-        // state: [2, 1, 128] — carried from previous call
-        let state_value = Tensor::from_array(self.state.clone())?;
-
-        // sr: [1]
-        let sr_array = Array1::from_vec(vec![self.sample_rate]);
-        let sr_value = Tensor::from_array(sr_array)?;
-
-        // Run inference
         let outputs = self.session.run(ort::inputs![
-            "input" => input_value,
-            "state" => state_value,
-            "sr" => sr_value,
+            "input" => TensorRef::from_array_view(([1, INPUT_SIZE], &self.input[..]))?,
+            "state" => TensorRef::from_array_view((STATE_SHAPE, &self.state[..]))?,
+            "sr" => TensorRef::from_array_view(([1usize], &self.sample_rate[..]))?,
         ])?;
 
-        // Extract output probability
-        let output_array = outputs["output"].try_extract_array::<f32>()?;
-        let probability = output_array.iter().next().copied().unwrap_or(0.0);
+        let (_, probability) = output(&outputs, "output")?.try_extract_tensor::<f32>()?;
+        let probability = *probability.first().ok_or(SileroError::EmptyProbability)?;
+        let (_, state) = output(&outputs, "stateN")?.try_extract_tensor::<f32>()?;
+        if state.len() != STATE_LEN {
+            return Err(SileroError::StateLength(state.len()));
+        }
+        self.state.copy_from_slice(state);
 
-        // Extract updated LSTM state — output name is "stateN"
-        let new_state_array = outputs["stateN"].try_extract_array::<f32>()?;
-        self.state = new_state_array
-            .to_owned()
-            .into_dimensionality::<Ix3>()
-            .map_err(|e| SileroError::InvalidInput(format!("State shape error: {}", e)))?;
-
+        // The tail of this chunk is the context of the next one.
+        self.input.copy_within(SILERO_CHUNK_SAMPLES.., 0);
         Ok(probability)
     }
+}
+
+fn output<'a>(
+    outputs: &'a SessionOutputs<'_>,
+    name: &'static str,
+) -> Result<&'a DynValue, SileroError> {
+    outputs.get(name).ok_or(SileroError::MissingOutput(name))
 }

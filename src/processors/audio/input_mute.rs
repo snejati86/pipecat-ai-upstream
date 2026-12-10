@@ -12,7 +12,6 @@
 //! The signal source (e.g. a transport writer task detecting `OutputAudioRaw`)
 //! is wired externally.
 
-use std::fmt;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -38,19 +37,21 @@ pub struct UserInputMuteProcessor {
     dropped_count: u64,
 }
 
+crate::impl_processor!(UserInputMuteProcessor);
+
 impl UserInputMuteProcessor {
     /// Create a new `UserInputMuteProcessor`.
     ///
     /// # Arguments
     ///
     /// * `bot_speaking_rx` - Watch channel receiver. `true` = bot speaking.
-    /// * `cooldown_ms` - Milliseconds to keep muted after bot stops speaking.
-    pub fn new(bot_speaking_rx: watch::Receiver<bool>, cooldown_ms: u64) -> Self {
+    /// * `cooldown` - How long to stay muted after the bot stops speaking.
+    pub fn new(bot_speaking_rx: watch::Receiver<bool>, cooldown: Duration) -> Self {
         Self {
             id: obj_id(),
             name: "UserInputMuteProcessor".to_string(),
             bot_speaking_rx,
-            cooldown: Duration::from_millis(cooldown_ms),
+            cooldown,
             bot_stopped_at: None,
             is_muted: false,
             dropped_count: 0,
@@ -92,22 +93,6 @@ impl UserInputMuteProcessor {
     }
 }
 
-impl fmt::Debug for UserInputMuteProcessor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UserInputMuteProcessor")
-            .field("id", &self.id)
-            .field("is_muted", &self.is_muted)
-            .field("dropped_count", &self.dropped_count)
-            .finish()
-    }
-}
-
-impl fmt::Display for UserInputMuteProcessor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.name)
-    }
-}
-
 #[async_trait]
 impl Processor for UserInputMuteProcessor {
     fn name(&self) -> &str {
@@ -135,10 +120,7 @@ impl Processor for UserInputMuteProcessor {
                 self.dropped_count += 1;
                 // Silently drop
             }
-            other => match direction {
-                FrameDirection::Downstream => ctx.send_downstream(other),
-                FrameDirection::Upstream => ctx.send_upstream(other),
-            },
+            other => ctx.send(other, direction),
         }
     }
 }
@@ -172,7 +154,7 @@ mod tests {
     #[tokio::test]
     async fn test_audio_passes_when_not_muted() {
         let (tx, rx) = watch::channel(false);
-        let mut proc = UserInputMuteProcessor::new(rx, 0);
+        let mut proc = UserInputMuteProcessor::new(rx, Duration::ZERO);
         let (ctx, mut drx, _urx) = make_ctx();
 
         proc.process(audio_frame(), FrameDirection::Downstream, &ctx)
@@ -186,7 +168,7 @@ mod tests {
     #[tokio::test]
     async fn test_audio_dropped_when_muted() {
         let (tx, rx) = watch::channel(true);
-        let mut proc = UserInputMuteProcessor::new(rx, 0);
+        let mut proc = UserInputMuteProcessor::new(rx, Duration::ZERO);
         let (ctx, mut drx, _urx) = make_ctx();
 
         proc.process(audio_frame(), FrameDirection::Downstream, &ctx)
@@ -201,7 +183,7 @@ mod tests {
     #[tokio::test]
     async fn test_cooldown_keeps_muted() {
         let (tx, rx) = watch::channel(true);
-        let mut proc = UserInputMuteProcessor::new(rx, 500); // 500ms cooldown
+        let mut proc = UserInputMuteProcessor::new(rx, Duration::from_millis(500));
         let (ctx, mut drx, _urx) = make_ctx();
 
         // Bot is speaking — muted
@@ -220,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn test_unmute_after_cooldown() {
         let (tx, rx) = watch::channel(true);
-        let mut proc = UserInputMuteProcessor::new(rx, 10); // 10ms cooldown
+        let mut proc = UserInputMuteProcessor::new(rx, Duration::from_millis(10));
         let (ctx, mut drx, _urx) = make_ctx();
 
         // Bot is speaking — muted
@@ -247,7 +229,7 @@ mod tests {
     #[tokio::test]
     async fn test_non_audio_frames_always_pass() {
         let (_tx, rx) = watch::channel(true); // Bot speaking
-        let mut proc = UserInputMuteProcessor::new(rx, 0);
+        let mut proc = UserInputMuteProcessor::new(rx, Duration::ZERO);
         let (ctx, mut drx, _urx) = make_ctx();
 
         // Text frame should pass through even when muted
@@ -266,7 +248,7 @@ mod tests {
     #[test]
     fn test_display_and_debug() {
         let (_tx, rx) = watch::channel(false);
-        let proc = UserInputMuteProcessor::new(rx, 300);
+        let proc = UserInputMuteProcessor::new(rx, Duration::from_millis(300));
         assert_eq!(format!("{}", proc), "UserInputMuteProcessor");
         let debug = format!("{:?}", proc);
         assert!(debug.contains("UserInputMuteProcessor"));

@@ -1,9 +1,10 @@
 // Copyright (c) 2024-2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! ONNX model download and cache manager.
+//! ONNX model download and cache.
 //!
-//! Downloads models on first use to `~/.cache/pipecat/models/` and verifies SHA256 hashes.
+//! Downloads models on first use to `~/.cache/pipecat/models/`, verifies
+//! SHA256 hashes and reuses the files across runs.
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -53,111 +54,101 @@ pub const SILERO_VAD_SHA256: &str =
 /// Local filename for the cached Silero VAD model.
 pub const SILERO_VAD_FILENAME: &str = "silero_vad_v5.onnx";
 
-/// Manages downloading and caching of ONNX models.
+/// Return the path of a model in the cache, downloading it first if needed.
 ///
-/// Models are stored in `~/.cache/pipecat/models/` and reused across runs.
-pub struct ModelManager;
+/// The model is stored under `filename` in `~/.cache/pipecat/models/`.
+///
+/// When `expected_sha256` is provided and non-empty, the cached or downloaded file
+/// is verified against the expected hash. A mismatch on a cached file triggers a
+/// re-download. A mismatch after downloading returns an error.
+pub async fn cached_model(
+    filename: &str,
+    url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, ModelError> {
+    let path = cache_dir().await?.join(filename);
+    ensure_model(&path, url, expected_sha256).await?;
+    Ok(path)
+}
 
-impl ModelManager {
-    /// Get a model from cache or download it.
-    ///
-    /// Returns the path to the local model stored under `filename` in the cache directory.
-    ///
-    /// When `expected_sha256` is provided and non-empty, the cached or downloaded file
-    /// is verified against the expected hash. A mismatch on a cached file triggers a
-    /// re-download. A mismatch after downloading returns an error.
-    pub async fn get_model(
-        filename: &str,
-        url: &str,
-        expected_sha256: Option<&str>,
-    ) -> Result<PathBuf, ModelError> {
-        let path = Self::cache_dir()?.join(filename);
-        Self::ensure_model(&path, url, expected_sha256).await?;
-        Ok(path)
-    }
+/// Return the path of the pinned Silero VAD model, verifying the cached or
+/// downloaded contents.
+pub async fn silero_vad_model() -> Result<PathBuf, ModelError> {
+    cached_model(SILERO_VAD_FILENAME, SILERO_VAD_URL, Some(SILERO_VAD_SHA256)).await
+}
 
-    async fn ensure_model(
-        path: &Path,
-        url: &str,
-        expected_sha256: Option<&str>,
-    ) -> Result<(), ModelError> {
-        let digest = expected_sha256.filter(|hash| !hash.is_empty());
-        if tokio::fs::try_exists(path).await? {
-            match Self::verify(path, digest).await {
-                Ok(()) => return Ok(()),
-                Err(ModelError::HashMismatch { .. }) => {
-                    tracing::warn!(
-                        "Cached model {} failed verification, re-downloading",
-                        path.display()
-                    );
-                }
-                Err(err) => return Err(err),
+async fn ensure_model(
+    path: &Path,
+    url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), ModelError> {
+    let digest = expected_sha256.filter(|hash| !hash.is_empty());
+    if tokio::fs::try_exists(path).await? {
+        match verify(path, digest).await {
+            Ok(()) => return Ok(()),
+            Err(ModelError::HashMismatch { .. }) => {
+                tracing::warn!(
+                    "Cached model {} failed verification, re-downloading",
+                    path.display()
+                );
             }
+            Err(err) => return Err(err),
         }
+    }
 
-        let mut response = reqwest::get(url).await?.error_for_status()?;
-        // Stage each download in its own file on the destination filesystem.
-        // A failure or cancellation drops the temporary file and leaves the cache intact.
-        let (file, staged) =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?.into_parts();
-        let mut file = tokio::fs::File::from_std(file);
-        while let Some(chunk) = response.chunk().await? {
-            file.write_all(&chunk).await?;
+    let mut response = reqwest::get(url).await?.error_for_status()?;
+    // Stage each download in its own file on the destination filesystem.
+    // A failure or cancellation drops the temporary file and leaves the cache intact.
+    let (file, staged) =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    while let Some(chunk) = response.chunk().await? {
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    drop(file);
+
+    verify(&staged, digest).await?;
+    staged.persist(path).map_err(|err| err.error)?;
+    tracing::info!("Downloaded model to {}", path.display());
+    Ok(())
+}
+
+/// Return the cache directory, creating it if necessary.
+async fn cache_dir() -> Result<PathBuf, ModelError> {
+    let home = std::env::var_os("HOME").ok_or(ModelError::NoHomeDir)?;
+    let cache = PathBuf::from(home)
+        .join(".cache")
+        .join("pipecat")
+        .join("models");
+    tokio::fs::create_dir_all(&cache).await?;
+    Ok(cache)
+}
+
+async fn verify(path: &Path, digest: Option<&str>) -> Result<(), ModelError> {
+    let Some(expected) = digest else {
+        return Ok(());
+    };
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).await?;
+        if count == 0 {
+            break;
         }
-        file.flush().await?;
-        drop(file);
-
-        Self::verify(&staged, digest).await?;
-        staged.persist(path).map_err(|err| err.error)?;
-        tracing::info!("Downloaded model to {}", path.display());
-        Ok(())
+        hasher.update(&buffer[..count]);
     }
 
-    /// Get the pinned Silero VAD model, verifying the cached or downloaded contents.
-    pub async fn get_silero_vad() -> Result<PathBuf, ModelError> {
-        Self::get_model(SILERO_VAD_FILENAME, SILERO_VAD_URL, Some(SILERO_VAD_SHA256)).await
+    let actual = format!("{:x}", hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(ModelError::HashMismatch {
+            expected: expected.to_owned(),
+            actual,
+        });
     }
-
-    /// Return the cache directory, creating it if necessary.
-    fn cache_dir() -> Result<PathBuf, ModelError> {
-        let home = Self::home_dir()?;
-        let cache = home.join(".cache").join("pipecat").join("models");
-        std::fs::create_dir_all(&cache)?;
-        Ok(cache)
-    }
-
-    /// Resolve the user's home directory via the `HOME` environment variable.
-    fn home_dir() -> Result<PathBuf, ModelError> {
-        std::env::var("HOME")
-            .map(PathBuf::from)
-            .map_err(|_| ModelError::NoHomeDir)
-    }
-
-    async fn verify(path: &Path, digest: Option<&str>) -> Result<(), ModelError> {
-        let Some(expected) = digest else {
-            return Ok(());
-        };
-
-        let mut file = tokio::fs::File::open(path).await?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer).await?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-
-        let actual = format!("{:x}", hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err(ModelError::HashMismatch {
-                expected: expected.to_owned(),
-                actual,
-            });
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -194,13 +185,13 @@ mod tests {
 
         let url = model_server(b"abc").await;
         let (first, second) = tokio::join!(
-            ModelManager::ensure_model(&path, &url, Some(DIGEST)),
-            ModelManager::ensure_model(&path, &url, Some(DIGEST)),
+            ensure_model(&path, &url, Some(DIGEST)),
+            ensure_model(&path, &url, Some(DIGEST)),
         );
         first.unwrap();
         second.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"abc");
-        ModelManager::ensure_model(&path, "invalid-url", Some(DIGEST))
+        ensure_model(&path, "invalid-url", Some(DIGEST))
             .await
             .unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -212,15 +203,13 @@ mod tests {
         let path = dir.path().join("model");
         let url = model_server(b"corrupt").await;
         assert!(matches!(
-            ModelManager::ensure_model(&path, &url, Some(DIGEST)).await,
+            ensure_model(&path, &url, Some(DIGEST)).await,
             Err(ModelError::HashMismatch { .. })
         ));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
-        ModelManager::ensure_model(&path, &url, None).await.unwrap();
+        ensure_model(&path, &url, None).await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
-        ModelManager::ensure_model(&path, "invalid-url", Some(""))
-            .await
-            .unwrap();
+        ensure_model(&path, "invalid-url", Some("")).await.unwrap();
     }
 }

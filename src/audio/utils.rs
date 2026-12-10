@@ -13,82 +13,59 @@
 /// typical speech levels to reliably detect silence.
 pub const SPEAKING_THRESHOLD: i16 = 20;
 
+/// Decode PCM16 little-endian samples. A trailing odd byte is ignored.
+pub fn pcm16_samples(audio: &[u8]) -> impl ExactSizeIterator<Item = i16> + '_ {
+    audio
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
+}
+
+/// Average each interleaved PCM16 little-endian frame into one mono sample.
+/// A trailing partial frame is discarded. Zero channels yield no samples.
+pub fn mono_samples(audio: &[u8], num_channels: usize) -> impl Iterator<Item = i16> + '_ {
+    let audio: &[u8] = if num_channels == 0 { &[] } else { audio };
+    audio
+        .chunks_exact(num_channels.saturating_mul(2).max(2))
+        .map(move |frame| {
+            let sum: i64 = pcm16_samples(frame).map(i64::from).sum();
+            (sum / num_channels as i64) as i16
+        })
+}
+
+/// Root mean square of the PCM16 samples in `audio`, in sample units.
+/// `None` when `audio` holds no complete sample.
+fn rms(audio: &[u8]) -> Option<f64> {
+    let samples = pcm16_samples(audio);
+    let count = samples.len();
+    if count == 0 {
+        return None;
+    }
+    let sum_squares = samples.fold(0.0, |sum, sample| {
+        let sample = f64::from(sample);
+        sum + sample * sample
+    });
+    Some((sum_squares / count as f64).sqrt())
+}
+
 /// Calculate the RMS (Root Mean Square) volume of PCM16 audio data.
 ///
 /// Interprets the byte slice as little-endian 16-bit signed integer samples,
 /// computes the RMS value, and normalizes the result to the range [0.0, 1.0]
 /// where 0.0 is silence and 1.0 is maximum amplitude.
-///
-/// # Arguments
-///
-/// * `audio` - Raw audio bytes in PCM16 format (16-bit signed little-endian).
-/// * `_sample_rate` - Audio sample rate in Hz (reserved for future use with
-///   frequency-weighted calculations).
-///
-/// # Returns
-///
-/// Normalized RMS volume between 0.0 and 1.0.
-pub fn calculate_rms(audio: &[u8], _sample_rate: u32) -> f64 {
-    // PCM16: 2 bytes per sample, little-endian signed 16-bit.
-    let num_samples = audio.len() / 2;
-    if num_samples == 0 {
-        return 0.0;
-    }
-
-    let mut sum_squares: f64 = 0.0;
-    for i in 0..num_samples {
-        let offset = i * 2;
-        if offset + 1 >= audio.len() {
-            break;
-        }
-        let sample = i16::from_le_bytes([audio[offset], audio[offset + 1]]) as f64;
-        sum_squares += sample * sample;
-    }
-
-    let rms = (sum_squares / num_samples as f64).sqrt();
-
-    // Normalize to [0.0, 1.0] based on i16 max amplitude.
-    let normalized = rms / i16::MAX as f64;
-    normalized.clamp(0.0, 1.0)
+pub fn calculate_rms(audio: &[u8]) -> f64 {
+    rms(audio).map_or(0.0, |rms| (rms / f64::from(i16::MAX)).clamp(0.0, 1.0))
 }
 
-/// Calculate the volume of PCM16 audio data in decibels (dB).
-///
-/// Interprets the byte slice as little-endian 16-bit signed integer samples,
-/// computes the RMS value, and converts to decibels relative to full scale
-/// (dBFS). Silence returns [`f64::NEG_INFINITY`].
-///
-/// # Arguments
-///
-/// * `audio` - Raw audio bytes in PCM16 format (16-bit signed little-endian).
-///
-/// # Returns
-///
-/// Volume in dBFS. Returns [`f64::NEG_INFINITY`] for silence.
+/// Calculate the volume of PCM16 audio data in decibels relative to full
+/// scale (dBFS). Silence and empty input return [`f64::NEG_INFINITY`].
 pub fn calculate_volume_db(audio: &[u8]) -> f64 {
-    let num_samples = audio.len() / 2;
-    if num_samples == 0 {
-        return f64::NEG_INFINITY;
+    match rms(audio) {
+        Some(rms) if rms >= 1.0 => 20.0 * (rms / f64::from(i16::MAX)).log10(),
+        _ => f64::NEG_INFINITY,
     }
-
-    let mut sum_squares: f64 = 0.0;
-    for i in 0..num_samples {
-        let offset = i * 2;
-        if offset + 1 >= audio.len() {
-            break;
-        }
-        let sample = i16::from_le_bytes([audio[offset], audio[offset + 1]]) as f64;
-        sum_squares += sample * sample;
-    }
-
-    let rms = (sum_squares / num_samples as f64).sqrt();
-
-    if rms < 1.0 {
-        return f64::NEG_INFINITY;
-    }
-
-    // Convert to dBFS (decibels relative to full scale).
-    20.0 * (rms / i16::MAX as f64).log10()
 }
 
 /// Apply exponential smoothing to a value.
@@ -110,57 +87,17 @@ pub fn exp_smoothing(value: f64, prev_value: f64, factor: f64) -> f64 {
     prev_value + factor * (value - prev_value)
 }
 
-/// Determine if a PCM16 audio sample contains silence.
-///
-/// Analyzes raw PCM audio data to detect silence by comparing the maximum
-/// absolute amplitude against [`SPEAKING_THRESHOLD`].
-///
-/// # Arguments
-///
-/// * `pcm_bytes` - Raw PCM audio data as bytes (16-bit signed little-endian).
-///
-/// # Returns
-///
-/// `true` if the audio sample is considered silence (below threshold).
+/// Determine if PCM16 audio contains only silence: no sample's absolute
+/// amplitude exceeds [`SPEAKING_THRESHOLD`]. Empty input is silence.
 pub fn is_silence(pcm_bytes: &[u8]) -> bool {
-    let num_samples = pcm_bytes.len() / 2;
-    if num_samples == 0 {
-        return true;
-    }
-
-    let mut max_abs: i16 = 0;
-    for i in 0..num_samples {
-        let offset = i * 2;
-        if offset + 1 >= pcm_bytes.len() {
-            break;
-        }
-        let sample = i16::from_le_bytes([pcm_bytes[offset], pcm_bytes[offset + 1]]);
-        let abs_val = sample.saturating_abs();
-        if abs_val > max_abs {
-            max_abs = abs_val;
-        }
-    }
-
-    max_abs <= SPEAKING_THRESHOLD
+    pcm16_samples(pcm_bytes).all(|sample| sample.saturating_abs() <= SPEAKING_THRESHOLD)
 }
 
 /// Average interleaved PCM16 little-endian channels into mono.
 /// A trailing partial frame is discarded. Zero channels yield empty output.
 pub fn mix_channels(audio: &[u8], num_channels: usize) -> Vec<u8> {
-    let Some(bytes_per_frame) = num_channels.checked_mul(2).filter(|&size| size > 0) else {
-        return Vec::new();
-    };
-    audio
-        .chunks_exact(bytes_per_frame)
-        .flat_map(|frame| {
-            let sum: i64 = frame
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&bytes| i64::from(i16::from_le_bytes(bytes)))
-                .sum();
-            ((sum / num_channels as i64) as i16).to_le_bytes()
-        })
+    mono_samples(audio, num_channels)
+        .flat_map(i16::to_le_bytes)
         .collect()
 }
 
@@ -222,11 +159,7 @@ mod tests {
 
     /// Helper: create PCM16 bytes from a slice of i16 samples.
     fn samples_to_bytes(samples: &[i16]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for &s in samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        bytes
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
     }
 
     #[test]
@@ -239,6 +172,19 @@ mod tests {
             repeat_channels(&[1, 0, 2, 0, 3], 2),
             [1, 0, 1, 0, 2, 0, 2, 0]
         );
+    }
+
+    #[test]
+    fn sample_iterators_decode_whole_samples_and_frames() {
+        let stereo = samples_to_bytes(&[10, -3, -5, 2, 400]);
+        assert_eq!(mono_samples(&stereo, 2).collect::<Vec<_>>(), [3, -1]);
+        assert_eq!(
+            mono_samples(&stereo, 1).collect::<Vec<_>>(),
+            [10, -3, -5, 2, 400]
+        );
+        assert_eq!(mono_samples(&stereo, 0).count(), 0);
+        assert_eq!(mono_samples(&stereo, usize::MAX).count(), 0);
+        assert_eq!(pcm16_samples(&[1, 0, 2]).collect::<Vec<_>>(), [1]);
     }
 
     #[test]
@@ -257,7 +203,7 @@ mod tests {
     #[test]
     fn test_calculate_rms_silence() {
         let silence = samples_to_bytes(&[0, 0, 0, 0]);
-        let rms = calculate_rms(&silence, 16000);
+        let rms = calculate_rms(&silence);
         assert!((rms - 0.0).abs() < f64::EPSILON);
     }
 
@@ -265,14 +211,25 @@ mod tests {
     fn test_calculate_rms_max_amplitude() {
         // A constant signal at max amplitude should give ~1.0.
         let loud = samples_to_bytes(&[i16::MAX, i16::MAX, i16::MAX, i16::MAX]);
-        let rms = calculate_rms(&loud, 16000);
+        let rms = calculate_rms(&loud);
         assert!((rms - 1.0).abs() < 0.001);
     }
 
     #[test]
     fn test_calculate_rms_empty() {
-        let rms = calculate_rms(&[], 16000);
+        let rms = calculate_rms(&[]);
         assert!((rms - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn rms_and_volume_match_their_definitions() {
+        // sqrt((3^2 + 4^2) / 2) = sqrt(12.5), with a dangling byte ignored.
+        let mut audio = samples_to_bytes(&[3, -4]);
+        audio.push(0x7f);
+        let expected = 12.5f64.sqrt() / f64::from(i16::MAX);
+        assert_eq!(calculate_rms(&audio), expected);
+        assert_eq!(calculate_volume_db(&audio), 20.0 * expected.log10());
+        assert_eq!(calculate_rms(&samples_to_bytes(&[i16::MIN; 3])), 1.0);
     }
 
     #[test]
@@ -321,6 +278,16 @@ mod tests {
     fn test_is_silence_with_speech() {
         let speech = samples_to_bytes(&[500, -500, 1000, -1000]);
         assert!(!is_silence(&speech));
+    }
+
+    #[test]
+    fn test_is_silence_boundaries() {
+        assert!(is_silence(&samples_to_bytes(&[SPEAKING_THRESHOLD])));
+        assert!(!is_silence(&samples_to_bytes(&[
+            0,
+            -SPEAKING_THRESHOLD - 1
+        ])));
+        assert!(!is_silence(&samples_to_bytes(&[i16::MIN])));
     }
 
     #[test]

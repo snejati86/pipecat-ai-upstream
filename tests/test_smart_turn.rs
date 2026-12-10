@@ -121,10 +121,15 @@ mod processor_tests {
         (ctx, drx, urx)
     }
 
+    /// A processor whose model file does not exist.
+    fn without_model() -> SmartTurnProcessor {
+        SmartTurnProcessor::new().with_model_path("/nonexistent/smart_turn.onnx")
+    }
+
     #[tokio::test]
     async fn test_smart_turn_passthrough_without_model() {
-        let mut proc = SmartTurnProcessor::new(None);
-        let (ctx, mut drx, _urx) = make_ctx();
+        let mut proc = without_model();
+        let (ctx, mut drx, mut urx) = make_ctx();
 
         let start = FrameEnum::Start(StartFrame::new(16000, 16000, false, false));
         proc.process(start, FrameDirection::Downstream, &ctx).await;
@@ -136,11 +141,15 @@ mod processor_tests {
         proc.process(stop, FrameDirection::Downstream, &ctx).await;
         let received = drx.recv().await.unwrap();
         assert!(matches!(received, FrameEnum::UserStoppedSpeaking(_)));
+
+        // The missing model is reported upstream exactly once.
+        assert!(matches!(urx.try_recv().unwrap(), FrameEnum::Error(error) if !error.fatal));
+        assert!(urx.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn test_smart_turn_passthrough_audio() {
-        let mut proc = SmartTurnProcessor::new(None);
+        let mut proc = without_model();
         let (ctx, mut drx, _urx) = make_ctx();
 
         let start = FrameEnum::Start(StartFrame::new(16000, 16000, false, false));
@@ -156,7 +165,7 @@ mod processor_tests {
 
     #[tokio::test]
     async fn test_smart_turn_passthrough_user_started_speaking() {
-        let mut proc = SmartTurnProcessor::new(None);
+        let mut proc = without_model();
         let (ctx, mut drx, _urx) = make_ctx();
 
         let frame = FrameEnum::UserStartedSpeaking(UserStartedSpeakingFrame::new());
