@@ -22,7 +22,7 @@ use std::sync::{Arc, RwLock};
 use futures_util::future::BoxFuture;
 
 use crate::frames::FrameEnum;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// The kind of transcript supplied to each transform. Final describes the STT
 /// result, regardless of whether the provider has finalized the whole turn.

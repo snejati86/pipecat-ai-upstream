@@ -34,7 +34,7 @@ use crate::frames::{
 };
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
 use crate::services::LLMService;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// How an ordered list of strategies decides. In All mode votes persist until
 /// speech resumes (for stop strategies) or the current turn ends.

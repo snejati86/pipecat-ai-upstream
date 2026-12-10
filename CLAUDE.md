@@ -82,7 +82,7 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 | `src/audio/` | VAD, codecs, resampling, turn detection |
 | `src/turns/` | User turn management |
 | `src/metrics/` | Telemetry data models |
-| `src/utils/` | BaseObject, shared helpers |
+| `src/utils/` | Unique ids, error categories, shared helpers |
 
 ## Code Style
 

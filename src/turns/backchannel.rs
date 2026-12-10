@@ -19,7 +19,7 @@ use crate::frames::{
 };
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
 use crate::services::TTSService;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// While bot output overlaps user speech, hold the speech boundaries until a
 /// transcript can distinguish an acknowledgment from a user interruption.

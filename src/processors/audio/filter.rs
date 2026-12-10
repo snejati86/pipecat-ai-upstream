@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::frames::{AudioRawData, ErrorFrame, Frame, FrameEnum};
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Errors returned by filter implementations, including native audio library errors.
 pub type FilterError = Box<dyn Error + Send + Sync>;

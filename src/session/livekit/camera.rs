@@ -221,7 +221,7 @@ impl VideoInput {
     pub(super) fn processor(&self) -> VideoRequests {
         VideoRequests {
             modes: self.modes.clone(),
-            id: crate::utils::base_object::obj_id(),
+            id: crate::utils::id::obj_id(),
             name: "LiveKit image requests".into(),
             sources: self.sources.clone(),
         }

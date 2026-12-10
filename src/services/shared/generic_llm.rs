@@ -94,7 +94,7 @@ impl<P: LlmProtocol> GenericLlmService<P> {
         let name = format!("{}LLMService({})", protocol.service_name(), model);
 
         Self {
-            id: crate::utils::base_object::obj_id(),
+            id: crate::utils::id::obj_id(),
             name,
             base_url: protocol.default_base_url().to_string(),
             protocol,

@@ -12,7 +12,7 @@ use crate::frames::{
     FrameEnum, InterruptionFrame, TranscriptionFinalizedFrame, UserStartedSpeakingFrame,
 };
 use crate::processors::{FrameDirection, Processor, ProcessorContext, ProcessorWeight};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Place after speech-to-text and before the user context aggregator.
 /// Conversation opens when a final transcript matches a configured phrase.

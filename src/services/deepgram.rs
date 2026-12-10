@@ -223,7 +223,7 @@ impl DeepgramSTTService {
     /// - punctuate: `true`
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            id: crate::utils::base_object::obj_id(),
+            id: crate::utils::id::obj_id(),
             name: "DeepgramSTTService".to_string(),
             api_key: api_key.into(),
             protocol: Protocol::Nova,

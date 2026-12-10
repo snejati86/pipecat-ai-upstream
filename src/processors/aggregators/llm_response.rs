@@ -33,7 +33,7 @@ use crate::frames::frame_enum::FrameEnum;
 use crate::frames::{LLMMessagesAppendFrame, LLMMessagesTransformFrame, LLMMessagesUpdateFrame};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 use super::llm_context::LLMContext;
 use super::summary::{LLMAutoContextSummarizationConfig, Summarizer, Trigger};

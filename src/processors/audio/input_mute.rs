@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use crate::frames::frame_enum::FrameEnum;
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Processor that mutes user input audio when the bot is speaking.
 ///

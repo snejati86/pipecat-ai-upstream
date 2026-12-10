@@ -18,7 +18,7 @@ use crate::frames::{
     FrameEnum, FunctionCallCancelFrame, FunctionCallFromLLM, FunctionCallInProgressFrame,
     FunctionCallResultFrame, FunctionCallResultProperties,
 };
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 use super::{FrameDirection, Processor, ProcessorContext};
 

@@ -24,7 +24,7 @@ use crate::frames::{Frame, FrameKind, MetricsFrame, UserStoppedSpeakingFrame};
 use crate::metrics::{MetricRecord, TurnMetricsData};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Maximum audio buffer size in samples (8 seconds at 16kHz).
 const MAX_AUDIO_BUFFER: usize = 128_000;

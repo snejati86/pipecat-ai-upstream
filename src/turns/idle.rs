@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::frames::{ExtensionFrame, FrameEnum, UserTurnIdleFrame, UserWaitingFrame};
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Downstream notification emitted once per uninterrupted timer window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -23,7 +23,7 @@ use crate::frames::frame_enum::FrameEnum;
 use crate::frames::InterruptionFrame;
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// VAD-based user turn start strategy.
 ///

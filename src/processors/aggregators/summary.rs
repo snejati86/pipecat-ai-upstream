@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 
 use super::llm_context::LLMContext;
 use crate::frames::{LLMContextSummaryRequestFrame, LLMContextSummaryResultFrame};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Isolated, non-streaming inference used to compress a conversation.
 /// The returned future owns its request so speech processing can continue.

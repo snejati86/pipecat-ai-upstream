@@ -13,7 +13,7 @@ use crate::frames::{ErrorFrame, FrameEnum, OutputAudioRawFrame, TTSStartedFrame,
 use crate::processors::{FrameDirection, Processor, ProcessorContext, ProcessorWeight};
 use crate::services::shared::tts_text::{PronunciationProvider, TtsTextTransforms};
 use crate::services::{AIService, TTSService};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlivoTTSSettings {

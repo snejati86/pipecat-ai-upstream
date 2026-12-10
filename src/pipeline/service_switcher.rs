@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 
 use crate::frames::{ErrorFrame, FrameEnum, FrameFields, ServiceSwitchedFrame};
 use crate::processors::{FrameDirection, Processor, ProcessorContext, ProcessorWeight};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 use super::{
     output_pump::{OutputPump, StartupOutput},

@@ -30,7 +30,7 @@ use std::time::Duration;
 use downcast_rs::{impl_downcast, DowncastSync};
 use serde::{Deserialize, Serialize};
 
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 // ---------------------------------------------------------------------------
 // Presentation timestamp helpers
@@ -146,6 +146,33 @@ impl fmt::Display for KeypadEntry {
             KeypadEntry::Pound => write!(f, "#"),
             KeypadEntry::Star => write!(f, "*"),
         }
+    }
+}
+
+/// A string that is not a single DTMF keypad symbol.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not a DTMF keypad symbol: {0:?}")]
+pub struct ParseKeypadEntryError(pub String);
+
+impl std::str::FromStr for KeypadEntry {
+    type Err = ParseKeypadEntryError;
+
+    fn from_str(digit: &str) -> Result<Self, Self::Err> {
+        Ok(match digit {
+            "0" => Self::Zero,
+            "1" => Self::One,
+            "2" => Self::Two,
+            "3" => Self::Three,
+            "4" => Self::Four,
+            "5" => Self::Five,
+            "6" => Self::Six,
+            "7" => Self::Seven,
+            "8" => Self::Eight,
+            "9" => Self::Nine,
+            "#" => Self::Pound,
+            "*" => Self::Star,
+            other => return Err(ParseKeypadEntryError(other.to_owned())),
+        })
     }
 }
 

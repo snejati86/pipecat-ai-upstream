@@ -65,7 +65,7 @@ use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight}
 use crate::processors::FrameDirection;
 use crate::services::shared::tts_text::{PronunciationProvider, TtsTextTransforms};
 use crate::services::{AIService, TTSService};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 fn reads_phoneme_tags(model: &str) -> bool {
     matches!(model, "eleven_flash_v2" | "eleven_turbo_v2")

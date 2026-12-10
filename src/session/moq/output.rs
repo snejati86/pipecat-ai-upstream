@@ -5,7 +5,7 @@ use crate::frames::{AudioRawData, FrameEnum, FrameFields, OutputAudioRawFrame, T
 use crate::pipeline::{DirectedFrame, PriorityReceiver};
 use crate::processors::FrameDirection;
 use crate::session::driver::SessionOutput;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Yield to terminal pipeline controls between the MoQ encoder's 20 ms writes.
 /// Only the active input frame is split. Separately queued data stays in its FIFO.

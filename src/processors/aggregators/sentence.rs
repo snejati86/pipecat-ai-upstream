@@ -40,7 +40,7 @@ use crate::frames::{MetricsFrame, TextFrame};
 use crate::metrics::{MetricRecord, TextAggregationMetricsData};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 use tracing;
 
 /// Characters that mark the end of a sentence (used in phase 2 and always).

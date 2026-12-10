@@ -75,7 +75,7 @@ use crate::services::shared::tts_text::{
     PronunciationProvider, SpeechProgressMap, TtsTextTransforms,
 };
 use crate::services::{AIService, TTSService};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Generate a unique context ID using the shared utility.
 fn generate_context_id() -> String {

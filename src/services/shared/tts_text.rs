@@ -26,7 +26,7 @@ use futures_util::future::BoxFuture;
 
 use crate::frames::ErrorFrame;
 use crate::processors::ProcessorContext;
-use crate::utils::{base_object::obj_id, errors::ErrorCategory};
+use crate::utils::{errors::ErrorCategory, id::obj_id};
 
 mod alignment;
 mod currency;

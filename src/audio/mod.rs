@@ -1,10 +1,9 @@
 // Copyright (c) 2024-2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Audio processing subsystem: VAD, codecs, DTMF, utilities.
+//! Audio processing subsystem: VAD, codecs, resampling, utilities.
 
 pub mod codec;
-pub mod dtmf;
 pub mod g711;
 pub mod resampler;
 pub mod utils;

@@ -16,7 +16,7 @@ use tokio::{
 };
 
 use super::{Command, WorkerBus, WorkerError};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 mod ui;
 pub use ui::RtviUiJobHandle;

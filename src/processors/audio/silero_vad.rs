@@ -19,7 +19,7 @@ use crate::frames::{
 };
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Silero VAD Processor that wraps the Silero VAD v5 ONNX model
 /// with a VADStateMachine for speech boundary detection.

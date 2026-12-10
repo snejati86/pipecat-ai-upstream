@@ -46,7 +46,7 @@ use crate::audio::resampler::SincStreamAudioResampler;
 use crate::audio::utils::mix_channels;
 use crate::frames::{AudioRawData, FrameEnum};
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 /// Options for recording user and bot audio.
 #[derive(Debug, Clone)]

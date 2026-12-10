@@ -106,7 +106,7 @@ pub(super) struct Turns {
 impl Turns {
     pub(super) fn new(eager: bool, model: &str) -> Self {
         Self {
-            stream: crate::utils::base_object::obj_id(),
+            stream: crate::utils::id::obj_id(),
             eager,
             english_model: model == "flux-general-en",
             active: false,

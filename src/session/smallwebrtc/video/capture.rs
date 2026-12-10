@@ -198,7 +198,7 @@ pub(in crate::session::smallwebrtc) struct ImageRequestInput {
 impl ImageRequestInput {
     pub(in crate::session::smallwebrtc) fn new(session: Arc<PeerSession>) -> Self {
         Self {
-            id: crate::utils::base_object::obj_id(),
+            id: crate::utils::id::obj_id(),
             name: "SmallWebRTC video input",
             session,
         }

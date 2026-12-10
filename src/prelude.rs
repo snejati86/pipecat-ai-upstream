@@ -37,7 +37,7 @@ pub use crate::services::{AIService, LLMService, STTService, TTSService};
 pub use crate::session::SessionParams;
 pub use crate::turns::user_start::vad_strategy::VADUserTurnStartStrategy;
 pub use crate::turns::user_start::wake_phrase::WakePhraseUserTurnStartStrategy;
-pub use crate::utils::base_object::obj_id;
+pub use crate::utils::id::obj_id;
 
 #[cfg(feature = "telephony")]
 pub use crate::session::telephony::{TelephonyError, TelephonyMetadata, TelephonySession};

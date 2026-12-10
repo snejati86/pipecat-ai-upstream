@@ -18,7 +18,7 @@ use crate::frames::{
 };
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
 use crate::services::shared::llm_extension::LlmExtension;
-use crate::utils::base_object::obj_id;
+use crate::utils::id::obj_id;
 
 fn prompt(text: String) -> FrameEnum {
     let mut message = LLMMessagesAppendFrame::new(vec![json!({"role":"developer","content":text})]);

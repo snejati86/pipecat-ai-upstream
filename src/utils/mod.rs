@@ -1,5 +1,5 @@
-//! Utility modules for the pipecat-rs framework.
+//! Utility modules shared across the crate.
 
-pub mod base_object;
 pub mod errors;
 pub mod helpers;
+pub mod id;
