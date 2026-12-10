@@ -9,8 +9,7 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
 
 use super::controller::{
-    completion_marker, EvaluateUserTurn, SemanticTurnClassifier, StrategyMode, TurnStrategies,
-    UserTurnController,
+    completion_marker, SemanticTurnClassifier, StrategyMode, TurnStrategies, UserTurnController,
 };
 use super::idle::{UserIdleProcessor, UserSilence};
 use crate::frames::*;
@@ -58,16 +57,18 @@ async fn composed_votes_and_new_speech_invalidate_pending_verdicts() {
     send(&mut p, UserStoppedSpeakingFrame::new(), &ctx).await;
     assert!(rx.try_recv().is_err());
     send(&mut p, TranscriptionFinalizedFrame::new("caller", ""), &ctx).await;
-    let req = rx.try_recv().unwrap();
-    let first = EvaluateUserTurn::from_frame(&req).unwrap();
+    let FrameEnum::EvaluateUserTurn(first) = rx.try_recv().unwrap() else {
+        panic!("expected a turn evaluation request");
+    };
     assert_eq!(first.transcript, "Go");
     send(&mut p, UserStartedSpeakingFrame::new(), &ctx).await;
     send(&mut p, transcript("north", false), &ctx).await;
     send(&mut p, TranscriptionFinalizedFrame::new("caller", ""), &ctx).await;
     assert!(rx.try_recv().is_err());
     send(&mut p, UserStoppedSpeakingFrame::new(), &ctx).await;
-    let req = rx.try_recv().unwrap();
-    let current = EvaluateUserTurn::from_frame(&req).unwrap();
+    let FrameEnum::EvaluateUserTurn(current) = rx.try_recv().unwrap() else {
+        panic!("expected a turn evaluation request");
+    };
     assert_eq!(current.transcript, "Go north");
     for (id, kind) in [
         (first.context_frame_id, UserTurnCompletionKind::Complete),

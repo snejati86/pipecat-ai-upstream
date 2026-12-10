@@ -24,7 +24,6 @@ pub mod completion_extension;
 pub mod controller;
 pub mod idle;
 pub mod prompts;
-pub mod user_mute;
 pub mod user_start;
 
 #[cfg(test)]

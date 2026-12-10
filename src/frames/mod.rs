@@ -3010,6 +3010,57 @@ impl UserTurnIdleFrame {
 impl_frame_display_simple!(UserTurnIdleFrame);
 impl_frame!(UserTurnIdleFrame, System);
 
+declare_simple_frame!(
+    /// Asks the idle processor to resume silence detection after a user turn
+    /// that ended without a bot reply.
+    WaitForUserFrame,
+    Control
+);
+
+/// A user turn waiting for a verdict from an external classifier.
+///
+/// Reply from downstream with a [`UserTurnCompletionFrame`] that carries the
+/// same `context_frame_id`.
+#[derive(Debug, Clone)]
+pub struct EvaluateUserTurnFrame {
+    pub fields: FrameFields,
+    /// Identifies the request in the classifier's reply.
+    pub context_frame_id: u64,
+    /// What the user has said so far in this turn.
+    pub transcript: String,
+}
+
+impl EvaluateUserTurnFrame {
+    pub fn new(context_frame_id: u64, transcript: String) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            context_frame_id,
+            transcript,
+        }
+    }
+}
+impl_frame_display_simple!(EvaluateUserTurnFrame);
+impl_frame!(EvaluateUserTurnFrame, Control);
+
+/// A provisional user turn that an LLM service may start answering before
+/// the turn is committed.
+#[derive(Debug, Clone)]
+pub struct EagerUserTurnFrame {
+    pub fields: FrameFields,
+    pub(crate) prediction: crate::turns::eager::Prediction,
+}
+
+impl EagerUserTurnFrame {
+    pub(crate) fn new(prediction: crate::turns::eager::Prediction) -> Self {
+        Self {
+            fields: FrameFields::new(),
+            prediction,
+        }
+    }
+}
+impl_frame_display_simple!(EagerUserTurnFrame);
+impl_frame!(EagerUserTurnFrame, Control);
+
 /// An assistant-context marker that is never spoken.
 #[derive(Debug, Clone)]
 pub struct LLMMarkerFrame {

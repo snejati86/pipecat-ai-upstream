@@ -12,20 +12,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The kind of metric being reported.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MetricType {
-    /// Time To First Byte -- measures latency until the first response byte
-    /// arrives from a service.
-    Ttfb,
-    /// General processing time for a pipeline stage.
-    Processing,
-    /// LLM token usage statistics.
-    LlmUsage,
-    /// TTS character-count usage.
-    TtsUsage,
-}
-
 /// Base metrics data associated with a processor.
 ///
 /// Every metrics payload identifies the processor that generated it and an
@@ -228,13 +214,6 @@ mod tests {
         };
         assert!(metrics.is_complete);
         assert!((metrics.probability - 0.95).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_metric_type_equality() {
-        assert_eq!(MetricType::Ttfb, MetricType::Ttfb);
-        assert_ne!(MetricType::Ttfb, MetricType::Processing);
-        assert_ne!(MetricType::LlmUsage, MetricType::TtsUsage);
     }
 
     #[test]

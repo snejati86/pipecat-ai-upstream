@@ -436,11 +436,7 @@ impl Processor for LLMUserContextAggregator {
                         p.withdraw();
                     } else {
                         ctx.send_downstream(
-                            crate::frames::ExtensionFrame::new(
-                                Box::new(p.clone()),
-                                "EagerUserTurn",
-                            )
-                            .into(),
+                            crate::frames::EagerUserTurnFrame::new(p.clone()).into(),
                         );
                     }
                     self.prediction = Some(p);

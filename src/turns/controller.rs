@@ -28,9 +28,9 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::frames::{
-    ErrorFrame, ExtensionFrame, FrameEnum, InterruptionFrame, TranscriptionFrame,
+    ErrorFrame, EvaluateUserTurnFrame, FrameEnum, InterruptionFrame, TranscriptionFrame,
     UserStartedSpeakingFrame, UserStoppedSpeakingFrame, UserTurnCompletionFrame,
-    UserTurnCompletionKind,
+    UserTurnCompletionKind, WaitForUserFrame,
 };
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
 use crate::services::LLMService;
@@ -107,23 +107,6 @@ impl TurnStrategies {
     fn reset(&mut self) {
         for (_, voted) in &mut self.rules {
             *voted = false;
-        }
-    }
-}
-
-/// A turn ready for an external classifier. Reply from downstream with a
-/// UserTurnCompletionFrame carrying the same context_frame_id.
-#[derive(Debug)]
-pub struct EvaluateUserTurn {
-    pub context_frame_id: u64,
-    pub transcript: String,
-}
-
-impl EvaluateUserTurn {
-    pub fn from_frame(frame: &FrameEnum) -> Option<&Self> {
-        match frame {
-            FrameEnum::Extension(ext) => ext.data.downcast_ref(),
-            _ => None,
         }
     }
 }
@@ -227,11 +210,7 @@ impl UserTurnController {
         if self.semantic {
             let id = obj_id();
             self.pending = Some(id);
-            let request = EvaluateUserTurn {
-                context_frame_id: id,
-                transcript: text.text.clone(),
-            };
-            ctx.send_downstream(ExtensionFrame::new(Box::new(request), "EvaluateUserTurn").into());
+            ctx.send_downstream(EvaluateUserTurnFrame::new(id, text.text.clone()).into());
         } else {
             self.finish(ctx);
         }
@@ -314,7 +293,7 @@ impl Processor for UserTurnController {
             && matches!(&frame, FrameEnum::TranscriptionFinalized(_))
         {
             self.finish(ctx);
-            ctx.send_downstream(super::idle::WaitForUser.into());
+            ctx.send_downstream(WaitForUserFrame::new().into());
             return;
         }
         match frame {
@@ -402,8 +381,8 @@ impl Processor for SemanticTurnClassifier {
         direction: FrameDirection,
         ctx: &ProcessorContext,
     ) {
-        if let Some(request) =
-            EvaluateUserTurn::from_frame(&frame).filter(|_| direction == FrameDirection::Downstream)
+        if let (FrameEnum::EvaluateUserTurn(request), FrameDirection::Downstream) =
+            (&frame, direction)
         {
             self.cancel().await;
             let service = self.service.clone();
@@ -411,7 +390,7 @@ impl Processor for SemanticTurnClassifier {
             let id = request.context_frame_id;
             let messages = [
                 serde_json::json!({"role":"system","content":"Judge whether the speaker finished their thought. Reply with exactly one marker: ● for complete, ◐ for a short pause mid-thought, ○ when more time is needed."}),
-                serde_json::json!({"role":"user","content":request.transcript}),
+                serde_json::json!({"role":"user","content":&request.transcript}),
             ];
             let upstream = ctx.upstream_sender();
             self.task = Some(tokio::spawn(async move {

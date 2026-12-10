@@ -145,7 +145,7 @@ impl Prediction {
     }
     pub fn from_frame(frame: &FrameEnum) -> Option<&Self> {
         match frame {
-            FrameEnum::Extension(f) => f.data.downcast_ref::<Self>(),
+            FrameEnum::EagerUserTurn(turn) => Some(&turn.prediction),
             _ => None,
         }
     }

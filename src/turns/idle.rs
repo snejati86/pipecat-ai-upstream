@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::task::JoinHandle;
 
-use crate::frames::{ExtensionFrame, FrameEnum, UserTurnIdleFrame, UserWaitingFrame};
+use crate::frames::{FrameEnum, UserTurnIdleFrame, UserWaitingFrame};
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
 use crate::utils::id::obj_id;
 
@@ -20,15 +20,6 @@ use crate::utils::id::obj_id;
 pub enum UserSilence {
     Idle,
     Waiting,
-}
-
-/// Rearm silence detection for a turn that ended without a bot reply.
-pub struct WaitForUser;
-
-impl From<WaitForUser> for FrameEnum {
-    fn from(request: WaitForUser) -> Self {
-        ExtensionFrame::new(Box::new(request), "WaitForUser").into()
-    }
 }
 
 impl UserSilence {
@@ -176,7 +167,7 @@ impl Processor for UserIdleProcessor {
                     self.arm(ctx).await;
                 }
             }
-            FrameEnum::Extension(ext) if ext.data.is::<WaitForUser>() => {
+            FrameEnum::WaitForUser(_) => {
                 if !self.bot_speaking && !self.user_speaking {
                     self.waiting_for_user = self.tools.is_empty();
                     self.arm(ctx).await;
