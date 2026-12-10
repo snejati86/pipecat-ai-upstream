@@ -139,7 +139,10 @@ pub async fn prepare_session(
     let (bot_speaking_tx, bot_speaking_rx) = watch::channel(false);
 
     if params.enable_mute {
-        let mute = UserInputMuteProcessor::new(bot_speaking_rx, params.mute_cooldown_ms);
+        let mute = UserInputMuteProcessor::new(
+            bot_speaking_rx,
+            Duration::from_millis(params.mute_cooldown_ms),
+        );
         processors.insert(0, Box::new(mute));
     }
 
