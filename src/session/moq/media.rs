@@ -114,7 +114,10 @@ impl AudioOutput {
     fn encode(&mut self, pcm: &[u8], interruptible: bool) -> Result<(), MoqError> {
         let start = self.deadline();
         let micros = (self.pts_base + sample_duration(self.samples)).as_micros();
-        let stamp = moq_net::Timestamp::from_micros(micros.try_into()?)?;
+        let stamp = u64::try_from(micros)
+            .ok()
+            .and_then(|micros| moq_net::Timestamp::from_micros(micros).ok())
+            .ok_or(MoqError::TimestampRange)?;
         self.encoder
             .write(&moq_audio::Frame::new(pcm.to_vec().into(), stamp))?;
         self.samples += (pcm.len() / 2) as u64;
@@ -149,11 +152,11 @@ impl AudioOutput {
         pcm: &AudioRawData,
         interruptible: bool,
     ) -> Result<(), MoqError> {
-        let stride = (pcm.num_channels as usize)
-            .checked_mul(2)
-            .ok_or("too many PCM channels")?;
+        let stride = (pcm.num_channels as usize).saturating_mul(2);
         if stride == 0 || pcm.sample_rate == 0 || !pcm.audio.len().is_multiple_of(stride) {
-            return Err("expected complete, interleaved PCM16 samples".into());
+            return Err(MoqError::InvalidFrame(
+                "expected complete, interleaved PCM16 samples",
+            ));
         }
         if pcm.audio.is_empty() {
             return Ok(());
@@ -294,7 +297,7 @@ pub(super) async fn open_audio(
     rate: u32,
 ) -> Result<decode::Consumer, MoqError> {
     if rate == 0 {
-        return Err("pipeline sample rate must be positive".into());
+        return Err(MoqError::Config("pipeline sample rate must be positive"));
     }
     let track = broadcast
         .track(hang::catalog::Catalog::DEFAULT_NAME)?
@@ -329,7 +332,7 @@ pub(super) async fn open_audio(
         options.max_age = Duration::from_millis(500);
         return Ok(decode::Consumer::new(&source, config, name, options).await?);
     }
-    Err("audio catalog closed before advertising Opus".into())
+    Err(MoqError::NoOpusRendition)
 }
 
 pub(super) fn incoming_audio<'a>(
@@ -353,7 +356,7 @@ pub(super) fn incoming_audio<'a>(
 #[cfg(test)]
 mod playback_tests {
     use super::*;
-    use crate::session::moq::{origin, MoqSessionParams, SessionTracks};
+    use crate::session::moq::{MoqSessionParams, Origin, SessionTracks};
 
     #[tokio::test]
     async fn graceful_flush_preserves_expired_conversion_and_opus_tails() -> Result<(), MoqError> {
@@ -362,7 +365,7 @@ mod playback_tests {
             (RATE / 2, PACKET_SAMPLES / 2, 3),
             (RATE, PACKET_SAMPLES, 1),
         ] {
-            let publication = origin();
+            let publication = Origin::new();
             let mut tracks =
                 SessionTracks::publish(&publication, &MoqSessionParams::default(), RATE)?;
             let audio = &mut tracks.audio;
@@ -400,7 +403,7 @@ mod playback_tests {
         assert!(expected_tail.iter().any(|&byte| byte != 0));
 
         for interruptible in [false, true] {
-            let publication = origin();
+            let publication = Origin::new();
             let mut tracks =
                 SessionTracks::publish(&publication, &MoqSessionParams::default(), RATE)?;
             let audio = &mut tracks.audio;
@@ -423,7 +426,7 @@ mod playback_tests {
 
     #[tokio::test]
     async fn cut_replays_only_unplayed_protected_pcm_at_monotonic_pts() -> Result<(), MoqError> {
-        let publication = origin();
+        let publication = Origin::new();
         let mut tracks = SessionTracks::publish(&publication, &MoqSessionParams::default(), RATE)?;
         let audio = &mut tracks.audio;
         let base = Instant::now() + Duration::from_secs(3600);

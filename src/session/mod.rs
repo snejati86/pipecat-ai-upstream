@@ -42,6 +42,13 @@ use crate::frames::frame_enum::FrameEnum;
 use crate::frames::{LLMMessagesAppendFrame, StartFrame};
 
 mod driver;
+#[cfg(any(
+    feature = "livekit",
+    feature = "moq",
+    feature = "sip",
+    feature = "smallwebrtc"
+))]
+mod packet_output;
 mod rtvi;
 #[cfg(any(feature = "livekit", feature = "smallwebrtc-video"))]
 mod video_sampling;

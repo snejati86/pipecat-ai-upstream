@@ -214,11 +214,148 @@ async fn live_session() {
         }
     };
     let (result, ()) = tokio::join!(
-        run_smallwebrtc_session(peer, processors, settings),
+        run_smallwebrtc_session(peer, processors, settings, Default::default()),
         deliver_candidates
     );
     result.unwrap();
     assert!(client.wait().await.unwrap().success());
+}
+
+/// Emits one six-second output frame on connection, interrupts it and ends the call.
+struct LongSpeech {
+    id: u64,
+    name: &'static str,
+    cut: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+}
+
+impl_processor!(LongSpeech);
+
+#[async_trait]
+impl Processor for LongSpeech {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    async fn process(
+        &mut self,
+        frame: FrameEnum,
+        direction: FrameDirection,
+        ctx: &ProcessorContext,
+    ) {
+        if matches!(frame, FrameEnum::ClientConnected(_)) {
+            let tone: Vec<u8> = (0..48_000 * 6)
+                .flat_map(|i| (((i % 96) as i16 - 48) * 200).to_le_bytes())
+                .collect();
+            ctx.send_downstream(OutputAudioRawFrame::new(tone, 48_000, 1).into());
+            let downstream = ctx.downstream_sender();
+            let cut = self.cut.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                cut.send_replace(Some(tokio::time::Instant::now()));
+                let _ = downstream.send(pipecat::frames::InterruptionFrame::new().into());
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let _ = downstream.send(pipecat::frames::EndFrame::new().into());
+            });
+        }
+        ctx.send(frame, direction);
+    }
+}
+
+/// An in-process client with an audio transceiver and a data channel. Returns
+/// it with its gathered offer and the arrival time of every received RTP packet.
+async fn audio_client() -> (
+    webrtc::peer_connection::RTCPeerConnection,
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>,
+) {
+    use webrtc::api::{media_engine::MediaEngine, APIBuilder};
+    use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+
+    let mut media = MediaEngine::default();
+    media.register_default_codecs().unwrap();
+    let client = APIBuilder::new()
+        .with_media_engine(media)
+        .build()
+        .new_peer_connection(Default::default())
+        .await
+        .unwrap();
+    client
+        .add_transceiver_from_kind(RTPCodecType::Audio, None)
+        .await
+        .unwrap();
+    client.create_data_channel("app", None).await.unwrap();
+    let (arrivals, received) = tokio::sync::mpsc::unbounded_channel();
+    client.on_track(Box::new(move |track, _, _| {
+        let arrivals = arrivals.clone();
+        tokio::spawn(async move {
+            while track.read_rtp().await.is_ok() {
+                if arrivals.send(tokio::time::Instant::now()).is_err() {
+                    break;
+                }
+            }
+        });
+        Box::pin(async {})
+    }));
+    let offer = client.create_offer(None).await.unwrap();
+    let mut gathered = client.gathering_complete_promise().await;
+    client.set_local_description(offer).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), gathered.recv())
+        .await
+        .expect("offer candidates");
+    let offer = client.local_description().await.unwrap().sdp;
+    (client, offer, received)
+}
+
+#[tokio::test]
+async fn interruption_preempts_a_long_output_frame() {
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+
+    let (client, offer, mut received) = audio_client().await;
+    let (peer, answer) = SmallWebRtcPeer::accept_offer(offer, Default::default())
+        .await
+        .unwrap();
+    client
+        .set_remote_description(RTCSessionDescription::answer(answer.sdp).unwrap())
+        .await
+        .unwrap();
+
+    let (cut, cut_at) = tokio::sync::watch::channel(None);
+    let processors: Vec<Box<dyn Processor>> = vec![Box::new(LongSpeech {
+        id: obj_id(),
+        name: "LongSpeech",
+        cut,
+    })];
+    let params = SessionParams {
+        enable_mute: false,
+        pipeline_sample_rate: 48_000,
+        ..Default::default()
+    };
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        run_smallwebrtc_session(peer, processors, params, Default::default()),
+    )
+    .await
+    .expect("the session ends with the pipeline")
+    .unwrap();
+    client.close().await.unwrap();
+
+    let cut_at = cut_at.borrow().expect("the pipeline was interrupted");
+    let mut before = 0;
+    let mut last = None;
+    while let Ok(arrival) = received.try_recv() {
+        before += usize::from(arrival < cut_at);
+        last = Some(arrival);
+    }
+    assert!(before >= 10, "only {before} packets preceded the cut");
+    let overrun = last.unwrap().saturating_duration_since(cut_at);
+    assert!(
+        overrun < Duration::from_millis(400),
+        "audio continued for {overrun:?} after the interruption"
+    );
 }
 
 #[cfg(feature = "runner")]
@@ -226,7 +363,7 @@ mod http {
     use super::*;
     use axum::Router;
     use pipecat::session::runner::{
-        smallwebrtc_router, smallwebrtc_router_with_rtvi, SmallWebRtcSessionInfo,
+        smallwebrtc_router, smallwebrtc_router_with_rtvi, SmallWebRtcRunner, SmallWebRtcSessionInfo,
     };
     use reqwest::StatusCode;
     use serde_json::{json, Value};
@@ -285,6 +422,60 @@ mod http {
             res.json::<Value>().await.unwrap()["detail"],
             "Peer connection not found"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_the_running_sessions_and_waits_for_them() {
+        use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+        use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+
+        let runner = SmallWebRtcRunner::new(Default::default(), 2);
+        let (base, server) = serve(runner.router(|_| (Vec::new(), SessionParams::default()))).await;
+        let endpoint = format!("{base}/api/offer");
+        let http = reqwest::Client::new();
+        let (client, offer, _received) = audio_client().await;
+        let (connected, mut states) = tokio::sync::watch::channel(RTCPeerConnectionState::New);
+        client.on_peer_connection_state_change(Box::new(move |state| {
+            connected.send_replace(state);
+            Box::pin(async {})
+        }));
+        let offer = json!({"type": "offer", "sdp": offer});
+        let answer: Value = http
+            .post(&endpoint)
+            .json(&offer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        client
+            .set_remote_description(
+                RTCSessionDescription::answer(answer["sdp"].as_str().unwrap().into()).unwrap(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            states.wait_for(|state| *state == RTCPeerConnectionState::Connected),
+        )
+        .await
+        .expect("the session connects")
+        .unwrap();
+        let patch = json!({"pc_id": answer["pc_id"], "candidates": []});
+        let registered = http.patch(&endpoint).json(&patch).send().await.unwrap();
+        assert!(registered.status().is_success());
+
+        tokio::time::timeout(Duration::from_secs(5), runner.shutdown())
+            .await
+            .expect("a connected session ends without its client leaving");
+        // The session task has finished, so its registration is already gone.
+        let ended = http.patch(&endpoint).json(&patch).send().await.unwrap();
+        assert_eq!(ended.status(), StatusCode::NOT_FOUND);
+        let refused = http.post(&endpoint).json(&offer).send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        client.close().await.unwrap();
         server.abort();
     }
 

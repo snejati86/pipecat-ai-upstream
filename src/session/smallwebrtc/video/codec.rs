@@ -7,19 +7,15 @@ use openh264::{
     formats::{RgbSliceU8, YUVBuffer, YUVSource},
     OpenH264API,
 };
-use webrtc::Error;
 
 use crate::frames::ImageRawData;
+use crate::session::smallwebrtc::SmallWebRtcError as Error;
 
 const MAX_ACCESS_UNIT: usize = 2 * 1024 * 1024;
 // H.264 Annex A, Level 3.1: MaxFS, floor(sqrt(MaxFS * 8)), MaxDpbMbs.
 const MAX_MACROBLOCKS: usize = 3600;
 const MAX_MB_DIMENSION: usize = 169;
 const MAX_DPB_MACROBLOCKS: usize = 18000;
-
-fn error(message: impl std::fmt::Display) -> Error {
-    Error::new(message.to_string())
-}
 
 fn valid_grid(width: usize, height: usize) -> bool {
     (1..=MAX_MB_DIMENSION).contains(&width)
@@ -34,7 +30,7 @@ fn rgb_len(width: usize, height: usize) -> Result<usize, Error> {
         || !height.is_multiple_of(2)
         || !valid_grid(width.div_ceil(16), height.div_ceil(16))
     {
-        return Err(error(
+        return Err(Error::InvalidFrame(
             "camera dimensions exceed the negotiated 4:2:0 Baseline level 3.1 format",
         ));
     }
@@ -56,17 +52,17 @@ impl CameraEncoder {
             .rate_control_mode(RateControlMode::Bitrate)
             .skip_frames(true);
         Ok(Self {
-            encoder: Encoder::with_api_config(OpenH264API::from_source(), config).map_err(error)?,
+            encoder: Encoder::with_api_config(OpenH264API::from_source(), config)?,
             initialized: false,
         })
     }
 
     pub(super) fn validate(frame: &ImageRawData) -> Result<(), Error> {
         if !matches!(frame.format.as_deref(), None | Some("RGB")) {
-            return Err(error("camera output requires packed RGB24"));
+            return Err(Error::InvalidFrame("camera output requires packed RGB24"));
         }
         if frame.image.len() != rgb_len(frame.size.0 as usize, frame.size.1 as usize)? {
-            return Err(error(
+            return Err(Error::InvalidFrame(
                 "camera RGB24 buffer length does not match its dimensions",
             ));
         }
@@ -85,7 +81,7 @@ impl CameraEncoder {
         if force_keyframe && self.initialized {
             self.encoder.force_intra_frame();
         }
-        let out = self.encoder.encode(&yuv).map_err(error)?.to_vec();
+        let out = self.encoder.encode(&yuv)?.to_vec();
         self.initialized = true;
         Ok(out)
     }
@@ -180,28 +176,30 @@ pub(super) struct CameraDecoder(Decoder);
 
 impl CameraDecoder {
     pub(super) fn new() -> Result<Self, Error> {
-        Ok(Self(Decoder::new().map_err(error)?))
+        Ok(Self(Decoder::new()?))
     }
 
     pub(super) fn decode(&mut self, annex_b: &[u8]) -> Result<Option<ImageRawData>, Error> {
         if annex_b.len() > MAX_ACCESS_UNIT
             || !(annex_b.starts_with(&[0, 0, 1]) || annex_b.starts_with(&[0, 0, 0, 1]))
         {
-            return Err(error("invalid or oversized H.264 Annex-B access unit"));
+            return Err(Error::InvalidFrame(
+                "invalid or oversized H.264 Annex-B access unit",
+            ));
         }
         for unit in openh264::nal_units(annex_b) {
             let (header, payload) = unit
                 .strip_prefix(&[0, 0, 0, 1])
                 .or_else(|| unit.strip_prefix(&[0, 0, 1]))
                 .and_then(|nal| nal.split_first())
-                .ok_or_else(|| error("empty H.264 NAL unit"))?;
+                .ok_or(Error::InvalidFrame("empty H.264 NAL unit"))?;
             match header & 0x1f {
                 7 if valid_sps(payload).is_some() => {}
                 1 | 5 | 6 | 8..=12 => {}
-                _ => return Err(error("unsupported H.264 camera NAL or SPS")),
+                _ => return Err(Error::InvalidFrame("unsupported H.264 camera NAL or SPS")),
             }
         }
-        let Some(frame) = self.0.decode(annex_b).map_err(error)? else {
+        let Some(frame) = self.0.decode(annex_b)? else {
             return Ok(None);
         };
         let (width, height) = frame.dimensions();

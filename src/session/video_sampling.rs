@@ -6,6 +6,44 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A participant's video source, named as in
+/// [`UserImageRequestFrame::video_source`](crate::frames::UserImageRequestFrame)
+/// and an image frame's transport source.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum VideoSource {
+    /// The participant's camera track.
+    Camera,
+    /// The participant's screen sharing track.
+    Screen,
+}
+
+impl VideoSource {
+    /// The Pipecat name of this source: `camera` or `screenVideo`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::Screen => "screenVideo",
+        }
+    }
+}
+
+/// A video source name other than `camera` and `screenVideo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unknown video source")]
+pub struct UnknownVideoSource;
+
+impl std::str::FromStr for VideoSource {
+    type Err = UnknownVideoSource;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "camera" => Ok(Self::Camera),
+            "screenVideo" => Ok(Self::Screen),
+            _ => Err(UnknownVideoSource),
+        }
+    }
+}
+
 /// Select which decoded frames from one remote video source reach the pipeline.
 /// A queued image request always receives the next deliverable frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

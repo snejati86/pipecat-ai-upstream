@@ -14,7 +14,7 @@ use livekit::{
 use pipecat::{
     frames::{OutputImageRawFrame, OutputTransportMessageFrame},
     prelude::*,
-    session::livekit::{run_livekit_session_with_params, LiveKitOptions, LiveKitVideoOutput},
+    session::livekit::{run_livekit_session, LiveKitOptions, LiveKitVideoOutput},
 };
 use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
@@ -195,7 +195,7 @@ async fn exercise(info: Value, enabled: bool) {
         if enabled {
             options.video_out = Some(LiveKitVideoOutput::rgb(W, H));
         }
-        run_livekit_session_with_params(
+        run_livekit_session(
             &bot_url,
             &bot_token,
             vec![Box::new(Paint {

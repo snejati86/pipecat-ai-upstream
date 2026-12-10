@@ -6,7 +6,9 @@
 #[cfg(feature = "smallwebrtc")]
 mod smallwebrtc;
 #[cfg(feature = "smallwebrtc")]
-pub use smallwebrtc::{smallwebrtc_router, smallwebrtc_router_with_rtvi, SmallWebRtcSessionInfo};
+pub use smallwebrtc::{
+    smallwebrtc_router, smallwebrtc_router_with_rtvi, SmallWebRtcRunner, SmallWebRtcSessionInfo,
+};
 
 use std::future::Future;
 use std::pin::Pin;

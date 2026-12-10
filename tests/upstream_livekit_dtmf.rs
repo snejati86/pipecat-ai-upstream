@@ -121,6 +121,7 @@ async fn exchanges_ordered_native_dtmf_without_self_echo() {
                     digits: Vec::new(),
                 })],
                 SessionParams::default(),
+                Default::default(),
             )
             .await
             .unwrap()

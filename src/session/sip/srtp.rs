@@ -3,7 +3,7 @@
 
 //! Media-level RFC 4568 SDES for a TLS-signaled RTP/SAVP call.
 
-use std::{collections::HashMap, io};
+use std::collections::HashMap;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::{rngs::OsRng, TryRngCore};
@@ -11,6 +11,8 @@ use sdp::description::media::MediaDescription;
 use webrtc_srtp::{
     context::Context, option::srtp_replay_protection, protection_profile::ProtectionProfile,
 };
+
+use super::SipError;
 
 const SUITE: &str = "AES_CM_128_HMAC_SHA1_80";
 const PROFILE: ProtectionProfile = ProtectionProfile::Aes128CmHmacSha1_80;
@@ -74,11 +76,11 @@ impl SdesOffer {
     }
 
     /// Return the complete answer attribute and the two one-way media contexts.
-    pub(super) fn answer(self) -> io::Result<(String, SrtpMedia)> {
+    pub(super) fn answer(self) -> Result<(String, SrtpMedia), SipError> {
         let mut local_key = [0; MATERIAL_LEN];
         OsRng
             .try_fill_bytes(&mut local_key)
-            .map_err(|_| io::Error::other("unable to generate local SRTP key"))?;
+            .map_err(|_| SipError::Srtp("unable to generate local SRTP key"))?;
         let local_context = context(&local_key)?;
         Ok((
             format!(
@@ -98,8 +100,14 @@ impl SdesOffer {
 }
 
 pub(super) struct SrtpMedia {
-    pub(super) inbound: SrtpReceiver,
-    pub(super) outbound: SrtpSender,
+    inbound: SrtpReceiver,
+    outbound: SrtpSender,
+}
+
+impl SrtpMedia {
+    pub(super) fn split(self) -> (SrtpReceiver, SrtpSender) {
+        (self.inbound, self.outbound)
+    }
 }
 
 pub(super) struct SrtpSender(Context);
@@ -109,7 +117,7 @@ pub(super) struct SrtpReceiver {
     sources: HashMap<u32, Context>,
 }
 
-fn context(key: &KeyAndSalt) -> io::Result<Context> {
+fn context(key: &KeyAndSalt) -> Result<Context, SipError> {
     Context::new(
         &key[..KEY_LEN],
         &key[KEY_LEN..],
@@ -117,10 +125,10 @@ fn context(key: &KeyAndSalt) -> io::Result<Context> {
         Some(srtp_replay_protection(128)),
         None,
     )
-    .map_err(|_| io::Error::other("SRTP operation failed"))
+    .map_err(|_| SipError::Srtp("SRTP operation failed"))
 }
 
-fn packet_source(packet: &[u8], auth_tag: usize) -> io::Result<u32> {
+fn packet_source(packet: &[u8], auth_tag: usize) -> Result<u32, SipError> {
     // The SIP endpoint negotiates no RTP header extensions. The header and
     // its CSRC list remain in the clear and must fit before the SRTP tag.
     if packet.len() < 12 + auth_tag
@@ -128,10 +136,7 @@ fn packet_source(packet: &[u8], auth_tag: usize) -> io::Result<u32> {
         || packet[0] & 0x10 != 0
         || packet.len() < 12 + 4 * usize::from(packet[0] & 0xf) + auth_tag
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid SIP RTP header",
-        ));
+        return Err(SipError::Protocol("invalid SIP RTP header"));
     }
     Ok(u32::from_be_bytes([
         packet[8], packet[9], packet[10], packet[11],
@@ -139,19 +144,19 @@ fn packet_source(packet: &[u8], auth_tag: usize) -> io::Result<u32> {
 }
 
 impl SrtpSender {
-    pub(super) fn encrypt(&mut self, packet: &[u8]) -> io::Result<Vec<u8>> {
+    pub(super) fn encrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>, SipError> {
         packet_source(packet, 0)?;
         self.0
             .encrypt_rtp(packet)
             .map(|p| p.to_vec())
-            .map_err(|_| io::Error::other("SRTP operation failed"))
+            .map_err(|_| SipError::Srtp("SRTP operation failed"))
     }
 }
 
 impl SrtpReceiver {
-    pub(super) fn decrypt(&mut self, packet: &[u8]) -> io::Result<Vec<u8>> {
+    pub(super) fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>, SipError> {
         let ssrc = packet_source(packet, TAG_LEN)?;
-        let fail = |_| io::Error::new(io::ErrorKind::InvalidData, "invalid SRTP packet");
+        let fail = |_| SipError::Protocol("invalid SRTP packet");
         if let Some(context) = self.sources.get_mut(&ssrc) {
             return context
                 .decrypt_rtp(packet)

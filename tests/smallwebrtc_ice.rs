@@ -58,7 +58,7 @@ async fn round_trip(
     let response = json!({"received": stage});
     assert!(peer
         .output()
-        .send(&OutputTransportMessageFrame::new(response.clone()).into())
+        .send(OutputTransportMessageFrame::new(response.clone()).into())
         .await
         .unwrap());
     assert_eq!(replies.recv().await.unwrap(), response);

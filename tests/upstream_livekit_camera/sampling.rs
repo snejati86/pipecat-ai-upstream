@@ -7,8 +7,8 @@ use pipecat::{
     frames::{UserImageRawFrame, UserImageRequestFrame},
     prelude::*,
     session::livekit::{
-        run_livekit_session_with_params, LiveKitOptions, LiveKitVideoCapture,
-        LiveKitVideoInputMode, LiveKitVideoSource,
+        run_livekit_session, LiveKitOptions, LiveKitVideoCapture, LiveKitVideoInputMode,
+        LiveKitVideoSource,
     },
 };
 use serde_json::{json, Value};
@@ -116,7 +116,7 @@ async fn run(info: Value) {
     let (tx, mut frames) = mpsc::unbounded_channel();
     let token = info["bot"].as_str().unwrap().to_owned();
     let bot = tokio::spawn(async move {
-        run_livekit_session_with_params(
+        run_livekit_session(
             &url,
             &token,
             vec![Box::new(Samples {

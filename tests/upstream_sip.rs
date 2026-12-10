@@ -12,7 +12,9 @@ use std::time::Duration;
 use pipecat::audio::codec::{pcm_to_ulaw, ulaw_to_pcm};
 use pipecat::frames::{KeypadEntry, OutputDTMFFrame};
 use pipecat::prelude::*;
-use pipecat::session::sip::{run_registered_sip_session, run_sip_session, SipRegistration};
+use pipecat::session::sip::{
+    run_registered_sip_session, run_sip_session, SipError, SipRegistration,
+};
 use tokio::net::UdpSocket;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -779,9 +781,9 @@ async fn denied_registration_returns_permission_error() {
     })
     .await
     .expect("refused registration did not finish");
-    assert_eq!(
-        result.unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
+    assert!(
+        matches!(result, Err(SipError::Unauthorized(_))),
+        "{result:?}"
     );
 }
 
@@ -1336,7 +1338,7 @@ async fn transfer_session(
 ) -> (
     SocketAddr,
     pipecat::session::sip::SipTransferReceipt,
-    impl Future<Output = std::io::Result<()>>,
+    impl Future<Output = Result<(), SipError>>,
 ) {
     let socket = socket().await;
     let address = socket.local_addr().unwrap();
@@ -1344,7 +1346,7 @@ async fn transfer_session(
     (address, receipt, command_session(socket, frame))
 }
 
-async fn command_session(socket: UdpSocket, frame: FrameEnum) -> std::io::Result<()> {
+async fn command_session(socket: UdpSocket, frame: FrameEnum) -> Result<(), SipError> {
     let processor = TransferProcessor {
         name: "transfer test",
         id: obj_id(),
@@ -1562,10 +1564,7 @@ async fn consultation_requires_peer_support_and_expires_with_call() {
             let _media = caller.establish().await;
             let result = handle.await;
             if !supported {
-                assert_eq!(
-                    result.as_ref().err().unwrap().kind(),
-                    std::io::ErrorKind::Unsupported
-                );
+                assert!(matches!(result, Err(SipError::Unsupported(_))));
             } else {
                 assert!(attended_transfer(result.as_ref().unwrap()).is_ok());
             }
@@ -1580,10 +1579,10 @@ async fn consultation_requires_peer_support_and_expires_with_call() {
         .unwrap();
         session.unwrap();
         if let Some(handle) = consultation {
-            assert_eq!(
-                attended_transfer(&handle).err().unwrap().kind(),
-                std::io::ErrorKind::NotConnected
-            );
+            assert!(matches!(
+                attended_transfer(&handle),
+                Err(SipError::NotConnected(_))
+            ));
         }
     }
 }
@@ -1857,7 +1856,7 @@ async fn unsupported_outbound_answer_is_acked_and_released() {
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    assert!(matches!(result, Err(SipError::Protocol(_))), "{result:?}");
 }
 
 #[tokio::test]

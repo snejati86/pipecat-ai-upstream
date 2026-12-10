@@ -7,8 +7,8 @@ use webrtc::api::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_PCMU};
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters};
 use webrtc::sdp::description::{common::Attribute, media::MediaDescription};
-use webrtc::Error;
 
+use super::SmallWebRtcError as Error;
 use crate::audio::codec::ulaw_to_pcm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +28,7 @@ impl Codec {
     pub(super) fn from_offer(
         offer: &RTCSessionDescription,
     ) -> Result<(Self, RTCRtpCodecParameters), Error> {
-        Self::select(offer, None)?.ok_or_else(|| {
-            Error::new("SDP offer has no active audio with Opus/48000/2 or static PCMU".into())
-        })
+        Self::select(offer, None)?.ok_or(Error::NoSupportedAudio)
     }
 
     pub(super) fn offered_with(
@@ -146,7 +144,7 @@ pub(super) fn parse_offer(sdp: String) -> Result<RTCSessionDescription, Error> {
         }
     }
     if changed {
-        RTCSessionDescription::offer(parsed.marshal())
+        Ok(RTCSessionDescription::offer(parsed.marshal())?)
     } else {
         Ok(offer)
     }
@@ -165,9 +163,7 @@ impl InputDecoder {
                 // RTP signals two channels for Opus even when the stream is mono.
                 // libopus decodes either stream to the pipeline's mono layout.
                 let config = AudioConfig::new(AudioCodec::Opus, codec.rate(), 1);
-                let decoder = Decoder::new(&config, &Config::default())
-                    .map_err(|err| Error::new(format!("open Opus decoder: {err}")))?;
-                Ok(Self::Opus(decoder))
+                Ok(Self::Opus(Decoder::new(&config, &Config::default())?))
             }
         }
     }
@@ -176,9 +172,7 @@ impl InputDecoder {
         match self {
             Self::Pcmu => Ok(ulaw_to_pcm(packet)),
             Self::Opus(decoder) => {
-                let decoded = decoder
-                    .decode(packet)
-                    .map_err(|err| Error::new(format!("decode Opus: {err}")))?;
+                let decoded = decoder.decode(packet)?;
                 Ok(decoded
                     .samples
                     .iter()

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 use std::{
-    io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::Duration,
@@ -16,7 +15,8 @@ use tokio::{net::UdpSocket, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    media_description, transfer, AudioFormat, Call, MediaPorts, Signaling, TelephoneEvents,
+    media_description, transfer, AudioFormat, Call, MediaPorts, Protection, SdpKind, Signaling,
+    SipError, TelephoneEvents,
 };
 use crate::{processors::Processor, session::SessionParams};
 
@@ -38,7 +38,7 @@ pub async fn run_outbound_sip_session(
     processors: Vec<Box<dyn Processor>>,
     params: SessionParams,
     shutdown: CancellationToken,
-) -> io::Result<()> {
+) -> Result<(), SipError> {
     let uri = transfer::plain_target(target)?;
     if !super::direct_unicast(*peer.ip())
         || peer.port() == 0
@@ -48,8 +48,7 @@ pub async fn run_outbound_sip_session(
             .iter()
             .any(|p| matches!(p, Param::Transport(t) if *t != Transport::Udp))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(SipError::Config(
             "outbound native SIP requires an IPv4 UDP destination and SIP target",
         ));
     }
@@ -57,7 +56,7 @@ pub async fn run_outbound_sip_session(
     // for the INVITE and all in-dialog signaling.
     socket.connect(peer).await?;
     super::serve(
-        Signaling::Udp(socket, Some(Destination { peer, uri })),
+        Signaling::Udp(socket, Some(Box::new(Destination { peer, uri }))),
         *peer.ip(),
         processors,
         params,
@@ -74,7 +73,7 @@ pub(super) async fn establish(
     local: Ipv4Addr,
     events: DialogStateSender,
     shutdown: &CancellationToken,
-) -> io::Result<Option<Call>> {
+) -> Result<Option<Call>, SipError> {
     if shutdown.is_cancelled() {
         return Ok(None);
     }
@@ -95,59 +94,51 @@ pub(super) async fn establish(
         offer: Some(ports.answer()?),
         ..Default::default()
     };
-    let (dialog, mut invite) = layer
-        .do_invite_async(options, events)
-        .map_err(super::error)?;
+    let (dialog, mut invite) = layer.do_invite_async(options, events)?;
     let result = tokio::select! {
-        result = &mut invite => result.map_err(super::error)?.map_err(super::error)?,
+        result = &mut invite => result??,
         _ = shutdown.cancelled() => {
             // The stack defers CANCEL until a provisional response, and ACKs
             // and hangs up a racing success. Keep the endpoint serving until
             // that INVITE transaction has finished.
-            dialog.hangup().await.map_err(super::error)?;
+            dialog.hangup().await?;
             let completion = timeout(Duration::from_secs(35), invite).await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SIP cancellation timed out"))?;
-            completion.map_err(super::error)?.map_err(super::error)?;
+                .map_err(|_| SipError::Timeout("SIP cancellation timed out"))?;
+            completion??;
             return Ok(None);
         }
     };
-    let response = result.1.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "outbound SIP INVITE received no final response",
-        )
-    })?;
+    let response = result.1.ok_or(SipError::Timeout(
+        "outbound SIP INVITE received no final response",
+    ))?;
     if !(200..300).contains(&response.status_code.code()) {
-        return Err(io::Error::other(format!(
-            "SIP INVITE returned {}",
-            response.status_code
-        )));
+        return Err(SipError::Rejected {
+            method: "INVITE",
+            status: response.status_code,
+        });
     }
     let configured = async {
         let media = media_description(
             &response.headers,
             &response.body,
             *target.peer.ip(),
-            true,
-            false,
+            SdpKind::Answer,
+            Protection::Clear,
         )
         .filter(|m| {
             m.audio == AudioFormat::Pcmu(0) && m.events.is_none_or(|e| e.payload_type == 101)
         })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported SIP answer or untrusted RTP address",
-            )
-        })?;
+        .ok_or(SipError::Protocol(
+            "unsupported SIP answer or untrusted RTP address",
+        ))?;
         ports.rtp.connect(media.remote).await?;
         ports.audio = media.audio;
         ports.events = media.events;
-        Ok::<_, io::Error>(())
+        Ok::<_, SipError>(())
     }
     .await;
     if let Err(error) = configured {
-        dialog.hangup().await.map_err(super::error)?;
+        dialog.hangup().await?;
         return Err(error);
     }
     Ok(Some(Call {

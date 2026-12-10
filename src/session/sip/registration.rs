@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 use std::future::Future;
-use std::io;
 use std::net::SocketAddrV4;
 use std::time::Duration;
 
@@ -11,6 +10,8 @@ use rsipstack::sip::{Auth, Param, Transport, Uri};
 use rsipstack::transaction::endpoint::EndpointInnerRef;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
+
+use super::SipError;
 
 /// A SIP account registered with one trusted registrar/proxy. The domain
 /// is the SIP account domain (optionally with a port). Packets always go to
@@ -48,13 +49,8 @@ impl SipRegistration {
         }
     }
 
-    pub(super) fn target(&self) -> io::Result<Uri> {
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid SIP registration account or registrar",
-            )
-        };
+    pub(super) fn target(&self) -> Result<Uri, SipError> {
+        let invalid = || SipError::Config("invalid SIP registration account or registrar");
         if self.registrar.port() == 0
             || self.expires == 0
             || self.user.is_empty()
@@ -86,29 +82,28 @@ impl SipRegistration {
     }
 }
 
-async fn update(registration: &mut Registration, target: &Uri, expires: u32) -> io::Result<()> {
+async fn update(
+    registration: &mut Registration,
+    target: &Uri,
+    expires: u32,
+) -> Result<(), SipError> {
     // SIP's default UDP non-INVITE transaction timeout is 64 * T1 (32 s).
     let response = timeout(
         Duration::from_secs(35),
         registration.register(target.clone(), Some(expires)),
     )
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SIP REGISTER timed out"))?
-    .map_err(super::error)?;
+    .map_err(|_| SipError::Timeout("SIP REGISTER timed out"))??;
     match response.status_code.code() {
         200..=299 if expires == 0 || registration.expires() > 0 => Ok(()),
-        200..=299 => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        200..=299 => Err(SipError::Protocol(
             "registrar granted a zero-second binding",
         )),
-        401 | 403 | 407 => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("SIP REGISTER returned {}", response.status_code),
-        )),
-        _ => Err(super::error(format!(
-            "SIP REGISTER returned {}",
-            response.status_code
-        ))),
+        401 | 403 | 407 => Err(SipError::Unauthorized(response.status_code)),
+        _ => Err(SipError::Rejected {
+            method: "REGISTER",
+            status: response.status_code,
+        }),
     }
 }
 
@@ -117,8 +112,8 @@ pub(super) async fn run(
     account: SipRegistration,
     secure_local: Option<SocketAddrV4>,
     shutdown: CancellationToken,
-    call: impl Future<Output = io::Result<()>>,
-) -> io::Result<()> {
+    call: impl Future<Output = Result<(), SipError>>,
+) -> Result<(), SipError> {
     let mut target = account.target()?;
     if shutdown.is_cancelled() {
         return Ok(());

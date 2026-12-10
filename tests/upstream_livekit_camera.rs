@@ -13,7 +13,7 @@ use livekit::webrtc::{
 };
 use pipecat::frames::{UserImageRawFrame, UserImageRequestFrame};
 use pipecat::prelude::*;
-use pipecat::session::livekit::{run_livekit_session_with_params, LiveKitOptions};
+use pipecat::session::livekit::{run_livekit_session, LiveKitOptions};
 use pipecat::session::livekit::{LiveKitCameraMode, LiveKitVideoInputMode};
 use serde_json::{json, Value};
 use std::{
@@ -252,7 +252,7 @@ async fn capture(info: Value, continuous: bool) {
             },
             ..Default::default()
         };
-        run_livekit_session_with_params(
+        run_livekit_session(
             &room_url,
             &bot,
             vec![Box::new(Probe {
@@ -559,7 +559,7 @@ async fn dual_sources(info: Value, camera_mode: LiveKitCameraMode) {
             screen: screen_mode,
             ..Default::default()
         };
-        run_livekit_session_with_params(
+        run_livekit_session(
             &url,
             &token,
             vec![Box::new(DualProbe {

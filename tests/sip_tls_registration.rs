@@ -3,7 +3,6 @@
 
 #![cfg(feature = "sip-tls")]
 
-use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -440,7 +439,10 @@ async fn authenticated_connection_loss_is_reported_without_redial() {
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(
+        matches!(result, Err(pipecat::session::sip::SipError::Closed(_))),
+        "{result:?}"
+    );
     assert!(
         timeout(Duration::from_millis(100), tcp.accept())
             .await
