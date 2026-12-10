@@ -13,7 +13,7 @@ pub use async_trait::async_trait;
 
 pub use crate::frames::{
     AudioRawData, CancelFrame, EndFrame, ErrorCategory, ErrorFrame, ExtensionFrame, Frame,
-    FrameEnum, FrameFields, FrameKind, InputAudioRawFrame, InterimTranscriptionFrame,
+    FrameEnum, FrameFields, FrameKind, FrameType, InputAudioRawFrame, InterimTranscriptionFrame,
     InterruptionFrame, LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMMessagesAppendFrame,
     LLMMessagesTransformFrame, LLMTextFrame, MetricsFrame, OutputAudioRawFrame, PipelineFlushFrame,
     StartFrame, StopFrame, TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame, TextFrame,
@@ -22,8 +22,8 @@ pub use crate::frames::{
 };
 pub use crate::impl_processor;
 pub use crate::observers::{
-    FrameSignal, Observer, StartupTimingObserver, TracingContext, TurnTraceObserver,
-    TurnTrackingObserver, UserBotLatencyObserver,
+    Endpoint, FrameProcessed, FramePushed, FrameSignal, Observer, StartupTimingObserver,
+    TracingContext, TurnTraceObserver, TurnTrackingObserver, UserBotLatencyObserver,
 };
 pub use crate::pipeline::{ChannelPipeline, PipelineOptions};
 pub use crate::processors::aggregators::context_aggregator_pair::LLMContextAggregatorPair;

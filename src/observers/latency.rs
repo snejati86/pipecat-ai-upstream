@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use super::{FramePushed, FrameSignal, Observer, SpeechEvent, ToolCallEvent, ToolCallPhase};
+use crate::frames::FrameType;
 use crate::metrics::MetricRecord;
 use crate::processors::FrameDirection;
 
@@ -262,13 +263,10 @@ impl Observer for UserBotLatencyObserver {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        if frame.frame_name == "StartFrame"
-            && frame.destination_id == 0
-            && frame.destination_name == "pipeline sink"
-        {
+        if frame.frame_type == FrameType::Start && frame.destination.is_sink() {
             state.pipeline_ready.get_or_insert(frame.timestamp);
         }
-        if frame.frame_name == "ClientConnectedFrame" && !state.greeting_started_or_superseded {
+        if frame.frame_type == FrameType::ClientConnected && !state.greeting_started_or_superseded {
             state.greeting_started_or_superseded = true;
             state.turn = Some(Turn::new(MeasuredFrom::ClientConnected, frame.timestamp));
         }
@@ -276,12 +274,12 @@ impl Observer for UserBotLatencyObserver {
             return;
         };
         turn.timeline.push(frame);
-        let target = match frame.frame_name.as_str() {
-            "TranscriptionFrame" => &mut turn.transcription,
-            "LLMFullResponseStartFrame" => &mut turn.llm_started,
-            "LLMTextFrame" => &mut turn.llm_text,
-            "TTSAudioRawFrame" | "OutputAudioRawFrame" => &mut turn.audio,
-            "InterruptionFrame" => {
+        let target = match frame.frame_type {
+            FrameType::Transcription => &mut turn.transcription,
+            FrameType::LLMFullResponseStart => &mut turn.llm_started,
+            FrameType::LLMText => &mut turn.llm_text,
+            FrameType::TTSAudioRaw | FrameType::OutputAudioRaw => &mut turn.audio,
+            FrameType::Interruption => {
                 if turn.last_interruption != Some(frame.frame_id) {
                     turn.last_interruption = Some(frame.frame_id);
                     turn.contributions = Contributions::default();
@@ -385,6 +383,7 @@ mod tests {
     use super::*;
     use crate::frames::FrameKind;
     use crate::metrics::{TTFBMetricsData, TextAggregationMetricsData};
+    use crate::observers::Endpoint;
 
     #[test]
     fn formats_upstream_contribution_lines_in_timeline_and_cost_order() {
@@ -416,14 +415,19 @@ mod tests {
         assert!(timeline.turn_contribution_lines(false).is_empty());
     }
 
-    fn transfer(name: &str, millis: u64) -> FramePushed {
+    fn transfer(frame_type: FrameType, millis: u64) -> FramePushed {
         FramePushed {
-            source_id: 1,
-            source_name: "source".into(),
-            destination_id: 2,
-            destination_name: "destination".into(),
+            source: Endpoint::Processor {
+                id: 1,
+                name: "source".into(),
+            },
+            destination: Endpoint::Processor {
+                id: 2,
+                name: "destination".into(),
+            },
             frame_id: millis,
-            frame_name: name.into(),
+            frame_type,
+            frame_name: frame_type.name(),
             direction: FrameDirection::Downstream,
             timestamp: millis * 1_000_000,
             frame_kind: FrameKind::System,
@@ -437,13 +441,13 @@ mod tests {
         let mut breakdowns = observer.subscribe_breakdowns();
         observer
             .on_signal(
-                &transfer("UserStoppedSpeakingFrame", 220),
+                &transfer(FrameType::UserStoppedSpeaking, 220),
                 &FrameSignal::Speech(SpeechEvent::UserStopped),
             )
             .await;
         observer
             .on_signal(
-                &transfer("MetricsFrame", 240),
+                &transfer(FrameType::Metrics, 240),
                 &FrameSignal::Metrics(vec![MetricRecord::Ttfb(TTFBMetricsData {
                     processor: "STT".into(),
                     model: Some("streaming".into()),
@@ -453,7 +457,7 @@ mod tests {
             .await;
         observer
             .on_signal(
-                &transfer("VADUserStoppedSpeakingFrame", 200),
+                &transfer(FrameType::VADUserStoppedSpeaking, 200),
                 &FrameSignal::Speech(SpeechEvent::VadStopped {
                     confirmation_secs: 0.05,
                 }),
@@ -466,7 +470,7 @@ mod tests {
         ] {
             observer
                 .on_signal(
-                    &transfer("tool", millis),
+                    &transfer(FrameType::FunctionCallResult, millis),
                     &FrameSignal::ToolCalls(vec![ToolCallEvent {
                         phase,
                         name: "lookup".into(),
@@ -478,7 +482,7 @@ mod tests {
         }
         observer
             .on_signal(
-                &transfer("MetricsFrame", 450),
+                &transfer(FrameType::Metrics, 450),
                 &FrameSignal::Metrics(vec![MetricRecord::TextAggregation(
                     TextAggregationMetricsData {
                         processor: "TTS".into(),
@@ -489,9 +493,9 @@ mod tests {
             )
             .await;
         observer
-            .on_push_frame(&transfer("TTSAudioRawFrame", 470))
+            .on_push_frame(&transfer(FrameType::TTSAudioRaw, 470))
             .await;
-        let mut bot = transfer("BotStartedSpeakingFrame", 480);
+        let mut bot = transfer(FrameType::BotStartedSpeaking, 480);
         bot.direction = FrameDirection::Upstream;
         observer
             .on_signal(&bot, &FrameSignal::Speech(SpeechEvent::BotStarted))
@@ -526,11 +530,11 @@ mod tests {
         let mut latencies = observer.subscribe();
         for millis in [10, 30] {
             observer
-                .on_push_frame(&transfer("ClientConnectedFrame", millis))
+                .on_push_frame(&transfer(FrameType::ClientConnected, millis))
                 .await;
             observer
                 .on_signal(
-                    &transfer("BotStartedSpeakingFrame", millis + 10),
+                    &transfer(FrameType::BotStartedSpeaking, millis + 10),
                     &FrameSignal::Speech(SpeechEvent::BotStarted),
                 )
                 .await;
@@ -551,29 +555,35 @@ mod timeline_tests {
     use super::*;
     use crate::frames::FrameKind;
     use crate::metrics::{TTFBMetricsData, TextAggregationMetricsData};
+    use crate::observers::Endpoint;
 
-    fn transfer(name: &str, source: &str, ms: u64) -> FramePushed {
+    fn transfer(frame_type: FrameType, source: &str, ms: u64) -> FramePushed {
         FramePushed {
-            frame_name: name.to_owned(),
-            source_name: source.to_owned(),
+            source: Endpoint::Processor {
+                id: 7,
+                name: source.into(),
+            },
+            destination: Endpoint::Processor {
+                id: 8,
+                name: "next".into(),
+            },
             frame_id: ms,
+            frame_type,
+            frame_name: frame_type.name(),
+            direction: FrameDirection::Downstream,
             timestamp: ms * 1_000_000,
             frame_kind: FrameKind::Data,
-            source_id: 7,
-            destination_name: "next".into(),
-            destination_id: 8,
-            direction: FrameDirection::Downstream,
         }
     }
 
-    async fn push(observer: &UserBotLatencyObserver, name: &str, source: &str, ms: u64) {
-        observer.on_push_frame(&transfer(name, source, ms)).await;
+    async fn push(observer: &UserBotLatencyObserver, frame: FrameType, source: &str, ms: u64) {
+        observer.on_push_frame(&transfer(frame, source, ms)).await;
     }
 
     async fn ttfb(observer: &UserBotLatencyObserver, source: &str, reported: u64, seconds: f64) {
         observer
             .on_signal(
-                &transfer("MetricsFrame", source, reported),
+                &transfer(FrameType::Metrics, source, reported),
                 &FrameSignal::Metrics(vec![MetricRecord::Ttfb(TTFBMetricsData {
                     processor: source.into(),
                     model: None,
@@ -585,7 +595,7 @@ mod timeline_tests {
 
     async fn playback(observer: &UserBotLatencyObserver, ms: u64) {
         // Native transport sessions queue this actual playback notification upstream.
-        let mut frame = transfer("BotStartedSpeakingFrame", "OUT", ms);
+        let mut frame = transfer(FrameType::BotStartedSpeaking, "OUT", ms);
         frame.direction = FrameDirection::Upstream;
         observer
             .on_signal(&frame, &FrameSignal::Speech(SpeechEvent::BotStarted))
@@ -614,24 +624,24 @@ mod timeline_tests {
         let mut timelines = observer.subscribe_timelines();
         observer
             .on_signal(
-                &transfer("VADUserStoppedSpeakingFrame", "vad", 150),
+                &transfer(FrameType::VADUserStoppedSpeaking, "vad", 150),
                 &FrameSignal::Speech(SpeechEvent::VadStopped {
                     confirmation_secs: 0.05,
                 }),
             )
             .await;
-        push(&observer, "TranscriptionFrame", "STT", 165).await;
-        push(&observer, "TranscriptionFrame", "STT", 180).await;
-        push(&observer, "LLMFullResponseStartFrame", "LLM", 200).await;
-        let mut forwarded = transfer("LLMFullResponseStartFrame", "next", 203);
+        push(&observer, FrameType::Transcription, "STT", 165).await;
+        push(&observer, FrameType::Transcription, "STT", 180).await;
+        push(&observer, FrameType::LLMFullResponseStart, "LLM", 200).await;
+        let mut forwarded = transfer(FrameType::LLMFullResponseStart, "next", 203);
         forwarded.frame_id = 200;
         observer.on_push_frame(&forwarded).await;
         ttfb(&observer, "STT", 230, 0.02).await;
         ttfb(&observer, "LLM", 245, 0.04).await;
-        push(&observer, "LLMTextFrame", "LLM", 250).await;
+        push(&observer, FrameType::LLMText, "LLM", 250).await;
         observer
             .on_signal(
-                &transfer("MetricsFrame", "TTS", 280),
+                &transfer(FrameType::Metrics, "TTS", 280),
                 &FrameSignal::Metrics(vec![MetricRecord::TextAggregation(
                     TextAggregationMetricsData {
                         processor: "TTS".into(),
@@ -641,7 +651,7 @@ mod timeline_tests {
                 )]),
             )
             .await;
-        push(&observer, "TTSAudioRawFrame", "TTS", 300).await;
+        push(&observer, FrameType::TTSAudioRaw, "TTS", 300).await;
         playback(&observer, 310).await;
         let timeline = timelines.try_recv().unwrap();
         assert_eq!(timeline.measured_from, MeasuredFrom::EndOfSpeech);
@@ -669,18 +679,17 @@ mod timeline_tests {
         let observer = UserBotLatencyObserver::new();
         let mut timelines = observer.subscribe_timelines();
         let mut legacy = observer.subscribe();
-        push(&observer, "ClientConnectedFrame", "client", 10).await;
-        let mut ready = transfer("StartFrame", "startup", 20);
-        ready.destination_id = 0;
-        ready.destination_name = "pipeline sink".into();
+        push(&observer, FrameType::ClientConnected, "client", 10).await;
+        let mut ready = transfer(FrameType::Start, "startup", 20);
+        ready.destination = Endpoint::PipelineSink;
         observer.on_push_frame(&ready).await;
         for at in [40, 90, 160] {
-            push(&observer, "LLMFullResponseStartFrame", "LLM", at).await;
+            push(&observer, FrameType::LLMFullResponseStart, "LLM", at).await;
             ttfb(&observer, "LLM", at + 10, 0.01).await;
             if at != 90 {
                 observer
                     .on_signal(
-                        &transfer("LLMMarkerFrame", "LLM", at + 20),
+                        &transfer(FrameType::LLMMarker, "LLM", at + 20),
                         &FrameSignal::LlmMarker {
                             incomplete: at == 40,
                         },
@@ -696,7 +705,7 @@ mod timeline_tests {
                 ] {
                     observer
                         .on_signal(
-                            &transfer("tool", "LLM", ms),
+                            &transfer(FrameType::FunctionCallResult, "LLM", ms),
                             &FrameSignal::ToolCalls(vec![ToolCallEvent {
                                 phase,
                                 id: id.into(),
@@ -708,8 +717,8 @@ mod timeline_tests {
                 }
             }
         }
-        push(&observer, "LLMTextFrame", "LLM", 190).await;
-        push(&observer, "TTSAudioRawFrame", "TTS", 200).await;
+        push(&observer, FrameType::LLMText, "LLM", 190).await;
+        push(&observer, FrameType::TTSAudioRaw, "TTS", 200).await;
         playback(&observer, 210).await;
         let timeline = timelines.try_recv().unwrap();
         assert_eq!(legacy.try_recv().unwrap().total, Duration::from_millis(200));
@@ -750,15 +759,15 @@ mod timeline_tests {
     async fn interruption_and_missing_metrics_leave_unattributed_pipeline_time() {
         let observer = UserBotLatencyObserver::new();
         let mut timelines = observer.subscribe_timelines();
-        push(&observer, "ClientConnectedFrame", "client", 10).await;
-        push(&observer, "LLMFullResponseStartFrame", "old", 20).await;
+        push(&observer, FrameType::ClientConnected, "client", 10).await;
+        push(&observer, FrameType::LLMFullResponseStart, "old", 20).await;
         ttfb(&observer, "old", 40, 0.02).await;
-        push(&observer, "InterruptionFrame", "user", 50).await;
+        push(&observer, FrameType::Interruption, "user", 50).await;
         // No TTFB for the replacement request. Its first text cannot by itself
         // establish how much of the preceding interval was spent on model inference.
-        push(&observer, "LLMFullResponseStartFrame", "LLM", 55).await;
-        push(&observer, "LLMTextFrame", "LLM", 65).await;
-        push(&observer, "TTSAudioRawFrame", "TTS", 66).await;
+        push(&observer, FrameType::LLMFullResponseStart, "LLM", 55).await;
+        push(&observer, FrameType::LLMText, "LLM", 65).await;
+        push(&observer, FrameType::TTSAudioRaw, "TTS", 66).await;
         playback(&observer, 68).await;
         let timeline = timelines.try_recv().unwrap();
         assert_eq!(

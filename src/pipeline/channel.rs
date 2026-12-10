@@ -34,11 +34,11 @@ use tracing::instrument::WithSubscriber;
 
 use crate::frames::frame_enum::FrameEnum;
 use crate::frames::{FrameKind, PipelineFlushFrame};
-use crate::observers::Observer;
+use crate::observers::{Endpoint, Observer};
 use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight};
 use crate::processors::FrameDirection;
 
-use super::observe::{self, Event, Identity, ObservedEdge, ObservedProcessor, ObserverQueue};
+use super::observe::{self, Event, ObservedEdge, ObservedProcessor, ObserverQueue};
 use super::startup::{PipelineSetup, PipelineSetupError, ProcessorSetup, SetupProgress};
 
 // ---------------------------------------------------------------------------
@@ -382,23 +382,15 @@ impl ChannelPipeline {
             let (mut upstream_input_tx, upstream_rx) = priority_channel(32);
             input_tx.flush_boundary = Some(FlushBoundary::Empty);
             if let Some(queue) = observer_queue {
-                let source = Identity {
-                    id: 0,
-                    name: "pipeline source".into(),
-                };
-                let sink = Identity {
-                    id: 0,
-                    name: "pipeline sink".into(),
-                };
                 input_tx.observation = Some(ObservedEdge {
                     queue: queue.clone(),
-                    source: source.clone(),
-                    destination: sink.clone(),
+                    source: Endpoint::PipelineSource,
+                    destination: Endpoint::PipelineSink,
                 });
                 upstream_input_tx.observation = Some(ObservedEdge {
                     queue: queue.clone(),
-                    source: sink,
-                    destination: source,
+                    source: Endpoint::PipelineSink,
+                    destination: Endpoint::PipelineSource,
                 });
                 queue.emit(Event::PipelineSetup(PipelineSetup {
                     elapsed: time_origin.elapsed(),
@@ -443,18 +435,12 @@ impl ChannelPipeline {
 
         if let Some(queue) = &observer_queue {
             let mut addresses = Vec::with_capacity(n + 2);
-            addresses.push(Identity {
-                id: 0,
-                name: "pipeline source".into(),
-            });
-            addresses.extend(processors.iter().map(|p| Identity {
+            addresses.push(Endpoint::PipelineSource);
+            addresses.extend(processors.iter().map(|p| Endpoint::Processor {
                 id: p.id(),
                 name: p.name().into(),
             }));
-            addresses.push(Identity {
-                id: 0,
-                name: "pipeline sink".into(),
-            });
+            addresses.push(Endpoint::PipelineSink);
             for (i, pair) in addresses.windows(2).enumerate() {
                 down_txs[i].observation = Some(ObservedEdge {
                     queue: queue.clone(),
@@ -506,10 +492,7 @@ impl ChannelPipeline {
             let is_heavy = processor.weight() == ProcessorWeight::Heavy;
             let observer = observer_queue.clone();
             let mut processor: Box<dyn Processor> = match &observer {
-                Some(queue) => Box::new(ObservedProcessor {
-                    inner: processor,
-                    queue: queue.clone(),
-                }),
+                Some(queue) => Box::new(ObservedProcessor::new(processor, queue.clone())),
                 None => processor,
             };
             let mut ctx = ctx;
@@ -1233,15 +1216,16 @@ mod tests {
         }
 
         async fn on_process_frame(&self, data: &crate::observers::FrameProcessed) {
-            assert_eq!(data.processor_name, "observed");
+            assert_eq!(&*data.processor_name, "observed");
+            assert_eq!(data.frame_type, crate::frames::FrameType::Text);
             assert_eq!(data.frame_name, "TextFrame");
             self.0.send("processed").unwrap();
         }
 
         async fn on_push_frame(&self, data: &crate::observers::FramePushed) {
-            let event = match data.source_name.as_str() {
-                "pipeline source" => "input",
-                "observed" => "output",
+            let event = match &data.source {
+                Endpoint::PipelineSource => "input",
+                Endpoint::Processor { name, .. } if &**name == "observed" => "output",
                 other => panic!("unexpected source {other}"),
             };
             self.0.send(event).unwrap();
@@ -1291,8 +1275,8 @@ mod tests {
         #[async_trait::async_trait]
         impl Observer for SignalRecorder {
             async fn on_push_frame(&self, transfer: &FramePushed) {
-                if transfer.frame_name == "TextFrame"
-                    && transfer.destination_name == "pipeline sink"
+                if transfer.frame_type == crate::frames::FrameType::Text
+                    && transfer.destination.is_sink()
                 {
                     self.0.send(None).unwrap();
                 }

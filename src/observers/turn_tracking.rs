@@ -10,6 +10,7 @@ use tokio::task::AbortHandle;
 
 use super::turn_trace::TracingContext;
 use super::{FramePushed, FrameSignal, Observer, SpeechEvent};
+use crate::frames::FrameType;
 
 /// Start and end events for numbered conversation turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,14 +136,14 @@ impl Default for TurnTrackingObserver {
 #[async_trait]
 impl Observer for TurnTrackingObserver {
     async fn on_push_frame(&self, frame: &FramePushed) {
-        match frame.frame_name.as_str() {
-            "StartFrame" => {
+        match frame.frame_type {
+            FrameType::Start => {
                 let mut state = self.state.lock().unwrap();
                 if state.number == 0 && !state.ended {
                     state.start(frame.timestamp, &self.events);
                 }
             }
-            "EndFrame" | "CancelFrame" => {
+            FrameType::End | FrameType::Cancel => {
                 let mut state = self.state.lock().unwrap();
                 state.ended = true;
                 state.cancel_timer();

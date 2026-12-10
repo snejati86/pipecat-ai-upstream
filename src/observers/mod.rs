@@ -11,7 +11,8 @@
 //! for logging, debugging, analytics, and monitoring pipeline behavior.
 //!
 //! Use [`crate::pipeline::PipelineOptions`] to register observers. Callbacks run
-//! outside processor tasks. If the observer queue fills, newer events are skipped.
+//! outside processor tasks. If the observer queue fills, newer events are skipped
+//! and the pipeline logs how many were lost.
 
 pub mod base_observer;
 mod latency;
@@ -20,7 +21,7 @@ mod startup;
 mod turn_trace;
 mod turn_tracking;
 
-pub use base_observer::{FrameProcessed, FramePushed, Observer};
+pub use base_observer::{Endpoint, FrameProcessed, FramePushed, Observer};
 pub use latency::{
     LatencyContribution, LatencyOwnerKind, MeasuredFrom, ServiceLatency, ToolCallLatency,
     TurnLatency, TurnLatencyBreakdown, TurnLatencyTimeline, UserBotLatencyObserver,

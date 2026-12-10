@@ -26,7 +26,9 @@ struct HoldStart {
 #[async_trait]
 impl Observer for HoldStart {
     async fn on_push_frame(&self, frame: &FramePushed) {
-        if frame.frame_name == "StartFrame" && !self.held.swap(true, Ordering::AcqRel) {
+        if frame.frame_type == crate::frames::FrameType::Start
+            && !self.held.swap(true, Ordering::AcqRel)
+        {
             self.entered.notify_one();
             self.release.notified().await;
         }

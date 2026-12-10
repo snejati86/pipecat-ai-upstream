@@ -24,63 +24,108 @@
 //!     async fn on_push_frame(&self, data: &FramePushed) {
 //!         println!(
 //!             "{} -> {}: {} ({:?})",
-//!             data.source_name, data.destination_name, data.frame_name, data.direction
+//!             data.source, data.destination, data.frame_name, data.direction
 //!         );
 //!     }
 //! }
 //! ```
 
+use std::fmt;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
-use crate::frames::FrameKind;
+use crate::frames::{FrameKind, FrameType};
 use crate::processors::FrameDirection;
 
 use super::FrameSignal;
 
-/// Event data for frame processing in the pipeline.
-///
-/// Represents an event where a frame is being processed by a processor. This
-/// data structure is used by observers to track the flow of frames through
-/// the pipeline for logging, debugging, or analytics purposes.
+/// One end of an observed transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// The pipeline's input, where callers inject frames.
+    PipelineSource,
+    /// A processor in the pipeline.
+    Processor {
+        /// The processor's unique identifier.
+        id: u64,
+        /// The processor's name, shared between events.
+        name: Arc<str>,
+    },
+    /// The pipeline's output, where callers receive frames.
+    PipelineSink,
+}
+
+impl Endpoint {
+    /// A human-readable name for logs and timelines.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::PipelineSource => "pipeline source",
+            Self::Processor { name, .. } => name,
+            Self::PipelineSink => "pipeline sink",
+        }
+    }
+
+    /// The processor's identifier, or `None` at a pipeline boundary.
+    pub fn processor_id(&self) -> Option<u64> {
+        match self {
+            Self::Processor { id, .. } => Some(*id),
+            Self::PipelineSource | Self::PipelineSink => None,
+        }
+    }
+
+    /// Whether this is the pipeline's output.
+    pub fn is_sink(&self) -> bool {
+        matches!(self, Self::PipelineSink)
+    }
+
+    /// Whether this is the pipeline's input.
+    pub fn is_source(&self) -> bool {
+        matches!(self, Self::PipelineSource)
+    }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A frame arriving at a processor, reported before the processor handles it.
 #[derive(Debug, Clone)]
 pub struct FrameProcessed {
     /// Unique identifier of the processor processing the frame.
     pub processor_id: u64,
-    /// Human-readable name of the processor processing the frame.
-    pub processor_name: String,
+    /// Name of the processor processing the frame, shared between events.
+    pub processor_name: Arc<str>,
     /// Unique identifier of the frame being processed.
     pub frame_id: u64,
-    /// Human-readable name (type) of the frame being processed.
-    pub frame_name: String,
+    /// The frame's type. Match on this rather than on `frame_name`.
+    pub frame_type: FrameType,
+    /// The frame's display name. Extension frames report their own name here.
+    pub frame_name: &'static str,
     /// The direction of the frame (downstream or upstream).
     pub direction: FrameDirection,
-    /// The time when the frame was processed, based on the pipeline clock.
+    /// Nanoseconds since the pipeline was created.
     pub timestamp: u64,
 }
 
-/// Event data for frame transfers between processors in the pipeline.
-///
-/// Represents an event where a frame is pushed from one processor to another
-/// within the pipeline. This data structure is used by observers to track
-/// the flow of frames through the pipeline for logging, debugging, or
-/// analytics purposes.
+/// A frame moving from one processor to the next.
 #[derive(Debug, Clone)]
 pub struct FramePushed {
-    /// Unique identifier of the source processor sending the frame.
-    pub source_id: u64,
-    /// Human-readable name of the source processor sending the frame.
-    pub source_name: String,
-    /// Unique identifier of the destination processor receiving the frame.
-    pub destination_id: u64,
-    /// Human-readable name of the destination processor receiving the frame.
-    pub destination_name: String,
+    /// Where the frame came from.
+    pub source: Endpoint,
+    /// Where the frame is going.
+    pub destination: Endpoint,
     /// Unique identifier of the frame being transferred.
     pub frame_id: u64,
-    /// Human-readable name (type) of the frame being transferred.
-    pub frame_name: String,
+    /// The frame's type. Match on this rather than on `frame_name`.
+    pub frame_type: FrameType,
+    /// The frame's display name. Extension frames report their own name here.
+    pub frame_name: &'static str,
     /// The direction of the transfer (downstream or upstream).
     pub direction: FrameDirection,
-    /// The time when the frame was pushed, based on the pipeline clock.
+    /// Nanoseconds since the pipeline was created.
     pub timestamp: u64,
     /// The kind (category) of the frame: System, Data, or Control.
     pub frame_kind: FrameKind,
@@ -191,9 +236,10 @@ mod tests {
 
         let data = FrameProcessed {
             processor_id: 1,
-            processor_name: "test_processor".to_string(),
+            processor_name: "test_processor".into(),
             frame_id: 100,
-            frame_name: "TextFrame".to_string(),
+            frame_type: FrameType::Text,
+            frame_name: "TextFrame",
             direction: FrameDirection::Downstream,
             timestamp: 1234567890,
         };
@@ -210,9 +256,10 @@ mod tests {
 
         let data = FrameProcessed {
             processor_id: 1,
-            processor_name: "test_processor".to_string(),
+            processor_name: "test_processor".into(),
             frame_id: 100,
-            frame_name: "TextFrame".to_string(),
+            frame_type: FrameType::Text,
+            frame_name: "TextFrame",
             direction: FrameDirection::Downstream,
             timestamp: 0,
         };
@@ -231,32 +278,38 @@ mod tests {
     fn test_frame_processed_clone() {
         let data = FrameProcessed {
             processor_id: 1,
-            processor_name: "proc".to_string(),
+            processor_name: "proc".into(),
             frame_id: 42,
-            frame_name: "AudioFrame".to_string(),
+            frame_type: FrameType::OutputAudioRaw,
+            frame_name: "OutputAudioRawFrame",
             direction: FrameDirection::Upstream,
             timestamp: 999,
         };
         let cloned = data.clone();
         assert_eq!(cloned.processor_id, 1);
-        assert_eq!(cloned.frame_name, "AudioFrame");
+        assert_eq!(cloned.frame_type, FrameType::OutputAudioRaw);
     }
 
     #[test]
     fn test_frame_pushed_clone() {
         let data = FramePushed {
-            source_id: 1,
-            source_name: "src".to_string(),
-            destination_id: 2,
-            destination_name: "dst".to_string(),
+            source: Endpoint::Processor {
+                id: 1,
+                name: "src".into(),
+            },
+            destination: Endpoint::PipelineSink,
             frame_id: 42,
-            frame_name: "TextFrame".to_string(),
+            frame_type: FrameType::Text,
+            frame_name: "TextFrame",
             direction: FrameDirection::Downstream,
             timestamp: 999,
             frame_kind: FrameKind::Data,
         };
         let cloned = data.clone();
-        assert_eq!(cloned.source_id, 1);
+        assert_eq!(cloned.source.processor_id(), Some(1));
+        assert_eq!(cloned.source.name(), "src");
+        assert!(cloned.destination.is_sink());
+        assert_eq!(cloned.destination.processor_id(), None);
         assert_eq!(cloned.frame_kind, FrameKind::Data);
     }
 }

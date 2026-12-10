@@ -9,7 +9,7 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use pipecat::{
-    frames::{InputAudioRawFrame, UserTurnResponseCancelFrame},
+    frames::{FrameType, InputAudioRawFrame, UserTurnResponseCancelFrame},
     observers::{FramePushed, Observer},
     pipeline::{ChannelPipeline, PipelineOptions},
     prelude::{
@@ -116,8 +116,8 @@ struct Backlog {
 #[async_trait]
 impl Observer for Backlog {
     async fn on_push_frame(&self, transfer: &FramePushed) {
-        if transfer.destination_name == "Flux backlog"
-            && transfer.frame_name == "UserTurnResponseCancelFrame"
+        if transfer.destination.name() == "Flux backlog"
+            && transfer.frame_type == FrameType::UserTurnResponseCancel
             && transfer.direction == FrameDirection::Downstream
         {
             self.cancel_queued.notify_one();

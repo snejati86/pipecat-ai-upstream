@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 use super::{FrameProcessed, FramePushed, FrameSignal, Observer};
+use crate::frames::FrameType;
 use crate::pipeline::PipelineSetup;
 use crate::processors::FrameDirection;
 
@@ -149,7 +150,7 @@ impl Observer for StartupTimingObserver {
     }
 
     async fn on_process_frame(&self, data: &FrameProcessed) {
-        if data.direction != FrameDirection::Downstream || data.frame_name != "StartFrame" {
+        if data.direction != FrameDirection::Downstream || data.frame_type != FrameType::Start {
             return;
         }
         let mut pending = self.progress.lock().unwrap();
@@ -199,7 +200,7 @@ impl Observer for StartupTimingObserver {
             return;
         }
         let at = Duration::from_nanos(data.timestamp);
-        if data.frame_name != "StartFrame" {
+        if data.frame_type != FrameType::Start {
             return;
         }
         let mut pending = self.progress.lock().unwrap();
@@ -209,10 +210,10 @@ impl Observer for StartupTimingObserver {
         if *progress.start_id.get_or_insert(data.frame_id) != data.frame_id {
             return;
         }
-        if data.source_id != 0 {
-            progress.departures.entry(data.source_id).or_insert(at);
+        if let Some(source) = data.source.processor_id() {
+            progress.departures.entry(source).or_insert(at);
         }
-        if data.destination_id == 0 && data.destination_name == "pipeline sink" {
+        if data.destination.is_sink() {
             progress.reached_output.get_or_insert(at);
         }
         // Two processor tasks can enqueue adjacent transfer observations in reverse order.
@@ -331,6 +332,7 @@ mod tests {
 mod connection_tests {
     use super::*;
     use crate::frames::{BotConnectedFrame, ClientConnectedFrame, FrameEnum, FrameKind};
+    use crate::observers::Endpoint;
 
     async fn deliver(
         observer: &StartupTimingObserver,
@@ -339,12 +341,17 @@ mod connection_tests {
         timestamp: u64,
     ) {
         let transfer = FramePushed {
-            source_id: 1,
-            source_name: "input".into(),
-            destination_id: 2,
-            destination_name: "next".into(),
+            source: Endpoint::Processor {
+                id: 1,
+                name: "input".into(),
+            },
+            destination: Endpoint::Processor {
+                id: 2,
+                name: "next".into(),
+            },
             frame_id: frame.id(),
-            frame_name: frame.name().into(),
+            frame_type: frame.frame_type(),
+            frame_name: frame.name(),
             frame_kind: frame.kind(),
             timestamp,
             direction,

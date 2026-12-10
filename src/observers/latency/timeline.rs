@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use super::{FramePushed, MeasuredFrom, ToolCallLatency, Turn};
+use crate::frames::FrameType;
 
 /// The party associated with a Pipecat latency contribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,11 +132,11 @@ pub(super) struct Timeline {
 
 impl Timeline {
     pub fn push(&mut self, frame: &FramePushed) {
-        let kind = match frame.frame_name.as_str() {
-            "TranscriptionFrame" => Kind::Transcript,
-            "LLMFullResponseStartFrame" => Kind::Request,
-            "LLMTextFrame" => Kind::Text,
-            "TTSAudioRawFrame" => Kind::Audio,
+        let kind = match frame.frame_type {
+            FrameType::Transcription => Kind::Transcript,
+            FrameType::LLMFullResponseStart => Kind::Request,
+            FrameType::LLMText => Kind::Text,
+            FrameType::TTSAudioRaw => Kind::Audio,
             _ => return,
         };
         if kind == Kind::Transcript && self.seen(Kind::Request) {
@@ -152,7 +153,7 @@ impl Timeline {
             self.moments.retain(|m| m.kind != Kind::Transcript);
         }
         self.moments
-            .push(Moment::new(frame.timestamp, kind, &frame.source_name));
+            .push(Moment::new(frame.timestamp, kind, frame.source.name()));
     }
 
     pub fn marker(&mut self, at: u64, incomplete: bool) {
@@ -256,8 +257,11 @@ impl Timeline {
         self.moments
             .retain(|m| m.at >= start && m.at <= end.timestamp);
         self.moments.insert(0, Moment::new(start, anchor, ""));
-        self.moments
-            .push(Moment::new(end.timestamp, Kind::Playback, &end.source_name));
+        self.moments.push(Moment::new(
+            end.timestamp,
+            Kind::Playback,
+            end.source.name(),
+        ));
         self.moments.sort_by_key(|m| (m.at, !m.derived()));
         let mut contributions = Vec::<LatencyContribution>::new();
         for pair in self.moments.windows(2) {

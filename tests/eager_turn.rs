@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use pipecat::{
     frames::{
-        EagerTranscriptionFrame, TranscriptionFrame, UserStartedSpeakingFrame,
+        EagerTranscriptionFrame, FrameType, TranscriptionFrame, UserStartedSpeakingFrame,
         UserStoppedSpeakingFrame, UserTurnResponseCancelFrame, VADUserStartedSpeakingFrame,
     },
     observers::{FrameProcessed, Observer},
@@ -125,8 +125,8 @@ struct CommittedTranscript(Notify);
 #[async_trait]
 impl Observer for CommittedTranscript {
     async fn on_process_frame(&self, event: &FrameProcessed) {
-        if event.processor_name == "LLMUserContextAggregator"
-            && event.frame_name == "TranscriptionFrame"
+        if &*event.processor_name == "LLMUserContextAggregator"
+            && event.frame_type == FrameType::Transcription
         {
             self.0.notify_one();
         }
@@ -209,7 +209,7 @@ async fn exercise(case: Case) {
                 "speculative output escaped: {}",
                 frame.name()
             );
-            if frame.name() == "UserTurnResponseCancelFrame" {
+            if frame.frame_type() == FrameType::UserTurnResponseCancel {
                 break;
             }
         }
