@@ -728,6 +728,16 @@ pub async fn run_smallwebrtc_session_with_config(
     );
     capabilities.video_in.get_or_insert(false);
     capabilities.video_out.get_or_insert(false);
+    // RTVI may handshake again after restart_pc. Advertise only the
+    // directions available on the active video for each handshake.
+    #[cfg(feature = "smallwebrtc-video")]
+    let options = {
+        let session = peer.session.clone();
+        options.with_capability_hook(move |capabilities| {
+            let current = session.current.borrow();
+            video::advertise_capabilities(capabilities, current.media.video.as_ref(), video_policy);
+        })
+    };
     let output = peer.output();
     #[cfg(feature = "smallwebrtc-video")]
     let transport_session = peer.session.clone();
@@ -759,19 +769,6 @@ pub async fn run_smallwebrtc_session_with_config(
             },
         );
         let outgoing = sink::unfold(output, move |output, frame: FrameEnum| async move {
-            // RTVI may handshake again after restart_pc. Advertise only the
-            // directions available on the active video for this handshake.
-            #[cfg(feature = "smallwebrtc-video")]
-            let frame = {
-                let mut frame = frame;
-                let current = output.0.current.borrow();
-                video::advertise_capabilities(
-                    &mut frame,
-                    current.media.video.as_ref(),
-                    video_policy,
-                );
-                frame
-            };
             output.send(&frame).await?;
             Ok(output)
         });
