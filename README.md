@@ -22,9 +22,11 @@ starting the pipeline.
 
 For a binary WebSocket connection to Python Pipecat 1.18.0, use
 `pipecat::serializers::upstream_protobuf::UpstreamProtobufFrameSerializer`.
-Call `FrameSerializer::deserialize` on each binary WebSocket message and send
-the returned frame into the pipeline. On output, call `serialize` and send
-the resulting `SerializedFrame::Binary` as one WebSocket message.
+Call `FrameSerializer::deserialize(WireData::Binary(bytes))` on each binary
+WebSocket message. It returns the decoded frames for the pipeline and any
+replies the protocol requires, or a `SerializerError` for a malformed message.
+On output, call `serialize` and send the resulting `SerializedFrame::Binary`
+as one WebSocket message.
 
 The upstream schema carries text, PCM audio, transcriptions, JSON transport
 messages, and interruptions. Incoming audio becomes an `InputAudioRawFrame`.
@@ -249,14 +251,16 @@ The local fixture requires direct loopback signaling. The current LiveKit SDK
 can send local WebSocket connections through an HTTP proxy even when
 `NO_PROXY` includes localhost.
 
-The `redis-bus` feature exposes `worker::redis_bus::RedisWorkerBus` for
+The `redis-bus` feature exposes `worker::RedisWorkerBus` for
 cross-runner readiness discovery and addressed text. Connect it to an existing
 `WorkerBus` and a trusted Redis pub/sub channel. Python workers can also
 invoke and cancel named jobs registered on the local Rust bus. A Rust worker
 can call `RedisWorkerBus::start_job` to dispatch a named job to a Python
-worker and wait for its final status. The Redis adapter queues up to 64 inbound
-text frames awaiting a local worker mailbox. Use `start_job_with_updates` to
-receive ordinary and urgent progress in separate bounded queues. Call
+worker and wait for its final status. Both calls take a `NetworkJobOptions`
+with the payload, timeout and progress-queue capacity. The Redis adapter queues
+up to 64 inbound text frames awaiting a local worker mailbox. Use
+`start_job_with_updates` to receive ordinary and urgent progress in separate
+bounded queues. Failures are reported as `BusError` values. Call
 `RedisJob::request_update` to request a fresh progress report. Run the
 interoperability checks with `redis-server` on `PATH` and
 `pipecat-ai[redis]==1.18.0` installed in the Python environment.

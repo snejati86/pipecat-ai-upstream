@@ -40,23 +40,23 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 
 **Key components:**
 
-- **Frames** (`src/frames/mod.rs`): Data units (audio, text, video) and control signals. 70+ types organized as System, Data, and Control frames. Flow DOWNSTREAM (input→output) or UPSTREAM (acknowledgments/errors). `FrameEnum` provides exhaustive pattern matching over all frame types.
+- **Frames** (`src/frames/mod.rs`): Data units (audio, text, video) and control signals. 100+ types organized as System, Data, and Control frames. Flow DOWNSTREAM (input→output) or UPSTREAM (acknowledgments/errors). Each frame struct declares its category once with `impl_frame!(Name, Kind)`; `FrameEnum`, the payload-free `FrameType` discriminant and the `From` conversions are generated from the single `define_frames!` table in `src/frames/frame_enum.rs`. To add a frame, declare the struct and add one line to that table.
 
-- **Processor** (`src/processors/processor.rs`): Core processing trait. Each processor receives `FrameEnum` frames, processes them, and sends results via `ProcessorContext` channels. Implement `name()`, `id()`, and `process()`.
+- **Processor** (`src/processors/processor.rs`): Core processing trait (`Send`, not `Sync`: a processor is only driven through `&mut self` from its own task). Each processor receives `FrameEnum` frames, processes them, and sends results via `ProcessorContext` channels. Implement `name()`, `id()`, and `process()`.
 
 - **ProcessorContext** (`src/processors/processor.rs`): Carries channel senders (`send_downstream()`, `send_upstream()`, `send()`), cancellation/interruption tokens, and generation ID. Passed to `process()` by reference.
 
 - **ProcessorWeight** (`src/processors/processor.rs`): Categorizes processor cost — `Light` (< 1ms), `Standard` (1-10ms), `Heavy` (> 10ms, network-bound). Used by the pipeline scheduler for interruption handling.
 
-- **ChannelPipeline** (`src/pipeline/channel.rs`): Chains processors together with priority channels. Each processor runs in its own tokio task. `ChannelPipeline::new(vec![box1, box2, ...])`.
+- **ChannelPipeline** (`src/pipeline/channel.rs`): Chains processors together with priority channels. Each processor runs in its own tokio task (`src/pipeline/processor_task.rs`), which guards every `process()` call against panics and reports one as a fatal `ErrorFrame`. `ChannelPipeline::new(vec![box1, box2, ...])`.
 
-- **Services** in `src/services/` include OpenAI LLM, Deepgram STT, and Cartesia TTS. Service traits return `Vec<FrameEnum>` (`STTService`, `TTSService`) or `Option<String>` (`LLMService`). Services expose builder methods such as `.with_model()` and `.with_language()`.
+- **Services** in `src/services/` include OpenAI LLM, Deepgram STT, and Cartesia TTS. One-shot service traits return typed errors: `TTSService::run_tts` returns `Result<Vec<FrameEnum>, TtsError>` and `LLMService::run_inference` returns `Result<String, LlmError>`. Services expose builder methods such as `.with_model()` and `.with_language()`.
 
 - **Telephony** (`src/session/telephony/`): The `telephony` feature enables WebSocket sessions for Twilio and Telnyx.
 
-- **Serializers** (`src/serializers/`): Convert frames to/from wire formats. `FrameSerializer::deserialize()` returns `Option<FrameEnum>`. `JsonFrameSerializer` for JSON-over-WebSocket.
+- **Serializers** (`src/serializers/`): Convert frames to/from wire formats. `FrameSerializer::deserialize(&mut self, WireData)` returns `Result<Deserialized, SerializerError>`, where `Deserialized` holds the decoded frames and any protocol replies. G.711 and resampling live in `src/audio/codec.rs`. `JsonFrameSerializer` for JSON-over-WebSocket.
 
-- **Observers** (`src/observers/`): Monitor frame flow without modifying the pipeline. Implement `Observer` trait with `on_process_frame()` / `on_push_frame()`. Observers receive `FrameKind` (not `Arc<dyn Frame>`).
+- **Observers** (`src/observers/`): Monitor frame flow without modifying the pipeline. Implement `Observer` trait with `on_process_frame()` / `on_push_frame()`. Events identify frames by `FrameType` and transfer ends by `Endpoint` (`PipelineSource`, `Processor { id, name }`, `PipelineSink`); match on those, not on name strings.
 
 ### Important Patterns
 
@@ -72,7 +72,7 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 
 | Directory | Purpose |
 |-----------|---------|
-| `src/frames/` | Frame definitions (70+ types) |
+| `src/frames/` | Frame definitions (100+ types) |
 | `src/processors/` | Processor trait, aggregators, audio processors |
 | `src/pipeline/` | Pipeline orchestration |
 | `src/services/` | AI service integrations (OpenAI, Deepgram, Cartesia) |
@@ -90,7 +90,7 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 - **Linting**: Use `cargo clippy`
 - **Type hints**: Required for public APIs
 - **Docstrings**: Use `///` doc comments with examples where helpful
-- **Error handling**: Use `thiserror` for error types. Push `ErrorFrame` on service failures.
+- **Error handling**: Use `thiserror` for error types; no `Result<_, String>` or `Box<dyn Error>` in library code. Push `ErrorFrame` on service failures.
 
 ### Writing a Custom Processor
 
