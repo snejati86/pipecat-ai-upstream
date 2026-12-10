@@ -24,17 +24,16 @@ use crate::processors::Processor;
 use super::driver::DriverExit;
 pub use super::rtvi::RtviOptions;
 use super::SessionParams;
+pub use error::MoqError;
 use media::AudioOutput;
 pub use server::{MoqServer, MoqServerTls};
 use transcript::{PublishedTranscript, ReceivedTranscript};
+mod error;
 mod media;
 mod output;
 mod reconnect;
 mod server;
 mod transcript;
-
-/// Errors from TLS, WebTransport, MoQ tracks, or the negotiated media format.
-pub type MoqError = Box<dyn std::error::Error + Send + Sync>;
 
 /// PEM certificate chain and matching private key presented when a relay
 /// requests a client certificate. The leaf certificate comes first in the chain.
@@ -120,10 +119,35 @@ impl Default for MoqSessionParams {
     }
 }
 
-fn origin() -> moq_net::origin::Producer {
-    let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-    tokio::spawn(moq_net::time::run(driver));
-    origin
+/// A local origin and the task that runs its cache timers. The task stops
+/// when the origin is dropped at the end of its connection or listener.
+struct Origin {
+    producer: moq_net::origin::Producer,
+    timers: tokio::task::JoinHandle<moq_net::Error>,
+}
+
+impl Origin {
+    fn new() -> Self {
+        let (producer, driver) = moq_net::origin::Producer::new(Default::default());
+        Self {
+            producer,
+            timers: tokio::spawn(moq_net::time::run(driver)),
+        }
+    }
+}
+
+impl std::ops::Deref for Origin {
+    type Target = moq_net::origin::Producer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.producer
+    }
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        self.timers.abort();
+    }
 }
 
 /// Dial a single trusted WebTransport session and drive the native bot pipeline.
@@ -139,9 +163,9 @@ pub async fn run_moq_session(
     processors: Vec<Box<dyn Processor>>,
     params: SessionParams,
 ) -> Result<(), MoqError> {
-    let url = reqwest::Url::parse(url)?;
+    let url = reqwest::Url::parse(url).map_err(MoqError::Url)?;
     if url.scheme() != "https" {
-        return Err("MoQ requires an HTTPS WebTransport URL".into());
+        return Err(MoqError::Config("MoQ requires an HTTPS WebTransport URL"));
     }
     let mut dial = moq_tokio::connect::Config::default();
     dial.tls.fingerprint = std::mem::take(&mut config.tls_fingerprints);
@@ -158,12 +182,12 @@ pub async fn run_moq_session(
     if reconnect {
         return reconnect::run(url, client, config, processors, params).await;
     }
-    let publish = origin();
-    let subscribe = origin();
+    let publish = Origin::new();
+    let subscribe = Origin::new();
     let tracks = SessionTracks::publish(&publish, &config, params.pipeline_sample_rate)?;
     let client = client
-        .with_publisher(&publish)
-        .with_subscriber(subscribe.clone());
+        .with_publisher(&*publish)
+        .with_subscriber(subscribe.producer.clone());
     let connection =
         timeout(config.connection_timeout, client.connect(url).established()).await??;
     let result = tracks
@@ -200,7 +224,9 @@ impl SessionTracks {
         rate: u32,
     ) -> Result<Self, MoqError> {
         if rate == 0 || config.connection_timeout.is_zero() {
-            return Err("pipeline sample rate and MoQ connection timeout must be positive".into());
+            return Err(MoqError::Config(
+                "pipeline sample rate and MoQ connection timeout must be positive",
+            ));
         }
         if config.request_path.is_empty()
             || config.response_path.is_empty()
@@ -209,7 +235,9 @@ impl SessionTracks {
             || config.transcript_track.is_empty()
             || config.audio_out_track == config.transcript_track
         {
-            return Err("MoQ requires distinct, nonempty broadcast paths and track names".into());
+            return Err(MoqError::Config(
+                "MoQ requires distinct, nonempty broadcast paths and track names",
+            ));
         }
         let mut broadcast = publish.create_broadcast(config.response_path.as_str())?;
         let catalog_config = moq_mux::catalog::Config::default()
@@ -372,7 +400,7 @@ async fn drive_pipeline(
         (crate::frames::ClientConnectedFrame::new().into(), frames),
         Some,
         |value| Some(OutputTransportMessageUrgentFrame::new(value).into()),
-        (outgoing, output::MoqOutput::new),
+        (outgoing, output::PacketOutput::new),
     )
     .await
 }
@@ -389,4 +417,28 @@ async fn run_tracks(
     tracks
         .run(subscribe, config, processors, params, stopped)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_an_origin_stops_its_timer_task() {
+        let origin = Origin::new();
+        let timers = origin.timers.abort_handle();
+        // A connection keeps its own handle to the origin it was built with.
+        let retained = origin.producer.clone();
+        tokio::task::yield_now().await;
+        assert!(!timers.is_finished());
+        drop(origin);
+        timeout(Duration::from_secs(2), async {
+            while !timers.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the timer task ends with its origin");
+        drop(retained);
+    }
 }

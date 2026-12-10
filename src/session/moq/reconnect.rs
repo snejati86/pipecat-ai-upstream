@@ -16,7 +16,7 @@ use tokio::time::{sleep, sleep_until, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::transcript::{ReceivedTranscript, TranscriptHistory};
-use super::{media, origin, transcript, MoqError, MoqSessionParams, SessionTracks};
+use super::{media, transcript, MoqError, MoqSessionParams, Origin, SessionTracks};
 use crate::frames::FrameEnum;
 use crate::processors::Processor;
 use crate::session::{driver::DriverExit, SessionParams};
@@ -104,6 +104,9 @@ struct Link {
     lost: CancellationToken,
     origin: moq_net::origin::Consumer,
     remote: moq_net::broadcast::Consumer,
+    // Each dial has its own origins. Their timers run as long as this link.
+    _publish: Origin,
+    _subscribe: Origin,
 }
 
 struct Client<'a> {
@@ -123,8 +126,8 @@ struct Client<'a> {
 
 impl Client<'_> {
     async fn dial(&self, deadline: Instant) -> Result<Link, MoqError> {
-        let publish = origin();
-        let subscribe = origin();
+        let publish = Origin::new();
+        let subscribe = Origin::new();
         let tracks = SessionTracks::publish(&publish, self.config, self.rate)?;
         let lost = CancellationToken::new();
         timeout_at(deadline, async {
@@ -134,8 +137,8 @@ impl Client<'_> {
         let dial = self
             .native
             .clone()
-            .with_publisher(&publish)
-            .with_subscriber(subscribe.clone());
+            .with_publisher(&*publish)
+            .with_subscriber(subscribe.producer.clone());
         let connection =
             timeout_at(deadline, dial.connect(self.url.clone()).established()).await??;
         let origin = subscribe.consume();
@@ -152,6 +155,8 @@ impl Client<'_> {
             lost,
             origin,
             remote,
+            _publish: publish,
+            _subscribe: subscribe,
         })
     }
 
@@ -207,7 +212,7 @@ impl Client<'_> {
                 }
                 Err(error) => {
                     let _ = self.close(None).await;
-                    if !retryable(&error) || Instant::now() >= deadline {
+                    if !error.is_transient() || Instant::now() >= deadline {
                         return Err(error);
                     }
                     tracing::debug!(%error, "retrying MoQ connection");
@@ -221,7 +226,7 @@ impl Client<'_> {
         &mut self,
         input: &mpsc::Sender<Result<FrameEnum, MoqError>>,
     ) -> Result<PeerState, MoqError> {
-        let link = self.link.as_ref().ok_or("no active MoQ link")?;
+        let link = self.link.as_ref().ok_or(MoqError::NotConnected)?;
         let seen = Notify::new();
         let audio = media::incoming_audio(&link.origin, &link.remote, self.rate);
         let text = transcript::incoming_messages(
@@ -277,7 +282,7 @@ impl Client<'_> {
                 let deadline = *self
                     .deadline
                     .get_or_insert_with(|| Instant::now() + self.config.connection_timeout);
-                let link = self.link.as_mut().ok_or("no active MoQ link")?;
+                let link = self.link.as_mut().ok_or(MoqError::NotConnected)?;
                 let next = tokio::select! {
                     remote = link.origin.routed_broadcast(self.config.request_path.as_str()) => remote.map_err(MoqError::from),
                     closed = link.connection.closed() => Err(closed.err().map_or_else(|| MoqError::from(moq_net::Error::Closed), MoqError::from)),
@@ -298,7 +303,7 @@ impl Client<'_> {
                     tracing::debug!(%error, "MoQ peer finished its session");
                     return Ok(());
                 }
-                Err(error) if retryable(&error) => {
+                Err(error) if error.is_transient() => {
                     tracing::debug!(%error, "recovering MoQ session")
                 }
                 Err(error) => return Err(error),
@@ -328,38 +333,6 @@ async fn stalled(connection: &moq_tokio::Connection) {
         }
         sleep(Duration::from_secs(1)).await;
     }
-}
-
-fn retryable(error: &MoqError) -> bool {
-    if let Some(err) = error.downcast_ref::<moq_tokio::Error>() {
-        if err.is_auth()
-            || matches!(
-                err,
-                moq_tokio::Error::Tls(_)
-                    | moq_tokio::Error::PinnedRedirect
-                    | moq_tokio::Error::RefusedRedirect(_)
-            )
-        {
-            return false;
-        }
-        if let Some(status) = err.status() {
-            return matches!(status, 408 | 429 | 502 | 503 | 504);
-        }
-        // The native QUIC backend turns a remote TLS alert into a string. In
-        // particular, a certificate mismatch must never start a redial loop.
-        let message = err.to_string().to_ascii_lowercase();
-        return !message.contains("cryptographic handshake failed")
-            && !message.contains("certificate")
-            && !message.contains("fingerprint");
-    }
-    if let Some(err) = error.downcast_ref::<moq_net::Error>() {
-        return !matches!(
-            err,
-            moq_net::Error::Unauthorized
-                | moq_net::Error::Session(moq_net::SessionError::Unauthorized)
-        );
-    }
-    error.is::<moq_audio::Error>() || error.is::<moq_json::Error>() || error.is::<moq_mux::Error>()
 }
 
 pub(super) async fn run(

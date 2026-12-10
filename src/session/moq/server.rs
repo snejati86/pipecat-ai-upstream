@@ -60,15 +60,15 @@ impl MoqServer {
         processors: Vec<Box<dyn Processor>>,
         params: SessionParams,
     ) -> Result<(), MoqError> {
-        let shared = super::origin();
+        let shared = super::Origin::new();
         let mut sessions = JoinSet::new();
         let stop = CancellationToken::new();
         let listen = async {
             loop {
                 tokio::select! {
                     request = self.listener.accept() => {
-                        let request = request.ok_or("MoQ listener closed")?;
-                        let request = request.with_publisher(&shared).with_subscriber(shared.clone());
+                        let request = request.ok_or(MoqError::ListenerClosed)?;
+                        let request = request.with_publisher(&*shared).with_subscriber(shared.producer.clone());
                         let stop = stop.clone();
                         sessions.spawn(async move {
                             let session = tokio::select! {
@@ -98,7 +98,7 @@ impl MoqServer {
         let result = {
             let (notify, stopped) = tokio::sync::oneshot::channel::<Result<(), MoqError>>();
             let pipeline = super::run_tracks(&shared, &shared, config, processors, params, async {
-                stopped.await?
+                stopped.await.unwrap_or(Err(MoqError::ListenerClosed))
             });
             tokio::pin!(pipeline);
             // Keep accepting peers even while an application processor or output sink

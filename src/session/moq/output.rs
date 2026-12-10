@@ -7,14 +7,16 @@ use crate::processors::FrameDirection;
 use crate::session::driver::SessionOutput;
 use crate::utils::id::obj_id;
 
-/// Yield to terminal pipeline controls between the MoQ encoder's 20 ms writes.
-/// Only the active input frame is split. Separately queued data stays in its FIFO.
-pub(super) struct MoqOutput {
+/// Hand a paced transport its output PCM in 20 ms pieces so that terminal
+/// pipeline controls, in particular an interruption, are seen between writes
+/// and not after a complete utterance. Only the active input frame is split.
+/// Separately queued data stays in its FIFO.
+pub(super) struct PacketOutput {
     input: PriorityReceiver,
     active: Option<AudioCursor>,
 }
 
-impl MoqOutput {
+impl PacketOutput {
     pub(super) fn new(input: PriorityReceiver) -> Self {
         Self {
             input,
@@ -23,7 +25,7 @@ impl MoqOutput {
     }
 }
 
-impl SessionOutput for MoqOutput {
+impl SessionOutput for PacketOutput {
     async fn recv(&mut self) -> Option<DirectedFrame> {
         if let Some(cursor) = &self.active {
             // Do not consume normal data while there is a source frame in progress.
@@ -230,7 +232,7 @@ mod tests {
     async fn cut_affects_only_the_active_interruptible_cursor() {
         for interruptible in [true, false] {
             let mut pipeline = ChannelPipeline::new(vec![]);
-            let mut output = MoqOutput::new(pipeline.take_output().unwrap());
+            let mut output = PacketOutput::new(pipeline.take_output().unwrap());
             let mut long = OutputAudioRawFrame::new(vec![1; 481 * 2], 8000, 1);
             long.interruptible = interruptible;
             pipeline.send(long.into()).await;

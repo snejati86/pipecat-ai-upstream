@@ -440,7 +440,7 @@ async fn relay_requires_its_configured_client_identity() {
         tokio::select! {
             refusal = run_moq_session(&url, config, vec![], SessionParams::default()) => {
                 let err = refusal.expect_err("unauthorized identity");
-                assert!(err.downcast_ref::<tokio::time::error::Elapsed>().is_none(), "{err}");
+                assert!(!matches!(err, pipecat::session::moq::MoqError::Timeout), "{err}");
             }
             _ = relay.accept() => panic!("client passed TLS authentication"),
         }

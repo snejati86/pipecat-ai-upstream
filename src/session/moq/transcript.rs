@@ -54,9 +54,9 @@ fn new_epoch() -> String {
 }
 
 fn stamp(record: &mut Value, epoch: &str, seq: u64) -> Result<(), MoqError> {
-    let obj = record
-        .as_object_mut()
-        .ok_or("MoQ transcript messages must be JSON objects")?;
+    let obj = record.as_object_mut().ok_or(MoqError::InvalidFrame(
+        "MoQ transcript messages must be JSON objects",
+    ))?;
     obj.insert("seq".into(), seq.into());
     obj.insert("epoch".into(), epoch.into());
     Ok(())
@@ -82,7 +82,7 @@ impl TranscriptHistory {
         mut value: Value,
         wire: Option<&mut PublishedTranscript>,
     ) -> Result<(), MoqError> {
-        stamp(&mut value, &self.epoch, self.records.len().try_into()?)?;
+        stamp(&mut value, &self.epoch, self.records.len() as u64)?;
         let result = if let Some(wire) = wire {
             wire.stream.append(&value).map_err(Into::into)
         } else {
