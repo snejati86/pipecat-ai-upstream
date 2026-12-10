@@ -29,10 +29,13 @@ use webrtc::sdp::description::{common::Attribute, session::SessionDescription};
 use webrtc::track::{
     track_local::track_local_static_sample::TrackLocalStaticSample, track_remote::TrackRemote,
 };
-use webrtc::Error;
 
+use super::{PeerSession, SmallWebRtcError as Error, Tasks};
 use crate::frames::{Frame, FrameEnum, ImageRawData, UserImageRawFrame};
-use capture::{request_error, Capture, CapturePolicy, CaptureStream, SmallWebRtcVideoSource};
+use crate::processors::Processor;
+use crate::session::video_sampling::{VideoInputMode, VideoSource as SmallWebRtcVideoSource};
+pub(super) use capture::CapturePolicy;
+use capture::{request_error, Capture, CaptureStream, ImageRequestInput};
 use codec::{CameraDecoder, CameraEncoder};
 use offer::VideoOffer;
 
@@ -41,6 +44,10 @@ const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 30);
 // webrtc-rs shares codecs across video sections. An inactive transceiver can
 // consequently advertise the camera codec on a screen MID that never offered
 // it. Signal rejected tracks using the offered MID and format (RFC 3264 §6).
+pub(super) fn offered(offer: &RTCSessionDescription) -> Result<SessionDescription, Error> {
+    Ok(offer.unmarshal()?)
+}
+
 pub(super) fn answer_sdp(
     offered: &SessionDescription,
     answer: RTCSessionDescription,
@@ -102,7 +109,119 @@ pub(super) fn answer_sdp(
     Ok(sdp.marshal())
 }
 
-pub(super) struct VideoTracks {
+/// The video of one peer connection. Empty when the offer negotiated none.
+#[derive(Clone)]
+pub(super) struct Video(Option<Arc<VideoTracks>>);
+
+impl Video {
+    pub(super) fn negotiate(
+        offer: &RTCSessionDescription,
+        media: &mut MediaEngine,
+        policy: &Arc<CapturePolicy>,
+        tasks: &Tasks,
+    ) -> Result<Self, Error> {
+        VideoTracks::negotiate(offer, media, policy, tasks).map(Self)
+    }
+
+    pub(super) fn validate_reoffer(&self, offer: &RTCSessionDescription) -> Result<(), Error> {
+        VideoTracks::validate_reoffer(self.0.as_ref(), offer)
+    }
+
+    pub(super) async fn attach(&self, pc: &RTCPeerConnection, tasks: &Tasks) -> Result<(), Error> {
+        match &self.0 {
+            Some(tracks) => tracks.attach(pc, tasks).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(super) async fn set_directions(&self, pc: &RTCPeerConnection) -> Result<(), Error> {
+        VideoTracks::set_directions(self.0.as_ref(), pc).await
+    }
+
+    pub(super) fn clear_requests(&self) {
+        if let Some(tracks) = &self.0 {
+            tracks.clear_requests();
+        }
+    }
+
+    /// Apply a peer's `trackStatus` message and fail the requests it cancels.
+    pub(super) fn track_status(&self, message: &serde_json::Value) -> Vec<FrameEnum> {
+        self.0
+            .as_ref()
+            .map_or_else(Vec::new, |tracks| tracks.track_status(message))
+    }
+
+    pub(super) fn receive(
+        &self,
+        remote: Arc<TrackRemote>,
+        mid: Option<&str>,
+        pc: Weak<RTCPeerConnection>,
+        user_id: String,
+        tasks: &Tasks,
+    ) {
+        if let Some(tracks) = &self.0 {
+            tracks.receive(remote, mid, pc, user_id, tasks);
+        }
+    }
+
+    /// The next decoded image. Pending without negotiated video input.
+    pub(super) async fn recv(&self) -> Option<FrameEnum> {
+        match &self.0 {
+            Some(tracks) => tracks.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Queue an image for the camera encoder. Returns whether the peer accepts video.
+    pub(super) fn send(&self, image: ImageRawData) -> Result<bool, Error> {
+        match &self.0 {
+            Some(tracks) => tracks.send(image),
+            None => Ok(false),
+        }
+    }
+
+    /// Restrict the capabilities of a bot-ready message to the negotiated directions.
+    pub(super) fn advertise(&self, frame: &mut FrameEnum, policy: (bool, bool, bool)) {
+        advertise_capabilities(frame, self.0.as_ref(), policy);
+    }
+}
+
+/// The processor that queues the pipeline's image requests on this peer.
+pub(super) fn image_requests(session: &Arc<PeerSession>) -> Option<Box<dyn Processor>> {
+    Some(Box::new(ImageRequestInput::new(session.clone())))
+}
+
+impl super::SmallWebRtcPeer {
+    /// Select request-only or continuous delivery for one video source.
+    ///
+    /// Both sources stream continuously by default. An upstream
+    /// [`UserImageRequestFrame`](crate::frames::UserImageRequestFrame) with the active
+    /// peer ID tags the next delivered frame from that source. An omitted source
+    /// selects the camera. Settings survive peer replacement.
+    pub fn set_video_on_request_only(&mut self, source: SmallWebRtcVideoSource, enabled: bool) {
+        let mode = if enabled {
+            VideoInputMode::OnRequest
+        } else {
+            VideoInputMode::Continuous
+        };
+        self.set_video_input_mode(source, mode);
+    }
+
+    /// Set this source's capture rate while preserving its queued image requests.
+    /// Camera and screen stream continuously by default. The mode survives peer replacement.
+    pub fn set_video_input_mode(&self, source: SmallWebRtcVideoSource, mode: VideoInputMode) {
+        self.session.capture.set_mode(source, mode);
+    }
+}
+
+impl super::SmallWebRtcSignaling {
+    /// Change one source's capture mode after the peer has entered its running session.
+    pub fn set_video_input_mode(&self, source: SmallWebRtcVideoSource, mode: VideoInputMode) {
+        self.0.capture.set_mode(source, mode);
+    }
+}
+
+struct VideoTracks {
     camera: Option<VideoTrack>,
     screen: Option<VideoTrack>,
     output: Option<VideoOutput>,
@@ -150,10 +269,11 @@ struct VideoOutput {
 }
 
 impl VideoTracks {
-    pub(super) fn negotiate(
+    fn negotiate(
         offer: &RTCSessionDescription,
         media: &mut MediaEngine,
         policy: &Arc<CapturePolicy>,
+        tasks: &Tasks,
     ) -> Result<Option<Arc<Self>>, Error> {
         let negotiated = offer::from_offer(offer)?;
         if negotiated.camera.is_none() && negotiated.screen.is_none() {
@@ -170,7 +290,7 @@ impl VideoTracks {
             ));
             let (frames, rx) = mpsc::channel(1);
             let keyframe = Arc::new(AtomicBool::new(true));
-            tokio::spawn(encode_video(
+            tasks.spawn(encode_video(
                 CameraEncoder::new()?,
                 rx,
                 track.clone(),
@@ -195,7 +315,7 @@ impl VideoTracks {
         })))
     }
 
-    pub(super) fn validate_reoffer(
+    fn validate_reoffer(
         current: Option<&Arc<Self>>,
         offer: &RTCSessionDescription,
     ) -> Result<(), Error> {
@@ -206,17 +326,15 @@ impl VideoTracks {
         if same {
             Ok(())
         } else {
-            Err(Error::new(
-                "Changing video negotiation requires restart_pc".into(),
-            ))
+            Err(Error::RestartRequired("video negotiation"))
         }
     }
 
-    pub(super) async fn attach(&self, pc: &RTCPeerConnection) -> Result<(), Error> {
+    async fn attach(&self, pc: &RTCPeerConnection, tasks: &Tasks) -> Result<(), Error> {
         if let Some(output) = &self.output {
             let sender = pc.add_track(output.track.clone()).await?;
             let keyframe = output.keyframe.clone();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 while let Ok((packets, _)) = sender.read_rtcp().await {
                     if packets.iter().any(|p| {
                         p.as_any().is::<PictureLossIndication>()
@@ -238,7 +356,7 @@ impl VideoTracks {
             .find(|track| track.offer.mid == mid)
     }
 
-    pub(super) async fn set_directions(
+    async fn set_directions(
         current: Option<&Arc<Self>>,
         pc: &RTCPeerConnection,
     ) -> Result<(), Error> {
@@ -267,13 +385,13 @@ impl VideoTracks {
         Ok(())
     }
 
-    pub(super) fn clear_requests(&self) {
+    fn clear_requests(&self) {
         for track in self.camera.iter().chain(&self.screen) {
             track.capture.clear();
         }
     }
 
-    pub(super) fn track_status(&self, message: &serde_json::Value) -> Vec<FrameEnum> {
+    fn track_status(&self, message: &serde_json::Value) -> Vec<FrameEnum> {
         let Some(enabled) = message["enabled"].as_bool() else {
             return Vec::new();
         };
@@ -292,18 +410,19 @@ impl VideoTracks {
             .map(|request| {
                 request_error(
                     request.id(),
-                    format!("The peer turned off its {} video.", source.name()),
+                    format!("The peer turned off its {} video.", source.as_str()),
                 )
             })
             .collect()
     }
 
-    pub(super) fn receive(
+    fn receive(
         &self,
         remote: Arc<TrackRemote>,
         mid: Option<&str>,
         pc: Weak<RTCPeerConnection>,
         user_id: String,
+        tasks: &Tasks,
     ) {
         let Some(track) = self.track(mid).filter(|t| t.offer.can_receive) else {
             return;
@@ -315,7 +434,7 @@ impl VideoTracks {
             .rtcp_feedback
             .iter()
             .any(|fb| fb.typ == "nack" && fb.parameter == "pli");
-        tokio::spawn(decode_video(
+        tasks.spawn(decode_video(
             remote,
             track.offer.parameters.payload_type,
             track.capture.stream(),
@@ -325,7 +444,7 @@ impl VideoTracks {
         ));
     }
 
-    pub(super) async fn recv(&self) -> Option<FrameEnum> {
+    async fn recv(&self) -> Option<FrameEnum> {
         // Separate bounded queues keep a fast camera from displacing screen frames.
         tokio::select! {
             frame = VideoTrack::recv(self.camera.as_ref()) => frame,
@@ -333,23 +452,23 @@ impl VideoTracks {
         }
     }
 
-    pub(super) fn send(&self, image: &ImageRawData) -> Result<bool, Error> {
+    fn send(&self, image: ImageRawData) -> Result<bool, Error> {
         let Some(output) = &self.output else {
             return Ok(false);
         };
-        CameraEncoder::validate(image)?;
+        CameraEncoder::validate(&image)?;
         match output.frames.try_reserve() {
-            Ok(permit) => permit.send(image.clone()),
+            Ok(permit) => permit.send(image),
             Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(Error::new("camera encoder closed".into()))
+                return Err(Error::MediaStopped("camera encoder"))
             }
         };
         Ok(true)
     }
 }
 
-pub(super) fn advertise_capabilities(
+fn advertise_capabilities(
     frame: &mut FrameEnum,
     video: Option<&Arc<VideoTracks>>,
     policy: (bool, bool, bool),

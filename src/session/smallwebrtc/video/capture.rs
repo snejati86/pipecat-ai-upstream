@@ -12,25 +12,9 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use super::super::PeerSession;
 use crate::frames::{ErrorFrame, Frame, FrameEnum, UserImageRawFrame, UserImageRequestFrame};
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
-use crate::session::video_sampling::{FrameSchedule, VideoInputMode};
-
-/// Pipecat video input sources negotiated by SmallWebRTC.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmallWebRtcVideoSource {
-    /// The peer's camera track.
-    Camera,
-    /// The peer's screen sharing track.
-    Screen,
-}
-
-impl SmallWebRtcVideoSource {
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Camera => "camera",
-            Self::Screen => "screenVideo",
-        }
-    }
-}
+use crate::session::video_sampling::{
+    FrameSchedule, VideoInputMode, VideoSource as SmallWebRtcVideoSource,
+};
 
 #[derive(Default)]
 pub(in crate::session::smallwebrtc) struct CapturePolicy {
@@ -142,7 +126,7 @@ pub(super) struct CaptureStream {
 
 impl CaptureStream {
     pub(super) fn source(&self) -> &'static str {
-        self.capture.source.name()
+        self.capture.source.as_str()
     }
 
     pub(super) fn deliver(&self, image: UserImageRawFrame) {
@@ -189,14 +173,14 @@ impl Drop for CaptureStream {
     }
 }
 
-pub(in crate::session::smallwebrtc) struct ImageRequestInput {
+pub(super) struct ImageRequestInput {
     id: u64,
     name: &'static str,
     session: Arc<PeerSession>,
 }
 
 impl ImageRequestInput {
-    pub(in crate::session::smallwebrtc) fn new(session: Arc<PeerSession>) -> Self {
+    pub(super) fn new(session: Arc<PeerSession>) -> Self {
         Self {
             id: crate::utils::id::obj_id(),
             name: "SmallWebRTC video input",
@@ -216,16 +200,20 @@ impl ImageRequestInput {
         {
             return Err("The requested peer is disconnected");
         }
-        let source = request.video_source.get_or_insert_with(|| "camera".into());
+        let source = request
+            .video_source
+            .get_or_insert_with(|| SmallWebRtcVideoSource::Camera.as_str().into())
+            .parse()
+            .map_err(|_| "Unknown SmallWebRTC video source")?;
         let video = current
             .media
             .video
+            .0
             .as_ref()
             .ok_or("The peer is not sending video")?;
-        let track = match source.as_str() {
-            "camera" => &video.camera,
-            "screenVideo" => &video.screen,
-            _ => return Err("Unknown SmallWebRTC video source"),
+        let track = match source {
+            SmallWebRtcVideoSource::Camera => &video.camera,
+            SmallWebRtcVideoSource::Screen => &video.screen,
         };
         let track = track
             .as_ref()
@@ -430,6 +418,7 @@ mod tests {
                 .borrow()
                 .media
                 .video
+                .0
                 .as_ref()
                 .unwrap()
                 .camera

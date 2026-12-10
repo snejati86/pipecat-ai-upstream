@@ -5,24 +5,32 @@
 //! signalling routes and peer registry. Audio negotiates Opus or G.711 PCMU.
 
 mod codec;
+mod error;
+#[path = "moq/output.rs"]
+mod output;
 mod playback;
 #[cfg(feature = "smallwebrtc-video")]
 mod video;
+#[cfg(not(feature = "smallwebrtc-video"))]
+#[path = "smallwebrtc/video_off.rs"]
+mod video;
 use codec::{Codec, InputDecoder};
-use playback::Playback;
+use playback::AudioOutput;
 
 use futures_util::{sink, stream};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch, Mutex};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::RTCDataChannel;
-use webrtc::error::Error;
 pub use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 pub use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -33,17 +41,18 @@ use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 #[cfg(feature = "smallwebrtc-video")]
-pub use super::video_sampling::VideoInputMode as SmallWebRtcVideoInputMode;
-#[cfg(feature = "smallwebrtc-video")]
-pub use video::capture::SmallWebRtcVideoSource;
-#[cfg(feature = "smallwebrtc-video")]
-use video::capture::{CapturePolicy, ImageRequestInput};
+pub use super::video_sampling::{
+    VideoInputMode as SmallWebRtcVideoInputMode, VideoSource as SmallWebRtcVideoSource,
+};
+pub use error::{SmallWebRtcError, SmallWebRtcStage};
+use video::{CapturePolicy, Video};
 
 pub use super::rtvi::{RtviOptions, RtviSessionOptions};
 use super::SessionParams;
 use crate::audio::resampler::SincStreamAudioResampler;
 use crate::frames::{
-    FrameEnum, InputAudioRawFrame, InputTransportMessageFrame, OutputTransportMessageUrgentFrame,
+    ClientConnectedFrame, FrameEnum, InputAudioRawFrame, InputTransportMessageFrame,
+    OutputTransportMessageUrgentFrame,
 };
 use crate::processors::Processor;
 use crate::utils::helpers::generate_unique_id;
@@ -61,6 +70,20 @@ pub struct SmallWebRtcPeer {
     session: Arc<PeerSession>,
 }
 
+/// The media tasks of one peer connection. They end with the connection.
+#[derive(Clone, Default)]
+struct Tasks(Arc<std::sync::Mutex<JoinSet<()>>>);
+
+impl Tasks {
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        self.0.lock().unwrap().spawn(task);
+    }
+
+    fn stop(&self) {
+        self.0.lock().unwrap().abort_all();
+    }
+}
+
 struct Connection {
     id: String,
     pc: Arc<RTCPeerConnection>,
@@ -69,10 +92,10 @@ struct Connection {
     incoming: Mutex<mpsc::Receiver<FrameEnum>>,
     state: watch::Receiver<RTCPeerConnectionState>,
     media: MediaOutput,
+    tasks: Tasks,
 }
 
 struct PeerSession {
-    #[cfg(feature = "smallwebrtc-video")]
     capture: Arc<CapturePolicy>,
     config: RTCConfiguration,
     current: watch::Sender<Arc<Connection>>,
@@ -97,19 +120,17 @@ pub struct SmallWebRtcIceCandidate {
 pub struct SmallWebRtcOutput(Arc<PeerSession>);
 
 struct MediaOutput {
-    #[cfg(feature = "smallwebrtc-video")]
-    video: Option<Arc<video::VideoTracks>>,
+    video: Video,
     data: watch::Receiver<Option<Arc<RTCDataChannel>>>,
-    playback: Arc<TrackLocalStaticSample>,
-    audio: Arc<Mutex<Playback>>,
+    audio: AudioOutput,
 }
 
 impl Connection {
     async fn open(
         sdp: String,
         config: RTCConfiguration,
-        #[cfg(feature = "smallwebrtc-video")] capture: &Arc<CapturePolicy>,
-    ) -> Result<(Self, SmallWebRtcAnswer), Error> {
+        capture: &Arc<CapturePolicy>,
+    ) -> Result<(Self, SmallWebRtcAnswer), SmallWebRtcError> {
         let offer = codec::parse_offer(sdp)?;
         // webrtc-dtls uses the process default when creating its certificate
         // verifier. Other transports can enable a second rustls provider.
@@ -120,10 +141,9 @@ impl Connection {
         let (codec, parameters) = Codec::from_offer(&offer)?;
         let capability = parameters.capability.clone();
         let payload_type = parameters.payload_type;
-        let audio_output = Playback::new(codec)?;
         media.register_codec(parameters, RTPCodecType::Audio)?;
-        #[cfg(feature = "smallwebrtc-video")]
-        let video = video::VideoTracks::negotiate(&offer, &mut media, capture)?;
+        let tasks = Tasks::default();
+        let video = Video::negotiate(&offer, &mut media, capture, &tasks)?;
         let interceptors = register_default_interceptors(Registry::new(), &mut media)?;
         let mut settings = SettingEngine::default();
         settings.set_include_loopback_candidate(true);
@@ -141,42 +161,37 @@ impl Connection {
         let (incoming_tx, incoming) = mpsc::channel(64);
         let (data_tx, data) = watch::channel(None);
         let (state_tx, state) = watch::channel(RTCPeerConnectionState::New);
-        #[cfg(feature = "smallwebrtc-video")]
         let capture_tracks = video.clone();
         pc.on_peer_connection_state_change(Box::new(move |state| {
-            #[cfg(feature = "smallwebrtc-video")]
             if matches!(
                 state,
                 RTCPeerConnectionState::Disconnected
                     | RTCPeerConnectionState::Failed
                     | RTCPeerConnectionState::Closed
             ) {
-                if let Some(tracks) = &capture_tracks {
-                    tracks.clear_requests();
-                }
+                capture_tracks.clear_requests();
             }
             state_tx.send_replace(state);
             Box::pin(async {})
         }));
         let id = generate_unique_id("peer");
         let audio_tx = incoming_tx.clone();
-        #[cfg(feature = "smallwebrtc-video")]
         let video_input = (video.clone(), Arc::downgrade(&pc), id.clone());
-        pc.on_track(Box::new(move |track, _, _transceiver| {
+        let media_tasks = tasks.clone();
+        pc.on_track(Box::new(move |track, _, transceiver| {
             if track.kind() == RTPCodecType::Video {
-                #[cfg(feature = "smallwebrtc-video")]
-                if let (Some(video), pc, user_id) = &video_input {
-                    video.receive(
-                        track,
-                        _transceiver.mid().as_deref(),
-                        pc.clone(),
-                        user_id.clone(),
-                    );
-                }
+                let (video, pc, user_id) = &video_input;
+                video.receive(
+                    track,
+                    transceiver.mid().as_deref(),
+                    pc.clone(),
+                    user_id.clone(),
+                    &media_tasks,
+                );
                 return Box::pin(async {});
             }
             let tx = audio_tx.clone();
-            tokio::spawn(async move {
+            media_tasks.spawn(async move {
                 let mut decoder = match InputDecoder::new(codec) {
                     Ok(decoder) => decoder,
                     Err(err) => {
@@ -203,27 +218,21 @@ impl Connection {
             });
             Box::pin(async {})
         }));
-        #[cfg(feature = "smallwebrtc-video")]
         let status_tracks = video.clone();
         pc.on_data_channel(Box::new(move |channel| {
             let tx = incoming_tx.clone();
-            #[cfg(feature = "smallwebrtc-video")]
             let status_tracks = status_tracks.clone();
             channel.on_message(Box::new(move |message| {
                 let tx = tx.clone();
-                #[cfg(feature = "smallwebrtc-video")]
                 let status_tracks = status_tracks.clone();
                 Box::pin(async move {
                     // The upstream client uses bare ping strings for liveness and
                     // reserves the signalling envelope for track state changes.
                     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&message.data) {
                         if value["type"] == "signalling" {
-                            #[cfg(feature = "smallwebrtc-video")]
-                            if let Some(tracks) = status_tracks {
-                                for error in tracks.track_status(&value["message"]) {
-                                    if tx.send(error).await.is_err() {
-                                        break;
-                                    }
+                            for error in status_tracks.track_status(&value["message"]) {
+                                if tx.send(error).await.is_err() {
+                                    break;
                                 }
                             }
                         } else if value.is_object() {
@@ -242,11 +251,9 @@ impl Connection {
             Box::pin(async {})
         }));
         let media = MediaOutput {
-            #[cfg(feature = "smallwebrtc-video")]
             video,
             data,
-            playback,
-            audio: Arc::new(Mutex::new(audio_output)),
+            audio: AudioOutput::new(codec, playback.clone())?,
         };
         let peer = Self {
             id,
@@ -256,13 +263,12 @@ impl Connection {
             incoming: Mutex::new(incoming),
             state,
             media,
+            tasks,
         };
-        let sender = peer.pc.add_track(peer.media.playback.clone()).await?;
-        tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
-        #[cfg(feature = "smallwebrtc-video")]
-        if let Some(video) = &peer.media.video {
-            video.attach(&peer.pc).await?;
-        }
+        let sender = peer.pc.add_track(playback).await?;
+        peer.tasks
+            .spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+        peer.media.video.attach(&peer.pc, &peer.tasks).await?;
         let answer = peer.answer(offer).await?;
         Ok((peer, answer))
     }
@@ -270,7 +276,7 @@ impl Connection {
     // webrtc-rs changes its signalling state before it checks ICE details.
     // Check the BUNDLE credentials and candidates before applying a reoffer so
     // a malformed HTTP request cannot strand a running peer in HaveRemoteOffer.
-    fn validate_reoffer(offer: &RTCSessionDescription) -> Result<(), Error> {
+    fn validate_reoffer(offer: &RTCSessionDescription) -> Result<(), SmallWebRtcError> {
         let sdp = offer.unmarshal()?;
         for attribute in ["ice-ufrag", "ice-pwd"] {
             let mut values = sdp
@@ -284,55 +290,53 @@ impl Connection {
                         .filter_map(|media| media.attribute(attribute).flatten()),
                 );
             let Some(value) = values.next() else {
-                return Err(Error::new(format!("Missing {attribute} in reoffer")));
+                return Err(SmallWebRtcError::MissingIceAttribute(attribute));
             };
             if value.is_empty() || values.any(|other| other != value) {
-                return Err(Error::new(format!("Invalid BUNDLE {attribute} in reoffer")));
+                return Err(SmallWebRtcError::InconsistentIceAttribute(attribute));
             }
         }
         for media in &sdp.media_descriptions {
             if media.attribute("mid").flatten().is_none_or(str::is_empty) {
-                return Err(Error::ErrPeerConnRemoteDescriptionWithoutMidValue);
+                return Err(webrtc::Error::ErrPeerConnRemoteDescriptionWithoutMidValue.into());
             }
             for candidate in media.attributes.iter().filter(|a| a.is_ice_candidate()) {
                 webrtc::ice::candidate::candidate_base::unmarshal_candidate(
                     candidate.value.as_deref().unwrap_or(""),
-                )?;
+                )
+                .map_err(webrtc::Error::from)?;
             }
         }
         Ok(())
     }
 
-    async fn answer(&self, offer: RTCSessionDescription) -> Result<SmallWebRtcAnswer, Error> {
-        #[cfg(feature = "smallwebrtc-video")]
-        let offered = offer.unmarshal()?;
+    async fn answer(
+        &self,
+        offer: RTCSessionDescription,
+    ) -> Result<SmallWebRtcAnswer, SmallWebRtcError> {
+        let offered = video::offered(&offer)?;
         self.pc.set_remote_description(offer).await?;
-        #[cfg(feature = "smallwebrtc-video")]
-        video::VideoTracks::set_directions(self.media.video.as_ref(), &self.pc).await?;
+        self.media.video.set_directions(&self.pc).await?;
         let mut gathered = self.pc.gathering_complete_promise().await;
         self.pc
             .set_local_description(self.pc.create_answer(None).await?)
             .await?;
         tokio::time::timeout(Duration::from_secs(20), gathered.recv())
             .await
-            .map_err(|_| Error::new("ICE gathering timed out".into()))?;
+            .map_err(|_| SmallWebRtcError::Timeout(SmallWebRtcStage::IceGathering))?;
         let description = self
             .pc
             .local_description()
             .await
-            .ok_or_else(|| Error::new("missing local description".into()))?;
-        #[cfg(feature = "smallwebrtc-video")]
-        let sdp = video::answer_sdp(&offered, description)?;
-        #[cfg(not(feature = "smallwebrtc-video"))]
-        let sdp = description.sdp;
+            .ok_or(SmallWebRtcError::MissingLocalDescription)?;
         Ok(SmallWebRtcAnswer {
             pc_id: self.id.clone(),
-            sdp,
+            sdp: video::answer_sdp(&offered, description)?,
             r#type: "answer",
         })
     }
 
-    async fn wait_connected(&self) -> Result<(), Error> {
+    async fn wait_connected(&self) -> Result<(), SmallWebRtcError> {
         use RTCPeerConnectionState::{Closed, Connected, Failed};
         let mut state = self.state.clone();
         let state = tokio::time::timeout(
@@ -340,12 +344,12 @@ impl Connection {
             state.wait_for(|s| matches!(s, Connected | Closed | Failed)),
         )
         .await
-        .map_err(|_| Error::new("peer connection timed out".into()))?
-        .map_err(|_| Error::new("peer connection closed".into()))?;
+        .map_err(|_| SmallWebRtcError::Timeout(SmallWebRtcStage::Connection))?
+        .map_err(|_| SmallWebRtcError::Closed)?;
         if *state == Connected {
             Ok(())
         } else {
-            Err(Error::new(format!("peer connection {state:?}")))
+            Err(SmallWebRtcError::State(*state))
         }
     }
 
@@ -355,20 +359,15 @@ impl Connection {
         let mut incoming = self.incoming.lock().await;
         tokio::select! {
             _ = state.wait_for(|s| matches!(s, RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed)) => None,
-            frame = async {
-                #[cfg(feature = "smallwebrtc-video")]
-                if let Some(video) = &self.media.video {
-                    return tokio::select! {
-                        frame = incoming.recv() => frame,
-                        image = video.recv() => image,
-                    };
-                }
-                incoming.recv().await
-            } => frame,
+            frame = incoming.recv() => frame,
+            image = self.media.video.recv() => image,
         }
     }
 
-    async fn add_candidate(&self, candidate: SmallWebRtcIceCandidate) -> Result<(), Error> {
+    async fn add_candidate(
+        &self,
+        candidate: SmallWebRtcIceCandidate,
+    ) -> Result<(), SmallWebRtcError> {
         self.pc
             .add_ice_candidate(webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
                 candidate: candidate.candidate,
@@ -376,28 +375,19 @@ impl Connection {
                 sdp_mline_index: Some(candidate.sdp_mline_index),
                 username_fragment: None,
             })
-            .await
+            .await?;
+        Ok(())
     }
 }
 
 impl MediaOutput {
-    async fn send(&self, frame: &FrameEnum) -> Result<bool, Error> {
+    async fn send(&self, frame: FrameEnum) -> Result<bool, SmallWebRtcError> {
         match frame {
-            #[cfg(feature = "smallwebrtc-video")]
-            FrameEnum::OutputImageRaw(f) => {
-                return self
-                    .video
-                    .as_ref()
-                    .map_or(Ok(false), |video| video.send(&f.image));
-            }
-            FrameEnum::OutputAudioRaw(f) => {
-                Playback::write(&self.audio, &self.playback, &f.audio).await?
-            }
-            FrameEnum::TTSAudioRaw(f) => {
-                Playback::write(&self.audio, &self.playback, &f.audio).await?
-            }
-            FrameEnum::TTSStopped(_) => self.audio.lock().await.flush(&self.playback).await?,
-            FrameEnum::Interruption(_) => self.audio.lock().await.interrupt()?,
+            FrameEnum::OutputImageRaw(f) => return self.video.send(f.image),
+            FrameEnum::OutputAudioRaw(f) => self.audio.write(f.audio, f.interruptible).await?,
+            FrameEnum::TTSAudioRaw(f) => self.audio.write(f.audio, f.interruptible).await?,
+            FrameEnum::TTSStopped(_) => self.audio.flush().await?,
+            FrameEnum::Interruption(_) => self.audio.interrupt(),
             FrameEnum::OutputTransportMessage(f) => self.write_message(&f.message).await?,
             FrameEnum::OutputTransportMessageUrgent(f) => self.write_message(&f.message).await?,
             _ => return Ok(false),
@@ -405,14 +395,14 @@ impl MediaOutput {
         Ok(true)
     }
 
-    async fn write_message(&self, value: &serde_json::Value) -> Result<(), Error> {
+    async fn write_message(&self, value: &serde_json::Value) -> Result<(), SmallWebRtcError> {
         let mut data = self.data.clone();
         let channel = tokio::time::timeout(Duration::from_secs(20), data.wait_for(Option::is_some))
             .await
-            .map_err(|_| Error::new("data channel did not open".into()))?
-            .map_err(|_| Error::new("data channel unavailable".into()))?
+            .map_err(|_| SmallWebRtcError::Timeout(SmallWebRtcStage::DataChannel))?
+            .map_err(|_| SmallWebRtcError::DataChannelUnavailable)?
             .clone()
-            .ok_or_else(|| Error::new("data channel unavailable".into()))?;
+            .ok_or(SmallWebRtcError::DataChannelUnavailable)?;
         channel.send_text(value.to_string()).await?;
         Ok(())
     }
@@ -420,6 +410,7 @@ impl MediaOutput {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.tasks.stop();
         if self.pc.connection_state() != RTCPeerConnectionState::Closed {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let pc = self.pc.clone();
@@ -443,7 +434,7 @@ impl PeerSession {
     async fn connected(
         &self,
         current: &mut watch::Receiver<Arc<Connection>>,
-    ) -> Result<Arc<Connection>, Error> {
+    ) -> Result<Arc<Connection>, SmallWebRtcError> {
         loop {
             let connection = current.borrow_and_update().clone();
             tokio::select! {
@@ -464,21 +455,13 @@ impl SmallWebRtcPeer {
     pub async fn accept_offer(
         sdp: String,
         config: RTCConfiguration,
-    ) -> Result<(Self, SmallWebRtcAnswer), Error> {
-        #[cfg(feature = "smallwebrtc-video")]
-        let capture = Arc::new(CapturePolicy::default());
-        let (connection, answer) = Connection::open(
-            sdp,
-            config.clone(),
-            #[cfg(feature = "smallwebrtc-video")]
-            &capture,
-        )
-        .await?;
+    ) -> Result<(Self, SmallWebRtcAnswer), SmallWebRtcError> {
+        let capture = Arc::<CapturePolicy>::default();
+        let (connection, answer) = Connection::open(sdp, config.clone(), &capture).await?;
         let (current, _) = watch::channel(Arc::new(connection));
         Ok((
             Self {
                 session: Arc::new(PeerSession {
-                    #[cfg(feature = "smallwebrtc-video")]
                     capture,
                     config,
                     current,
@@ -490,40 +473,13 @@ impl SmallWebRtcPeer {
         ))
     }
 
-    /// Select request-only or continuous delivery for one video source.
-    ///
-    /// Both sources stream continuously by default. An upstream
-    /// [`UserImageRequestFrame`](crate::frames::UserImageRequestFrame) with the active
-    /// peer ID tags the next delivered frame from that source. An omitted source
-    /// selects the camera. Settings survive peer replacement.
-    #[cfg(feature = "smallwebrtc-video")]
-    pub fn set_video_on_request_only(&mut self, source: SmallWebRtcVideoSource, enabled: bool) {
-        let mode = if enabled {
-            SmallWebRtcVideoInputMode::OnRequest
-        } else {
-            SmallWebRtcVideoInputMode::Continuous
-        };
-        self.set_video_input_mode(source, mode);
-    }
-
-    /// Set this source's capture rate while preserving its queued image requests.
-    /// Camera and screen stream continuously by default. The mode survives peer replacement.
-    #[cfg(feature = "smallwebrtc-video")]
-    pub fn set_video_input_mode(
-        &self,
-        source: SmallWebRtcVideoSource,
-        mode: SmallWebRtcVideoInputMode,
-    ) {
-        self.session.capture.set_mode(source, mode);
-    }
-
     /// Retain this handle when moving the peer into a running session.
     pub fn signaling(&self) -> SmallWebRtcSignaling {
         SmallWebRtcSignaling(self.session.clone())
     }
 
     /// Wait for ICE and DTLS on the current peer before sending an initial greeting.
-    pub async fn wait_connected(&self) -> Result<(), Error> {
+    pub async fn wait_connected(&self) -> Result<(), SmallWebRtcError> {
         let mut current = self.session.current.subscribe();
         self.session.connected(&mut current).await.map(|_| ())
     }
@@ -550,15 +506,13 @@ impl SmallWebRtcPeer {
     }
 
     /// Close the current transport and prevent outstanding offers from replacing it.
-    pub async fn close(&mut self) -> Result<(), Error> {
+    pub async fn close(&mut self) -> Result<(), SmallWebRtcError> {
         self.session.closed.store(true, Ordering::Release);
         let _operation = self.session.signaling.lock().await;
         let peer = self.session.current.borrow().clone();
-        #[cfg(feature = "smallwebrtc-video")]
-        if let Some(video) = &peer.media.video {
-            video.clear_requests();
-        }
-        peer.pc.close().await
+        peer.media.video.clear_requests();
+        peer.pc.close().await?;
+        Ok(())
     }
 }
 
@@ -578,25 +532,15 @@ impl Drop for SmallWebRtcPeer {
 }
 
 impl SmallWebRtcSignaling {
-    /// Change one source's capture mode after the peer has entered its running session.
-    #[cfg(feature = "smallwebrtc-video")]
-    pub fn set_video_input_mode(
-        &self,
-        source: SmallWebRtcVideoSource,
-        mode: SmallWebRtcVideoInputMode,
-    ) {
-        self.0.capture.set_mode(source, mode);
-    }
-
     #[cfg(feature = "runner")]
     pub(super) fn same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    fn current(&self, id: Option<&str>) -> Result<Arc<Connection>, Error> {
+    fn current(&self, id: Option<&str>) -> Result<Arc<Connection>, SmallWebRtcError> {
         let current = self.0.current.borrow().clone();
         if self.0.closed.load(Ordering::Acquire) || id.is_some_and(|id| current.id != id) {
-            Err(Error::ErrConnectionClosed)
+            Err(SmallWebRtcError::Closed)
         } else {
             Ok(current)
         }
@@ -610,34 +554,25 @@ impl SmallWebRtcSignaling {
         pc_id: &str,
         sdp: String,
         restart_pc: bool,
-    ) -> Result<SmallWebRtcAnswer, Error> {
+    ) -> Result<SmallWebRtcAnswer, SmallWebRtcError> {
         let _operation = self.0.signaling.lock().await;
         let current = self.current(Some(pc_id))?;
         if restart_pc {
-            let (next, answer) = Connection::open(
-                sdp,
-                self.0.config.clone(),
-                #[cfg(feature = "smallwebrtc-video")]
-                &self.0.capture,
-            )
-            .await?;
+            let (next, answer) =
+                Connection::open(sdp, self.0.config.clone(), &self.0.capture).await?;
             self.current(Some(pc_id))?;
             self.0.current.send_replace(Arc::new(next));
-            #[cfg(feature = "smallwebrtc-video")]
-            if let Some(video) = &current.media.video {
-                video.clear_requests();
-            }
+            current.media.video.clear_requests();
             return Ok(answer);
         }
 
         let offer = codec::parse_offer(sdp)?;
         if !current.codec.offered_with(&offer, current.payload_type)? {
-            return Err(Error::new(
-                "Changing audio codec or payload type requires restart_pc".into(),
+            return Err(SmallWebRtcError::RestartRequired(
+                "audio codec or payload type",
             ));
         }
-        #[cfg(feature = "smallwebrtc-video")]
-        video::VideoTracks::validate_reoffer(current.media.video.as_ref(), &offer)?;
+        current.media.video.validate_reoffer(&offer)?;
         Connection::validate_reoffer(&offer)?;
         current.answer(offer).await
     }
@@ -647,7 +582,7 @@ impl SmallWebRtcSignaling {
         &self,
         pc_id: &str,
         candidates: Vec<SmallWebRtcIceCandidate>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), SmallWebRtcError> {
         let _operation = self.0.signaling.lock().await;
         let connection = self.current(Some(pc_id))?;
         for candidate in candidates {
@@ -657,15 +592,21 @@ impl SmallWebRtcSignaling {
     }
 
     /// Apply an individual candidate to the current connection.
-    pub async fn add_ice_candidate(&self, candidate: SmallWebRtcIceCandidate) -> Result<(), Error> {
+    pub async fn add_ice_candidate(
+        &self,
+        candidate: SmallWebRtcIceCandidate,
+    ) -> Result<(), SmallWebRtcError> {
         let _operation = self.0.signaling.lock().await;
         self.current(None)?.add_candidate(candidate).await
     }
 }
 
 impl SmallWebRtcOutput {
-    /// Send PCM or an application message to the active transport.
-    pub async fn send(&self, frame: &FrameEnum) -> Result<bool, Error> {
+    /// Send PCM, an image or an application message to the active transport.
+    /// Returns whether the transport carries this kind of frame. An
+    /// [`InterruptionFrame`](crate::frames::InterruptionFrame) sent through a
+    /// clone of this handle stops interruptible audio another `send` is pacing.
+    pub async fn send(&self, frame: FrameEnum) -> Result<bool, SmallWebRtcError> {
         let mut current = self.0.current.subscribe();
         let connection = self.0.connected(&mut current).await?;
         tokio::select! {
@@ -681,46 +622,51 @@ impl SmallWebRtcOutput {
     }
 }
 
+/// Options for [`run_smallwebrtc_session`].
+#[derive(Clone, Debug)]
+pub struct SmallWebRtcOptions {
+    /// RTVI capabilities, text events, file/UI envelopes and audio loudness.
+    pub rtvi: RtviSessionOptions,
+    /// Cancel to end the session and close its peer.
+    pub shutdown: CancellationToken,
+}
+
+impl Default for SmallWebRtcOptions {
+    /// RTVI with the original send-file and UI envelopes forwarded to the pipeline.
+    fn default() -> Self {
+        RtviOptions::default()
+            .with_raw_file_envelopes()
+            .with_raw_ui_envelopes()
+            .into()
+    }
+}
+
+impl From<RtviSessionOptions> for SmallWebRtcOptions {
+    fn from(rtvi: RtviSessionOptions) -> Self {
+        Self {
+            rtvi,
+            shutdown: CancellationToken::new(),
+        }
+    }
+}
+
 /// Run a native Pipecat pipeline on an accepted SmallWebRTC peer. Send the
 /// SDP answer to the client before awaiting this function. The pipeline
 /// receives mono PCM at its configured sample rate and JSON application messages.
 /// Playback downmixes and resamples pipeline PCM to the negotiated codec. RTVI 2.4
 /// is available on the data channel.
 pub async fn run_smallwebrtc_session(
-    peer: SmallWebRtcPeer,
-    processors: Vec<Box<dyn Processor>>,
-    params: SessionParams,
-) -> Result<(), Error> {
-    run_smallwebrtc_session_with_options(peer, processors, params, RtviOptions::default()).await
-}
-
-/// Configure the RTVI capabilities and text events for a SmallWebRTC pipeline.
-pub async fn run_smallwebrtc_session_with_options(
-    peer: SmallWebRtcPeer,
-    processors: Vec<Box<dyn Processor>>,
-    params: SessionParams,
-    options: RtviOptions,
-) -> Result<(), Error> {
-    run_smallwebrtc_session_with_config(
-        peer,
-        processors,
-        params,
-        options.with_raw_file_envelopes().with_raw_ui_envelopes(),
-    )
-    .await
-}
-
-/// Run a SmallWebRTC pipeline with explicit RTVI configuration, including
-/// typed file/UI envelopes and opt-in audio loudness.
-pub async fn run_smallwebrtc_session_with_config(
     mut peer: SmallWebRtcPeer,
     processors: Vec<Box<dyn Processor>>,
     params: SessionParams,
-    mut options: RtviSessionOptions,
-) -> Result<(), Error> {
+    options: SmallWebRtcOptions,
+) -> Result<(), SmallWebRtcError> {
+    let SmallWebRtcOptions {
+        rtvi: mut options,
+        shutdown,
+    } = options;
     let capabilities = &mut options.protocol.capabilities;
     capabilities.audio_out.get_or_insert(true);
-    #[cfg(feature = "smallwebrtc-video")]
     let video_policy = (
         capabilities.video_in.unwrap_or(true),
         capabilities.video_out.unwrap_or(true),
@@ -729,68 +675,77 @@ pub async fn run_smallwebrtc_session_with_config(
     capabilities.video_in.get_or_insert(false);
     capabilities.video_out.get_or_insert(false);
     let output = peer.output();
-    #[cfg(feature = "smallwebrtc-video")]
-    let transport_session = peer.session.clone();
+    let processors = video::image_requests(&peer.session)
+        .into_iter()
+        .chain(processors)
+        .collect();
     let rate = params.pipeline_sample_rate;
     let result = async {
         if rate == 0 {
-            return Err(Error::new("pipeline sample rate must be positive".into()));
+            return Err(SmallWebRtcError::Config(
+                "pipeline sample rate must be positive",
+            ));
         }
-        peer.wait_connected().await?;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            connected = peer.wait_connected() => connected?,
+        }
         let frames = stream::try_unfold(
             (&mut peer, SincStreamAudioResampler::new(), None),
-            |(peer, mut resampler, mut source_rate)| async move {
-                let Some(mut frame) = peer.recv().await else {
-                    return Ok(None);
-                };
-                if let FrameEnum::InputAudioRaw(input) = &mut frame {
-                    if source_rate != Some(input.audio.sample_rate) {
-                        resampler = SincStreamAudioResampler::new();
-                        source_rate = Some(input.audio.sample_rate);
+            |(peer, mut resampler, mut source_rate)| {
+                let shutdown = &shutdown;
+                async move {
+                    let received = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => None,
+                        frame = peer.recv() => frame,
+                    };
+                    let Some(mut frame) = received else {
+                        return Ok(None);
+                    };
+                    if let FrameEnum::InputAudioRaw(input) = &mut frame {
+                        if source_rate != Some(input.audio.sample_rate) {
+                            resampler = SincStreamAudioResampler::new();
+                            source_rate = Some(input.audio.sample_rate);
+                        }
+                        if rate != input.audio.sample_rate {
+                            let pcm = resampler.resample(
+                                &input.audio.audio,
+                                input.audio.sample_rate,
+                                rate,
+                            )?;
+                            input.audio = crate::frames::AudioRawData::new(pcm, rate, 1);
+                        }
                     }
-                    if rate != input.audio.sample_rate {
-                        let pcm = resampler
-                            .resample(&input.audio.audio, input.audio.sample_rate, rate)
-                            .map_err(|err| Error::new(err.to_string()))?;
-                        input.audio = crate::frames::AudioRawData::new(pcm, rate, 1);
-                    }
+                    Ok(Some((frame, (peer, resampler, source_rate))))
                 }
-                Ok(Some((frame, (peer, resampler, source_rate))))
             },
         );
-        let outgoing = sink::unfold(output, move |output, frame: FrameEnum| async move {
+        let outgoing = sink::unfold(output, move |output, mut frame: FrameEnum| async move {
             // RTVI may handshake again after restart_pc. Advertise only the
             // directions available on the active video for this handshake.
-            #[cfg(feature = "smallwebrtc-video")]
-            let frame = {
-                let mut frame = frame;
-                let current = output.0.current.borrow();
-                video::advertise_capabilities(
-                    &mut frame,
-                    current.media.video.as_ref(),
-                    video_policy,
-                );
-                frame
-            };
-            output.send(&frame).await?;
-            Ok(output)
+            output
+                .0
+                .current
+                .borrow()
+                .media
+                .video
+                .advertise(&mut frame, video_policy);
+            output.send(frame).await?;
+            Ok::<_, SmallWebRtcError>(output)
         });
-        #[cfg(feature = "smallwebrtc-video")]
-        let processors = {
-            let mut processors = processors;
-            processors.insert(0, Box::new(ImageRequestInput::new(transport_session)));
-            processors
-        };
-        super::driver::run(
+        super::driver::run_with_outcome(
             processors,
             params,
             super::driver::SessionRtvi(Some(options)),
-            frames,
+            (ClientConnectedFrame::new().into(), frames),
             Some,
             |event| Some(OutputTransportMessageUrgentFrame::new(event).into()),
-            outgoing,
+            (outgoing, output::PacketOutput::new),
         )
         .await
+        .map(|_| ())
     }
     .await;
     let closed = peer.close().await;

@@ -8,7 +8,8 @@ use webrtc::rtp_transceiver::{
     RTCPFeedback,
 };
 use webrtc::sdp::description::{common::Attribute, media::MediaDescription};
-use webrtc::Error;
+
+use crate::session::smallwebrtc::SmallWebRtcError as Error;
 
 #[derive(PartialEq)]
 pub(super) struct VideoOffer {

@@ -521,7 +521,7 @@ async fn exercise_video(mode: Option<&str>) {
             );
         };
         let (session, ()) = tokio::join!(
-            run_smallwebrtc_session(peer, processors, params),
+            run_smallwebrtc_session(peer, processors, params, Default::default()),
             verify_client
         );
         session.expect("finish camera session");
