@@ -18,7 +18,7 @@ use crate::pipeline::ChannelPipeline;
 use crate::processors::aggregators::llm_context::LLMContext;
 use crate::processors::aggregators::llm_response::LLMUserContextAggregator;
 use crate::processors::{FrameDirection, Processor, ProcessorContext};
-use crate::services::{AIService, LLMService};
+use crate::services::{AIService, LLMService, LlmError, TtsError};
 
 fn context() -> (ProcessorContext, mpsc::UnboundedReceiver<FrameEnum>) {
     let (down, rx) = mpsc::unbounded_channel();
@@ -106,9 +106,9 @@ struct TestClassifier;
 impl AIService for TestClassifier {}
 #[async_trait]
 impl LLMService for TestClassifier {
-    async fn run_inference(&mut self, messages: &[serde_json::Value]) -> Option<String> {
+    async fn run_inference(&mut self, messages: &[serde_json::Value]) -> Result<String, LlmError> {
         assert_eq!(messages[1]["content"], "Book a train");
-        Some(" ◐".into())
+        Ok(" ◐".into())
     }
 }
 
@@ -481,14 +481,14 @@ async fn backchannel_audio_survives_interruption_and_opt_in_cancels_synthesis() 
     impl AIService for Voice {}
     #[async_trait]
     impl TTSService for Voice {
-        async fn run_tts(&mut self, text: &str) -> Vec<FrameEnum> {
+        async fn run_tts(&mut self, text: &str) -> Result<Vec<FrameEnum>, TtsError> {
             self.called.send(text.to_owned()).unwrap();
             self.release.notified().await;
-            vec![
+            Ok(vec![
                 TTSStartedFrame::new(None).into(),
                 OutputAudioRawFrame::new(vec![0; 160], 8000, 1).into(),
                 TTSStoppedFrame::new(None).into(),
-            ]
+            ])
         }
     }
 

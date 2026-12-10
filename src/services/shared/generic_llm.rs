@@ -28,7 +28,7 @@ use crate::processors::processor::{Processor, ProcessorContext, ProcessorWeight}
 use crate::processors::FrameDirection;
 use crate::services::shared::llm_protocol::LlmProtocol;
 use crate::services::shared::sse::{SseEvent, SseParser};
-use crate::services::{AIService, LLMService};
+use crate::services::{AIService, LLMService, LlmError, ServiceError};
 
 #[derive(Default)]
 struct ToolCallDelta {
@@ -984,10 +984,6 @@ impl<P: LlmProtocol> AIService for GenericLlmService<P> {
         self.messages.clear();
         self.tool_context = ToolContext::default();
     }
-
-    async fn cancel(&mut self) {
-        debug!("{}LLMService cancelled", self.protocol.service_name());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -996,7 +992,7 @@ impl<P: LlmProtocol> AIService for GenericLlmService<P> {
 
 #[async_trait]
 impl<P: LlmProtocol> LLMService for GenericLlmService<P> {
-    async fn run_inference(&mut self, messages: &[serde_json::Value]) -> Option<String> {
+    async fn run_inference(&mut self, messages: &[serde_json::Value]) -> Result<String, LlmError> {
         let url = self.protocol.inference_url(&self.base_url, &self.model);
         let mut body = self.protocol.build_inference_body(
             &self.model,
@@ -1012,7 +1008,7 @@ impl<P: LlmProtocol> LLMService for GenericLlmService<P> {
             super::llm_protocol::finalize_request(&self.protocol, &self.base_url, &mut body)
         {
             error!(reason, "Cannot build LLM inference request");
-            return None;
+            return Err(LlmError::InvalidRequest(reason.to_owned()));
         }
 
         let builder = self
@@ -1025,7 +1021,7 @@ impl<P: LlmProtocol> LLMService for GenericLlmService<P> {
             Ok(resp) => resp,
             Err(e) => {
                 error!(error = %e, "run_inference HTTP request failed");
-                return None;
+                return Err(ServiceError::Request(e).into());
             }
         };
 
@@ -1033,14 +1029,14 @@ impl<P: LlmProtocol> LLMService for GenericLlmService<P> {
             let status = response.status();
             let body_text = response.text().await.unwrap_or_default();
             error!(status = %status, body = %body_text, "run_inference API error");
-            return None;
+            return Err(ServiceError::http(status.as_u16(), body_text).into());
         }
 
         let text = match response.text().await {
             Ok(t) => t,
             Err(e) => {
                 error!(error = %e, "Failed to read run_inference response");
-                return None;
+                return Err(ServiceError::Request(e).into());
             }
         };
 
@@ -1048,7 +1044,7 @@ impl<P: LlmProtocol> LLMService for GenericLlmService<P> {
             Ok(p) => p,
             Err(e) => {
                 error!(error = %e, "Failed to parse run_inference response");
-                return None;
+                return Err(ServiceError::Protocol(e.to_string()).into());
             }
         };
 
@@ -1058,6 +1054,7 @@ impl<P: LlmProtocol> LLMService for GenericLlmService<P> {
             .next()
             .and_then(|c| c.message)
             .and_then(|m| m.content)
+            .ok_or(LlmError::EmptyResponse)
     }
 }
 
