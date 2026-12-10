@@ -61,6 +61,14 @@ pub enum LlmError {
     /// The event stream is not well-formed.
     #[error("SSE stream read error: {0}")]
     Sse(#[from] SseError),
+    /// The provider reported a failure in an event of a successful response.
+    /// `code` is the HTTP-style status some providers attach to it.
+    #[error("{service} stream error: {message}")]
+    Provider {
+        service: &'static str,
+        message: String,
+        code: Option<u16>,
+    },
     /// A one-shot response body is not a chat completion.
     #[error("Failed to decode {service} response: {source}")]
     Decode {
@@ -85,6 +93,9 @@ impl LlmError {
                 ErrorCategory::from_request_error(error)
             }
             Self::Status { status, .. } => ErrorCategory::from_http_status(status.as_u16()),
+            Self::Provider { code, .. } => {
+                code.map_or(ErrorCategory::Unknown, ErrorCategory::from_http_status)
+            }
             Self::Sse(_) | Self::Decode { .. } | Self::ToolArguments { .. } => {
                 ErrorCategory::Unknown
             }
@@ -186,6 +197,36 @@ pub struct ChatCompletionChunk {
     pub choices: Vec<ChunkChoice>,
     #[serde(default)]
     pub usage: Option<UsageInfo>,
+    /// A failure reported inside an already successful response. Its shape
+    /// differs between providers.
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
+}
+
+impl ChatCompletionChunk {
+    /// The failure this chunk reports, if it carries a non-empty `error`.
+    pub fn stream_error(&self, service: &'static str) -> Option<LlmError> {
+        let (message, code) = match self.error.as_ref()? {
+            serde_json::Value::String(message) if !message.is_empty() => (message.clone(), None),
+            serde_json::Value::Object(error) if !error.is_empty() => {
+                let message = match error.get("message").and_then(serde_json::Value::as_str) {
+                    Some(message) => message.to_owned(),
+                    None => serde_json::Value::Object(error.clone()).to_string(),
+                };
+                let code = error
+                    .get("code")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|code| u16::try_from(code).ok());
+                (message, code)
+            }
+            _ => return None,
+        };
+        Some(LlmError::Provider {
+            service,
+            message,
+            code,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -675,5 +716,51 @@ mod request_tests {
         assert!(malformed
             .to_string()
             .starts_with("Tool call lookup has malformed arguments: "));
+    }
+
+    #[test]
+    fn a_chunk_reports_the_provider_failure_it_carries() {
+        let failure = |chunk: Value| {
+            serde_json::from_value::<ChatCompletionChunk>(chunk)
+                .unwrap()
+                .stream_error("Groq")
+                .map(|error| (error.to_string(), error.category()))
+        };
+        assert_eq!(
+            failure(json!({"error":{"message":"Rate limit reached","code":429}})),
+            Some((
+                "Groq stream error: Rate limit reached".to_owned(),
+                ErrorCategory::RateLimit
+            ))
+        );
+        assert_eq!(
+            failure(json!({"error":{"message":"Bad output","code":"model_error"}})),
+            Some((
+                "Groq stream error: Bad output".to_owned(),
+                ErrorCategory::Unknown
+            ))
+        );
+        assert_eq!(
+            failure(json!({"error":{"type":"overloaded"}})),
+            Some((
+                "Groq stream error: {\"type\":\"overloaded\"}".to_owned(),
+                ErrorCategory::Unknown
+            ))
+        );
+        assert_eq!(
+            failure(json!({"error":"connection lost"})),
+            Some((
+                "Groq stream error: connection lost".to_owned(),
+                ErrorCategory::Unknown
+            ))
+        );
+        for healthy in [
+            json!({"choices":[]}),
+            json!({"error":null}),
+            json!({"error":{}}),
+            json!({"error":""}),
+        ] {
+            assert_eq!(failure(healthy.clone()), None, "{healthy}");
+        }
     }
 }

@@ -90,8 +90,8 @@ fn parse_tool_arguments(raw: &str) -> Result<serde_json::Value, serde_json::Erro
 
 /// A generic LLM service parameterized by an [`LlmProtocol`].
 ///
-/// This replaces the 13+ copy-pasted OpenAI-compatible service implementations
-/// with a single struct that delegates provider-specific behavior to `P`.
+/// One implementation serves every OpenAI-compatible provider; whatever
+/// differs between providers is delegated to `P`.
 pub struct GenericLlmService<P: LlmProtocol> {
     pub(crate) protocol: P,
     eager: Option<eager::Pending>,
@@ -558,7 +558,9 @@ impl<P: LlmProtocol> GenericLlmService<P> {
                 let SseEvent::Data { data, .. } = event else {
                     break 'stream None;
                 };
-                self.handle_stream_data(&data, &mut streamed, ctx).await;
+                if let Err(error) = self.handle_stream_data(&data, &mut streamed, ctx).await {
+                    break 'stream Some(error);
+                }
                 if ctx.is_interrupted() {
                     debug!("LLM: interrupted between SSE events");
                     break 'stream None;
@@ -645,19 +647,25 @@ impl<P: LlmProtocol> GenericLlmService<P> {
     }
 
     /// Apply one streamed completion chunk: metrics, tool-call deltas and text.
+    ///
+    /// A chunk that is not valid JSON is skipped; one in which the provider
+    /// reports a failure ends the stream.
     async fn handle_stream_data(
         &mut self,
         data: &str,
         streamed: &mut StreamedResponse,
         ctx: &ProcessorContext,
-    ) {
+    ) -> Result<(), LlmError> {
         let chunk = match self.protocol.parse_streaming_data(data) {
             Ok(chunk) => chunk,
             Err(error) => {
                 warn!(%error, %data, "Failed to parse SSE chunk JSON");
-                return;
+                return Ok(());
             }
         };
+        if let Some(error) = chunk.stream_error(self.protocol.service_name()) {
+            return Err(error);
+        }
 
         if let Some(model) = chunk.model {
             streamed.model = model;
@@ -666,7 +674,7 @@ impl<P: LlmProtocol> GenericLlmService<P> {
             streamed.usage = Some(usage);
         }
         let Some(choice) = chunk.choices.into_iter().next() else {
-            return;
+            return Ok(());
         };
         if let Some(start) = streamed.ttfb_start.take() {
             let record = MetricRecord::Ttfb(TTFBMetricsData {
@@ -690,7 +698,7 @@ impl<P: LlmProtocol> GenericLlmService<P> {
             }
         }
         let Some(delta) = choice.delta else {
-            return;
+            return Ok(());
         };
 
         for tool_call in delta.tool_calls.into_iter().flatten() {
@@ -720,6 +728,7 @@ impl<P: LlmProtocol> GenericLlmService<P> {
                 })
                 .await;
         }
+        Ok(())
     }
 
     /// Announce and push the tool calls of a completely received response.

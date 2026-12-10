@@ -475,3 +475,47 @@ async fn one_shot_inference_returns_typed_errors() {
     assert!(matches!(error, LlmError::Attachment(_)));
     assert_eq!(error.category(), ErrorCategory::InvalidRequest);
 }
+
+#[tokio::test]
+async fn an_error_event_inside_the_stream_fails_the_response() {
+    use crate::utils::errors::ErrorCategory;
+
+    let (listener, url) = loopback().await;
+    let mut service = OpenAILLMService::new("key", "model").with_base_url(url);
+    let reply = format!(
+        "data: {}\n\n{}data: {}\n\ndata: [DONE]\n\n",
+        text_delta("One moment"),
+        tool_delta(0, "call-1", "lookup", "{}"),
+        json!({"error":{"message":"Upstream provider overloaded","code":503}}),
+    );
+
+    let result = exchange(&mut service, &listener, Reply::Complete(&reply)).await;
+
+    assert_eq!(texts(&result), ["One moment"]);
+    assert!(result.started_calls().is_empty());
+    let errors = result.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        errors[0].error,
+        "OpenAI stream error: Upstream provider overloaded"
+    );
+    assert_eq!(errors[0].category, ErrorCategory::Server);
+    assert!(!errors[0].fatal);
+    result.assert_one_balanced_response();
+}
+
+#[tokio::test]
+async fn a_null_error_field_in_a_chunk_is_not_a_failure() {
+    let (listener, url) = loopback().await;
+    let mut service = OpenAILLMService::new("key", "model").with_base_url(url);
+    let reply = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"error":null,"choices":[{"delta":{"content":"Hi"}}]})
+    );
+
+    let result = exchange(&mut service, &listener, Reply::Complete(&reply)).await;
+
+    assert_eq!(texts(&result), ["Hi"]);
+    assert!(result.errors().is_empty());
+    result.assert_one_balanced_response();
+}
