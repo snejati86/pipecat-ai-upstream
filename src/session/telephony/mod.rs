@@ -5,7 +5,7 @@
 //!
 //! Provides [`TelephonySession`] which encapsulates the complete lifecycle
 //! of a telephony call: WebSocket handshake, pipeline construction,
-//! reader/writer tasks, bot-speaking detection, and clean shutdown.
+//! bot-speaking detection, and clean shutdown.
 //!
 //! # Supported Providers
 //!
@@ -19,9 +19,11 @@
 //! use pipecat::session::SessionParams;
 //!
 //! async fn handle_ws(socket: axum::extract::ws::WebSocket) {
-//!     let session = TelephonySession::twilio(socket).await.unwrap();
+//!     let session = TelephonySession::twilio(socket, 8000).await.unwrap();
 //!     let processors: Vec<Box<dyn Processor>> = vec![/* ... */];
-//!     session.run(processors, SessionParams::default()).await;
+//!     if let Err(error) = session.run(processors, SessionParams::default()).await {
+//!         tracing::warn!(%error, "call ended with an error");
+//!     }
 //! }
 //! ```
 
@@ -29,55 +31,37 @@ mod telnyx;
 mod twilio;
 
 use std::collections::HashMap;
-use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message as WsMsg, WebSocket};
-use futures_util::stream::SplitSink;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Stream, StreamExt};
 
-use crate::frames::frame_enum::FrameEnum;
-use crate::frames::EndFrame;
-use crate::pipeline::channel::PrioritySender;
 use crate::processors::processor::Processor;
-use crate::processors::FrameDirection;
-use crate::serializers::{FrameSerializer, SerializedFrame};
+use crate::serializers::{FrameSerializer, SerializerError, WireData};
 use crate::session::SessionParams;
 
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
+/// How long a provider has to complete its handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Error type for telephony session handshake failures.
-#[derive(Debug)]
+/// Why a telephony session could not be established or ended abnormally.
+#[derive(Debug, thiserror::Error)]
 pub enum TelephonyError {
     /// The handshake timed out waiting for provider messages.
+    #[error("handshake timed out")]
     HandshakeTimeout,
-    /// Failed to parse handshake messages.
-    HandshakeParse(String),
+    /// A handshake message could not be decoded.
+    #[error("handshake parse error: {0}")]
+    HandshakeParse(#[from] SerializerError),
+    /// The provider's handshake did not announce a stream identifier.
+    #[error("handshake did not announce a stream identifier")]
+    MissingStreamId,
     /// The WebSocket connection was closed during handshake.
+    #[error("connection closed during handshake")]
     ConnectionClosed,
     /// A WebSocket protocol error occurred.
-    WebSocket(String),
+    #[error("WebSocket error: {0}")]
+    WebSocket(#[from] axum::Error),
 }
-
-impl fmt::Display for TelephonyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::HandshakeTimeout => write!(f, "handshake timed out"),
-            Self::HandshakeParse(msg) => write!(f, "handshake parse error: {msg}"),
-            Self::ConnectionClosed => write!(f, "connection closed during handshake"),
-            Self::WebSocket(e) => write!(f, "WebSocket error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for TelephonyError {}
-
-// ---------------------------------------------------------------------------
-// Metadata
-// ---------------------------------------------------------------------------
 
 /// Metadata extracted from the telephony provider's handshake.
 pub struct TelephonyMetadata {
@@ -89,10 +73,6 @@ pub struct TelephonyMetadata {
     pub custom_params: HashMap<String, String>,
 }
 
-// ---------------------------------------------------------------------------
-// TelephonySession
-// ---------------------------------------------------------------------------
-
 /// A telephony session over a WebSocket connection.
 ///
 /// Created by a provider-specific accept function ([`TelephonySession::twilio`],
@@ -100,7 +80,7 @@ pub struct TelephonyMetadata {
 /// [`run`](TelephonySession::run) executes the full call lifecycle.
 pub struct TelephonySession {
     socket: WebSocket,
-    serializer: Arc<dyn FrameSerializer>,
+    serializer: Box<dyn FrameSerializer>,
     metadata: TelephonyMetadata,
 }
 
@@ -112,209 +92,174 @@ impl TelephonySession {
 
     /// Run the full call lifecycle.
     ///
-    /// This method:
-    /// 1. Prepares the pipeline via [`prepare_session`](super::prepare_session)
-    /// 2. Spawns a reader task (WebSocket → pipeline)
-    /// 3. Spawns a writer task (pipeline → WebSocket with bot-speaking detection)
-    /// 4. Waits for the reader to finish (call ended)
-    /// 5. Shuts down the pipeline
-    /// 6. Waits for the writer to finish
+    /// Builds the pipeline, feeds it the caller's audio and events, and
+    /// writes the pipeline's output to the provider until the provider stops
+    /// the stream, the socket closes, or the pipeline ends the session. The
+    /// bot counts as speaking while it produces `OutputAudioRaw` or
+    /// `TTSAudioRaw` frames.
     ///
-    /// Consumes `self` because the WebSocket is done after the call.
-    pub async fn run(self, processors: Vec<Box<dyn Processor>>, params: SessionParams) {
-        let silence_timeout = Duration::from_millis(params.silence_timeout_ms);
-
-        let (pipeline, output_rx, bot_speaking_tx) =
-            super::prepare_session(processors, &params).await;
-
-        pipeline
-            .send(crate::frames::ClientConnectedFrame::new().into())
-            .await;
-        let pipeline_input = pipeline.input().clone();
-
-        let (ws_sender, ws_receiver) = self.socket.split();
-        let read_serializer = Arc::clone(&self.serializer);
-        let write_serializer = Arc::clone(&self.serializer);
-
-        // Reader task: WebSocket → pipeline
-        let read_handle = tokio::spawn(reader_task(ws_receiver, read_serializer, pipeline_input));
-
-        // Writer task: pipeline → WebSocket (with bot-speaking detection)
-        let write_handle = tokio::spawn(writer_task(
-            ws_sender,
-            write_serializer,
-            output_rx,
-            bot_speaking_tx,
-            silence_timeout,
-            params.audio_out_volume,
-        ));
-
-        // Wait for reader to finish (call ended), then shut down
-        let _ = read_handle.await;
-        pipeline.shutdown().await;
-        let _ = write_handle.await;
-
+    /// The session runs entirely inside the returned future: dropping it
+    /// closes the socket and stops reading and writing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelephonyError::WebSocket`] if the socket fails mid-call.
+    pub async fn run(
+        self,
+        processors: Vec<Box<dyn Processor>>,
+        params: SessionParams,
+    ) -> Result<(), TelephonyError> {
+        let result =
+            super::websocket::run_session(self.socket, self.serializer, processors, params, None)
+                .await;
         tracing::info!(
             provider = self.metadata.provider,
             stream_id = self.metadata.stream_id,
             "Telephony session ended"
         );
+        Ok(result?)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Reader task
-// ---------------------------------------------------------------------------
+/// Feed a provider's opening messages to its serializer until the serializer
+/// has learned the stream identifier, reading at most `max_messages`.
+async fn handshake<Z: FrameSerializer>(
+    socket: &mut (impl Stream<Item = Result<WsMsg, axum::Error>> + Unpin),
+    serializer: &mut Z,
+    max_messages: usize,
+    stream_id: impl Fn(&Z) -> Option<&str>,
+) -> Result<String, TelephonyError> {
+    handshake_within(
+        HANDSHAKE_TIMEOUT,
+        socket,
+        serializer,
+        max_messages,
+        stream_id,
+    )
+    .await
+}
 
-/// Reads WebSocket messages, deserializes them, and forwards to the pipeline.
-///
-/// Sends an [`EndFrame`] and exits when:
-/// - A provider "stop" event is received
-/// - A WebSocket Close frame arrives
-/// - The WebSocket stream ends
-async fn reader_task(
-    mut ws_receiver: futures_util::stream::SplitStream<WebSocket>,
-    serializer: Arc<dyn FrameSerializer>,
-    pipeline_input: PrioritySender,
-) {
-    while let Some(msg_result) = ws_receiver.next().await {
-        let msg = match msg_result {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!("Reader: WebSocket error: {e}");
-                break;
-            }
-        };
-
-        match msg {
-            WsMsg::Text(text) => {
-                // Check for provider "stop" event before deserializing
-                if is_stop_event(&text) {
-                    tracing::info!("Reader: provider stop event received");
-                    pipeline_input
-                        .send(FrameEnum::End(EndFrame::new()), FrameDirection::Downstream)
-                        .await;
-                    return;
-                }
-
-                if let Some(frame) = serializer.deserialize(text.as_bytes()) {
-                    if matches!(&frame, FrameEnum::End(_)) {
-                        pipeline_input
-                            .send(FrameEnum::End(EndFrame::new()), FrameDirection::Downstream)
-                            .await;
-                        return;
+/// [`handshake`] with an explicit time limit.
+async fn handshake_within<Z: FrameSerializer>(
+    limit: Duration,
+    socket: &mut (impl Stream<Item = Result<WsMsg, axum::Error>> + Unpin),
+    serializer: &mut Z,
+    max_messages: usize,
+    stream_id: impl Fn(&Z) -> Option<&str>,
+) -> Result<String, TelephonyError> {
+    let read = async {
+        for _ in 0..max_messages {
+            match socket.next().await {
+                Some(Ok(WsMsg::Text(text))) => {
+                    serializer.deserialize(WireData::Text(text.as_str()))?;
+                    if let Some(id) = stream_id(serializer).filter(|id| !id.is_empty()) {
+                        return Ok(id.to_owned());
                     }
-                    pipeline_input.send(frame, FrameDirection::Downstream).await;
                 }
+                Some(Ok(WsMsg::Close(_))) | None => return Err(TelephonyError::ConnectionClosed),
+                Some(Err(error)) => return Err(error.into()),
+                Some(Ok(_)) => {}
             }
-            WsMsg::Binary(data) => {
-                if let Some(frame) = serializer.deserialize(&data) {
-                    if matches!(&frame, FrameEnum::End(_)) {
-                        pipeline_input
-                            .send(FrameEnum::End(EndFrame::new()), FrameDirection::Downstream)
-                            .await;
-                        return;
-                    }
-                    pipeline_input.send(frame, FrameDirection::Downstream).await;
-                }
-            }
-            WsMsg::Close(_) => {
-                tracing::info!("Reader: WebSocket closed");
-                break;
-            }
-            _ => {}
         }
+        Err(TelephonyError::MissingStreamId)
+    };
+    tokio::time::timeout(limit, read)
+        .await
+        .map_err(|_| TelephonyError::HandshakeTimeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::stream;
+
+    use super::*;
+    use crate::serializers::telnyx::{TelnyxFrameSerializer, TelnyxParams};
+    use crate::serializers::twilio::TwilioFrameSerializer;
+
+    fn messages(texts: &[&str]) -> stream::Iter<std::vec::IntoIter<Result<WsMsg, axum::Error>>> {
+        stream::iter(
+            texts
+                .iter()
+                .map(|text| Ok(WsMsg::Text((*text).into())))
+                .collect::<Vec<_>>(),
+        )
     }
 
-    // Stream ended or close received — send EndFrame
-    pipeline_input
-        .send(FrameEnum::End(EndFrame::new()), FrameDirection::Downstream)
+    #[tokio::test]
+    async fn twilio_handshake_learns_the_stream_from_the_start_event() {
+        let mut socket = messages(&[
+            r#"{"event":"connected","protocol":"Call","version":"1.0.0"}"#,
+            r#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","customParameters":{"to":"+15550100"}}}"#,
+        ]);
+        let mut serializer = TwilioFrameSerializer::new(8000);
+        let id = handshake(&mut socket, &mut serializer, 2, |s| s.stream_sid.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(id, "MZ1");
+        assert_eq!(serializer.call_sid.as_deref(), Some("CA1"));
+        assert_eq!(serializer.custom_parameters["to"], "+15550100");
+    }
+
+    #[tokio::test]
+    async fn telnyx_handshake_learns_the_stream_from_the_start_event() {
+        let mut socket = messages(&[r#"{"event":"start","stream_id":"tx-1","start":{}}"#]);
+        let mut serializer = TelnyxFrameSerializer::awaiting_start(TelnyxParams::default());
+        let id = handshake(&mut socket, &mut serializer, 3, |s| s.stream_id())
+            .await
+            .unwrap();
+        assert_eq!(id, "tx-1");
+    }
+
+    #[tokio::test]
+    async fn handshake_failures_are_typed() {
+        let mut serializer = TwilioFrameSerializer::new(8000);
+
+        let mut closed = messages(&[r#"{"event":"connected"}"#]);
+        assert!(matches!(
+            handshake(&mut closed, &mut serializer, 2, |s| s.stream_sid.as_deref()).await,
+            Err(TelephonyError::ConnectionClosed)
+        ));
+
+        let mut no_start = messages(&[r#"{"event":"connected"}"#, r#"{"event":"connected"}"#]);
+        assert!(matches!(
+            handshake(&mut no_start, &mut serializer, 2, |s| s
+                .stream_sid
+                .as_deref())
+            .await,
+            Err(TelephonyError::MissingStreamId)
+        ));
+
+        let mut malformed = messages(&["not json"]);
+        assert!(matches!(
+            handshake(&mut malformed, &mut serializer, 2, |s| s
+                .stream_sid
+                .as_deref())
+            .await,
+            Err(TelephonyError::HandshakeParse(SerializerError::Json(_)))
+        ));
+
+        let mut empty_id = messages(&[r#"{"event":"start","start":{"streamSid":""}}"#]);
+        assert!(matches!(
+            handshake(&mut empty_id, &mut serializer, 1, |s| s
+                .stream_sid
+                .as_deref())
+            .await,
+            Err(TelephonyError::MissingStreamId)
+        ));
+    }
+
+    #[tokio::test]
+    async fn handshake_times_out_on_a_silent_peer() {
+        let mut silent = stream::pending::<Result<WsMsg, axum::Error>>();
+        let mut serializer = TwilioFrameSerializer::new(8000);
+        let result = handshake_within(
+            Duration::from_millis(20),
+            &mut silent,
+            &mut serializer,
+            2,
+            |s| s.stream_sid.as_deref(),
+        )
         .await;
-}
-
-/// Quick check for provider "stop" events in raw JSON text.
-///
-/// Both Twilio and Telnyx use `{"event": "stop", ...}`.
-fn is_stop_event(text: &str) -> bool {
-    // Fast path: skip full JSON parse for messages that clearly aren't stop events
-    if !text.contains("\"stop\"") {
-        return false;
-    }
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
-        return parsed["event"].as_str() == Some("stop");
-    }
-    false
-}
-
-// ---------------------------------------------------------------------------
-// Writer task
-// ---------------------------------------------------------------------------
-
-/// Reads pipeline output, detects bot-speaking, serializes, and sends to WebSocket.
-///
-/// Bot-speaking detection: when `OutputAudioRaw` frames arrive, the writer
-/// signals `true` on `bot_speaking_tx`. After `silence_timeout` with no audio
-/// frames, it signals `false`.
-async fn writer_task(
-    mut ws_sender: SplitSink<WebSocket, WsMsg>,
-    serializer: Arc<dyn FrameSerializer>,
-    mut output_rx: crate::pipeline::channel::PriorityReceiver,
-    bot_speaking_tx: tokio::sync::watch::Sender<bool>,
-    silence_timeout: Duration,
-    audio_out_volume: f32,
-) {
-    let mut bot_speaking = false;
-    let mut volume = super::volume::OutputVolume::new(audio_out_volume);
-    let mut silence_deadline: Option<tokio::time::Instant> = None;
-
-    loop {
-        tokio::select! {
-            biased;
-
-            // Silence timeout: bot stopped producing audio
-            _ = async {
-                match silence_deadline {
-                    Some(d) => tokio::time::sleep_until(d).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if bot_speaking {
-                    bot_speaking = false;
-                    let _ = bot_speaking_tx.send(false);
-                    tracing::debug!("Writer: bot stopped speaking (silence timeout)");
-                }
-                silence_deadline = None;
-            }
-
-            // Frame from pipeline
-            directed = output_rx.recv() => {
-                let Some(directed) = directed else { break };
-                let Some(frame) = volume.process(directed.frame) else { continue; };
-
-                // Detect bot speaking from OutputAudioRaw frames
-                if matches!(&frame, FrameEnum::OutputAudioRaw(_)) {
-                    silence_deadline = Some(
-                        tokio::time::Instant::now() + silence_timeout
-                    );
-                    if !bot_speaking {
-                        bot_speaking = true;
-                        let _ = bot_speaking_tx.send(true);
-                        tracing::debug!("Writer: bot started speaking");
-                    }
-                }
-
-                // Serialize and send to WebSocket
-                if let Some(serialized) = serializer.serialize(&frame) {
-                    let msg = match serialized {
-                        SerializedFrame::Text(t) => WsMsg::Text(t.into()),
-                        SerializedFrame::Binary(b) => WsMsg::Binary(b.into()),
-                    };
-                    if SinkExt::send(&mut ws_sender, msg).await.is_err() {
-                        tracing::warn!("Writer: WebSocket send failed");
-                        break;
-                    }
-                }
-            }
-        }
+        assert!(matches!(result, Err(TelephonyError::HandshakeTimeout)));
     }
 }

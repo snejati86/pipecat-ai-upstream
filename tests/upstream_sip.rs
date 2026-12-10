@@ -9,7 +9,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use pipecat::audio::g711::{pcm_to_ulaw, ulaw_to_pcm};
+use pipecat::audio::codec::{pcm_to_ulaw, ulaw_to_pcm};
 use pipecat::frames::{KeypadEntry, OutputDTMFFrame};
 use pipecat::prelude::*;
 use pipecat::session::sip::{run_registered_sip_session, run_sip_session, SipRegistration};

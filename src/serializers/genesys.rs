@@ -26,6 +26,9 @@
 //! - **Text (JSON)**: `opened` response, `closed` response, `pong` keepalive,
 //!   or custom JSON commands from `OutputTransportMessageFrame`
 //!
+//! `open`, `close` and `ping` are answered through
+//! [`Deserialized::replies`]; the session writes those back to Genesys.
+//!
 //! # Audio Conversion
 //!
 //! Like Vonage, Genesys uses raw PCM (not mu-law), so no codec conversion is
@@ -35,206 +38,105 @@
 //! Ref docs: <https://developer.genesys.cloud/devapps/audiohook>
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use serde_json::json;
+use tracing::debug;
 
-use crate::frames::*;
-use crate::serializers::{FrameSerializer, SerializedFrame};
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+use super::wire;
+use crate::audio::codec::resample_linear;
+use crate::frames::{FrameEnum, InputTransportMessageFrame};
+use crate::serializers::{
+    Deserialized, FrameSerializer, SerializedFrame, SerializerError, WireData,
+};
 
 /// Protocol version for the Genesys AudioHook protocol.
 const PROTOCOL_VERSION: &str = "2";
 
-// ---------------------------------------------------------------------------
-// Linear interpolation resampler
-// ---------------------------------------------------------------------------
-
-/// Resample 16-bit PCM audio using linear interpolation.
-///
-/// Converts audio from `from_rate` Hz to `to_rate` Hz. If the rates are
-/// equal, the input is returned unchanged.
-fn resample_linear(pcm: &[u8], from_rate: u32, to_rate: u32) -> Vec<u8> {
-    if from_rate == to_rate || pcm.len() < 4 {
-        // Need at least 2 samples (4 bytes) for interpolation.
-        return pcm.to_vec();
-    }
-
-    // Parse input samples.
-    let samples: Vec<i16> = pcm
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(i16::from_le_bytes)
-        .collect();
-
-    if samples.is_empty() {
-        return Vec::new();
-    }
-
-    let in_len = samples.len();
-    let out_len = ((in_len as u64) * (to_rate as u64) / (from_rate as u64)) as usize;
-    if out_len == 0 {
-        return Vec::new();
-    }
-
-    let ratio = (in_len as f64 - 1.0) / (out_len as f64 - 1.0).max(1.0);
-    let mut output = Vec::with_capacity(out_len * 2);
-
-    for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = pos as usize;
-        let frac = pos - idx as f64;
-
-        let sample = if idx + 1 < in_len {
-            let s0 = samples[idx] as f64;
-            let s1 = samples[idx + 1] as f64;
-            (s0 + frac * (s1 - s0)) as i16
-        } else {
-            samples[in_len - 1]
-        };
-
-        output.extend_from_slice(&sample.to_le_bytes());
-    }
-
-    output
+/// A JSON message Genesys sends as a text message.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum GenesysMessage {
+    Open {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        parameters: Option<OpenParameters>,
+    },
+    Close {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        parameters: CloseParameters,
+    },
+    Ping {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    Update {
+        #[serde(default)]
+        parameters: UpdateParameters,
+    },
+    Pause,
+    Resume,
+    Disconnect,
+    #[serde(other)]
+    Unknown,
 }
 
-// ---------------------------------------------------------------------------
-// Genesys wire-format types (deserialization)
-// ---------------------------------------------------------------------------
-
-/// Incoming Genesys AudioHook WebSocket JSON message envelope.
 #[derive(Deserialize)]
-struct GenesysMessageIn {
-    /// Protocol version (should be "2").
+#[serde(rename_all = "camelCase")]
+struct OpenParameters {
     #[serde(default)]
-    #[allow(dead_code)]
-    version: Option<String>,
-    /// Session identifier.
-    #[serde(default)]
-    id: Option<String>,
-    /// Message type: "open", "close", "ping", "update", "pause", "resume", "disconnect".
-    #[serde(rename = "type", default)]
-    msg_type: Option<String>,
-    /// Parameters payload (varies by message type).
-    #[serde(default)]
-    parameters: Option<GenesysParametersIn>,
-}
-
-/// Parameters block inside a Genesys message (used for open, update, etc.).
-#[derive(Deserialize)]
-struct GenesysParametersIn {
-    /// Organization ID (present in open event).
-    #[serde(rename = "organizationId", default)]
-    #[allow(dead_code)]
     organization_id: Option<String>,
-    /// Conversation ID (present in open event).
-    #[serde(rename = "conversationId", default)]
-    #[allow(dead_code)]
+    #[serde(default)]
     conversation_id: Option<String>,
-    /// Participant info (present in open event).
+}
+
+#[derive(Deserialize, Default)]
+struct CloseParameters {
     #[serde(default)]
-    #[allow(dead_code)]
-    participant: Option<serde_json::Value>,
-    /// Media format info (present in open event).
-    #[serde(default)]
-    #[allow(dead_code)]
-    media: Option<Vec<GenesysMediaFormatIn>>,
-    /// DTMF payload (present in update events).
-    #[serde(default)]
-    dtmf: Option<GenesysDtmfIn>,
-    /// Close reason (present in close events).
-    #[serde(default)]
-    #[allow(dead_code)]
     reason: Option<String>,
 }
 
-/// Media format description in an open event.
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct GenesysMediaFormatIn {
-    /// Media type (e.g. "audio").
-    #[serde(rename = "type", default)]
-    media_type: Option<String>,
-    /// Audio format (e.g. "PCMU", "PCML").
+#[derive(Deserialize, Default)]
+struct UpdateParameters {
     #[serde(default)]
-    format: Option<String>,
-    /// Audio channels (e.g. ["external"]).
-    #[serde(default)]
-    channels: Option<Vec<String>>,
-    /// Sample rate in Hz.
-    #[serde(default)]
-    rate: Option<u32>,
+    dtmf: Option<GenesysDtmf>,
 }
 
-/// DTMF payload inside an update event.
 #[derive(Deserialize)]
-struct GenesysDtmfIn {
-    /// The DTMF digit pressed.
+struct GenesysDtmf {
     #[serde(default)]
     digit: Option<String>,
-    /// Duration of the DTMF tone in milliseconds.
-    #[serde(rename = "durationMs", default)]
-    #[allow(dead_code)]
-    duration_ms: Option<u32>,
 }
 
-// ---------------------------------------------------------------------------
-// Genesys wire-format types (serialization)
-// ---------------------------------------------------------------------------
-
-/// Outgoing "opened" response message.
+/// A protocol response sent to Genesys: `opened`, `closed` or `pong`.
 #[derive(Serialize)]
-struct GenesysOpenedOut<'a> {
-    version: &'a str,
+struct GenesysReply<'a> {
+    version: &'static str,
     id: &'a str,
     #[serde(rename = "type")]
-    msg_type: &'a str,
-    parameters: GenesysOpenedParams,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parameters: Option<OpenedParameters>,
 }
 
-/// Parameters for the "opened" response.
+/// Parameters of the `opened` response.
 #[derive(Serialize)]
-struct GenesysOpenedParams {
-    #[serde(rename = "startPaused")]
+#[serde(rename_all = "camelCase")]
+struct OpenedParameters {
     start_paused: bool,
-    media: Vec<GenesysMediaFormatOut>,
+    media: [MediaFormat; 1],
 }
 
-/// Media format description in outgoing messages.
+/// A media format accepted from Genesys.
 #[derive(Serialize)]
-struct GenesysMediaFormatOut {
+struct MediaFormat {
     #[serde(rename = "type")]
-    media_type: String,
-    format: String,
-    channels: Vec<String>,
+    kind: &'static str,
+    format: &'static str,
+    channels: [&'static str; 1],
     rate: u32,
 }
-
-/// Outgoing "closed" response message.
-#[derive(Serialize)]
-struct GenesysClosedOut<'a> {
-    version: &'a str,
-    id: &'a str,
-    #[serde(rename = "type")]
-    msg_type: &'a str,
-}
-
-/// Outgoing "pong" response message.
-#[derive(Serialize)]
-struct GenesysPongOut<'a> {
-    version: &'a str,
-    id: &'a str,
-    #[serde(rename = "type")]
-    msg_type: &'a str,
-}
-
-// ---------------------------------------------------------------------------
-// GenesysFrameSerializer
-// ---------------------------------------------------------------------------
 
 /// Configuration parameters for the Genesys serializer.
 #[derive(Debug, Clone)]
@@ -265,8 +167,8 @@ impl Default for GenesysParams {
 ///
 /// # Usage
 ///
-/// ```rust,ignore
-/// use pipecat::serializers::genesys::GenesysFrameSerializer;
+/// ```
+/// use pipecat::serializers::genesys::{GenesysFrameSerializer, GenesysParams};
 ///
 /// // Default: Genesys at 8kHz, pipeline at 16kHz
 /// let serializer = GenesysFrameSerializer::new();
@@ -290,10 +192,7 @@ impl GenesysFrameSerializer {
     ///
     /// Defaults: `genesys_sample_rate` = 8000 Hz, `sample_rate` = 16000 Hz.
     pub fn new() -> Self {
-        Self {
-            params: GenesysParams::default(),
-            session_id: None,
-        }
+        Self::with_params(GenesysParams::default())
     }
 
     /// Create a new Genesys frame serializer with custom parameters.
@@ -324,230 +223,89 @@ impl GenesysFrameSerializer {
         self.session_id = Some(id);
     }
 
-    /// Parse a DTMF digit string to a KeypadEntry.
-    fn parse_dtmf_digit(digit: &str) -> Option<KeypadEntry> {
-        match digit {
-            "0" => Some(KeypadEntry::Zero),
-            "1" => Some(KeypadEntry::One),
-            "2" => Some(KeypadEntry::Two),
-            "3" => Some(KeypadEntry::Three),
-            "4" => Some(KeypadEntry::Four),
-            "5" => Some(KeypadEntry::Five),
-            "6" => Some(KeypadEntry::Six),
-            "7" => Some(KeypadEntry::Seven),
-            "8" => Some(KeypadEntry::Eight),
-            "9" => Some(KeypadEntry::Nine),
-            "#" => Some(KeypadEntry::Pound),
-            "*" => Some(KeypadEntry::Star),
-            _ => None,
-        }
-    }
-
-    /// Build the "opened" response JSON for a given session ID.
-    fn build_opened_response(&self, session_id: &str) -> Option<String> {
-        let msg = GenesysOpenedOut {
+    /// A protocol response addressed to `session_id`.
+    fn reply(
+        session_id: &str,
+        kind: &'static str,
+        parameters: Option<OpenedParameters>,
+    ) -> Option<SerializedFrame> {
+        wire::json_text(&GenesysReply {
             version: PROTOCOL_VERSION,
             id: session_id,
-            msg_type: "opened",
-            parameters: GenesysOpenedParams {
-                start_paused: false,
-                media: vec![GenesysMediaFormatOut {
-                    media_type: "audio".to_string(),
-                    format: "PCML".to_string(),
-                    channels: vec!["external".to_string()],
-                    rate: self.params.genesys_sample_rate,
-                }],
-            },
-        };
-        serde_json::to_string(&msg).ok()
+            kind,
+            parameters,
+        })
     }
 
-    /// Build the "closed" response JSON for a given session ID.
-    fn build_closed_response(&self, session_id: &str) -> Option<String> {
-        let msg = GenesysClosedOut {
-            version: PROTOCOL_VERSION,
-            id: session_id,
-            msg_type: "closed",
-        };
-        serde_json::to_string(&msg).ok()
+    /// A lifecycle event for the pipeline, tagged with the session it belongs to.
+    fn lifecycle_frame(&self, kind: &'static str) -> Deserialized {
+        Deserialized::frame(InputTransportMessageFrame::new(json!({
+            "type": kind,
+            "session_id": self.session_id,
+        })))
     }
 
-    /// Build the "pong" response JSON for a given session ID.
-    fn build_pong_response(&self, session_id: &str) -> Option<String> {
-        let msg = GenesysPongOut {
-            version: PROTOCOL_VERSION,
-            id: session_id,
-            msg_type: "pong",
-        };
-        serde_json::to_string(&msg).ok()
-    }
-
-    /// Attempt to deserialize a text (JSON) WebSocket message from Genesys.
-    fn deserialize_text(&mut self, text: &str) -> Option<Vec<DeserializedOutput>> {
-        let message: GenesysMessageIn = serde_json::from_str(text).ok()?;
-        let msg_type = message.msg_type.as_deref().unwrap_or("");
-
-        match msg_type {
-            "open" => {
-                // Track the session ID.
-                if let Some(id) = &message.id {
-                    debug!("Genesys: session opened, id={}", id);
-                    self.session_id = Some(id.clone());
-                } else {
-                    debug!("Genesys: session opened (no id)");
+    fn deserialize_message(
+        &mut self,
+        message: GenesysMessage,
+    ) -> Result<Deserialized, SerializerError> {
+        Ok(match message {
+            GenesysMessage::Open { id, parameters } => {
+                if id.is_some() {
+                    self.session_id = id;
                 }
-
-                let session_id = self.session_id.clone().unwrap_or_default();
-
-                // Build the "opened" response to send back.
-                let opened_response = self.build_opened_response(&session_id);
-
-                // Produce an InputTransportMessageFrame with session metadata.
-                let json = serde_json::json!({
+                let session_id = self.session_id.as_deref().unwrap_or_default();
+                debug!(session_id, "Genesys: session opened");
+                let opened = OpenedParameters {
+                    start_paused: false,
+                    media: [MediaFormat {
+                        kind: "audio",
+                        format: "PCML",
+                        channels: ["external"],
+                        rate: self.params.genesys_sample_rate,
+                    }],
+                };
+                Deserialized::frame(InputTransportMessageFrame::new(json!({
                     "type": "genesys_open",
                     "session_id": session_id,
-                    "parameters": message.parameters.as_ref().map(|p| {
-                        serde_json::json!({
-                            "organization_id": p.organization_id,
-                            "conversation_id": p.conversation_id,
-                        })
-                    }),
-                });
-                let frame = FrameEnum::InputTransportMessage(InputTransportMessageFrame::new(json));
-
-                let mut outputs = vec![DeserializedOutput::Frame(frame)];
-
-                // Also queue the "opened" response.
-                if let Some(resp) = opened_response {
-                    outputs.push(DeserializedOutput::Response(SerializedFrame::Text(resp)));
-                }
-
-                Some(outputs)
+                    "parameters": parameters.map(|p| json!({
+                        "organization_id": p.organization_id,
+                        "conversation_id": p.conversation_id,
+                    })),
+                })))
+                .with_replies(Self::reply(session_id, "opened", Some(opened)))
             }
-            "close" => {
-                let session_id = message
-                    .id
+            GenesysMessage::Close { id, parameters } => {
+                let session_id = id
                     .as_deref()
                     .or(self.session_id.as_deref())
-                    .unwrap_or("");
-                debug!("Genesys: session closing, id={}", session_id);
-
-                // Build the "closed" response.
-                let closed_response = self.build_closed_response(session_id);
-
-                let json = serde_json::json!({
+                    .unwrap_or_default();
+                debug!(session_id, "Genesys: session closing");
+                Deserialized::frame(InputTransportMessageFrame::new(json!({
                     "type": "genesys_close",
                     "session_id": session_id,
-                    "reason": message.parameters.as_ref().and_then(|p| p.reason.clone()),
-                });
-                let frame = FrameEnum::InputTransportMessage(InputTransportMessageFrame::new(json));
-
-                let mut outputs = vec![DeserializedOutput::Frame(frame)];
-
-                if let Some(resp) = closed_response {
-                    outputs.push(DeserializedOutput::Response(SerializedFrame::Text(resp)));
-                }
-
-                Some(outputs)
+                    "reason": parameters.reason,
+                })))
+                .with_replies(Self::reply(session_id, "closed", None))
             }
-            "ping" => {
-                let session_id = message
-                    .id
+            GenesysMessage::Ping { id } => {
+                let session_id = id
                     .as_deref()
                     .or(self.session_id.as_deref())
-                    .unwrap_or("");
-                debug!("Genesys: ping received, id={}", session_id);
-
-                self.build_pong_response(session_id)
-                    .map(|resp| vec![DeserializedOutput::Response(SerializedFrame::Text(resp))])
+                    .unwrap_or_default();
+                Deserialized::default().with_replies(Self::reply(session_id, "pong", None))
             }
-            "update" => {
-                // Check for DTMF in parameters.
-                if let Some(params) = &message.parameters {
-                    if let Some(dtmf) = &params.dtmf {
-                        if let Some(digit_str) = &dtmf.digit {
-                            debug!("Genesys: DTMF digit={}", digit_str);
-                            if let Some(entry) = Self::parse_dtmf_digit(digit_str) {
-                                return Some(vec![DeserializedOutput::Frame(
-                                    FrameEnum::OutputDTMF(OutputDTMFFrame::new(entry)),
-                                )]);
-                            } else {
-                                warn!("Genesys: unknown DTMF digit '{}'", digit_str);
-                                return None;
-                            }
-                        }
-                    }
+            GenesysMessage::Update { parameters } => {
+                match parameters.dtmf.and_then(|dtmf| dtmf.digit) {
+                    Some(digit) => wire::dtmf_frame(&digit)?,
+                    None => self.lifecycle_frame("genesys_update"),
                 }
-                debug!("Genesys: update event received (non-DTMF)");
-                let json = serde_json::json!({
-                    "type": "genesys_update",
-                    "session_id": self.session_id,
-                });
-                Some(vec![DeserializedOutput::Frame(
-                    FrameEnum::InputTransportMessage(InputTransportMessageFrame::new(json)),
-                )])
             }
-            "pause" => {
-                debug!("Genesys: pause event received");
-                let json = serde_json::json!({
-                    "type": "genesys_pause",
-                    "session_id": self.session_id,
-                });
-                Some(vec![DeserializedOutput::Frame(
-                    FrameEnum::InputTransportMessage(InputTransportMessageFrame::new(json)),
-                )])
-            }
-            "resume" => {
-                debug!("Genesys: resume event received");
-                let json = serde_json::json!({
-                    "type": "genesys_resume",
-                    "session_id": self.session_id,
-                });
-                Some(vec![DeserializedOutput::Frame(
-                    FrameEnum::InputTransportMessage(InputTransportMessageFrame::new(json)),
-                )])
-            }
-            "disconnect" => {
-                debug!("Genesys: disconnect event received");
-                let json = serde_json::json!({
-                    "type": "genesys_disconnect",
-                    "session_id": self.session_id,
-                });
-                Some(vec![DeserializedOutput::Frame(
-                    FrameEnum::InputTransportMessage(InputTransportMessageFrame::new(json)),
-                )])
-            }
-            other => {
-                if !other.is_empty() {
-                    debug!("Genesys: unhandled event type '{}'", other);
-                }
-                None
-            }
-        }
-    }
-
-    /// Attempt to deserialize a binary (audio) WebSocket message from Genesys.
-    fn deserialize_binary(&self, data: &[u8]) -> Option<FrameEnum> {
-        if data.is_empty() {
-            return None;
-        }
-
-        // Genesys sends raw 16-bit linear PCM audio bytes.
-        // Resample from Genesys rate to pipeline rate if needed.
-        let resampled = resample_linear(
-            data,
-            self.params.genesys_sample_rate,
-            self.params.sample_rate,
-        );
-        if resampled.is_empty() {
-            return None;
-        }
-
-        Some(FrameEnum::InputAudioRaw(InputAudioRawFrame::new(
-            resampled,
-            self.params.sample_rate,
-            1, // Genesys AudioHook sends mono audio
-        )))
+            GenesysMessage::Pause => self.lifecycle_frame("genesys_pause"),
+            GenesysMessage::Resume => self.lifecycle_frame("genesys_resume"),
+            GenesysMessage::Disconnect => self.lifecycle_frame("genesys_disconnect"),
+            GenesysMessage::Unknown => Deserialized::default(),
+        })
     }
 }
 
@@ -557,247 +315,50 @@ impl Default for GenesysFrameSerializer {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Internal helper: deserialized output can be a frame or a response to send
-// ---------------------------------------------------------------------------
-
-/// Output from text deserialization: either a frame for the pipeline or a
-/// protocol response to send back over the WebSocket.
-enum DeserializedOutput {
-    /// A frame to deliver to the pipeline.
-    Frame(FrameEnum),
-    /// A response message to send back to Genesys.
-    Response(SerializedFrame),
-}
-
-// ---------------------------------------------------------------------------
-// FrameSerializer implementation
-// ---------------------------------------------------------------------------
-
 impl FrameSerializer for GenesysFrameSerializer {
-    fn setup(&mut self) {}
-
     fn serialize(&self, frame: &FrameEnum) -> Option<SerializedFrame> {
         match frame {
-            // InterruptionFrame -> no specific wire message for Genesys
-            // (Genesys does not have a "clear" command like Twilio/Vonage;
-            //  interruptions are handled by stopping audio output.)
-            FrameEnum::Interruption(_) => None,
-            // OutputAudioRawFrame -> raw binary PCM
-            FrameEnum::OutputAudioRaw(audio_frame) => {
-                let pcm = &audio_frame.audio.audio;
-                if pcm.is_empty() {
-                    return None;
-                }
-
-                // Resample from pipeline rate to Genesys rate if needed.
-                let resampled = resample_linear(
-                    pcm,
-                    audio_frame.audio.sample_rate,
+            FrameEnum::OutputAudioRaw(audio) => {
+                let pcm = resample_linear(
+                    &audio.audio.audio,
+                    audio.audio.sample_rate,
                     self.params.genesys_sample_rate,
                 );
-                if resampled.is_empty() {
-                    return None;
-                }
-
-                Some(SerializedFrame::Binary(resampled))
+                (!pcm.is_empty()).then(|| SerializedFrame::Binary(pcm.into_owned()))
             }
-            // OutputTransportMessageFrame -> JSON text
-            FrameEnum::OutputTransportMessage(msg_frame) => {
-                let json_str = serde_json::to_string(&msg_frame.message).ok()?;
-                Some(SerializedFrame::Text(json_str))
-            }
-            // EndFrame and CancelFrame are ignored (lifecycle managed via protocol).
-            FrameEnum::End(_) | FrameEnum::Cancel(_) => None,
-            other => {
-                warn!("GenesysFrameSerializer: unsupported frame type '{}'", other);
-                None
-            }
+            FrameEnum::OutputTransportMessage(message) => wire::json_text(&message.message),
+            // AudioHook has no command to clear queued audio, and the session
+            // lifecycle is driven by Genesys.
+            _ => None,
         }
     }
 
-    fn deserialize(&self, data: &[u8]) -> Option<FrameEnum> {
-        // The FrameSerializer trait returns a single frame. For the Genesys
-        // protocol, some events (open, close, ping) require sending a response
-        // back. Since the trait only returns frames for the pipeline, protocol
-        // responses are not emitted here. Users should call
-        // `deserialize_with_responses()` for full protocol handling.
-        //
-        // For the standard trait: try text first, fall back to binary audio.
-        if let Ok(text) = std::str::from_utf8(data) {
-            if serde_json::from_str::<serde_json::Value>(text).is_ok() {
-                // Use a mutable borrow workaround: since the trait method takes
-                // &self, we cannot mutate session_id here. The session_id
-                // tracking requires `deserialize_with_responses()` which takes
-                // &mut self. For the trait-based path, we parse and return the
-                // frame without session tracking or protocol responses.
-                return self.deserialize_text_immutable(text);
-            }
-        }
-
-        // Binary audio data (raw PCM).
-        self.deserialize_binary(data)
-    }
-}
-
-impl GenesysFrameSerializer {
-    /// Deserialize a WebSocket message with full protocol support.
-    ///
-    /// Unlike the `FrameSerializer::deserialize()` trait method, this takes
-    /// `&mut self` to track session state and returns both pipeline frames
-    /// and protocol response messages that should be sent back to Genesys.
-    ///
-    /// Returns a tuple of:
-    /// - `Vec<FrameEnum>`: Frames to push into the pipeline.
-    /// - `Vec<SerializedFrame>`: Protocol responses to send back over WebSocket.
-    pub fn deserialize_with_responses(
-        &mut self,
-        data: &[u8],
-    ) -> (Vec<FrameEnum>, Vec<SerializedFrame>) {
-        // Try text (JSON) first.
-        if let Ok(text) = std::str::from_utf8(data) {
-            if serde_json::from_str::<serde_json::Value>(text).is_ok() {
-                if let Some(outputs) = self.deserialize_text(text) {
-                    let mut frames = Vec::new();
-                    let mut responses = Vec::new();
-                    for output in outputs {
-                        match output {
-                            DeserializedOutput::Frame(f) => frames.push(f),
-                            DeserializedOutput::Response(r) => responses.push(r),
-                        }
-                    }
-                    return (frames, responses);
-                }
-                return (Vec::new(), Vec::new());
-            }
-        }
-
-        // Binary audio data.
-        if let Some(frame) = self.deserialize_binary(data) {
-            (vec![frame], Vec::new())
-        } else {
-            (Vec::new(), Vec::new())
-        }
-    }
-
-    /// Immutable text deserialization for the trait-based path.
-    ///
-    /// Parses JSON events and returns frames without mutating session state
-    /// or generating protocol responses.
-    fn deserialize_text_immutable(&self, text: &str) -> Option<FrameEnum> {
-        let message: GenesysMessageIn = serde_json::from_str(text).ok()?;
-        let msg_type = message.msg_type.as_deref().unwrap_or("");
-
-        match msg_type {
-            "open" => {
-                let session_id = message.id.unwrap_or_default();
-                debug!("Genesys: session opened, id={}", session_id);
-
-                let json = serde_json::json!({
-                    "type": "genesys_open",
-                    "session_id": session_id,
-                    "parameters": message.parameters.as_ref().map(|p| {
-                        serde_json::json!({
-                            "organization_id": p.organization_id,
-                            "conversation_id": p.conversation_id,
-                        })
-                    }),
-                });
-                Some(FrameEnum::InputTransportMessage(
-                    InputTransportMessageFrame::new(json),
-                ))
-            }
-            "close" => {
-                let session_id = message
-                    .id
-                    .as_deref()
-                    .or(self.session_id.as_deref())
-                    .unwrap_or("");
-                debug!("Genesys: session closing, id={}", session_id);
-
-                let json = serde_json::json!({
-                    "type": "genesys_close",
-                    "session_id": session_id,
-                    "reason": message.parameters.as_ref().and_then(|p| p.reason.clone()),
-                });
-                Some(FrameEnum::InputTransportMessage(
-                    InputTransportMessageFrame::new(json),
-                ))
-            }
-            "ping" => {
-                debug!("Genesys: ping received (trait path, no pong sent)");
-                None
-            }
-            "update" => {
-                if let Some(params) = &message.parameters {
-                    if let Some(dtmf) = &params.dtmf {
-                        if let Some(digit_str) = &dtmf.digit {
-                            debug!("Genesys: DTMF digit={}", digit_str);
-                            if let Some(entry) = Self::parse_dtmf_digit(digit_str) {
-                                return Some(FrameEnum::OutputDTMF(OutputDTMFFrame::new(entry)));
-                            } else {
-                                warn!("Genesys: unknown DTMF digit '{}'", digit_str);
-                                return None;
-                            }
-                        }
-                    }
-                }
-                debug!("Genesys: update event received (non-DTMF)");
-                let json = serde_json::json!({
-                    "type": "genesys_update",
-                    "session_id": self.session_id,
-                });
-                Some(FrameEnum::InputTransportMessage(
-                    InputTransportMessageFrame::new(json),
-                ))
-            }
-            "pause" => {
-                debug!("Genesys: pause event received");
-                let json = serde_json::json!({
-                    "type": "genesys_pause",
-                    "session_id": self.session_id,
-                });
-                Some(FrameEnum::InputTransportMessage(
-                    InputTransportMessageFrame::new(json),
-                ))
-            }
-            "resume" => {
-                debug!("Genesys: resume event received");
-                let json = serde_json::json!({
-                    "type": "genesys_resume",
-                    "session_id": self.session_id,
-                });
-                Some(FrameEnum::InputTransportMessage(
-                    InputTransportMessageFrame::new(json),
-                ))
-            }
-            "disconnect" => {
-                debug!("Genesys: disconnect event received");
-                let json = serde_json::json!({
-                    "type": "genesys_disconnect",
-                    "session_id": self.session_id,
-                });
-                Some(FrameEnum::InputTransportMessage(
-                    InputTransportMessageFrame::new(json),
-                ))
-            }
-            other => {
-                if !other.is_empty() {
-                    debug!("Genesys: unhandled event type '{}'", other);
-                }
-                None
-            }
+    fn deserialize(&mut self, data: WireData<'_>) -> Result<Deserialized, SerializerError> {
+        match data {
+            WireData::Binary(pcm) => Ok(wire::pcm_audio(
+                pcm,
+                self.params.genesys_sample_rate,
+                self.params.sample_rate,
+            )),
+            WireData::Text(text) => self.deserialize_message(serde_json::from_str(text)?),
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frames::*;
+    use crate::serializers::testing::{decode, decode_binary, decode_text};
+
+    /// Decode a message into its frames and protocol replies.
+    fn decode_all(
+        serializer: &mut GenesysFrameSerializer,
+        data: WireData<'_>,
+    ) -> (Vec<FrameEnum>, Vec<SerializedFrame>) {
+        let decoded = serializer.deserialize(data).expect("message should decode");
+        (decoded.frames, decoded.replies)
+    }
 
     // -----------------------------------------------------------------------
     // Constructor tests
@@ -845,75 +406,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Resampler tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_resample_same_rate() {
-        let input = vec![0u8, 0, 1, 0, 2, 0]; // three samples
-        let output = resample_linear(&input, 16000, 16000);
-        assert_eq!(output, input);
-    }
-
-    #[test]
-    fn test_resample_upsample_doubles() {
-        // 2 samples at 8000 Hz -> should produce 4 samples at 16000 Hz.
-        let samples: Vec<i16> = vec![0, 1000];
-        let input: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-
-        let output = resample_linear(&input, 8000, 16000);
-        let out_samples: Vec<i16> = output
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes)
-            .collect();
-
-        assert_eq!(out_samples.len(), 4);
-        assert_eq!(out_samples[0], 0);
-        assert_eq!(out_samples[3], 1000);
-        // Middle samples should be interpolated.
-        assert!(out_samples[1] > 0 && out_samples[1] < 1000);
-        assert!(out_samples[2] > 0 && out_samples[2] < 1000);
-    }
-
-    #[test]
-    fn test_resample_downsample_halves() {
-        // 4 samples at 16000 Hz -> should produce 2 samples at 8000 Hz.
-        let samples: Vec<i16> = vec![0, 500, 1000, 1500];
-        let input: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-
-        let output = resample_linear(&input, 16000, 8000);
-        let out_samples: Vec<i16> = output
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes)
-            .collect();
-
-        assert_eq!(out_samples.len(), 2);
-        assert_eq!(out_samples[0], 0);
-        assert_eq!(out_samples[1], 1500);
-    }
-
-    #[test]
-    fn test_resample_empty_input() {
-        let output = resample_linear(&[], 8000, 16000);
-        assert!(output.is_empty());
-    }
-
-    #[test]
-    fn test_resample_single_sample() {
-        let samples: Vec<i16> = vec![500];
-        let input: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        // Single sample (2 bytes < 4): no interpolation possible, returned as-is.
-        let output = resample_linear(&input, 8000, 16000);
-        assert_eq!(output, input);
-    }
-
-    // -----------------------------------------------------------------------
     // Helper constructors
     // -----------------------------------------------------------------------
 
@@ -940,22 +432,28 @@ mod tests {
 
     #[test]
     fn test_deserialize_open_event_trait() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"session-abc","type":"open","position":"start","parameters":{"organizationId":"org-1","conversationId":"conv-1","participant":{"id":"part-1"},"media":[{"type":"audio","format":"PCMU","channels":["external"],"rate":8000}]}}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
-        let msg = match &frame {
-            FrameEnum::InputTransportMessage(inner) => inner,
-            other => panic!("expected InputTransportMessageFrame, got {other}"),
+        let (frames, _) = decode_all(&mut serializer, WireData::Text(json));
+        let msg = match &frames[..] {
+            [FrameEnum::InputTransportMessage(inner)] => inner,
+            other => panic!("expected one InputTransportMessageFrame, got {other:?}"),
         };
-        assert_eq!(msg.message["type"], "genesys_open");
-        assert_eq!(msg.message["session_id"], "session-abc");
+        assert_eq!(
+            msg.message,
+            serde_json::json!({
+                "type": "genesys_open",
+                "session_id": "session-abc",
+                "parameters": {"organization_id": "org-1", "conversation_id": "conv-1"},
+            })
+        );
     }
 
     #[test]
     fn test_deserialize_open_event_with_responses() {
         let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"session-abc","type":"open","parameters":{"organizationId":"org-1","conversationId":"conv-1","media":[{"type":"audio","format":"PCMU","channels":["external"],"rate":8000}]}}"#;
-        let (frames, responses) = serializer.deserialize_with_responses(json.as_bytes());
+        let (frames, responses) = decode_all(&mut serializer, WireData::Text(json));
 
         // Should produce a frame and an "opened" response.
         assert_eq!(frames.len(), 1);
@@ -987,7 +485,7 @@ mod tests {
     fn test_deserialize_open_event_no_id() {
         let mut serializer = make_serializer();
         let json = r#"{"version":"2","type":"open","parameters":{}}"#;
-        let (frames, responses) = serializer.deserialize_with_responses(json.as_bytes());
+        let (frames, responses) = decode_all(&mut serializer, WireData::Text(json));
 
         assert_eq!(frames.len(), 1);
         assert_eq!(responses.len(), 1);
@@ -1005,13 +503,13 @@ mod tests {
 
     #[test]
     fn test_deserialize_close_event_trait() {
-        let serializer = make_serializer_with_session("session-xyz");
+        let mut serializer = make_serializer_with_session("session-xyz");
         let json =
             r#"{"version":"2","id":"session-xyz","type":"close","parameters":{"reason":"end"}}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
-        let msg = match &frame {
-            FrameEnum::InputTransportMessage(inner) => inner,
-            other => panic!("expected InputTransportMessageFrame, got {other}"),
+        let (frames, _) = decode_all(&mut serializer, WireData::Text(json));
+        let msg = match &frames[..] {
+            [FrameEnum::InputTransportMessage(inner)] => inner,
+            other => panic!("expected one InputTransportMessageFrame, got {other:?}"),
         };
         assert_eq!(msg.message["type"], "genesys_close");
         assert_eq!(msg.message["session_id"], "session-xyz");
@@ -1025,7 +523,7 @@ mod tests {
 
         let json =
             r#"{"version":"2","id":"session-xyz","type":"close","parameters":{"reason":"end"}}"#;
-        let (frames, responses) = serializer.deserialize_with_responses(json.as_bytes());
+        let (frames, responses) = decode_all(&mut serializer, WireData::Text(json));
 
         assert_eq!(frames.len(), 1);
         assert_eq!(responses.len(), 1);
@@ -1049,12 +547,12 @@ mod tests {
 
     #[test]
     fn test_deserialize_close_event_no_reason() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"s1","type":"close","parameters":{}}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
-        let msg = match &frame {
-            FrameEnum::InputTransportMessage(inner) => inner,
-            other => panic!("expected InputTransportMessageFrame, got {other}"),
+        let (frames, _) = decode_all(&mut serializer, WireData::Text(json));
+        let msg = match &frames[..] {
+            [FrameEnum::InputTransportMessage(inner)] => inner,
+            other => panic!("expected one InputTransportMessageFrame, got {other:?}"),
         };
         assert_eq!(msg.message["type"], "genesys_close");
         assert!(msg.message["reason"].is_null());
@@ -1065,21 +563,12 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_deserialize_ping_trait_returns_none() {
-        let serializer = make_serializer();
-        let json = r#"{"version":"2","id":"session-1","type":"ping"}"#;
-        // Trait-based path cannot send pong, returns None.
-        let result = serializer.deserialize(json.as_bytes());
-        assert!(result.is_none());
-    }
-
-    #[test]
     fn test_deserialize_ping_with_responses() {
         let mut serializer = make_serializer();
         serializer.set_session_id("session-1".to_string());
 
         let json = r#"{"version":"2","id":"session-1","type":"ping"}"#;
-        let (frames, responses) = serializer.deserialize_with_responses(json.as_bytes());
+        let (frames, responses) = decode_all(&mut serializer, WireData::Text(json));
 
         // Ping produces no pipeline frames, only a pong response.
         assert!(frames.is_empty());
@@ -1101,63 +590,33 @@ mod tests {
 
     #[test]
     fn test_deserialize_dtmf_update() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"s1","type":"update","parameters":{"dtmf":{"digit":"5","durationMs":250}}}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let dtmf = match &frame {
-            FrameEnum::OutputDTMF(inner) => inner,
-            other => panic!("expected OutputDTMFFrame, got {other}"),
+            FrameEnum::InputDTMF(inner) => inner,
+            other => panic!("expected InputDTMFFrame, got {other}"),
         };
         assert_eq!(dtmf.button, KeypadEntry::Five);
     }
 
     #[test]
-    fn test_deserialize_dtmf_all_digits() {
-        let serializer = make_serializer();
-        let digits_and_entries = [
-            ("0", KeypadEntry::Zero),
-            ("1", KeypadEntry::One),
-            ("2", KeypadEntry::Two),
-            ("3", KeypadEntry::Three),
-            ("4", KeypadEntry::Four),
-            ("5", KeypadEntry::Five),
-            ("6", KeypadEntry::Six),
-            ("7", KeypadEntry::Seven),
-            ("8", KeypadEntry::Eight),
-            ("9", KeypadEntry::Nine),
-            ("#", KeypadEntry::Pound),
-            ("*", KeypadEntry::Star),
-        ];
-
-        for (digit, expected) in &digits_and_entries {
-            let json = format!(
-                r#"{{"version":"2","id":"s1","type":"update","parameters":{{"dtmf":{{"digit":"{}"}}}}}}"#,
-                digit
-            );
-            let frame = serializer.deserialize(json.as_bytes()).unwrap();
-            let dtmf = match &frame {
-                FrameEnum::OutputDTMF(inner) => inner,
-                other => panic!("expected OutputDTMFFrame, got {other}"),
-            };
-            assert_eq!(dtmf.button, *expected, "Failed for digit '{}'", digit);
-        }
-    }
-
-    #[test]
     fn test_deserialize_dtmf_invalid_digit() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json =
             r#"{"version":"2","id":"s1","type":"update","parameters":{"dtmf":{"digit":"A"}}}"#;
-        let result = serializer.deserialize(json.as_bytes());
-        assert!(result.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Dtmf(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_dtmf_no_digit_field() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"s1","type":"update","parameters":{"dtmf":{}}}"#;
         // No digit field -- falls through to non-DTMF update.
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let msg = match &frame {
             FrameEnum::InputTransportMessage(inner) => inner,
             other => panic!("expected InputTransportMessageFrame, got {other}"),
@@ -1169,13 +628,13 @@ mod tests {
     fn test_deserialize_dtmf_with_responses() {
         let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"s1","type":"update","parameters":{"dtmf":{"digit":"9","durationMs":200}}}"#;
-        let (frames, responses) = serializer.deserialize_with_responses(json.as_bytes());
+        let (frames, responses) = decode_all(&mut serializer, WireData::Text(json));
 
         assert_eq!(frames.len(), 1);
         assert!(responses.is_empty());
         let dtmf = match &frames[0] {
-            FrameEnum::OutputDTMF(f) => f,
-            other => panic!("expected OutputDTMFFrame, got {other}"),
+            FrameEnum::InputDTMF(f) => f,
+            other => panic!("expected InputDTMFFrame, got {other}"),
         };
         assert_eq!(dtmf.button, KeypadEntry::Nine);
     }
@@ -1186,9 +645,9 @@ mod tests {
 
     #[test]
     fn test_deserialize_pause_event() {
-        let serializer = make_serializer_with_session("s1");
+        let mut serializer = make_serializer_with_session("s1");
         let json = r#"{"version":"2","id":"s1","type":"pause"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let msg = match &frame {
             FrameEnum::InputTransportMessage(inner) => inner,
             other => panic!("expected InputTransportMessageFrame, got {other}"),
@@ -1198,9 +657,9 @@ mod tests {
 
     #[test]
     fn test_deserialize_resume_event() {
-        let serializer = make_serializer_with_session("s1");
+        let mut serializer = make_serializer_with_session("s1");
         let json = r#"{"version":"2","id":"s1","type":"resume"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let msg = match &frame {
             FrameEnum::InputTransportMessage(inner) => inner,
             other => panic!("expected InputTransportMessageFrame, got {other}"),
@@ -1210,9 +669,9 @@ mod tests {
 
     #[test]
     fn test_deserialize_disconnect_event() {
-        let serializer = make_serializer_with_session("s1");
+        let mut serializer = make_serializer_with_session("s1");
         let json = r#"{"version":"2","id":"s1","type":"disconnect"}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let msg = match &frame {
             FrameEnum::InputTransportMessage(inner) => inner,
             other => panic!("expected InputTransportMessageFrame, got {other}"),
@@ -1226,13 +685,13 @@ mod tests {
 
     #[test]
     fn test_deserialize_binary_audio_same_rate() {
-        let serializer = make_serializer_with_rates(16000, 16000);
+        let mut serializer = make_serializer_with_rates(16000, 16000);
 
         // Create 160 samples of PCM at 16kHz (10ms of audio).
         let samples: Vec<i16> = (0..160).map(|i| (i * 100) as i16).collect();
         let pcm_bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
 
-        let frame = serializer.deserialize(&pcm_bytes).unwrap();
+        let frame = decode_binary(&mut serializer, &pcm_bytes).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -1246,13 +705,13 @@ mod tests {
     #[test]
     fn test_deserialize_binary_audio_with_resampling() {
         // Genesys at 8kHz, pipeline at 16kHz
-        let serializer = make_serializer_with_rates(8000, 16000);
+        let mut serializer = make_serializer_with_rates(8000, 16000);
 
         // 80 PCM samples at 8kHz (10ms).
         let samples: Vec<i16> = (0..80).map(|i| (i * 100) as i16).collect();
         let pcm_bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
 
-        let frame = serializer.deserialize(&pcm_bytes).unwrap();
+        let frame = decode_binary(&mut serializer, &pcm_bytes).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -1265,8 +724,8 @@ mod tests {
 
     #[test]
     fn test_deserialize_binary_audio_empty() {
-        let serializer = make_serializer();
-        let result = serializer.deserialize(&[]);
+        let mut serializer = make_serializer();
+        let result = decode_binary(&mut serializer, &[]);
         assert!(result.is_none());
     }
 
@@ -1276,37 +735,39 @@ mod tests {
 
     #[test]
     fn test_deserialize_unknown_event() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"s1","type":"unknown_event"}"#;
-        let result = serializer.deserialize(json.as_bytes());
+        let result = decode_text(&mut serializer, json);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_deserialize_invalid_json_treated_as_audio() {
-        let serializer = make_serializer();
-        // Not valid JSON and not valid UTF-8-as-JSON: treated as binary audio.
-        let result = serializer.deserialize(b"not json at all");
-        // "not json at all" is 15 bytes, which is valid binary data.
-        assert!(result.is_some());
-        assert!(matches!(&result.unwrap(), FrameEnum::InputAudioRaw(_)));
+        let mut serializer = make_serializer();
+        // A text message is a protocol message, never audio.
+        assert!(matches!(
+            serializer.deserialize(WireData::Text("not json at all")),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_empty_json_object() {
-        let serializer = make_serializer();
-        let json = r#"{}"#;
-        // Empty JSON with no type field -> falls through to unhandled (empty string).
-        let result = serializer.deserialize(json.as_bytes());
-        assert!(result.is_none());
+        let mut serializer = make_serializer();
+        assert!(matches!(
+            serializer.deserialize(WireData::Text("{}")),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_json_missing_type() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"s1"}"#;
-        let result = serializer.deserialize(json.as_bytes());
-        assert!(result.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -1414,7 +875,7 @@ mod tests {
     #[test]
     fn test_audio_roundtrip_same_rate() {
         // Serialize OutputAudioRawFrame -> binary, then deserialize back.
-        let serializer = make_serializer_with_rates(16000, 16000);
+        let mut serializer = make_serializer_with_rates(16000, 16000);
 
         let original_samples: Vec<i16> = vec![0, 1000, -1000, 5000, -5000, 10000, -10000];
         let pcm: Vec<u8> = original_samples
@@ -1423,15 +884,10 @@ mod tests {
             .collect();
         let frame = FrameEnum::from(OutputAudioRawFrame::new(pcm.clone(), 16000, 1));
 
-        // Serialize.
         let serialized = serializer.serialize(&frame).unwrap();
-        let bytes = match &serialized {
-            SerializedFrame::Binary(b) => b.as_slice(),
-            SerializedFrame::Text(_) => panic!("expected binary"),
-        };
+        assert!(matches!(serialized, SerializedFrame::Binary(_)));
 
-        // Deserialize.
-        let deserialized = serializer.deserialize(bytes).unwrap();
+        let deserialized = decode(&mut serializer, (&serialized).into()).unwrap();
         let audio = match &deserialized {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -1439,25 +895,14 @@ mod tests {
 
         assert_eq!(audio.audio.sample_rate, 16000);
         assert_eq!(audio.audio.num_channels, 1);
-
         // PCM passthrough at same rate: exact match.
-        let decoded_samples: Vec<i16> = audio
-            .audio
-            .audio
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(i16::from_le_bytes)
-            .collect();
-
-        assert_eq!(decoded_samples, original_samples);
+        assert_eq!(audio.audio.audio, pcm);
     }
 
     #[test]
     fn test_audio_roundtrip_with_resampling() {
         // Pipeline at 16kHz, Genesys at 8kHz.
-        let serializer = make_serializer_with_rates(8000, 16000);
+        let mut serializer = make_serializer_with_rates(8000, 16000);
 
         let original_samples: Vec<i16> = (0..160).map(|i| (i * 100) as i16).collect();
         let pcm: Vec<u8> = original_samples
@@ -1477,7 +922,7 @@ mod tests {
         assert_eq!(bytes.len(), 160);
 
         // Deserialize.
-        let deserialized = serializer.deserialize(&bytes).unwrap();
+        let deserialized = decode_binary(&mut serializer, &bytes).unwrap();
         let audio = match &deserialized {
             FrameEnum::InputAudioRaw(inner) => inner,
             other => panic!("expected InputAudioRawFrame, got {other}"),
@@ -1499,7 +944,7 @@ mod tests {
         assert!(serializer.session_id().is_none());
 
         let json = r#"{"version":"2","id":"new-session-id","type":"open","parameters":{}}"#;
-        let (_frames, _responses) = serializer.deserialize_with_responses(json.as_bytes());
+        let (_frames, _responses) = decode_all(&mut serializer, WireData::Text(json));
 
         assert_eq!(serializer.session_id(), Some("new-session-id"));
     }
@@ -1509,12 +954,12 @@ mod tests {
         let mut serializer = make_serializer();
         // First open to set session ID.
         let open = r#"{"version":"2","id":"sess-42","type":"open","parameters":{}}"#;
-        serializer.deserialize_with_responses(open.as_bytes());
+        decode_all(&mut serializer, WireData::Text(open));
 
         // Now close using the tracked session ID.
         let close =
             r#"{"version":"2","id":"sess-42","type":"close","parameters":{"reason":"completed"}}"#;
-        let (_frames, responses) = serializer.deserialize_with_responses(close.as_bytes());
+        let (_frames, responses) = decode_all(&mut serializer, WireData::Text(close));
 
         assert_eq!(responses.len(), 1);
         let resp_text = match &responses[0] {
@@ -1532,7 +977,7 @@ mod tests {
         serializer.set_session_id("sess-ping".to_string());
 
         let json = r#"{"version":"2","id":"sess-ping","type":"ping"}"#;
-        let (_frames, responses) = serializer.deserialize_with_responses(json.as_bytes());
+        let (_frames, responses) = decode_all(&mut serializer, WireData::Text(json));
 
         assert_eq!(responses.len(), 1);
         let resp_text = match &responses[0] {
@@ -1542,111 +987,6 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&resp_text).unwrap();
         assert_eq!(parsed["id"], "sess-ping");
         assert_eq!(parsed["type"], "pong");
-    }
-
-    // -----------------------------------------------------------------------
-    // Protocol response generation tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_build_opened_response() {
-        let serializer = make_serializer();
-        let resp = serializer.build_opened_response("test-id").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
-
-        assert_eq!(parsed["version"], "2");
-        assert_eq!(parsed["id"], "test-id");
-        assert_eq!(parsed["type"], "opened");
-        assert_eq!(parsed["parameters"]["startPaused"], false);
-        assert_eq!(parsed["parameters"]["media"][0]["type"], "audio");
-        assert_eq!(parsed["parameters"]["media"][0]["format"], "PCML");
-        assert_eq!(parsed["parameters"]["media"][0]["rate"], 8000);
-        assert_eq!(parsed["parameters"]["media"][0]["channels"][0], "external");
-    }
-
-    #[test]
-    fn test_build_closed_response() {
-        let serializer = make_serializer();
-        let resp = serializer.build_closed_response("test-id").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
-
-        assert_eq!(parsed["version"], "2");
-        assert_eq!(parsed["id"], "test-id");
-        assert_eq!(parsed["type"], "closed");
-    }
-
-    #[test]
-    fn test_build_pong_response() {
-        let serializer = make_serializer();
-        let resp = serializer.build_pong_response("test-id").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
-
-        assert_eq!(parsed["version"], "2");
-        assert_eq!(parsed["id"], "test-id");
-        assert_eq!(parsed["type"], "pong");
-    }
-
-    // -----------------------------------------------------------------------
-    // DTMF parsing tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_parse_dtmf_all_digits() {
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("0"),
-            Some(KeypadEntry::Zero)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("1"),
-            Some(KeypadEntry::One)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("2"),
-            Some(KeypadEntry::Two)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("3"),
-            Some(KeypadEntry::Three)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("4"),
-            Some(KeypadEntry::Four)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("5"),
-            Some(KeypadEntry::Five)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("6"),
-            Some(KeypadEntry::Six)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("7"),
-            Some(KeypadEntry::Seven)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("8"),
-            Some(KeypadEntry::Eight)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("9"),
-            Some(KeypadEntry::Nine)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("#"),
-            Some(KeypadEntry::Pound)
-        );
-        assert_eq!(
-            GenesysFrameSerializer::parse_dtmf_digit("*"),
-            Some(KeypadEntry::Star)
-        );
-    }
-
-    #[test]
-    fn test_parse_dtmf_invalid() {
-        assert_eq!(GenesysFrameSerializer::parse_dtmf_digit("A"), None);
-        assert_eq!(GenesysFrameSerializer::parse_dtmf_digit(""), None);
-        assert_eq!(GenesysFrameSerializer::parse_dtmf_digit("10"), None);
     }
 
     // -----------------------------------------------------------------------
@@ -1667,9 +1007,9 @@ mod tests {
     #[test]
     fn test_deserialize_non_utf8_binary_as_audio() {
         // Non-UTF8 binary data should be treated as audio.
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let pcm_data: Vec<u8> = vec![0x00, 0x01, 0xFF, 0x7F]; // two 16-bit samples
-        let result = serializer.deserialize(&pcm_data);
+        let result = decode_binary(&mut serializer, &pcm_data);
         assert!(result.is_some());
         assert!(matches!(&result.unwrap(), FrameEnum::InputAudioRaw(_)));
     }
@@ -1698,7 +1038,7 @@ mod tests {
         let samples: Vec<i16> = vec![100, 200, 300, 400];
         let pcm_bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
 
-        let (frames, responses) = serializer.deserialize_with_responses(&pcm_bytes);
+        let (frames, responses) = decode_all(&mut serializer, WireData::Binary(&pcm_bytes));
         assert_eq!(frames.len(), 1);
         assert!(responses.is_empty());
 
@@ -1713,25 +1053,29 @@ mod tests {
     #[test]
     fn test_deserialize_with_responses_empty_data() {
         let mut serializer = make_serializer();
-        let (frames, responses) = serializer.deserialize_with_responses(&[]);
+        let (frames, responses) = decode_all(&mut serializer, WireData::Binary(&[]));
         assert!(frames.is_empty());
         assert!(responses.is_empty());
     }
 
     #[test]
     fn test_opened_response_sample_rate_matches_config() {
-        // Verify the opened response reflects the configured Genesys sample rate.
-        let serializer = make_serializer_with_rates(16000, 24000);
-        let resp = serializer.build_opened_response("s1").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        // The opened response reflects the configured Genesys sample rate.
+        let mut serializer = make_serializer_with_rates(16000, 24000);
+        let open = r#"{"version":"2","id":"s1","type":"open","parameters":{}}"#;
+        let (_frames, responses) = decode_all(&mut serializer, WireData::Text(open));
+        let SerializedFrame::Text(resp) = &responses[0] else {
+            panic!("expected text response");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(resp).unwrap();
         assert_eq!(parsed["parameters"]["media"][0]["rate"], 16000);
     }
 
     #[test]
     fn test_update_event_without_dtmf() {
-        let serializer = make_serializer();
+        let mut serializer = make_serializer();
         let json = r#"{"version":"2","id":"s1","type":"update","parameters":{}}"#;
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let msg = match &frame {
             FrameEnum::InputTransportMessage(inner) => inner,
             other => panic!("expected InputTransportMessageFrame, got {other}"),
@@ -1755,5 +1099,89 @@ mod tests {
         let cloned = params.clone();
         assert_eq!(cloned.genesys_sample_rate, 16000);
         assert_eq!(cloned.sample_rate, 24000);
+    }
+
+    #[test]
+    fn protocol_replies_are_wire_exact() {
+        let mut serializer = make_serializer();
+        let text = |reply: &str| vec![SerializedFrame::Text(reply.to_string())];
+
+        let open = r#"{"version":"2","id":"sess","type":"open","parameters":{}}"#;
+        let (_, replies) = decode_all(&mut serializer, WireData::Text(open));
+        assert_eq!(
+            replies,
+            text(
+                r#"{"version":"2","id":"sess","type":"opened","parameters":{"startPaused":false,"media":[{"type":"audio","format":"PCML","channels":["external"],"rate":8000}]}}"#
+            )
+        );
+
+        let ping = r#"{"version":"2","id":"sess","type":"ping"}"#;
+        let (frames, replies) = decode_all(&mut serializer, WireData::Text(ping));
+        assert!(frames.is_empty());
+        assert_eq!(
+            replies,
+            text(r#"{"version":"2","id":"sess","type":"pong"}"#)
+        );
+
+        let close = r#"{"version":"2","id":"sess","type":"close","parameters":{"reason":"end"}}"#;
+        let (_, replies) = decode_all(&mut serializer, WireData::Text(close));
+        assert_eq!(
+            replies,
+            text(r#"{"version":"2","id":"sess","type":"closed"}"#)
+        );
+    }
+
+    #[test]
+    fn a_ping_without_an_id_is_answered_for_the_open_session() {
+        let mut serializer = make_serializer_with_session("sess-7");
+        let (_, replies) = decode_all(&mut serializer, WireData::Text(r#"{"type":"ping"}"#));
+        assert_eq!(
+            replies,
+            vec![SerializedFrame::Text(
+                r#"{"version":"2","id":"sess-7","type":"pong"}"#.to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn binary_audio_that_reads_as_json_is_still_audio() {
+        let mut serializer = make_serializer_with_rates(16000, 16000);
+        // Two samples whose bytes spell the JSON number 1234.
+        let frame = decode_binary(&mut serializer, b"1234").unwrap();
+        let audio = match &frame {
+            FrameEnum::InputAudioRaw(inner) => inner,
+            other => panic!("expected InputAudioRawFrame, got {other}"),
+        };
+        assert_eq!(audio.audio.audio, b"1234");
+    }
+
+    #[test]
+    fn degenerate_audio_is_dropped_without_panicking() {
+        let pcm: Vec<u8> = [i16::MIN, i16::MAX, 0, 1]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+
+        // A frame that claims a zero sample rate carries no audio.
+        let serializer = make_serializer();
+        let frame = FrameEnum::from(OutputAudioRawFrame::new(pcm.clone(), 0, 1));
+        assert!(serializer.serialize(&frame).is_none());
+
+        // Neither side of the conversion may be zero.
+        let mut zero_pipeline = make_serializer_with_rates(8000, 0);
+        assert!(decode_binary(&mut zero_pipeline, &pcm).is_none());
+        let mut zero_wire = make_serializer_with_rates(0, 16000);
+        assert!(decode_binary(&mut zero_wire, &pcm).is_none());
+        let frame = FrameEnum::from(OutputAudioRawFrame::new(pcm.clone(), 16000, 1));
+        assert!(zero_wire.serialize(&frame).is_none());
+
+        // A trailing half sample is discarded.
+        let mut serializer = make_serializer_with_rates(16000, 16000);
+        let frame = decode_binary(&mut serializer, &pcm[..5]).unwrap();
+        let audio = match &frame {
+            FrameEnum::InputAudioRaw(inner) => inner,
+            other => panic!("expected InputAudioRawFrame, got {other}"),
+        };
+        assert_eq!(audio.audio.audio, &pcm[..4]);
     }
 }

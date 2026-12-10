@@ -48,7 +48,6 @@ use axum::routing::{get, post};
 use axum::Router;
 use pipecat::prelude::*;
 use pipecat::processors::aggregators::sentence::SentenceAggregator;
-use pipecat::serializers::twilio::enable_debug_audio;
 use pipecat::services::deepgram::DeepgramSTTService;
 use pipecat::services::elevenlabs::ElevenLabsTTSService;
 use pipecat::services::openai::OpenAILLMService;
@@ -242,15 +241,13 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     processors.push(Box::new(tts));
 
     // Step 3: Run the session (handles reader/writer tasks, lifecycle, shutdown)
-    session
-        .run(
-            processors,
-            SessionParams {
-                initial_messages: Some(initial_messages),
-                ..Default::default()
-            },
-        )
-        .await;
+    let params = SessionParams {
+        initial_messages: Some(initial_messages),
+        ..Default::default()
+    };
+    if let Err(error) = session.run(processors, params).await {
+        tracing::warn!(%error, "Call ended with an error");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -269,10 +266,6 @@ async fn main() {
                 .unwrap_or_else(|_| "debug,pipecat=trace".parse().unwrap()),
         )
         .init();
-
-    // Enable debug audio dumping -- writes raw PCM at multiple stages of the
-    // Twilio serializer to /tmp/pipecat_debug/ for offline analysis.
-    enable_debug_audio();
 
     // Load configuration from environment
     let state = AppState {

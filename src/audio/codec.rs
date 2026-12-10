@@ -1,145 +1,139 @@
 // Copyright (c) 2024-2026, Daily
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! ITU-T G.711 mu-law codec for telephony audio.
+//! G.711 companding and linear resampling for 16-bit little-endian PCM.
 //!
-//! Provides encoding and decoding between 16-bit linear PCM and 8-bit mu-law
-//! (PCMU) as defined in ITU-T G.711. Used by telephony serializers (Twilio,
-//! Exotel, Telnyx, Plivo) for 8kHz mu-law audio.
+//! The mu-law and A-law encoders are bit-exact with the Pipecat 1.18.0 wire
+//! format: a 16-bit sample is reduced to G.711's 14-bit (mu-law) or 13-bit
+//! (A-law) input with an arithmetic shift, so negative samples round down.
 
-/// Bias added before mu-law compression (ITU-T G.711).
-const MULAW_BIAS: i32 = 0x84; // 132
-/// Maximum linear magnitude before clipping.
-const MULAW_CLIP: i32 = 32635;
+use std::borrow::Cow;
 
-/// Encode a single 16-bit linear PCM sample to mu-law.
-///
-/// Implements the ITU-T G.711 mu-law companding algorithm.
-pub fn linear_to_mulaw(sample: i16) -> u8 {
-    let sign: i32 = if sample < 0 { 0x80 } else { 0x00 };
-    let mut magnitude = if sample < 0 {
-        -(sample as i32)
+const ULAW_ENDS: [u16; 8] = [0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff, 0x1fff];
+const ALAW_ENDS: [u16; 8] = [0x1f, 0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff];
+/// Bias added to the magnitude of a 16-bit mu-law sample.
+const ULAW_BIAS: i16 = 0x84;
+
+/// Encode one 16-bit linear sample as mu-law.
+pub fn linear_to_ulaw(sample: i16) -> u8 {
+    let sample = sample >> 2;
+    let magnitude = sample.unsigned_abs() + 0x21;
+    let segment = ULAW_ENDS.partition_point(|&end| end < magnitude);
+    let code = if segment == 8 {
+        0x7f
     } else {
-        sample as i32
+        ((segment as u8) << 4) | ((magnitude >> (segment + 1)) as u8 & 0x0f)
     };
-
-    if magnitude > MULAW_CLIP {
-        magnitude = MULAW_CLIP;
-    }
-    magnitude += MULAW_BIAS;
-
-    // Find the segment (exponent)
-    let mut exponent: i32 = 7;
-    let mut mask = 0x4000;
-    while exponent > 0 && (magnitude & mask) == 0 {
-        exponent -= 1;
-        mask >>= 1;
-    }
-
-    let mantissa = (magnitude >> (exponent + 3)) & 0x0F;
-    let mulaw_byte = sign | (exponent << 4) | mantissa;
-    !(mulaw_byte as u8)
+    code ^ if sample < 0 { 0x7f } else { 0xff }
 }
 
-/// Decode a single mu-law byte to a 16-bit linear PCM sample.
-///
-/// Implements the ITU-T G.711 mu-law decoding algorithm.
-pub fn mulaw_to_linear(mulaw_byte: u8) -> i16 {
-    let complement = !mulaw_byte as i32;
-    let sign = complement & 0x80;
-    let exponent = (complement >> 4) & 0x07;
-    let mantissa = complement & 0x0F;
-
-    let mut magnitude = ((mantissa << 1) | 0x21) << (exponent + 2);
-    magnitude -= MULAW_BIAS;
-
-    if sign == 0x80 {
-        -magnitude as i16
+/// Decode one mu-law byte to a 16-bit linear sample.
+pub fn ulaw_to_linear(byte: u8) -> i16 {
+    let code = !byte;
+    let exponent = (code >> 4) & 0x07;
+    let mantissa = i16::from(code & 0x0f);
+    let magnitude = (((mantissa << 1) | 0x21) << (exponent + 2)) - ULAW_BIAS;
+    if code & 0x80 == 0 {
+        magnitude
     } else {
-        magnitude as i16
+        -magnitude
     }
 }
 
-/// Decode a buffer of mu-law bytes to 16-bit linear PCM bytes (little-endian).
-pub fn mulaw_to_pcm(mulaw_data: &[u8]) -> Vec<u8> {
-    let mut pcm = Vec::with_capacity(mulaw_data.len().saturating_mul(2));
-    for &byte in mulaw_data {
-        let sample = mulaw_to_linear(byte);
-        pcm.extend_from_slice(&sample.to_le_bytes());
-    }
-    pcm
+/// Encode one 16-bit linear sample as A-law.
+pub fn linear_to_alaw(sample: i16) -> u8 {
+    let sample = sample >> 3;
+    let magnitude = if sample < 0 { -sample - 1 } else { sample } as u16;
+    let segment = ALAW_ENDS.partition_point(|&end| end < magnitude);
+    let code = ((segment as u8) << 4) | ((magnitude >> segment.max(1)) as u8 & 0x0f);
+    code ^ if sample < 0 { 0x55 } else { 0xd5 }
 }
 
-/// Encode 16-bit linear PCM bytes (little-endian) to mu-law bytes.
-///
-/// If `pcm_data` has an odd length, the trailing byte is ignored.
-pub fn pcm_to_mulaw(pcm_data: &[u8]) -> Vec<u8> {
-    if !pcm_data.len().is_multiple_of(2) {
-        tracing::warn!(
-            "pcm_to_mulaw: odd-length input ({} bytes), trailing byte ignored",
-            pcm_data.len()
-        );
+/// Decode one A-law byte to a 16-bit linear sample.
+pub fn alaw_to_linear(byte: u8) -> i16 {
+    let code = byte ^ 0x55;
+    let segment = (code >> 4) & 7;
+    let bias = if segment == 0 { 8 } else { 0x108 };
+    let magnitude = ((i16::from(code & 0x0f) << 4) + bias) << segment.saturating_sub(1);
+    if code & 0x80 == 0 {
+        -magnitude
+    } else {
+        magnitude
     }
-    let mut mulaw = Vec::with_capacity(pcm_data.len() / 2);
-    for &bytes in pcm_data.as_chunks::<2>().0 {
-        let sample = i16::from_le_bytes(bytes);
-        mulaw.push(linear_to_mulaw(sample));
-    }
-    mulaw
 }
 
-/// Resample 16-bit PCM audio (as bytes) from one sample rate to another
-/// using linear interpolation.
-///
-/// Input and output are little-endian i16 PCM byte buffers. Returns a copy
-/// of the input if the rates are the same or the input is too short.
-pub fn resample_linear(pcm_data: &[u8], from_rate: u32, to_rate: u32) -> Vec<u8> {
-    if from_rate == to_rate || pcm_data.len() < 2 {
-        return pcm_data.to_vec();
-    }
+fn encode_pcm(pcm: &[u8], encode: fn(i16) -> u8) -> Option<Vec<u8>> {
+    let (samples, remainder) = pcm.as_chunks::<2>();
+    remainder.is_empty().then(|| {
+        samples
+            .iter()
+            .map(|&sample| encode(i16::from_le_bytes(sample)))
+            .collect()
+    })
+}
 
-    let input_samples: Vec<i16> = pcm_data
-        .as_chunks::<2>()
-        .0
+fn decode_pcm(encoded: &[u8], decode: fn(u8) -> i16) -> Vec<u8> {
+    encoded
         .iter()
-        .copied()
-        .map(i16::from_le_bytes)
+        .flat_map(|&byte| decode(byte).to_le_bytes())
+        .collect()
+}
+
+/// Encode PCM16 little-endian audio as mu-law. Returns `None` for an incomplete sample.
+pub fn pcm_to_ulaw(pcm: &[u8]) -> Option<Vec<u8>> {
+    encode_pcm(pcm, linear_to_ulaw)
+}
+
+/// Decode mu-law audio to PCM16 little-endian at the same sample rate.
+pub fn ulaw_to_pcm(ulaw: &[u8]) -> Vec<u8> {
+    decode_pcm(ulaw, ulaw_to_linear)
+}
+
+/// Encode PCM16 little-endian audio as A-law. Returns `None` for an incomplete sample.
+pub fn pcm_to_alaw(pcm: &[u8]) -> Option<Vec<u8>> {
+    encode_pcm(pcm, linear_to_alaw)
+}
+
+/// Decode A-law audio to PCM16 little-endian at the same sample rate.
+pub fn alaw_to_pcm(alaw: &[u8]) -> Vec<u8> {
+    decode_pcm(alaw, alaw_to_linear)
+}
+
+/// Resample PCM16 little-endian mono audio by linear interpolation.
+///
+/// The result holds whole samples only: a trailing odd byte is dropped. Input
+/// is borrowed when no conversion is needed (equal rates, or fewer than two
+/// samples to interpolate between). A rate of zero carries no audio, so the
+/// result is empty.
+pub fn resample_linear(pcm: &[u8], from_rate: u32, to_rate: u32) -> Cow<'_, [u8]> {
+    let (samples, _) = pcm.as_chunks::<2>();
+    if from_rate == 0 || to_rate == 0 {
+        return Cow::Borrowed(&[]);
+    }
+    if from_rate == to_rate || samples.len() < 2 {
+        return Cow::Borrowed(samples.as_flattened());
+    }
+
+    let sample = |index: usize| samples.get(index).copied().map(i16::from_le_bytes);
+    let last = i16::from_le_bytes(samples[samples.len() - 1]);
+    let ratio = f64::from(from_rate) / f64::from(to_rate);
+    let output_len = (samples.len() as f64 / ratio).ceil() as usize;
+
+    let resampled = (0..output_len)
+        .flat_map(|i| {
+            let position = i as f64 * ratio;
+            let index = position as usize;
+            let value = match (sample(index), sample(index + 1)) {
+                (Some(a), Some(b)) => {
+                    let (a, b) = (f64::from(a), f64::from(b));
+                    (a + (position - index as f64) * (b - a)) as i16
+                }
+                _ => last,
+            };
+            value.to_le_bytes()
+        })
         .collect();
-
-    let input_len = input_samples.len();
-    if input_len == 0 {
-        return Vec::new();
-    }
-    if input_len == 1 {
-        return pcm_data.to_vec();
-    }
-
-    let ratio = from_rate as f64 / to_rate as f64;
-    let output_len_f = ((input_len as f64) / ratio).ceil();
-    let output_len = if output_len_f.is_finite() && output_len_f >= 0.0 {
-        output_len_f as usize
-    } else {
-        return pcm_data.to_vec();
-    };
-
-    let mut output = Vec::with_capacity(output_len.saturating_mul(2));
-    for i in 0..output_len {
-        let src_pos = i as f64 * ratio;
-        let src_idx = src_pos.floor() as usize;
-        let frac = src_pos - src_idx as f64;
-
-        let sample = if src_idx + 1 < input_len {
-            let s0 = input_samples[src_idx] as f64;
-            let s1 = input_samples[src_idx + 1] as f64;
-            (s0 + frac * (s1 - s0)) as i16
-        } else {
-            input_samples[input_len - 1]
-        };
-
-        output.extend_from_slice(&sample.to_le_bytes());
-    }
-
-    output
+    Cow::Owned(resampled)
 }
 
 /// Standard WAV file header size (44 bytes).
@@ -150,11 +144,7 @@ pub const WAV_HEADER_SIZE: usize = 44;
 /// Validates the RIFF/WAVE magic bytes before stripping. Returns the
 /// original data unchanged if it doesn't look like a WAV file.
 pub fn strip_wav_header(data: &[u8]) -> &[u8] {
-    if data.len() >= WAV_HEADER_SIZE
-        && data.len() >= 12
-        && &data[0..4] == b"RIFF"
-        && &data[8..12] == b"WAVE"
-    {
+    if data.len() >= WAV_HEADER_SIZE && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
         &data[WAV_HEADER_SIZE..]
     } else {
         data
@@ -165,67 +155,199 @@ pub fn strip_wav_header(data: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
 
+    fn pcm(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    fn samples(pcm: &[u8]) -> Vec<i16> {
+        pcm.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&s| i16::from_le_bytes(s))
+            .collect()
+    }
+
+    fn resampled(input: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
+        samples(&resample_linear(&pcm(input), from_rate, to_rate))
+    }
+
     #[test]
-    fn test_mulaw_roundtrip() {
-        // Test that encode/decode roundtrip is close for typical speech values
-        for sample in [-32000i16, -1000, -100, 0, 100, 1000, 32000] {
-            let encoded = linear_to_mulaw(sample);
-            let decoded = mulaw_to_linear(encoded);
-            // Mu-law is lossy, but should be within ~2% for large values
-            let error = (sample as i32 - decoded as i32).unsigned_abs();
-            assert!(
-                error < 1000 || (error as f64 / sample.unsigned_abs() as f64) < 0.05,
-                "sample={sample}, decoded={decoded}, error={error}"
-            );
+    fn encoding_matches_python_at_sample_boundaries() {
+        // Generated with Pipecat 1.18.0's pipecat.audio.g711.
+        let samples = [
+            -32768i16, -32500, -10000, -255, -132, -128, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 127,
+            128, 132, 254, 255, 10000, 32500, 32767,
+        ];
+        let pcm: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        assert_eq!(
+            pcm_to_ulaw(&pcm).unwrap(),
+            [
+                0, 0, 28, 103, 111, 111, 126, 126, 126, 126, 126, 255, 255, 255, 255, 254, 254,
+                239, 239, 239, 231, 231, 156, 128, 128
+            ]
+        );
+        assert_eq!(
+            pcm_to_alaw(&pcm).unwrap(),
+            [
+                42, 42, 54, 90, 93, 82, 85, 85, 85, 85, 85, 213, 213, 213, 213, 213, 213, 210, 221,
+                221, 218, 218, 182, 170, 170
+            ]
+        );
+        assert_eq!(
+            alaw_to_pcm(&[42, 85, 213, 170]),
+            [0, 130, 248, 255, 8, 0, 0, 126]
+        );
+        assert_eq!(
+            ulaw_to_pcm(&[0, 126, 255, 128]),
+            [132, 130, 248, 255, 0, 0, 124, 125]
+        );
+        assert_eq!(pcm_to_alaw(&[0]), None);
+        assert_eq!(pcm_to_ulaw(&[0]), None);
+    }
+
+    #[test]
+    fn ulaw_silence_is_0xff_and_decodes_to_zero() {
+        assert_eq!(linear_to_ulaw(0), 0xFF);
+        assert_eq!(ulaw_to_linear(0xFF), 0);
+        assert_eq!(pcm_to_ulaw(&[0, 0, 0, 0]).unwrap(), [0xFF, 0xFF]);
+        assert_eq!(ulaw_to_pcm(&[0xFF, 0xFF]), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn companding_round_trips_every_sample_within_its_quantization_step() {
+        for sample in i16::MIN..=i16::MAX {
+            for (name, decoded) in [
+                ("ulaw", ulaw_to_linear(linear_to_ulaw(sample))),
+                ("alaw", alaw_to_linear(linear_to_alaw(sample))),
+            ] {
+                let error = (i32::from(sample) - i32::from(decoded)).unsigned_abs();
+                // The widest G.711 segment quantizes in steps of 1024.
+                let tolerance = 16 + i32::from(sample).unsigned_abs() / 16;
+                assert!(
+                    error <= tolerance,
+                    "{name}: sample={sample} decoded={decoded} error={error}"
+                );
+                assert!(
+                    sample.signum() * decoded.signum() >= 0,
+                    "{name}: sample={sample} decoded={decoded} changed sign"
+                );
+            }
         }
     }
 
     #[test]
-    fn test_mulaw_silence() {
-        let encoded = linear_to_mulaw(0);
-        let decoded = mulaw_to_linear(encoded);
-        assert!(decoded.unsigned_abs() < 50, "silence decoded to {decoded}");
+    fn ulaw_is_symmetric_and_clips_at_full_scale() {
+        assert_eq!(
+            ulaw_to_linear(linear_to_ulaw(5000)),
+            -ulaw_to_linear(linear_to_ulaw(-5000))
+        );
+        assert!(ulaw_to_linear(linear_to_ulaw(i16::MAX)) > 30000);
+        assert!(ulaw_to_linear(linear_to_ulaw(-i16::MAX)) < -30000);
     }
 
     #[test]
-    fn test_pcm_to_mulaw_buffer() {
-        let pcm = vec![0u8, 0, 0xFF, 0x7F]; // [0, 32767]
-        let mulaw = pcm_to_mulaw(&pcm);
-        assert_eq!(mulaw.len(), 2);
-        let back = mulaw_to_pcm(&mulaw);
-        assert_eq!(back.len(), 4);
+    fn the_most_negative_sample_encodes_without_overflow() {
+        assert_eq!(linear_to_ulaw(i16::MIN), 0x00);
+        assert_eq!(linear_to_alaw(i16::MIN), 0x2a);
+        let pcm = pcm(&[i16::MIN, i16::MIN]);
+        assert_eq!(pcm_to_ulaw(&pcm).unwrap(), [0, 0]);
+        assert_eq!(pcm_to_alaw(&pcm).unwrap(), [0x2a, 0x2a]);
+        assert!(ulaw_to_linear(0x00) < -30000);
     }
 
     #[test]
-    fn test_resample_same_rate() {
-        let data = vec![0u8, 1, 2, 3];
+    fn companded_buffers_hold_one_byte_per_sample() {
+        let input = pcm(&[0, 100, -100, 1000, -1000, 10000, -10000]);
+        let ulaw = pcm_to_ulaw(&input).unwrap();
+        assert_eq!(ulaw.len(), 7);
+        assert_eq!(ulaw_to_pcm(&ulaw).len(), input.len());
+        let alaw = pcm_to_alaw(&input).unwrap();
+        assert_eq!(alaw.len(), 7);
+        assert_eq!(alaw_to_pcm(&alaw).len(), input.len());
+    }
+
+    #[test]
+    fn resampling_at_the_same_rate_borrows_the_input() {
+        let data = [0u8, 1, 2, 3];
         let result = resample_linear(&data, 8000, 8000);
-        assert_eq!(result, data);
+        assert!(matches!(result, Cow::Borrowed(_)));
+        assert_eq!(&*result, &data);
     }
 
     #[test]
-    fn test_resample_upsample() {
-        // 2 samples at 8kHz -> should produce ~6 samples at 24kHz
-        let data: Vec<u8> = [100i16, 200].iter().flat_map(|s| s.to_le_bytes()).collect();
-        let result = resample_linear(&data, 8000, 24000);
-        assert_eq!(result.len() / 2, 6); // 2 * (24000/8000) = 6 samples
+    fn upsampling_interpolates_between_neighbours() {
+        assert_eq!(
+            resampled(&[100, 200], 8000, 24000),
+            [100, 133, 166, 200, 200, 200]
+        );
+        assert_eq!(
+            resampled(&[0, 1000, -1000], 8000, 16000),
+            [0, 500, 1000, 0, -1000, -1000]
+        );
     }
 
     #[test]
-    fn test_resample_downsample() {
-        // 6 samples at 24kHz -> should produce ~2 samples at 8kHz
-        let data: Vec<u8> = [100i16, 200, 300, 400, 500, 600]
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        let result = resample_linear(&data, 24000, 8000);
-        assert_eq!(result.len() / 2, 2);
+    fn downsampling_keeps_every_nth_sample() {
+        assert_eq!(
+            resampled(&[100, 200, 300, 400, 500, 600], 24000, 8000),
+            [100, 400]
+        );
+        assert_eq!(resampled(&[1, 2, 3, 4, 5], 16000, 8000), [1, 3, 5]);
     }
 
     #[test]
-    fn test_resample_empty() {
-        let result = resample_linear(&[], 8000, 16000);
-        assert!(result.is_empty());
+    fn resampling_a_zero_rate_yields_no_audio() {
+        let data = pcm(&[1, 2, 3, 4]);
+        assert!(resample_linear(&data, 0, 8000).is_empty());
+        assert!(resample_linear(&data, 8000, 0).is_empty());
+        assert!(resample_linear(&data, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn resampling_empty_input_yields_no_audio() {
+        assert!(resample_linear(&[], 8000, 16000).is_empty());
+        assert!(resample_linear(&[], 8000, 8000).is_empty());
+        assert!(resample_linear(&[7], 8000, 16000).is_empty());
+    }
+
+    #[test]
+    fn resampling_drops_a_trailing_odd_byte() {
+        let mut data = pcm(&[10, 20, 30]);
+        data.push(0x7f);
+        assert_eq!(samples(&resample_linear(&data, 8000, 8000)), [10, 20, 30]);
+        assert_eq!(
+            samples(&resample_linear(&data, 8000, 16000)),
+            [10, 15, 20, 25, 30, 30]
+        );
+        assert_eq!(samples(&resample_linear(&data, 16000, 8000)), [10, 30]);
+    }
+
+    #[test]
+    fn resampling_a_single_sample_returns_it() {
+        let data = pcm(&[1234]);
+        assert_eq!(samples(&resample_linear(&data, 8000, 16000)), [1234]);
+    }
+
+    #[test]
+    fn resampling_handles_extreme_samples() {
+        let data = pcm(&[i16::MIN, i16::MAX, i16::MIN, i16::MIN]);
+        assert_eq!(
+            samples(&resample_linear(&data, 8000, 16000)),
+            [
+                i16::MIN,
+                0,
+                i16::MAX,
+                0,
+                i16::MIN,
+                i16::MIN,
+                i16::MIN,
+                i16::MIN
+            ]
+        );
+        assert_eq!(
+            samples(&resample_linear(&data, 16000, 8000)),
+            [i16::MIN, i16::MIN]
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use webrtc::media::Sample;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 use super::codec::Codec;
-use crate::audio::g711::pcm_to_ulaw;
+use crate::audio::codec::pcm_to_ulaw;
 use crate::audio::resampler::SincStreamAudioResampler;
 use crate::audio::utils::mix_channels;
 use crate::frames::AudioRawData;

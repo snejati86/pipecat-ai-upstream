@@ -11,7 +11,7 @@
 //! Twilio sends JSON messages over WebSocket with the following event types:
 //!
 //! - `connected` - Initial connection established
-//! - `start` - Stream started, contains `streamSid` and media format info
+//! - `start` - Stream started, contains `streamSid` and call metadata
 //! - `media` - Audio payload as base64-encoded mu-law at 8kHz mono
 //! - `stop` - Stream stopped
 //! - `mark` - Playback position marker acknowledgment
@@ -23,209 +23,44 @@
 //! - `mark` - Playback tracking markers
 //! - `clear` - Clear the audio queue (for interruptions)
 //!
+//! # Frames
+//!
+//! `connected` and `start` are consumed by the serializer, which learns the
+//! stream identifier from `start`. `media` becomes `InputAudioRawFrame`,
+//! `dtmf` `InputDTMFFrame`, `stop` `EndFrame`, and `mark` an
+//! `InputTransportMessageFrame` of type `twilio_mark`.
+//!
 //! # Audio Conversion
 //!
 //! Inbound: mu-law 8kHz -> linear PCM 16-bit -> resample to pipeline rate
 //! Outbound: linear PCM at pipeline rate -> resample to 8kHz -> mu-law encode -> base64
 
-use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use serde::Deserialize;
+use tracing::debug;
 
-use crate::audio::codec::{mulaw_to_pcm, pcm_to_mulaw, resample_linear};
-use crate::frames::*;
-use crate::serializers::{FrameSerializer, SerializedFrame};
-use crate::utils::helpers::{decode_base64, encode_base64};
-
-// ---------------------------------------------------------------------------
-// Debug audio dumping
-// ---------------------------------------------------------------------------
-
-/// Directory where debug audio files are written.
-const DEBUG_AUDIO_DIR: &str = "/tmp/pipecat_debug";
-
-/// Global flag to enable debug audio file dumping in the Twilio serializer.
-/// When enabled, raw PCM is written at 3 stages of the serialize path:
-///   - `pre_resample_24k.raw`  — PCM from TTS before resampling (pipeline rate, mono i16 LE)
-///   - `post_resample_8k.raw`  — PCM after rubato resampling to 8 kHz (mono i16 LE)
-///   - `mulaw_decoded_8k.raw`  — PCM after mu-law encode→decode roundtrip (8 kHz mono i16 LE)
-static DEBUG_AUDIO: AtomicBool = AtomicBool::new(false);
-
-/// One-time initializer that creates the output directory and truncates stale files.
-static DEBUG_AUDIO_INIT: Once = Once::new();
-
-/// Enable debug audio dumping. Call this before the pipeline starts (e.g. in main).
-pub fn enable_debug_audio() {
-    DEBUG_AUDIO.store(true, Ordering::Relaxed);
-    // Eagerly initialize so directory/file creation errors surface early.
-    init_debug_audio_dir();
-}
-
-/// Create the debug directory and truncate any previous session files.
-fn init_debug_audio_dir() {
-    DEBUG_AUDIO_INIT.call_once(|| {
-        if let Err(e) = std::fs::create_dir_all(DEBUG_AUDIO_DIR) {
-            tracing::error!("Failed to create debug audio dir {DEBUG_AUDIO_DIR}: {e}");
-            return;
-        }
-        // Truncate files from any previous session so we get a clean capture.
-        for name in &[
-            "pre_resample_24k.raw",
-            "post_resample_8k.raw",
-            "mulaw_decoded_8k.raw",
-        ] {
-            let path = format!("{DEBUG_AUDIO_DIR}/{name}");
-            if let Err(e) = std::fs::File::create(&path) {
-                tracing::error!("Failed to truncate {path}: {e}");
-            }
-        }
-        tracing::info!("Debug audio dumping enabled — writing to {DEBUG_AUDIO_DIR}/");
-    });
-}
-
-/// Append raw bytes to a file in the debug directory.
-/// Silently drops errors to avoid disrupting the audio pipeline.
-fn debug_audio_append(filename: &str, data: &[u8]) {
-    use std::io::Write;
-    let path = format!("{DEBUG_AUDIO_DIR}/{filename}");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)
-    {
-        let _ = f.write_all(data);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+use super::wire::{self, StreamEvent};
+use crate::frames::FrameEnum;
+use crate::serializers::{
+    Deserialized, FrameSerializer, SerializedFrame, SerializerError, WireData,
+};
 
 /// Twilio's native audio sample rate (8kHz).
 const TWILIO_SAMPLE_RATE: u32 = 8000;
 
-// ---------------------------------------------------------------------------
-// Twilio wire-format types
-// ---------------------------------------------------------------------------
-
-/// Top-level Twilio WebSocket message (incoming).
-#[derive(Deserialize, Debug)]
-struct TwilioMessage {
-    event: String,
-    #[serde(default)]
-    start: Option<TwilioStartPayload>,
-    #[serde(default)]
-    media: Option<TwilioMediaPayload>,
-    #[serde(default)]
-    mark: Option<TwilioMarkPayload>,
-    #[serde(default)]
-    dtmf: Option<TwilioDtmfPayload>,
-    #[serde(rename = "streamSid", default)]
-    #[allow(dead_code)]
-    stream_sid: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    stop: Option<serde_json::Value>,
-}
-
-/// Payload for "start" event.
-#[derive(Deserialize, Debug)]
-struct TwilioStartPayload {
-    #[serde(rename = "streamSid")]
+/// `start` object of the start event.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TwilioStart {
     stream_sid: String,
-    #[serde(rename = "callSid", default)]
+    #[serde(default)]
     call_sid: Option<String>,
-    #[serde(rename = "accountSid", default)]
+    #[serde(default)]
     account_sid: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
-    tracks: Option<Vec<String>>,
-    #[serde(rename = "mediaFormat", default)]
-    #[allow(dead_code)]
-    media_format: Option<TwilioMediaFormat>,
+    custom_parameters: HashMap<String, String>,
 }
-
-/// Media format info from the "start" event.
-#[derive(Deserialize, Debug)]
-#[allow(dead_code)]
-struct TwilioMediaFormat {
-    encoding: Option<String>,
-    #[serde(rename = "sampleRate")]
-    sample_rate: Option<u32>,
-    channels: Option<u32>,
-}
-
-/// Payload for "media" event.
-#[derive(Deserialize, Debug)]
-struct TwilioMediaPayload {
-    payload: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    track: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    chunk: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    timestamp: Option<String>,
-}
-
-/// Payload for "mark" event.
-#[derive(Deserialize, Debug)]
-struct TwilioMarkPayload {
-    name: String,
-}
-
-/// Payload for "dtmf" event.
-#[derive(Deserialize, Debug)]
-struct TwilioDtmfPayload {
-    digit: String,
-}
-
-/// Outgoing Twilio media message.
-#[derive(Serialize)]
-struct TwilioMediaOut<'a> {
-    event: &'a str,
-    #[serde(rename = "streamSid")]
-    stream_sid: &'a str,
-    media: TwilioMediaPayloadOut,
-}
-
-/// Outgoing media payload.
-#[derive(Serialize)]
-struct TwilioMediaPayloadOut {
-    payload: String,
-}
-
-/// Outgoing Twilio mark message.
-#[derive(Serialize)]
-struct TwilioMarkOut<'a> {
-    event: &'a str,
-    #[serde(rename = "streamSid")]
-    stream_sid: &'a str,
-    mark: TwilioMarkPayloadOut<'a>,
-}
-
-/// Outgoing mark payload.
-#[derive(Serialize)]
-struct TwilioMarkPayloadOut<'a> {
-    name: &'a str,
-}
-
-/// Outgoing Twilio clear message.
-#[derive(Serialize)]
-struct TwilioClearOut<'a> {
-    event: &'a str,
-    #[serde(rename = "streamSid")]
-    stream_sid: &'a str,
-}
-
-// ---------------------------------------------------------------------------
-// TwilioFrameSerializer
-// ---------------------------------------------------------------------------
 
 /// Serializer for the Twilio Media Streams WebSocket protocol.
 ///
@@ -239,408 +74,78 @@ struct TwilioClearOut<'a> {
 ///
 /// let serializer = TwilioFrameSerializer::new(16000);
 /// ```
+#[derive(Debug)]
 pub struct TwilioFrameSerializer {
     /// The pipeline's audio sample rate in Hz.
     pub sample_rate: u32,
-    /// The Twilio stream SID, set when a "start" event is received.
+    /// The Twilio stream SID. Learned from the "start" event unless it was
+    /// given at construction; nothing is sent to Twilio until it is known.
     pub stream_sid: Option<String>,
-    /// The Twilio call SID, set when a "start" event is received.
+    /// The Twilio call SID from the "start" event.
     pub call_sid: Option<String>,
-    /// The Twilio account SID, set when a "start" event is received.
+    /// The Twilio account SID from the "start" event.
     pub account_sid: Option<String>,
-}
-
-impl fmt::Debug for TwilioFrameSerializer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TwilioFrameSerializer")
-            .field("sample_rate", &self.sample_rate)
-            .field("stream_sid", &self.stream_sid)
-            .field("call_sid", &self.call_sid)
-            .field("account_sid", &self.account_sid)
-            .finish_non_exhaustive()
-    }
+    /// The `<Parameter>` values of the TwiML `<Stream>`, from the "start" event.
+    pub custom_parameters: HashMap<String, String>,
 }
 
 impl TwilioFrameSerializer {
     /// Create a new Twilio serializer targeting the given pipeline sample rate.
     ///
     /// The `sample_rate` should match the pipeline's audio input sample rate
-    /// (commonly 16000 or 24000 Hz).
+    /// (commonly 16000 or 24000 Hz). The stream SID is taken from the "start"
+    /// event when it arrives.
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate,
             stream_sid: None,
             call_sid: None,
             account_sid: None,
+            custom_parameters: HashMap::new(),
         }
     }
 
-    /// Create a new Twilio serializer with a pre-set stream SID.
-    ///
-    /// Useful for testing or when the stream SID is known ahead of time.
+    /// Create a new Twilio serializer for a stream whose SID is already known.
     pub fn with_stream_sid(sample_rate: u32, stream_sid: String) -> Self {
         Self {
-            sample_rate,
             stream_sid: Some(stream_sid),
-            call_sid: None,
-            account_sid: None,
-        }
-    }
-
-    /// Parse a DTMF digit string to a KeypadEntry.
-    fn parse_dtmf_digit(digit: &str) -> Option<KeypadEntry> {
-        match digit {
-            "0" => Some(KeypadEntry::Zero),
-            "1" => Some(KeypadEntry::One),
-            "2" => Some(KeypadEntry::Two),
-            "3" => Some(KeypadEntry::Three),
-            "4" => Some(KeypadEntry::Four),
-            "5" => Some(KeypadEntry::Five),
-            "6" => Some(KeypadEntry::Six),
-            "7" => Some(KeypadEntry::Seven),
-            "8" => Some(KeypadEntry::Eight),
-            "9" => Some(KeypadEntry::Nine),
-            "#" => Some(KeypadEntry::Pound),
-            "*" => Some(KeypadEntry::Star),
-            _ => None,
+            ..Self::new(sample_rate)
         }
     }
 }
 
 impl FrameSerializer for TwilioFrameSerializer {
     fn serialize(&self, frame: &FrameEnum) -> Option<SerializedFrame> {
-        let stream_sid = self.stream_sid.as_deref().unwrap_or("");
-
-        match frame {
-            // OutputAudioRawFrame -> Twilio media message
-            FrameEnum::OutputAudioRaw(audio_frame) => {
-                let debug = DEBUG_AUDIO.load(Ordering::Relaxed);
-
-                // --- Stage 1: raw PCM from TTS BEFORE resampling (pipeline rate) ---
-                if debug {
-                    init_debug_audio_dir();
-                    debug_audio_append("pre_resample_24k.raw", &audio_frame.audio.audio);
-                }
-
-                // Resample from pipeline rate to Twilio 8kHz using linear interpolation
-                let pcm_data = if audio_frame.audio.sample_rate != TWILIO_SAMPLE_RATE {
-                    resample_linear(
-                        &audio_frame.audio.audio,
-                        audio_frame.audio.sample_rate,
-                        TWILIO_SAMPLE_RATE,
-                    )
-                } else {
-                    audio_frame.audio.audio.clone()
-                };
-
-                if pcm_data.is_empty() {
-                    return None;
-                }
-
-                // --- Stage 2: PCM AFTER resampling to 8 kHz ---
-                if debug {
-                    debug_audio_append("post_resample_8k.raw", &pcm_data);
-                }
-
-                // Convert PCM to mu-law
-                let mulaw_data = pcm_to_mulaw(&pcm_data);
-
-                // --- Stage 3: mu-law roundtrip --- encode then decode back to PCM ---
-                // This lets us hear exactly what Twilio will play after decoding.
-                if debug {
-                    let decoded_pcm = mulaw_to_pcm(&mulaw_data);
-                    debug_audio_append("mulaw_decoded_8k.raw", &decoded_pcm);
-                }
-
-                // Base64 encode
-                let payload = encode_base64(&mulaw_data);
-
-                let msg = TwilioMediaOut {
-                    event: "media",
-                    stream_sid,
-                    media: TwilioMediaPayloadOut { payload },
-                };
-
-                tracing::trace!(bytes = mulaw_data.len(), "Twilio: serializing audio output");
-                serde_json::to_string(&msg).ok().map(SerializedFrame::Text)
-            }
-            // InterruptionFrame -> Twilio clear message
-            FrameEnum::Interruption(_) => {
-                tracing::debug!("Twilio: sending clear (interruption)");
-                let msg = TwilioClearOut {
-                    event: "clear",
-                    stream_sid,
-                };
-                serde_json::to_string(&msg).ok().map(SerializedFrame::Text)
-            }
-            // TTSStoppedFrame -> Twilio mark message (for tracking playback completion)
-            FrameEnum::TTSStopped(tts_frame) => {
-                let mark_name = tts_frame.context_id.as_deref().unwrap_or("tts_stopped");
-                tracing::debug!(mark = %mark_name, "Twilio: sending mark");
-                let msg = TwilioMarkOut {
-                    event: "mark",
-                    stream_sid,
-                    mark: TwilioMarkPayloadOut { name: mark_name },
-                };
-                serde_json::to_string(&msg).ok().map(SerializedFrame::Text)
-            }
-            _ => None,
-        }
+        wire::serialize_stream_frame(
+            frame,
+            "streamSid",
+            self.stream_sid.as_deref(),
+            |pcm, sample_rate| wire::ulaw_payload(pcm, sample_rate, TWILIO_SAMPLE_RATE),
+        )
     }
 
-    fn deserialize(&self, data: &[u8]) -> Option<FrameEnum> {
-        let text = std::str::from_utf8(data).ok()?;
-        let msg: TwilioMessage = serde_json::from_str(text).ok()?;
-
-        match msg.event.as_str() {
-            "connected" => {
-                debug!("Twilio: connected");
-                // Connected is informational; no frame produced.
-                // Return a transport message frame so the pipeline can observe it.
-                let json = serde_json::json!({
-                    "type": "twilio_connected",
-                });
-                Some(FrameEnum::InputTransportMessage(
-                    InputTransportMessageFrame::new(json),
-                ))
-            }
-            "start" => {
-                if let Some(start) = &msg.start {
-                    debug!("Twilio: stream started, streamSid={}", start.stream_sid);
-                    let json = serde_json::json!({
-                        "type": "twilio_start",
-                        "stream_sid": start.stream_sid,
-                        "call_sid": start.call_sid,
-                        "account_sid": start.account_sid,
-                    });
-                    Some(FrameEnum::InputTransportMessage(
-                        InputTransportMessageFrame::new(json),
-                    ))
-                } else {
-                    warn!("Twilio: start event missing start payload");
-                    None
-                }
-            }
-            "media" => {
-                let media = msg.media.as_ref()?;
-                let mulaw_data = match decode_base64(&media.payload) {
-                    Some(data) => data,
-                    None => {
-                        tracing::warn!("Twilio: failed to decode base64 audio payload");
-                        return None;
-                    }
-                };
-
-                // Decode mu-law to 16-bit PCM
-                let pcm_data = mulaw_to_pcm(&mulaw_data);
-
-                // Resample from 8kHz to pipeline rate using linear interpolation
-                let resampled = if self.sample_rate != TWILIO_SAMPLE_RATE {
-                    resample_linear(&pcm_data, TWILIO_SAMPLE_RATE, self.sample_rate)
-                } else {
-                    pcm_data
-                };
-
-                Some(FrameEnum::InputAudioRaw(InputAudioRawFrame::new(
-                    resampled,
-                    self.sample_rate,
-                    1, // Twilio is always mono
-                )))
-            }
-            "stop" => {
-                debug!("Twilio: stream stopped");
-                let json = serde_json::json!({
-                    "type": "twilio_stop",
-                });
-                Some(FrameEnum::InputTransportMessage(
-                    InputTransportMessageFrame::new(json),
-                ))
-            }
-            "mark" => {
-                if let Some(mark) = &msg.mark {
-                    debug!("Twilio: mark received, name={}", mark.name);
-                    let json = serde_json::json!({
-                        "type": "twilio_mark",
-                        "name": mark.name,
-                    });
-                    Some(FrameEnum::InputTransportMessage(
-                        InputTransportMessageFrame::new(json),
-                    ))
-                } else {
-                    warn!("Twilio: mark event missing mark payload");
-                    None
-                }
-            }
-            "dtmf" => {
-                if let Some(dtmf) = &msg.dtmf {
-                    debug!("Twilio: DTMF digit={}", dtmf.digit);
-                    if let Some(entry) = Self::parse_dtmf_digit(&dtmf.digit) {
-                        Some(FrameEnum::OutputDTMF(OutputDTMFFrame::new(entry)))
-                    } else {
-                        warn!("Twilio: unknown DTMF digit '{}'", dtmf.digit);
-                        None
-                    }
-                } else {
-                    warn!("Twilio: dtmf event missing dtmf payload");
-                    None
-                }
-            }
-            other => {
-                warn!("TwilioFrameSerializer: unknown event type '{}'", other);
-                None
-            }
-        }
+    fn deserialize(&mut self, data: WireData<'_>) -> Result<Deserialized, SerializerError> {
+        let sample_rate = self.sample_rate;
+        wire::parse_json::<StreamEvent<'_, TwilioStart>>(data)?.into_frames(
+            "twilio_mark",
+            |start| {
+                debug!(stream_sid = %start.stream_sid, "Twilio: stream started");
+                self.stream_sid = Some(start.stream_sid);
+                self.call_sid = start.call_sid;
+                self.account_sid = start.account_sid;
+                self.custom_parameters = start.custom_parameters;
+            },
+            |payload| wire::ulaw_payload_audio(payload, TWILIO_SAMPLE_RATE, sample_rate),
+        )
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::codec::{linear_to_mulaw, mulaw_to_linear};
-
-    // -----------------------------------------------------------------------
-    // Mu-law codec tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_mulaw_encode_silence() {
-        // Silence (0) should encode to mu-law byte 0xFF (after complement)
-        let encoded = linear_to_mulaw(0);
-        assert_eq!(encoded, 0xFF);
-    }
-
-    #[test]
-    fn test_mulaw_decode_silence() {
-        // mu-law 0xFF should decode to near-zero
-        let decoded = mulaw_to_linear(0xFF);
-        // Should be very close to 0 (might not be exactly 0 due to bias)
-        assert!(decoded.abs() < 10, "Expected near-zero, got {}", decoded);
-    }
-
-    #[test]
-    fn test_mulaw_roundtrip_zero() {
-        let original: i16 = 0;
-        let encoded = linear_to_mulaw(original);
-        let decoded = mulaw_to_linear(encoded);
-        // Should be very close to original (within quantization error)
-        assert!(
-            (decoded - original).abs() < 10,
-            "Roundtrip zero: got {}",
-            decoded
-        );
-    }
-
-    #[test]
-    fn test_mulaw_roundtrip_positive() {
-        let original: i16 = 1000;
-        let encoded = linear_to_mulaw(original);
-        let decoded = mulaw_to_linear(encoded);
-        // Mu-law is lossy, but should be reasonably close
-        let error = (decoded - original).abs();
-        assert!(
-            error < 100,
-            "Roundtrip positive: original={}, decoded={}, error={}",
-            original,
-            decoded,
-            error
-        );
-    }
-
-    #[test]
-    fn test_mulaw_roundtrip_negative() {
-        let original: i16 = -1000;
-        let encoded = linear_to_mulaw(original);
-        let decoded = mulaw_to_linear(encoded);
-        let error = (decoded - original).abs();
-        assert!(
-            error < 100,
-            "Roundtrip negative: original={}, decoded={}, error={}",
-            original,
-            decoded,
-            error
-        );
-    }
-
-    #[test]
-    fn test_mulaw_roundtrip_max_positive() {
-        let original: i16 = i16::MAX;
-        let encoded = linear_to_mulaw(original);
-        let decoded = mulaw_to_linear(encoded);
-        // Should be near the clipping threshold
-        assert!(decoded > 30000, "Max positive decoded to {}", decoded);
-    }
-
-    #[test]
-    fn test_mulaw_roundtrip_max_negative() {
-        let original: i16 = -i16::MAX;
-        let encoded = linear_to_mulaw(original);
-        let decoded = mulaw_to_linear(encoded);
-        assert!(decoded < -30000, "Max negative decoded to {}", decoded);
-    }
-
-    #[test]
-    fn test_mulaw_symmetry() {
-        // Positive and negative of same magnitude should decode to
-        // opposite-sign values
-        let pos = linear_to_mulaw(5000);
-        let neg = linear_to_mulaw(-5000);
-        let dec_pos = mulaw_to_linear(pos);
-        let dec_neg = mulaw_to_linear(neg);
-        assert!(
-            (dec_pos + dec_neg).abs() < 10,
-            "Asymmetry: pos={}, neg={}",
-            dec_pos,
-            dec_neg
-        );
-    }
-
-    #[test]
-    fn test_mulaw_to_pcm_buffer() {
-        let mulaw_data = vec![0xFF, 0xFF]; // Two silence bytes
-        let pcm = mulaw_to_pcm(&mulaw_data);
-        assert_eq!(pcm.len(), 4); // 2 samples * 2 bytes each
-    }
-
-    #[test]
-    fn test_pcm_to_mulaw_buffer() {
-        // Two zero samples in little-endian
-        let pcm_data = vec![0x00, 0x00, 0x00, 0x00];
-        let mulaw = pcm_to_mulaw(&pcm_data);
-        assert_eq!(mulaw.len(), 2);
-        assert_eq!(mulaw[0], 0xFF); // Silence
-        assert_eq!(mulaw[1], 0xFF);
-    }
-
-    #[test]
-    fn test_pcm_mulaw_roundtrip_buffer() {
-        // Create a simple PCM buffer with known samples
-        let samples: Vec<i16> = vec![0, 100, -100, 1000, -1000, 5000, -5000];
-        let pcm_bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-
-        let mulaw = pcm_to_mulaw(&pcm_bytes);
-        let pcm_out = mulaw_to_pcm(&mulaw);
-
-        // Verify same number of samples
-        assert_eq!(pcm_out.len(), pcm_bytes.len());
-
-        // Verify samples are close (mu-law is lossy)
-        for (i, sample) in samples.iter().enumerate() {
-            let decoded = i16::from_le_bytes([pcm_out[i * 2], pcm_out[i * 2 + 1]]);
-            let error = (decoded - sample).abs();
-            assert!(
-                error < 200,
-                "Sample {}: original={}, decoded={}, error={}",
-                i,
-                sample,
-                decoded,
-                error
-            );
-        }
-    }
+    use crate::frames::*;
+    use crate::serializers::testing::{decode_text, text};
+    use crate::utils::helpers::{decode_base64, encode_base64};
 
     // -----------------------------------------------------------------------
     // Resampling tests (via serialize/deserialize roundtrip)
@@ -667,11 +172,9 @@ mod tests {
     #[test]
     fn test_resample_upsample_8k_to_16k() {
         // Deserialize path: 8kHz mu-law -> 16kHz pipeline.
-        // Need at least RESAMPLE_CHUNK_SIZE (160) samples for the FFT resampler
-        // to produce output (smaller inputs are buffered as residual).
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
 
-        // 320 mu-law silence samples at 8kHz (40ms — 2 full chunks)
+        // 320 mu-law silence samples at 8kHz (40ms)
         let mulaw_data = vec![0xFFu8; 320];
         let payload = encode_base64(&mulaw_data);
         let json = format!(
@@ -679,7 +182,7 @@ mod tests {
             payload
         );
 
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, &json).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(f) => f,
             _ => panic!("Expected InputAudioRawFrame"),
@@ -698,8 +201,6 @@ mod tests {
     #[test]
     fn test_resample_downsample_16k_to_8k() {
         // Serialize path: 16kHz pipeline -> 8kHz Twilio.
-        // Use a larger input (40ms) to amortize the sinc resampler's
-        // initial filter latency (~sinc_len samples).
         let serializer = TwilioFrameSerializer::with_stream_sid(16000, "MZ-test".to_string());
 
         // 640 samples at 16kHz (40ms of audio)
@@ -727,10 +228,9 @@ mod tests {
     #[test]
     fn test_resample_downsample_24k_to_8k() {
         // 24kHz is common for OpenAI TTS output (3:1 ratio).
-        // Use a larger input to amortize the resampler's initial filter latency.
         let serializer = TwilioFrameSerializer::with_stream_sid(24000, "MZ-test".to_string());
 
-        // 960 samples at 24kHz (40ms of audio — multiple full chunks)
+        // 960 samples at 24kHz (40ms of audio)
         let samples: Vec<i16> = (0..960)
             .map(|i| ((i as f64 * 0.1).sin() * 5000.0) as i16)
             .collect();
@@ -744,9 +244,6 @@ mod tests {
             let payload = parsed["media"]["payload"].as_str().unwrap();
             let mulaw = decode_base64(payload).unwrap();
             // 960 samples at 24kHz -> ~320 mu-law bytes at 8kHz.
-            // The resampler's FIR filter has initial latency (~50 samples for 3:1),
-            // so the first frame produces fewer samples; subsequent streaming frames
-            // recover the deficit.
             assert!(
                 (250..=330).contains(&mulaw.len()),
                 "Expected ~270-320 mu-law bytes, got {}",
@@ -758,10 +255,9 @@ mod tests {
     #[test]
     fn test_resample_upsample_8k_to_24k() {
         // Deserialize path with 24kHz pipeline rate.
-        // Need enough samples to fill the sinc resampler's kernel.
-        let serializer = TwilioFrameSerializer::new(24000);
+        let mut serializer = TwilioFrameSerializer::new(24000);
 
-        // 320 mu-law samples at 8kHz (40ms — 2 full chunks)
+        // 320 mu-law samples at 8kHz (40ms)
         let mulaw_data = vec![0xFFu8; 320];
         let payload = encode_base64(&mulaw_data);
         let json = format!(
@@ -769,7 +265,7 @@ mod tests {
             payload
         );
 
-        let frame = serializer.deserialize(json.as_bytes()).unwrap();
+        let frame = decode_text(&mut serializer, &json).unwrap();
         let audio = match &frame {
             FrameEnum::InputAudioRaw(f) => f,
             _ => panic!("Expected InputAudioRawFrame"),
@@ -801,23 +297,16 @@ mod tests {
 
     #[test]
     fn test_deserialize_connected_event() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{"event": "connected", "protocol": "Call", "version": "1.0.0"}"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_some());
-
-        let frame = frame.unwrap();
-        let msg = match &frame {
-            FrameEnum::InputTransportMessage(f) => f,
-            _ => panic!("Expected InputTransportMessageFrame"),
-        };
-        assert_eq!(msg.message["type"], "twilio_connected");
+        // The connection announcement is handshake only.
+        assert!(decode_text(&mut serializer, json).is_none());
     }
 
     #[test]
     fn test_deserialize_start_event() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{
             "event": "start",
             "start": {
@@ -829,42 +318,39 @@ mod tests {
                     "encoding": "audio/x-mulaw",
                     "sampleRate": 8000,
                     "channels": 1
-                }
+                },
+                "customParameters": {"caller": "+15550100"}
             }
         }"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_some());
-
-        let frame = frame.unwrap();
-        let msg = match &frame {
-            FrameEnum::InputTransportMessage(f) => f,
-            _ => panic!("Expected InputTransportMessageFrame"),
-        };
-        assert_eq!(msg.message["type"], "twilio_start");
+        // The start event is consumed: its metadata is kept by the serializer.
+        assert!(decode_text(&mut serializer, json).is_none());
         assert_eq!(
-            msg.message["stream_sid"],
-            "MZ18ad3ab5a668481ce02b83e7395059f0"
+            serializer.stream_sid.as_deref(),
+            Some("MZ18ad3ab5a668481ce02b83e7395059f0")
         );
-        assert_eq!(msg.message["call_sid"], "CA1234567890");
-        assert_eq!(msg.message["account_sid"], "AC1234567890");
+        assert_eq!(serializer.call_sid.as_deref(), Some("CA1234567890"));
+        assert_eq!(serializer.account_sid.as_deref(), Some("AC1234567890"));
+        assert_eq!(serializer.custom_parameters["caller"], "+15550100");
     }
 
     #[test]
     fn test_deserialize_start_event_missing_payload() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{"event": "start"}"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Json(_))
+        ));
+        assert!(serializer.stream_sid.is_none());
     }
 
     #[test]
     fn test_deserialize_media_event() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
 
-        // Create a mu-law payload with enough samples for the FFT resampler.
-        // Twilio sends 20ms frames (160 samples at 8kHz), so use that.
+        // Twilio sends 20ms frames: 160 samples at 8kHz.
         let mulaw_silence = vec![0xFFu8; 160];
         let payload = encode_base64(&mulaw_silence);
 
@@ -882,7 +368,7 @@ mod tests {
             payload
         );
 
-        let frame = serializer.deserialize(json.as_bytes());
+        let frame = decode_text(&mut serializer, &json);
         assert!(frame.is_some());
 
         let frame = frame.unwrap();
@@ -898,7 +384,7 @@ mod tests {
 
     #[test]
     fn test_deserialize_media_event_same_rate() {
-        let serializer = TwilioFrameSerializer::new(8000);
+        let mut serializer = TwilioFrameSerializer::new(8000);
 
         let mulaw_data = vec![0xFFu8; 5];
         let payload = encode_base64(&mulaw_data);
@@ -913,7 +399,7 @@ mod tests {
             payload
         );
 
-        let frame = serializer.deserialize(json.as_bytes());
+        let frame = decode_text(&mut serializer, &json);
         assert!(frame.is_some());
 
         let frame = frame.unwrap();
@@ -929,7 +415,7 @@ mod tests {
 
     #[test]
     fn test_deserialize_media_event_invalid_base64() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{
             "event": "media",
             "media": {
@@ -937,29 +423,27 @@ mod tests {
             }
         }"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Base64)
+        ));
     }
 
     #[test]
     fn test_deserialize_stop_event() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{"event": "stop", "streamSid": "MZ123"}"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_some());
-
-        let frame = frame.unwrap();
-        let msg = match &frame {
-            FrameEnum::InputTransportMessage(f) => f,
-            _ => panic!("Expected InputTransportMessageFrame"),
-        };
-        assert_eq!(msg.message["type"], "twilio_stop");
+        // The end of the stream ends the session.
+        assert!(matches!(
+            decode_text(&mut serializer, json),
+            Some(FrameEnum::End(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_mark_event() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{
             "event": "mark",
             "mark": {
@@ -968,7 +452,7 @@ mod tests {
             "streamSid": "MZ123"
         }"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
+        let frame = decode_text(&mut serializer, json);
         assert!(frame.is_some());
 
         let frame = frame.unwrap();
@@ -982,16 +466,18 @@ mod tests {
 
     #[test]
     fn test_deserialize_mark_event_missing_payload() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{"event": "mark"}"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_dtmf_event() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{
             "event": "dtmf",
             "dtmf": {
@@ -1000,20 +486,18 @@ mod tests {
             "streamSid": "MZ123"
         }"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_some());
-
-        let frame = frame.unwrap();
+        // A digit pressed by the caller is input to the pipeline.
+        let frame = decode_text(&mut serializer, json).unwrap();
         let dtmf = match &frame {
-            FrameEnum::OutputDTMF(f) => f,
-            _ => panic!("Expected OutputDTMFFrame"),
+            FrameEnum::InputDTMF(f) => f,
+            other => panic!("Expected InputDTMFFrame, got {}", other.name()),
         };
         assert_eq!(dtmf.button, KeypadEntry::Five);
     }
 
     #[test]
     fn test_deserialize_dtmf_star() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{
             "event": "dtmf",
             "dtmf": {
@@ -1021,20 +505,17 @@ mod tests {
             }
         }"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_some());
-
-        let frame = frame.unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let dtmf = match &frame {
-            FrameEnum::OutputDTMF(f) => f,
-            _ => panic!("Expected OutputDTMFFrame"),
+            FrameEnum::InputDTMF(f) => f,
+            other => panic!("Expected InputDTMFFrame, got {}", other.name()),
         };
         assert_eq!(dtmf.button, KeypadEntry::Star);
     }
 
     #[test]
     fn test_deserialize_dtmf_pound() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r##"{
             "event": "dtmf",
             "dtmf": {
@@ -1042,20 +523,17 @@ mod tests {
             }
         }"##;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_some());
-
-        let frame = frame.unwrap();
+        let frame = decode_text(&mut serializer, json).unwrap();
         let dtmf = match &frame {
-            FrameEnum::OutputDTMF(f) => f,
-            _ => panic!("Expected OutputDTMFFrame"),
+            FrameEnum::InputDTMF(f) => f,
+            other => panic!("Expected InputDTMFFrame, got {}", other.name()),
         };
         assert_eq!(dtmf.button, KeypadEntry::Pound);
     }
 
     #[test]
     fn test_deserialize_dtmf_unknown_digit() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{
             "event": "dtmf",
             "dtmf": {
@@ -1063,40 +541,48 @@ mod tests {
             }
         }"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Dtmf(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_dtmf_missing_payload() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{"event": "dtmf"}"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
-        assert!(frame.is_none());
+        assert!(matches!(
+            serializer.deserialize(WireData::Text(json)),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_unknown_event() {
-        let serializer = TwilioFrameSerializer::new(16000);
+        let mut serializer = TwilioFrameSerializer::new(16000);
         let json = r#"{"event": "unknown_event"}"#;
 
-        let frame = serializer.deserialize(json.as_bytes());
+        let frame = decode_text(&mut serializer, json);
         assert!(frame.is_none());
     }
 
     #[test]
     fn test_deserialize_invalid_json() {
-        let serializer = TwilioFrameSerializer::new(16000);
-        let frame = serializer.deserialize(b"not json at all");
-        assert!(frame.is_none());
+        let mut serializer = TwilioFrameSerializer::new(16000);
+        assert!(matches!(
+            serializer.deserialize(WireData::Text("not json at all")),
+            Err(SerializerError::Json(_))
+        ));
     }
 
     #[test]
     fn test_deserialize_invalid_utf8() {
-        let serializer = TwilioFrameSerializer::new(16000);
-        let frame = serializer.deserialize(&[0xFF, 0xFE, 0xFD]);
-        assert!(frame.is_none());
+        let mut serializer = TwilioFrameSerializer::new(16000);
+        assert!(matches!(
+            serializer.deserialize(WireData::Binary(&[0xFF, 0xFE, 0xFD])),
+            Err(SerializerError::Utf8(_))
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -1107,8 +593,6 @@ mod tests {
     fn test_serialize_output_audio_frame() {
         let serializer = TwilioFrameSerializer::with_stream_sid(16000, "MZ123".to_string());
 
-        // Send enough audio for the sinc resampler to produce output.
-        // At 16kHz with chunk_size=160, we need at least 160 samples (320 bytes).
         let samples: Vec<i16> = (0..320)
             .map(|i| ((i as f64 * 0.1).sin() * 5000.0) as i16)
             .collect();
@@ -1213,16 +697,24 @@ mod tests {
 
     #[test]
     fn test_serialize_with_empty_stream_sid() {
-        let serializer = TwilioFrameSerializer::new(16000);
-        let frame = FrameEnum::from(InterruptionFrame::new());
+        // Twilio addresses every message by stream SID, so nothing can be
+        // sent until the start event has announced it.
+        let mut serializer = TwilioFrameSerializer::new(8000);
+        let clear = FrameEnum::from(InterruptionFrame::new());
+        let audio = FrameEnum::from(OutputAudioRawFrame::new(vec![0; 320], 8000, 1));
+        assert!(serializer.serialize(&clear).is_none());
+        assert!(serializer.serialize(&audio).is_none());
 
-        let result = serializer.serialize(&frame);
-        assert!(result.is_some());
+        let start = r#"{"event": "start", "start": {"streamSid": "MZ-learned"}}"#;
+        assert!(decode_text(&mut serializer, start).is_none());
 
-        if let Some(SerializedFrame::Text(json_str)) = result {
-            let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-            assert_eq!(parsed["streamSid"], "");
-        }
+        assert_eq!(
+            text(serializer.serialize(&clear)),
+            r#"{"event":"clear","streamSid":"MZ-learned"}"#
+        );
+        let media: serde_json::Value =
+            serde_json::from_str(&text(serializer.serialize(&audio))).unwrap();
+        assert_eq!(media["streamSid"], "MZ-learned");
     }
 
     // -----------------------------------------------------------------------
@@ -1232,10 +724,9 @@ mod tests {
     #[test]
     fn test_audio_roundtrip_through_twilio() {
         // Simulate: output audio -> serialize -> (wire) -> deserialize -> input audio.
-        // Uses a large buffer (100ms) to amortize FFT resampler filter latency.
-        let serializer = TwilioFrameSerializer::with_stream_sid(16000, "MZ-test".to_string());
+        let mut serializer = TwilioFrameSerializer::with_stream_sid(16000, "MZ-test".to_string());
 
-        // 1600 samples at 16kHz = 100ms of audio (10 full resampler chunks)
+        // 1600 samples at 16kHz = 100ms of audio
         let samples: Vec<i16> = (0..1600)
             .map(|i| ((i as f64 * 0.1).sin() * 10000.0) as i16)
             .collect();
@@ -1258,7 +749,7 @@ mod tests {
             let incoming_str = serde_json::to_string(&incoming_json).unwrap();
 
             // Deserialize (Twilio media JSON -> input audio)
-            let in_frame = serializer.deserialize(incoming_str.as_bytes()).unwrap();
+            let in_frame = decode_text(&mut serializer, &incoming_str).unwrap();
             let audio = match &in_frame {
                 FrameEnum::InputAudioRaw(f) => f,
                 _ => panic!("Expected InputAudioRawFrame"),
@@ -1267,8 +758,6 @@ mod tests {
             assert_eq!(audio.audio.sample_rate, 16000);
             assert_eq!(audio.audio.num_channels, 1);
             // The number of output samples should be in the right ballpark.
-            // Exact match isn't expected due to FFT filter latency and residual
-            // buffering (some samples may be held in residual for next frame).
             let out_samples = pcm_bytes.len() / 2;
             let in_samples = audio.audio.audio.len() / 2;
             let ratio = in_samples as f64 / out_samples as f64;
@@ -1285,7 +774,7 @@ mod tests {
     #[test]
     fn test_audio_roundtrip_8khz_no_resample() {
         // When pipeline rate matches Twilio rate, no resampling should occur
-        let serializer = TwilioFrameSerializer::with_stream_sid(8000, "MZ-8k".to_string());
+        let mut serializer = TwilioFrameSerializer::with_stream_sid(8000, "MZ-8k".to_string());
 
         let samples: Vec<i16> = vec![0, 500, 1000, -500, -1000];
         let pcm_bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -1303,7 +792,7 @@ mod tests {
             });
             let incoming_str = serde_json::to_string(&incoming_json).unwrap();
 
-            let in_frame = serializer.deserialize(incoming_str.as_bytes()).unwrap();
+            let in_frame = decode_text(&mut serializer, &incoming_str).unwrap();
             let audio = match &in_frame {
                 FrameEnum::InputAudioRaw(f) => f,
                 _ => panic!("Expected InputAudioRawFrame"),
@@ -1351,116 +840,75 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // DTMF parsing tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_parse_dtmf_all_digits() {
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("0"),
-            Some(KeypadEntry::Zero)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("1"),
-            Some(KeypadEntry::One)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("2"),
-            Some(KeypadEntry::Two)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("3"),
-            Some(KeypadEntry::Three)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("4"),
-            Some(KeypadEntry::Four)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("5"),
-            Some(KeypadEntry::Five)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("6"),
-            Some(KeypadEntry::Six)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("7"),
-            Some(KeypadEntry::Seven)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("8"),
-            Some(KeypadEntry::Eight)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("9"),
-            Some(KeypadEntry::Nine)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("#"),
-            Some(KeypadEntry::Pound)
-        );
-        assert_eq!(
-            TwilioFrameSerializer::parse_dtmf_digit("*"),
-            Some(KeypadEntry::Star)
-        );
-    }
-
-    #[test]
-    fn test_parse_dtmf_invalid() {
-        assert_eq!(TwilioFrameSerializer::parse_dtmf_digit("A"), None);
-        assert_eq!(TwilioFrameSerializer::parse_dtmf_digit(""), None);
-        assert_eq!(TwilioFrameSerializer::parse_dtmf_digit("10"), None);
-    }
-
-    // -----------------------------------------------------------------------
     // Mu-law known value tests (reference values from the standard)
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_mulaw_encode_known_values() {
-        // Test a range of known input values to verify the encoding is correct
-        // Mu-law should compress higher values more than lower values
-        let low = linear_to_mulaw(100);
-        let mid = linear_to_mulaw(5000);
-        let high = linear_to_mulaw(20000);
-
-        // Higher magnitude should produce lower mu-law value (after complement)
-        // The encoding compresses the dynamic range
-        assert_ne!(low, mid);
-        assert_ne!(mid, high);
+    fn dtmf_digits_decode_through_the_wire_path() {
+        let mut serializer = TwilioFrameSerializer::new(8000);
+        let event = |digit: &str| format!(r#"{{"event":"dtmf","dtmf":{{"digit":"{digit}"}}}}"#);
+        let keys = [
+            ("0", KeypadEntry::Zero),
+            ("1", KeypadEntry::One),
+            ("2", KeypadEntry::Two),
+            ("3", KeypadEntry::Three),
+            ("4", KeypadEntry::Four),
+            ("5", KeypadEntry::Five),
+            ("6", KeypadEntry::Six),
+            ("7", KeypadEntry::Seven),
+            ("8", KeypadEntry::Eight),
+            ("9", KeypadEntry::Nine),
+            ("#", KeypadEntry::Pound),
+            ("*", KeypadEntry::Star),
+        ];
+        for (digit, key) in keys {
+            match decode_text(&mut serializer, &event(digit)) {
+                Some(FrameEnum::InputDTMF(frame)) => assert_eq!(frame.button, key),
+                other => panic!("digit {digit}: {other:?}"),
+            }
+        }
+        for invalid in ["A", "", "10"] {
+            assert!(matches!(
+                serializer.deserialize(WireData::Text(&event(invalid))),
+                Err(SerializerError::Dtmf(_))
+            ));
+        }
     }
 
     #[test]
-    fn test_mulaw_decode_all_256_values() {
-        // Every mu-law byte (0-255) should decode without panicking.
-        // Verify that decode produces a valid i16 for all inputs.
-        let mut decoded = Vec::with_capacity(256);
-        for byte in 0u8..=255 {
-            decoded.push(mulaw_to_linear(byte));
-        }
-        // G.711 μ-law has 256 codewords; both byte 127 and 255 map to
-        // silence (0), so we expect at most 255 distinct values.
-        assert!(decoded.len() == 256);
+    fn outbound_messages_are_wire_exact() {
+        let serializer = TwilioFrameSerializer::with_stream_sid(8000, "MZ1".to_string());
+        // 0, 1000, -1000 and full-scale samples as G.711 mu-law.
+        let pcm: Vec<u8> = [0i16, 1000, -1000, i16::MAX, i16::MIN]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        assert_eq!(
+            text(serializer.serialize(&OutputAudioRawFrame::new(pcm, 8000, 1).into())),
+            r#"{"event":"media","streamSid":"MZ1","media":{"payload":"/85OgAA="}}"#
+        );
+        assert_eq!(
+            text(serializer.serialize(&InterruptionFrame::new().into())),
+            r#"{"event":"clear","streamSid":"MZ1"}"#
+        );
+        assert_eq!(
+            text(serializer.serialize(&TTSStoppedFrame::new(None).into())),
+            r#"{"event":"mark","streamSid":"MZ1","mark":{"name":"tts_stopped"}}"#
+        );
     }
 
     #[test]
-    fn test_mulaw_monotonicity_positive() {
-        // For positive samples, larger input should generally give different
-        // (but not necessarily monotonically ordered) mu-law values.
-        // After decode, the values should increase monotonically.
-        let mut prev_decoded = mulaw_to_linear(linear_to_mulaw(0));
-        for i in (100..30000).step_by(500) {
-            let encoded = linear_to_mulaw(i);
-            let decoded = mulaw_to_linear(encoded);
-            assert!(
-                decoded >= prev_decoded,
-                "Non-monotonic: {} decoded to {} but prev was {}",
-                i,
-                decoded,
-                prev_decoded
-            );
-            prev_decoded = decoded;
+    fn audio_with_degenerate_format_is_dropped_not_fatal() {
+        let serializer = TwilioFrameSerializer::with_stream_sid(16000, "MZ1".to_string());
+        // A zero sample rate and a lone trailing byte carry no whole sample.
+        for (pcm, rate) in [(vec![1u8, 2, 3, 4], 0), (vec![7u8], 16000), (vec![], 16000)] {
+            let frame = FrameEnum::from(OutputAudioRawFrame::new(pcm, rate, 1));
+            assert!(serializer.serialize(&frame).is_none());
         }
+        // An odd trailing byte is ignored; the whole samples before it are sent.
+        let frame = FrameEnum::from(OutputAudioRawFrame::new(vec![0, 0, 0, 0, 9], 8000, 1));
+        let media: serde_json::Value =
+            serde_json::from_str(&text(serializer.serialize(&frame))).unwrap();
+        assert_eq!(media["media"]["payload"], encode_base64(&[0xFF, 0xFF]));
     }
 }

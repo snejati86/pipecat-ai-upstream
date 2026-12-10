@@ -10,12 +10,12 @@ pub use smallwebrtc::{smallwebrtc_router, smallwebrtc_router_with_rtvi, SmallWeb
 
 use std::sync::Arc;
 
-use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
 
-use super::websocket::{run_session, Payload, RtviOptions, RtviSessionOptions, WireMessage};
+use super::websocket::{run_session, RtviOptions, RtviSessionOptions};
 use super::SessionParams;
 use crate::processors::Processor;
 use crate::serializers::upstream_protobuf::UpstreamProtobufFrameSerializer;
@@ -75,15 +75,4 @@ where
                 })
             }),
         )
-}
-
-impl WireMessage for Message {
-    fn payload(&self) -> Payload<'_> {
-        match self {
-            Self::Text(text) => Payload::Data(text.as_bytes()),
-            Self::Binary(bytes) => Payload::Data(bytes),
-            Self::Close(_) => Payload::Close,
-            _ => Payload::Control,
-        }
-    }
 }
