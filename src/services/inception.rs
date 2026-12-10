@@ -61,3 +61,15 @@ impl LlmProtocol for InceptionProtocol {
 /// Compatibility with Inception's Mercury API through its December 28, 2026 sunset.
 #[deprecated(note = "Inception sunsets the Mercury API after December 28, 2026")]
 pub type InceptionLLMService = GenericLlmService<InceptionProtocol>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::shared::generic_llm::provider_tests::openai_compatible_provider_tests;
+
+    openai_compatible_provider_tests!(InceptionProtocol {
+        name: "Inception",
+        base_url: "https://api.inceptionlabs.ai/v1",
+        default_model: "mercury-3",
+    });
+}

@@ -78,3 +78,15 @@ impl LlmProtocol for DeepgramLlmProtocol {
 
 /// Deepgram's chat-completion service. It accepts plain-text messages.
 pub type DeepgramLLMService = GenericLlmService<DeepgramLlmProtocol>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::shared::generic_llm::provider_tests::openai_compatible_provider_tests;
+
+    openai_compatible_provider_tests!(DeepgramLlmProtocol {
+        name: "Deepgram",
+        base_url: "https://api.deepgram.com/v1",
+        default_model: "think-fast",
+    });
+}
