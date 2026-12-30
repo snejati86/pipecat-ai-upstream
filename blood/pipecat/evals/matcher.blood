@@ -1,0 +1,453 @@
+/// Matching a scenario's expectations against the bot's events. Ports `pipecat.evals.matcher`.
+namespace pipecat.evals
+
+/// How long a judge's no waits for more of the reply once the bot has stopped speaking: the transcription of its last
+/// sentence lands after the stop.
+pub const JUDGE_NO_GRACE_NS: u64 = 2_000_000_000
+
+/// Where matching an expectation stands.
+pub enum MatchStep {
+    /// Step again when an event has arrived or the judge has answered, and at `until`.
+    Waiting { until: Option<u64> },
+    Passed,
+    Failed { reason: str, kind: str },
+    /// Nothing that matches arrived at all.
+    TimedOut,
+    BotEnded,
+    HarnessFailed { error: str },
+}
+
+@derive(Copy) priv enum Phase {
+    Idle,
+    /// One event.
+    One,
+    OneJudged,
+    Metrics,
+    /// Pieces of a reply, until it passes.
+    Reply,
+    ReplyJudged,
+    /// More of a reply that the judge rejected.
+    Rest,
+    Absent,
+    /// A turn's function calls, in any order.
+    Calls,
+    CallJudged,
+}
+
+/// Matches one expectation at a time.
+///
+/// Events are expected in order, with others allowed in between. A reply is gathered from its pieces and checked again with
+/// each, so that "Let me check" is not taken for the answer. `begin`, and then `step` with the same expectation until it
+/// comes to something.
+pub struct ExpectationMatcher {
+    /// What the last expectation matched, in short.
+    pub last_match_text: str = "",
+    priv last_match_at: u64 = 0,
+    priv phase: Phase = .Idle,
+    priv deadline: u64 = 0,
+    priv budget_ms: u64 = 0,
+    priv since: u64 = 0,
+    priv until: u64 = 0,
+    /// The reply so far.
+    priv aggregate: str = "",
+    priv last_reason: str = "",
+    priv seen_any: bool = false,
+    /// The event that is being judged.
+    priv event: std.json.Value,
+    priv matched: Vec<str> = [],
+}
+
+pub fn ExpectationMatcher.new() -> ExpectationMatcher { ExpectationMatcher { event: .Null } }
+
+/// Start on an expectation, with a budget of `budget_ms` since `anchor`.
+pub fn ExpectationMatcher.begin(mut m: ExpectationMatcher, e: EvalExpectation, anchor: u64, budget_ms: u64, mut stream: EvalEventStream, has_judge: bool, now: u64) -> Option<MatchStep> {
+    m.deadline = std.u64.saturating_add(anchor, std.u64.saturating_mul(budget_ms, 1_000_000))
+    m.budget_ms = budget_ms
+    m.last_match_text = ""
+    m.aggregate = ""
+    m.last_reason = ""
+    m.seen_any = false
+    m.matched = []
+    m.since = if e.check_from == .TurnStart { 0 } else { stream.turn_position() }
+    let kind = repr_str(e.event)
+    if e.absent {
+        stream.log(now, "match: expecting NO $kind for ${budget_ms}ms")
+        m.phase = .Absent
+        return .None
+    }
+    let unjudged = e.eval.is_some() && !has_judge
+    if e.aggregates() {
+        if unjudged { return .Some(no_judge()) }
+        let checks = [if e.text_contains.is_some() { "text_contains" } else { "" }, if e.eval.is_some() { "eval" } else { "" }]
+        stream.log(now, "match: waiting for $kind (${std.text.join([c.clone() for c in checks if !c.is_empty()], "+")})")
+        m.phase = .Reply
+    } else if is_function_call(e.event) {
+        if unjudged { return .Some(no_judge()) }
+        m.phase = .Calls
+        m.log_call(e, mut stream, now)
+    } else if e.event == "metrics" {
+        let from = if e.processor is .Some(p) && !p.is_empty() { " from ${repr_str(p)})" } else { ")" }
+        stream.log(now, "match: waiting for 'metrics' (${e.metric ?? "any"}$from")
+        m.phase = .Metrics
+    } else {
+        stream.log(now, "match: waiting for $kind")
+        m.phase = .One
+    }
+    .None
+}
+
+priv fn no_judge() -> MatchStep { .Failed { reason: "scenario uses 'eval:' but no judge could be built", kind: "no_judge" } }
+
+priv fn ExpectationMatcher.log_call(m: ExpectationMatcher, e: EvalExpectation, mut stream: EvalEventStream, now: u64) {
+    if m.matched.len() < e.calls.len() { stream.log(now, "match: waiting for ${repr_str(e.event)} (${e.calls[m.matched.len()].signature()})") }
+}
+
+priv fn ExpectationMatcher.met(mut m: ExpectationMatcher, text: str, now: u64) -> MatchStep {
+    m.last_match_text = text.clone()
+    m.last_match_at = now
+    m.phase = .Idle
+    .Passed
+}
+
+/// What a wait for an event that did not end with one comes to.
+priv fn unmet(next: EvalNext, until: u64) -> MatchStep {
+    match next {
+        .TimedOut => .TimedOut,
+        .BotEnded => .BotEnded,
+        .HarnessFailed(error) => .HarnessFailed(error.clone()),
+        _ => .Waiting(.Some(until)),
+    }
+}
+
+/// Go as far as what has arrived allows. `judges` holds the run's judge, or nothing.
+pub fn ExpectationMatcher.step<B: pipecat.classifiers.Backend, E: Explainer>(mut m: ExpectationMatcher, e: EvalExpectation, mut stream: EvalEventStream, mut judges: Vec<EvalJudge<B, E>>, mut ctx: pipecat.Ctx) -> MatchStep {
+    let now = ctx.now()
+    let since: Option<u64> = .Some(m.since)
+    loop {
+        match m.phase {
+            .Idle => return .Passed,
+            .One => {
+                let event = match stream.next_event(e.event, since, m.deadline, now, { _ => true }) {
+                    .Event(event) => event.clone(),
+                    next => return unmet(next, m.deadline),
+                }
+                if payload_problem(event, e) is .Some(problem) { return .Failed { reason: problem.0.clone(), kind: problem.1.clone() } }
+                let .Some(criterion) = e.eval else { return m.met(match_summary(event), now) }
+                if judges.is_empty() { return no_judge() }
+                let content = event_text(event)
+                if content.is_empty() { return .Failed { reason: "event has no text/transcript to judge: ${repr(event)}", kind: "no_content" } }
+                m.event = move event
+                m.phase = .OneJudged
+                ask_reply(mut judges, .Some(content), criterion, e.allow_continue, mut ctx)
+            }
+            .OneJudged => {
+                let .Some(v) = verdict_of(mut judges) else { return .Waiting(.None) }
+                if v.passed() { return m.met(match_summary(m.event), now) }
+                let said = if v.verdict == .Undecided { "none" } else { "no" }
+                return .Failed { reason: "eval ${repr_str(e.eval ?? "")}: judge said $said — ${v.reason}", kind: judge_failure_kind(v) }
+            }
+            .Metrics => {
+                // One without the metric is passed over: which of a turn's reports comes first is not the bot's behaviour.
+                let next = stream.next_event("metrics", since, m.deadline, now, { x => matching_metrics(x, e.metric, e.processor).len() > 0 })
+                let .Event(event) = next else { return unmet(next, m.deadline) }
+                return m.met(compact_json(matching_metrics(event, e.metric, e.processor)), now)
+            }
+            .Reply => {
+                let next = stream.next_event(e.event, since, m.deadline, now, { _ => true })
+                if next is .TimedOut && m.seen_any {
+                    stream.log(now, "eval: timeout, not satisfied: ${m.last_reason}")
+                    return .Failed { reason: "not satisfied within ${m.budget_ms}ms: ${m.last_reason}", kind: if e.eval.is_some() { "judge_continue" } else { "text_mismatch" } }
+                }
+                let .Event(event) = next else { return unmet(next, m.deadline) }
+                if m.take_piece(e, event, mut stream, mut judges, mut ctx) is .Some(step) { return step.clone() }
+            }
+            .ReplyJudged => {
+                let .Some(v) = verdict_of(mut judges) else { return .Waiting(.None) }
+                let reason = "judge said ${v.verdict.id()}: ${v.reason}"
+                let status = match v.verdict { .Yes => "pass", .No => "fail", .Continue => "continue", .Undecided => "no_verdict" }
+                m.log_status(status, reason, mut stream, now)
+                match v.verdict {
+                    .Yes => return m.whole_reply(e, now),
+                    .Undecided => return .Failed { reason, kind: "judge_no_verdict" },
+                    .No => {
+                        // A no counts only once the reply is complete: what is still spoken, or transcribed, may make it a yes.
+                        m.last_reason = move reason
+                        m.until = if stream.bot_speaking { m.deadline } else { std.num.min(m.deadline, now + JUDGE_NO_GRACE_NS) }
+                        m.phase = .Rest
+                    }
+                    .Continue => m.more(reason),
+                }
+            }
+            .Rest => {
+                match stream.next_event(e.event, since, m.until, now, { _ => true }) {
+                    .Event(event) => {
+                        stream.log(now, "eval: no, but the reply goes on: judging the rest")
+                        m.more(m.last_reason.clone())
+                        if m.take_piece(e, event, mut stream, mut judges, mut ctx) is .Some(step) { return step.clone() }
+                    }
+                    .TimedOut | .BotEnded => return .Failed { reason: m.last_reason.clone(), kind: "judge_no" },
+                    next => return unmet(next, m.until),
+                }
+            }
+            .Absent => {
+                let event = match stream.next_event(e.event, .None, m.deadline, now, { _ => true }) {
+                    .Event(event) => event.clone(),
+                    .TimedOut => return m.stayed_away("no ${repr_str(e.event)} for ${m.budget_ms}ms"),
+                    .BotEnded => return m.stayed_away("no ${repr_str(e.event)} before the bot ended the call"),
+                    next => return unmet(next, m.deadline),
+                }
+                let summary = match_summary(event)
+                // A reply arrives in pieces. Only one that began since the last match is a new one.
+                let began = std.num.max(stream.latest_at("llm_started") ?? 0, stream.latest_at("bot_started_speaking") ?? 0)
+                if e.event == "response" && began <= m.last_match_at {
+                    stream.log(now, "absent: the matched reply goes on, not a new one: ${repr_str(summary)}")
+                    continue
+                }
+                return .Failed { reason: "expected no ${repr_str(e.event)} within ${m.budget_ms}ms, but one arrived: $summary", kind: "unexpected_event" }
+            }
+            .Calls => {
+                if m.matched.len() >= e.calls.len() {
+                    return m.met(if m.matched.is_empty() { "function call" } else { std.text.join(m.matched, ", ") }, now)
+                }
+                let call = e.calls[m.matched.len()]
+                let next = stream.next_event(e.event, since, m.deadline, now, { x => call_matches(x, call) })
+                if next is .TimedOut { return m.missing_call(e, stream.unclaimed_since(m.since)) }
+                let .Event(event) = next else { return unmet(next, m.deadline) }
+                m.event = event.clone()
+                if e.eval is .Some(criterion) && !judges.is_empty() {
+                    let name = text_of(event, "name")
+                    judges[0].evaluate_call(if name.is_empty() { "?" } else { name }, field(event, "args"), criterion, mut ctx)
+                    m.phase = .CallJudged
+                } else {
+                    m.matched.push(name_text(event))
+                    m.log_call(e, mut stream, now)
+                }
+            }
+            .CallJudged => {
+                let .Some(v) = verdict_of(mut judges) else { return .Waiting(.None) }
+                let summary = match_summary(m.event)
+                stream.log(now, "eval: ${v.verdict.id()} ($summary) ${v.reason}")
+                if !v.passed() {
+                    // A call is no part of something, so that unfinished is a no as well.
+                    return .Failed { reason: "eval ${repr_str(e.eval ?? "")} on $summary: judge said ${v.verdict.id()} — ${v.reason}", kind: judge_failure_kind(v) }
+                }
+                m.matched.push(name_text(m.event))
+                m.phase = .Calls
+                m.log_call(e, mut stream, now)
+            }
+        }
+    }
+}
+
+/// `str(event.get("name"))`.
+priv fn name_text(event: std.json.Value) -> str { pipecat.context.python_str(field(event, "name")) }
+
+priv fn ExpectationMatcher.stayed_away(mut m: ExpectationMatcher, text: str) -> MatchStep {
+    m.last_match_text = text.clone()
+    m.phase = .Idle
+    .Passed
+}
+
+priv fn ExpectationMatcher.log_status(m: ExpectationMatcher, status: str, reason: str, mut stream: EvalEventStream, now: u64) {
+    stream.log(now, "eval: $status (aggregate=${repr_str(strip(m.aggregate))}) $reason")
+}
+
+/// Wait for the next piece, a space after this one.
+priv fn ExpectationMatcher.more(mut m: ExpectationMatcher, reason: str) {
+    m.aggregate.push(" ")
+    m.last_reason = reason.clone()
+    m.phase = .Reply
+}
+
+/// Add a piece of a reply and check what there is of it. Returns what that comes to, unless it is to go on.
+priv fn ExpectationMatcher.take_piece<B: pipecat.classifiers.Backend, E: Explainer>(mut m: ExpectationMatcher, e: EvalExpectation, event: std.json.Value, mut stream: EvalEventStream, mut judges: Vec<EvalJudge<B, E>>, mut ctx: pipecat.Ctx) -> Option<MatchStep> {
+    m.seen_any = true
+    let piece = event_text(event)
+    m.aggregate.push(piece)
+    if excluded_problem(m.aggregate, e) is .Some(p) { return .Some(.Failed { reason: p.0.clone(), kind: p.1.clone() }) }
+    // The judge hears each piece as a message, in the light of the conversation.
+    if e.eval.is_some() { tell_judge(mut judges, "assistant", piece) }
+    let missing = if e.text_contains is .Some(needle) && !contains_text(m.aggregate, needle) { "does not contain ${repr_str(needle)}" } else { "" }
+    if missing.is_empty() && e.eval.is_some() && strip(m.aggregate).is_empty() { missing = "no response text yet" }
+    if !missing.is_empty() {
+        m.log_status("continue", missing, mut stream, ctx.now())
+        m.more(missing)
+        return .None
+    }
+    if e.eval is .Some(criterion) {
+        ask_reply(mut judges, .None, criterion, e.allow_continue, mut ctx)
+        m.phase = .ReplyJudged
+        return .None
+    }
+    m.log_status("pass", "", mut stream, ctx.now())
+    .Some(m.whole_reply(e, ctx.now()))
+}
+
+/// The reply passed, and only its patterns are left.
+priv fn ExpectationMatcher.whole_reply(mut m: ExpectationMatcher, e: EvalExpectation, now: u64) -> MatchStep {
+    if pattern_problem(m.aggregate, e) is .Some(p) { return .Failed { reason: p.0.clone(), kind: p.1.clone() } }
+    m.met(m.aggregate.clone(), now)
+}
+
+/// Why no call matched: one of the right name with other arguments is a different failure from none at all.
+priv fn ExpectationMatcher.missing_call(m: ExpectationMatcher, e: EvalExpectation, left: Vec<std.json.Value>) -> MatchStep {
+    let call = e.calls[m.matched.len()]
+    if call.args is .Some(want) && want.len() > 0 {
+        let near = [field(x, "args") for x in left if event_type(x) == e.event && (call.name.is_none() || text_of(x, "name") == (call.name ?? ""))]
+        if !near.is_empty() {
+            let name = if call.name is .Some(n) { repr_str(n) } else { "None" }
+            return .Failed { reason: "no $name call had args ${repr(want)} (saw ${repr(pipecat.context.list_value(near))})", kind: "function_args_mismatch" }
+        }
+    }
+    let name = call.name ?? ""
+    let seen = if m.matched.is_empty() { "none" } else { std.text.join(m.matched, ", ") }
+    .Failed { reason: "function call ${repr_str(if name.is_empty() { "any function" } else { name })} not seen (matched: $seen)", kind: "missing_function_call" }
+}
+
+/// Put a reply to the judge, with one more piece of it if there is one.
+priv fn ask_reply<B: pipecat.classifiers.Backend, E: Explainer>(mut judges: Vec<EvalJudge<B, E>>, piece: Option<str>, criterion: str, allow_continue: Option<bool>, mut ctx: pipecat.Ctx) {
+    if piece is .Some(text) { tell_judge(mut judges, "assistant", text) }
+    if !judges.is_empty() { judges[0].evaluate(criterion, allow_continue, mut ctx) }
+}
+
+/// Add to the judge's conversation, if there is a judge.
+priv fn tell_judge<B: pipecat.classifiers.Backend, E: Explainer>(mut judges: Vec<EvalJudge<B, E>>, role: str, text: str) {
+    if judges.is_empty() { return }
+    if role == "user" { judges[0].add_user_message(text) } else { judges[0].add_assistant_message(text) }
+}
+
+/// The verdict the judge has come to, if it has.
+priv fn verdict_of<B: pipecat.classifiers.Backend, E: Explainer>(mut judges: Vec<EvalJudge<B, E>>) -> Option<JudgeVerdict> {
+    if judges.is_empty() { return .None }
+    if judges[0].take() is .Some(outcome) && outcome is .Verdict(v) { .Some(v.clone()) } else { .None }
+}
+
+/// A check the judge didn't pass, by whether it gave a verdict.
+priv fn judge_failure_kind(v: JudgeVerdict) -> str { if v.verdict == .Undecided { "judge_no_verdict" } else { "judge_no" } }
+
+/// Whether a call has the name and the arguments that an expectation gives.
+priv fn call_matches(event: std.json.Value, call: EvalFunctionCall) -> bool {
+    if call.name is .Some(name) && !pipecat.context.field_is(event, "name", name) { return false }
+    let .Some(want) = call.args else { return true }
+    let args = field(event, "args")
+    for (key, value) in fields_of(want) { if !pipecat.context.values_equal(field(args, key), value) { return false } }
+    true
+}
+
+/// A matched event in short: a call with its arguments, or the text.
+priv fn match_summary(event: std.json.Value) -> str {
+    if event_type(event) != "function_call" { return event_text(event) }
+    let name = text_of(event, "name")
+    let args = ["${f.0}=${pipecat.context.python_str(f.1)}" for f in fields_of(field(event, "args"))]
+    "${if name.is_empty() { "?" } else { name }}(${std.text.join(args, ", ")})"
+}
+
+/// Whether `needle` is in `content`, however either is spaced.
+priv fn contains_text(content: str, needle: str) -> bool { squeezed_spaces(content).contains(squeezed_spaces(needle)) }
+
+/// A reason and its kind.
+priv fn excluded_problem(content: str, e: EvalExpectation) -> Option<(str, str)> {
+    let .Some(needle) = e.text_excludes else { return .None }
+    if !contains_text(content, needle) { return .None }
+    .Some(("text ${repr_str(strip(content))} contains ${repr_str(needle)}", "text_present"))
+}
+
+priv fn pattern_problem(content: str, e: EvalExpectation) -> Option<(str, str)> {
+    for pattern in e.text_matches {
+        let found = match try pipecat.transforms.Regex.compile(pattern, pipecat.transforms.RegexFlags {}) { .Ok(r) => r.search(content, 0).is_some(), .Err(_) => false }
+        if !found { return .Some(("text ${repr_str(first_chars(strip(content), 200))} does not match ${repr_str(pattern)}", "text_unmatched")) }
+    }
+    .None
+}
+
+/// What is wrong with an event beside what a judge thinks of it.
+priv fn payload_problem(event: std.json.Value, e: EvalExpectation) -> Option<(str, str)> {
+    let content = event_text(event)
+    if e.text_contains is .Some(needle) && !contains_text(content, needle) {
+        return .Some(("text ${repr_str(content)} does not contain ${repr_str(needle)}", "text_mismatch"))
+    }
+    if excluded_problem(content, e) is .Some(p) { return .Some(p.clone()) }
+    if pattern_problem(content, e) is .Some(p) { return .Some(p.clone()) }
+    if e.marker is .Some(marker) {
+        let kind = text_of(event, "kind")
+        let right = if marker == "incomplete" { kind is "short" | "long" } else { kind == marker }
+        if !right { return .Some(("marker ${repr_str(content)} is ${if kind.is_empty() { "of no known kind" } else { kind }}, expected $marker", "marker_mismatch")) }
+    }
+    if marker_problem(event, e) is .Some(problem) { return .Some((problem.clone(), "marker_format")) }
+    .None
+}
+
+/// How often `part` is in `text`, without overlap.
+priv fn count_of(text: str, part: str) -> i64 {
+    if part.is_empty() { return pipecat.context.char_len(text).to_i64() + 1 }
+    let n: i64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.text.find_from(text, part, at) catch { NotFound {..} => break }
+        n += 1
+        at += part.len()
+    }
+    n
+}
+
+/// What is wrong with the shape of a response's raw text, against every marker that the bot recognizes.
+priv fn marker_problem(event: std.json.Value, e: EvalExpectation) -> Option<str> {
+    if e.marker_first.is_none() && e.markers.is_none() && e.text_after.is_none() { return .None }
+    let raw = text_of(event, "raw")
+    let count: i64 = 0
+    let first: Option<(u64, str)> = .None
+    for m in items_of(field(event, "markers")) {
+        let marker = m.as_str() ?? ""
+        count += count_of(raw, marker)
+        let at = std.text.find(raw, marker) catch { NotFound {..} => continue }
+        let sooner = if first is .Some(f) { at < f.0 || (at == f.0 && marker < f.1) } else { true }
+        if sooner { first = .Some((at, move marker)) }
+    }
+    let excerpt = repr_str(first_chars(raw, 80))
+    if e.markers is .Some(want) && count != want { return .Some("raw text holds $count marker(s), expected $want: $excerpt") }
+    if e.marker_first is .Some(want) {
+        let is_first = if first is .Some(f) { strip(raw[0..f.0]).is_empty() } else { false }
+        if is_first != want {
+            return .Some("raw text ${if is_first { "starts" } else { "does not start" }} with a marker, expected it ${if want { "to" } else { "not to" }}: $excerpt")
+        }
+    }
+    if e.text_after is .Some(want) {
+        let .Some(f) = first else { return .Some("raw text holds no marker to check text after: $excerpt") }
+        let has_text = !strip(raw[f.0 + f.1.len()..raw.len()]).is_empty()
+        if has_text != want {
+            return .Some("raw text has ${if has_text { "text" } else { "nothing" }} after the marker, expected ${if want { "text" } else { "nothing" }}: $excerpt")
+        }
+    }
+    .None
+}
+
+/// The measurements of a `metrics` event that an expectation wants, by kind.
+///
+/// The zero that a pipeline reports for each processor as it starts is no measurement.
+pub fn matching_metrics(event: std.json.Value, metric: Option<str>, processor: Option<str>) -> std.json.Value {
+    let kept: Vec<(str, std.json.Value)> = []
+    for (kind, entries) in fields_of(field(event, "data")) {
+        if metric is .Some(want) && kind != want { continue }
+        let taken: Vec<std.json.Value> = []
+        for entry in items_of(entries) {
+            if !entry.is_object() { continue }
+            if entry.get_view("value") is .Some(v) && v.is_number() && v.as_f64() == .Some(0.0) { continue }
+            if processor is .Some(want) {
+                let name = if entry.get_view("processor") is .Some(p) { pipecat.context.python_str(p) } else { "" }
+                if !name.contains(want) { continue }
+            }
+            taken.push(entry.clone())
+        }
+        if !taken.is_empty() { kept.push((kind.clone(), pipecat.context.list_value(taken))) }
+    }
+    pipecat.context.object_value(move kept)
+}
+
+/// `json.dumps(v, separators=(",", ":"))`.
+priv fn compact_json(v: std.json.Value) -> str {
+    match v {
+        .List { .. } => "[${std.text.join([compact_json(x) for x in items_of(v)], ",")}]",
+        .Object { .. } => "{${std.text.join(["${pipecat.context.json_dumps(.Str(f.0.clone()), true)}:${compact_json(f.1)}" for f in fields_of(v)], ",")}}",
+        _ => pipecat.context.json_dumps(v, true),
+    }
+}

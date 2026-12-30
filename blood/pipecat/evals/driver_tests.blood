@@ -1,0 +1,141 @@
+/// Playing scripts against upstream's, recorded by `tools/oracle/evals_matching.py`.
+namespace pipecat.evals
+
+priv const EIGHTH: u64 = 125_000_000
+priv const TICK: u64 = 1_953_125
+
+/// The bot does something.
+priv fn act(a: std.json.Value, mut s: EvalEventStream, now: u64) {
+    match step_text(a, 0) {
+        "rtvi" => if s.rtvi_event(a.at(1) ?? .Null, now) is .Some(event) { s.append(event, now) },
+        "heard" => s.bot_segment_started(),
+        "unheard" => s.bot_segment_ended(),
+        "transcribed" => s.bot_segment_transcribed(),
+        "opened" => s.bot_turn_started(),
+        "closed" => s.bot_turn_stopped(step_text(a, 1), now),
+        "left" => {
+            s.bot_ended()
+            s.append(eval_event("bot_ended"), now)
+        }
+        "broke" => {
+            s.harness_failed(step_text(a, 1))
+            s.append(text_event("harness_error", step_text(a, 1)), now)
+        }
+        _ => {}
+    }
+}
+
+/// What the bot is still to do, in order, by its time.
+priv struct ScriptedBot { groups: Vec<std.json.Value>, used: u64 = 0, offset: u64 = 0, due: Vec<(u64, std.json.Value)> = [] }
+
+priv fn react(mut b: ScriptedBot, now: u64) {
+    if b.used >= b.groups.len() { return }
+    let start = now / EIGHTH * EIGHTH
+    for a in items_of(b.groups[b.used]) {
+        b.offset += 1
+        b.due.push((start + ((a.at(0) ?? .Null).as_u64() ?? 0) * EIGHTH + b.offset * TICK, a.at(1) ?? .Null))
+    }
+    b.used += 1
+    b.due.sort_by_key({ d => d.0 })
+}
+
+priv fn dump_input(i: EvalInput) -> std.json.Value {
+    let (kind, value): (str, std.json.Value) = match i {
+        .Image { path } => ("image", .Str(path.clone())),
+        .Text { text } => ("text", .Str(text.clone())),
+        .Speak { text } => ("speak", .Str(text.clone())),
+        .SpeakParts { parts } => {
+            let shown: Vec<std.json.Value> = []
+            for p in parts { shown.push(match p { .Text(t) => .Str(t.clone()), .Pause { ms } => count(ms) }) }
+            ("parts", list(shown))
+        }
+        .Play { path } => ("play", .Str(path.clone())),
+        .Keys { keys } => ("keys", .Str(keys.clone())),
+    }
+    list([text(kind), value])
+}
+
+priv fn dump_progress(p: EvalProgress) -> std.json.Value {
+    match p {
+        .Script { turn_index, expectation_index, event_name, status, detail } => list([integer(turn_index), integer(expectation_index), text(event_name), text(status), text(detail)]),
+        .Simulation { .. } => .Null,
+    }
+}
+
+/// Play a case, on a clock that jumps to the next thing that is due.
+priv fn played(c: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { EvalError } {
+    let warnings: Vec<str> = []
+    let scenario = parse_script(field(c, "script"), "/s/x.yaml", mut warnings)?
+    let now: u64 = 1_000_000_000_000
+    let started = now
+    let trace = EvalTrace.new()
+    trace.start(now)
+    let stream = EvalEventStream.new(field(c, "bot_audio").as_bool() ?? false, move trace, now)
+    let driver = EvalScriptDriver.new(move scenario, number(c, "timeout"), field(c, "speaks").as_bool() ?? false)
+    let judges: Vec<EvalJudge<pipecat.classifiers.LocalBackend<ScriptedModel>, NoExplainer>> = []
+    if field(c, "judge").as_bool() ?? false {
+        let model = ScriptedModel { script: items_of(field(c, "answers")) }
+        judges.push(EvalJudge.new(pipecat.classifiers.Classifier.new(pipecat.classifiers.LocalBackend.new(move model)), NoExplainer {}))
+    }
+    let bot = ScriptedBot { groups: items_of(field(c, "bot")) }
+    react(mut bot, now)
+    let ctx = pipecat.Ctx.new()
+    let inputs: Vec<std.json.Value> = []
+    let progress: Vec<std.json.Value> = []
+    for _ in 0..100_000 {
+        ctx.set_time(now, 0)
+        let step = driver.step(mut stream, mut judges, mut ctx)
+        for p in driver.take_progress() { progress.push(dump_progress(p)) }
+        match step {
+            .Done => {
+                let result = driver.result(driver.failures, (now - started) / 1_000_000, stream, .None)
+                return object([("inputs", list(inputs)), ("progress", list(progress)), ("result", result.to_json())])
+            }
+            .Send { input } => {
+                inputs.push(dump_input(input))
+                if !(input is .Image { .. }) { react(mut bot, now) }
+                driver.sent(mut stream, mut judges, now)
+            }
+            .Waiting { until } => {
+                if !judges.is_empty() && judges[0].is_busy() {
+                    judges[0].on_timer(mut ctx)
+                    continue
+                }
+                if !bot.due.is_empty() && bot.due[0].0 <= (until ?? UNTIL_BOT_SPEAKS) {
+                    let (at, what) = bot.due[0].clone()
+                    bot.due = bot.due[1..bot.due.len()].to_vec()
+                    now = at
+                    act(what, mut stream, now)
+                } else if until is .Some(at) { now = at } else { return .Str("stuck") }
+            }
+        }
+    }
+    .Str("endless")
+}
+
+/// Put what the oracle hashed in the same form.
+priv fn as_recorded(got: std.json.Value, want: std.json.Value) -> std.json.Value {
+    let result = field(got, "result")
+    let theirs = field(want, "result")
+    for key in ["debug_log", "events_seen", "bot_metrics"] {
+        if field(theirs, key).as_str().is_some() { result = pipecat.context.with_field(result, key, .Str(short_hash(pipecat.context.json_dumps(field(result, key), false)))) }
+    }
+    if theirs.get_view("failures").is_none() { result = pipecat.context.without_field(result, "failures") }
+    let got = pipecat.context.with_field(got, "result", result)
+    if field(want, "progress").is_number() { got = pipecat.context.with_field(got, "progress", count(items_of(field(got, "progress")).len())) }
+    got
+}
+
+test "scripts play out as upstream plays them" {
+    let cases = provide { std.sys.Host } { items_of(std.json.Value.parse(std.sys.Fs.read_text("testdata/evals/matching.json")?)?) }
+    assert cases.len() >= 100
+    let wrong: Vec<str> = []
+    provide { std.sys.MemFs } {
+        for n in 0..cases.len() {
+            let want = field(cases[n], "want")
+            let got = as_recorded(played(cases[n])?, want)
+            if !pipecat.context.values_equal(want, got) { wrong.push("#$n ${difference(want, got, "")}") }
+        }
+    }
+    std.test.assert_eq_str("cases that differ", std.text.join(wrong[0..std.num.min(wrong.len(), 5)].to_vec(), "\n"), "")
+}

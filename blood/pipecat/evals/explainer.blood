@@ -1,0 +1,267 @@
+/// The LLM that says why a judge's classifier decided as it did.
+namespace pipecat.evals
+
+pub const EXPLAIN_SYSTEM_INSTRUCTION: str = "You explain the verdicts a judge gave on a conversation between a user and a bot under test. The 'user' messages are the user; the 'assistant' messages are the bot's replies. The judge's verdicts are final. For each verdict you are asked about, say in one short sentence what the bot said or did that makes it right, naming it; never just restate the verdict, and never argue for a different verdict. When a criterion does not apply to a reply, say what the reply does instead and why that is outside what the criterion covers. When the bot spoke its replies, its text is an automatic speech-to-text transcription, so it may contain homophones, misspellings, split or merged words, and missing punctuation; read it by its intended spoken meaning. Respond ONLY with the JSON object the question describes, on a single line, with no other text or markdown."
+
+/// How long the explainer has to answer before it is asked again.
+pub const EXPLAINER_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Answers one question at a time, outside of any pipeline. `LLMExplainer` asks an LLM service; `NoExplainer` leaves a
+/// judge without one.
+pub trait Explainer {
+    /// Whether there is one to ask.
+    fn exists(e: Self) -> bool { true }
+    /// Ask after `messages`, for an object of `schema`'s shape. The answer comes from `on_io` or `on_timer`.
+    fn ask(mut e: Self, messages: Vec<std.json.Value>, schema: std.json.Value, max_tokens: u64, mut ctx: pipecat.Ctx) fails { EvalError }
+    /// Whether an event is of a request of its own.
+    fn owns(e: Self, event: pipecat.IoEvent) -> bool
+    fn on_io(mut e: Self, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<ExplainerAnswer>
+    fn on_timer(mut e: Self, mut ctx: pipecat.Ctx) -> Option<ExplainerAnswer>
+    fn deadline(e: Self) -> Option<u64>
+    fn stop(mut e: Self, mut ctx: pipecat.Ctx)
+}
+
+pub enum ExplainerAnswer { Text { text: str }, Failed { error: str } }
+
+/// A judge that gives probabilities alone.
+@derive(Copy) pub struct NoExplainer {}
+
+impl Explainer for NoExplainer {
+    fn exists(e: NoExplainer) -> bool { false }
+    fn ask(mut e: NoExplainer, messages: Vec<std.json.Value>, schema: std.json.Value, max_tokens: u64, mut ctx: pipecat.Ctx) fails { EvalError } {
+        fail EvalError { message: "there is no explainer" }
+    }
+    fn owns(e: NoExplainer, event: pipecat.IoEvent) -> bool { false }
+    fn on_io(mut e: NoExplainer, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<ExplainerAnswer> { .None }
+    fn on_timer(mut e: NoExplainer, mut ctx: pipecat.Ctx) -> Option<ExplainerAnswer> { .None }
+    fn deadline(e: NoExplainer) -> Option<u64> { .None }
+    fn stop(mut e: NoExplainer, mut ctx: pipecat.Ctx) {}
+}
+
+/// Asks any LLM service that can run a one-shot inference.
+pub struct LLMExplainer<D, H> {
+    pub llm: pipecat.llm.LLMService<D, H>,
+    priv inference: Option<pipecat.llm.Inference> = .None,
+    priv over_at: u64 = 0,
+}
+
+pub fn LLMExplainer.new<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler>(move llm: pipecat.llm.LLMService<D, H>) -> LLMExplainer<D, H> {
+    LLMExplainer<D, H> { llm: move llm }
+}
+
+priv fn LLMExplainer.progress<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler>(mut e: LLMExplainer<D, H>, p: pipecat.llm.InferenceProgress) -> Option<ExplainerAnswer> {
+    match p {
+        .Pending => .None,
+        .Answered(body) => {
+            e.inference = .None
+            .Some(.Text(e.llm.inference_text(body) ?? ""))
+        }
+        .Failed(failure) => {
+            e.inference = .None
+            .Some(.Failed(e.llm.failure_text(failure)))
+        }
+    }
+}
+
+impl<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler> Explainer for LLMExplainer<D, H> {
+    fn ask(mut e: LLMExplainer<D, H>, messages: Vec<std.json.Value>, schema: std.json.Value, max_tokens: u64, mut ctx: pipecat.Ctx) fails { EvalError } {
+        let options = pipecat.llm.InferenceOptions { max_tokens: .Some(max_tokens), system_instruction: .Some(EXPLAIN_SYSTEM_INSTRUCTION), response_schema: schema.clone() }
+        let request = e.llm.inference_request(pipecat.LLMContext { messages: messages.clone() }, options) catch {
+            error => fail EvalError { message: error.text() }
+        }
+        e.inference = .Some(e.llm.start_inference(move request, mut ctx))
+        e.over_at = std.u64.saturating_add(ctx.now(), EXPLAINER_TIMEOUT_NS)
+    }
+    fn owns(e: LLMExplainer<D, H>, event: pipecat.IoEvent) -> bool { if e.inference is .Some(i) { i.op() == event.op() } else { false } }
+    fn on_io(mut e: LLMExplainer<D, H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<ExplainerAnswer> {
+        let .Some(running) = std.mem.take(mut e.inference) else { return .None }
+        let p = running.on_event(move event, mut ctx)
+        e.inference = .Some(move running)
+        e.progress(p)
+    }
+    fn on_timer(mut e: LLMExplainer<D, H>, mut ctx: pipecat.Ctx) -> Option<ExplainerAnswer> {
+        let .Some(running) = std.mem.take(mut e.inference) else { return .None }
+        if e.over_at <= ctx.now() {
+            running.close(mut ctx)
+            return .Some(.Failed("no answer within 60s"))
+        }
+        let p = running.on_timer(mut ctx)
+        e.inference = .Some(move running)
+        e.progress(p)
+    }
+    fn deadline(e: LLMExplainer<D, H>) -> Option<u64> {
+        let .Some(running) = e.inference else { return .None }
+        sooner(.Some(e.over_at), running.deadline())
+    }
+    fn stop(mut e: LLMExplainer<D, H>, mut ctx: pipecat.Ctx) {
+        if std.mem.take(mut e.inference) is .Some(running) { running.close(mut ctx) }
+    }
+}
+
+/// The earlier of two times, either of which may be none.
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) { if b is .Some(y) { .Some(std.num.min(x, y)) } else { a } } else { b }
+}
+
+/// The reasons for a run's verdicts. A reason that was not given is empty.
+priv struct RunReasons { goal: str = "", turns: Vec<(str, Vec<(u64, str)>)> = [] }
+
+/// The run's verdicts that need a reason: the goal's, and by criterion those of the bot's turns, by number.
+priv struct Asked { goal: Option<JudgeVerdict> = .None, turns: Vec<(str, Vec<(u64, JudgeVerdict)>)> = [] }
+
+priv fn asked_count(a: Asked) -> u64 {
+    let n: u64 = if a.goal.is_some() { 1 } else { 0 }
+    for t in a.turns { n += t.1.len() }
+    n
+}
+
+priv fn satisfies(v: JudgeVerdict) -> str { if v.passed() { "satisfies" } else { "does not satisfy" } }
+
+priv fn explain_reply_ask(criterion: str, verdict: JudgeVerdict) -> str {
+    "The judge's verdict: the bot's most recent reply ${satisfies(verdict)} this criterion.\n\nCriterion: $criterion\n\nAnswer with {\"reason\": \"<one short sentence>\"}."
+}
+
+priv fn explain_call_ask(name: str, args: std.json.Value, criterion: str, verdict: JudgeVerdict) -> str {
+    "The bot called the function `$name` with arguments `${pipecat.context.json_dumps(args, false)}`. The judge's verdict: this call ${satisfies(verdict)} this criterion.\n\nCriterion: $criterion\n\nAnswer with {\"reason\": \"<one short sentence>\"}."
+}
+
+/// How a turn's verdict is worded: by the outcome that the classifier chose.
+priv fn turn_outcome(v: JudgeVerdict) -> str {
+    if !v.passed() { return "fails the criterion" }
+    if v.probability("not_applicable") > v.probability("meets") { return "passes because the criterion does not apply to it" }
+    "meets the criterion"
+}
+
+/// The question about a whole run: its transcript with the bot's turns numbered, what it was judged on, and the verdicts.
+priv fn explain_run_ask(transcript: Vec<std.json.Value>, criteria: Vec<(str, str)>, success: str, asked: Asked) -> str {
+    let lines: Vec<str> = []
+    let turn: u64 = 0
+    for e in transcript {
+        let content = text_of(e, "content")
+        match text_of(e, "role") {
+            "assistant" => {
+                if !lines.is_empty() && lines[lines.len() - 1].starts_with("Bot turn $turn:") {
+                    let last = lines.len() - 1
+                    lines[last] = "${lines[last]} $content"
+                } else {
+                    turn += 1
+                    lines.push("Bot turn $turn: $content")
+                }
+            }
+            "tool" => lines.push("[tool call] $content"),
+            _ => lines.push("User: $content"),
+        }
+    }
+    let verdicts: Vec<str> = []
+    if asked.goal is .Some(goal) { verdicts.push("- goal: ${if goal.passed() { "achieved" } else { "not achieved" }}") }
+    for t in asked.turns { for v in t.1 { verdicts.push("- ${t.0}, bot turn ${v.0}: ${turn_outcome(v.1)}") } }
+    let said = if lines.is_empty() { "(nothing was said)" } else { std.text.join(lines, "\n") }
+    let listed = if criteria.is_empty() { "(none)" } else { std.text.join(["- ${c.0}: ${c.1}" for c in criteria], "\n") }
+    "Transcript:\n$said\n\nA line marked '[tool call]' is a function the bot called at that point.\n\nCriteria every bot reply was judged on:\n$listed\n\nGoal the conversation as a whole was judged on: $success\n\nThe judge's verdicts to explain:\n${std.text.join(verdicts, "\n")}\n\nAnswer with {\"goal\": \"<reason>\", \"turns\": {\"<criterion name>\": {\"<bot turn number>\": \"<reason>\"}}}, a reason for each verdict listed and nothing else."
+}
+
+/// A schema for an object of exactly these properties, all required.
+priv fn closed_object(move properties: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let required = [std.json.Value.Str(p.0.clone()) for p in properties]
+    pipecat.context.object_value([
+        ("type", .Str("object")), ("properties", pipecat.context.object_value(move properties)), ("required", pipecat.context.list_value(required)),
+        ("additionalProperties", .Bool(false)),
+    ])
+}
+
+priv fn string_schema() -> std.json.Value { pipecat.context.object_value([("type", .Str("string"))]) }
+
+priv fn run_schema(asked: Asked) -> std.json.Value {
+    let properties: Vec<(str, std.json.Value)> = []
+    if asked.goal.is_some() { properties.push(("goal", string_schema())) }
+    let turns: Vec<(str, std.json.Value)> = []
+    for t in asked.turns { if !t.1.is_empty() { turns.push((t.0.clone(), closed_object([("${v.0}", string_schema()) for v in t.1]))) } }
+    if !turns.is_empty() { properties.push(("turns", closed_object(move turns))) }
+    closed_object(move properties)
+}
+
+/// The JSON object in an answer, with a fence or words around it, or an empty one.
+priv fn answered_object(response: str) -> std.json.Value {
+    let nothing = pipecat.context.object_value([])
+    let start = std.text.find(response, "{") catch { NotFound {..} => return nothing }
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in start..response.len() {
+        let c = response.byte(i)
+        if quoted {
+            if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { quoted = false }
+            continue
+        }
+        if c == '"' { quoted = true }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return std.json.Value.parse(response[start..i + 1]) catch { _ => nothing } }
+        }
+    }
+    nothing
+}
+
+/// The `reason` of an answer, or all of it when it is plain text.
+priv fn parsed_reason(response: str) -> str {
+    if truthy(answered_object(response), "reason") is .Some(r) { return strip(pipecat.context.python_str(r)) }
+    strip(response)
+}
+
+/// The number in a turn's key, so that "bot turn 2" is turn 2.
+priv fn number_in(key: str) -> Option<u64> {
+    let n: Option<u64> = .None
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c >= '0' && c <= '9' {
+            let so_far = n ?? 0
+            if so_far > 1_000_000 { return .None }
+            n = .Some(so_far * 10 + (c - '0').to_u64())
+        } else if n.is_some() { return n }
+    }
+    n
+}
+
+/// The reasons in a run's answer, for each turn asked about. Names match in any case.
+priv fn parsed_run_reasons(response: str, asked: Asked) -> RunReasons {
+    let answer = answered_object(response)
+    let goal = field(answer, "goal")
+    if goal.is_object() { goal = field(goal, "reason") }
+    let out = RunReasons { goal: if pipecat.context.python_truth(goal) { strip(pipecat.context.python_str(goal)) } else { "" } }
+    for t in asked.turns {
+        let reasons: Vec<(u64, str)> = []
+        for v in t.1 {
+            let reason = ""
+            for (name, by_turn) in fields_of(field(answer, "turns")) {
+                if !by_turn.is_object() || std.text.lower(name) != std.text.lower(t.0) { continue }
+                reason = ""
+                for (key, r) in fields_of(by_turn) { if number_in(key) == .Some(v.0) { reason = strip(pipecat.context.python_str(r)) } }
+            }
+            reasons.push((v.0, move reason))
+        }
+        out.turns.push((t.0.clone(), move reasons))
+    }
+    out
+}
+
+/// The reasons that `r` lacks, from `more`.
+priv fn filled_reasons(r: RunReasons, more: RunReasons) -> RunReasons {
+    let out = RunReasons { goal: if r.goal.is_empty() { more.goal.clone() } else { r.goal.clone() } }
+    for t in more.turns {
+        let reasons = [(x.0, if reason_for(r, t.0, x.0).is_empty() { x.1.clone() } else { reason_for(r, t.0, x.0) }) for x in t.1]
+        out.turns.push((t.0.clone(), move reasons))
+    }
+    out
+}
+
+priv fn reason_for(r: RunReasons, name: str, turn: u64) -> str {
+    for t in r.turns { if t.0 == name { for x in t.1 { if x.0 == turn { return x.1.clone() } } } }
+    ""
+}
+
+/// Whether each verdict asked about has its reason.
+priv fn is_complete(r: RunReasons, asked: Asked) -> bool {
+    if asked.goal.is_some() && r.goal.is_empty() { return false }
+    !r.turns.any { t => t.1.any { x => x.1.is_empty() } }
+}

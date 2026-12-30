@@ -1,0 +1,336 @@
+/// What the user says next, and how a script is scored. Ports `pipecat.evals.base_driver` and `script_driver`.
+namespace pipecat.evals
+
+/// How long a send waits for its `send_after` event.
+pub const SEND_AFTER_MAX_WAIT_NS: u64 = 30_000_000_000
+/// How long a turn waits for the bot to finish speaking. A turn sent over the end of a reply would have that taken for its
+/// own.
+pub const BOT_QUIET_MAX_WAIT_NS: u64 = 30_000_000_000
+
+/// Something of the user's for the client to send.
+pub enum EvalInput {
+    /// Register an image for the turn.
+    Image { path: str },
+    Text { text: str },
+    /// Speak with the user's voice.
+    Speak { text: str },
+    SpeakParts { parts: Vec<EvalPart> },
+    /// Play a recording.
+    Play { path: str },
+    /// Press keys.
+    Keys { keys: str },
+}
+
+/// Where a driver stands.
+pub enum DriverStep {
+    /// Step again when something has arrived, and at `until`.
+    Waiting { until: Option<u64> },
+    /// Send this, and tell `sent` once it is on its way.
+    Send { input: EvalInput },
+    Done,
+}
+
+/// An utterance as it goes to the bot. What the bot still has queued is dropped, so that it cannot pass for the reply.
+/// `speaks` tells whether there is a voice; `audio_file` replaces it, and `parts` replace the text. Ports `_say`.
+pub fn say_input(text: str, audio_file: Option<str>, parts: Vec<EvalPart>, speaks: bool, mut stream: EvalEventStream, now: u64) -> EvalInput {
+    stream.drop_pending_bot_output("before send", now)
+    if audio_file is .Some(path) {
+        stream.log(now, "send: ${repr_str(text)} ($path)")
+        return .Play { path: path.clone() }
+    }
+    stream.log(now, "send: ${repr_str(text)} (${if speaks { "audio" } else { "text" }})")
+    if !speaks { return .Text { text: text.clone() } }
+    if parts.is_empty() { .Speak { text: text.clone() } } else { .SpeakParts { parts: parts.clone() } }
+}
+
+/// What the judge hears of key presses.
+pub fn pressed_text(keys: str) -> str { "(DTMF keypad input: $keys)" }
+
+@derive(Copy) priv enum DriverState {
+    NextTurn,
+    /// The delay before a send, from its event if it has one.
+    Delay { until: u64 },
+    AwaitEvent { deadline: u64 },
+    /// The bot is to finish speaking before a send, or before a turn that only observes.
+    Quiet { until: u64, observing: bool },
+    /// And what it said, to be transcribed.
+    Transcribed { until: u64, observing: bool },
+    SendImage,
+    SendInput,
+    /// Waiting for `sent`.
+    Sending { image: bool },
+    NextExpectation,
+    Matching,
+    Done,
+}
+
+/// Plays a script's turns in order and matches each turn's expectations.
+///
+/// `step` it until it is done, whenever an event has arrived, the judge has answered, or the time it waits for has come. A
+/// failed turn ends the script unless its `stop_on_failure` is off, since the conversation is in an unknown state from there.
+pub struct EvalScriptDriver {
+    pub scenario: EvalScriptScenario,
+    /// For expectations without a budget of their own.
+    pub default_timeout_ms: u64,
+    /// Whether the user's text is spoken.
+    pub speaks: bool,
+    /// One record for each turn. One that the run did not reach stays `NotRun`.
+    pub turns: Vec<EvalScriptTurnResult>,
+    pub failures: Vec<EvalAssertionFailure> = [],
+    priv matcher: ExpectationMatcher,
+    priv state: DriverState = .NextTurn,
+    /// The turn under way, once the first has started.
+    priv turn: u64 = 0,
+    priv started: bool = false,
+    priv turn_started: u64 = 0,
+    priv turn_failures: Vec<EvalAssertionFailure> = [],
+    priv anchor: u64 = 0,
+    priv expectation: u64 = 0,
+    priv progress: Vec<EvalProgress> = [],
+}
+
+pub fn EvalScriptDriver.new(move scenario: EvalScriptScenario, default_timeout_ms: u64, speaks: bool) -> EvalScriptDriver {
+    let turns = [EvalScriptTurnResult { turn_index: i.to_i64() } for i in 0..scenario.turns.len()]
+    EvalScriptDriver { scenario: move scenario, default_timeout_ms, speaks, turns: move turns, matcher: ExpectationMatcher.new() }
+}
+
+/// What has resolved since the last call, for showing it.
+pub fn EvalScriptDriver.take_progress(mut d: EvalScriptDriver) -> Vec<EvalProgress> { std.mem.take(mut d.progress) }
+
+priv fn EvalScriptDriver.report(mut d: EvalScriptDriver, expectation: i64, event: str, status: str, detail: str) {
+    d.progress.push(.Script { turn_index: d.turn.to_i64(), expectation_index: expectation, event_name: event.clone(), status: status.clone(), detail: detail.clone() })
+}
+
+/// The input that `step` gave to send is on its way.
+pub fn EvalScriptDriver.sent<B: pipecat.classifiers.Backend, E: Explainer>(mut d: EvalScriptDriver, mut stream: EvalEventStream, mut judges: Vec<EvalJudge<B, E>>, now: u64) {
+    let .Sending { image } = d.state else { return }
+    if image {
+        d.state = .SendInput
+        return
+    }
+    let t = d.scenario.turns[d.turn]
+    let heard = if t.user is .Some(text) { text.clone() } else { pressed_text(t.dtmf ?? "") }
+    if !judges.is_empty() { judges[0].add_user_message(heard) }
+    stream.input_sent(now)
+    d.begin_matching(now)
+}
+
+/// The turn's input is out, or there is none: its expectations are due, in one budget from here.
+priv fn EvalScriptDriver.begin_matching(mut d: EvalScriptDriver, now: u64) {
+    let t = d.scenario.turns[d.turn]
+    let input = t.user ?? ""
+    if input.is_empty() { input = t.dtmf ?? "" }
+    d.report(-1, input, "turn", "")
+    d.anchor = now
+    d.expectation = 0
+    d.state = .NextExpectation
+}
+
+/// Go as far as what has arrived allows. `judges` holds the run's judge, or nothing.
+pub fn EvalScriptDriver.step<B: pipecat.classifiers.Backend, E: Explainer>(mut d: EvalScriptDriver, mut stream: EvalEventStream, mut judges: Vec<EvalJudge<B, E>>, mut ctx: pipecat.Ctx) -> DriverStep {
+    let now = ctx.now()
+    loop {
+        match d.state {
+            .NextTurn => {
+                if d.started { d.turn += 1 }
+                d.started = true
+                if d.turn >= d.scenario.turns.len() {
+                    d.state = .Done
+                    continue
+                }
+                let user = d.scenario.turns[d.turn].user
+                stream.trace.turn = d.turn.to_i64()
+                stream.log(now, "--- turn ${d.turn}: ${if user is .Some(text) { repr_str(text) } else { "None" }}")
+                d.turn_started = now
+                d.turn_failures = []
+                // An expectation may look back to the start of its turn, never further.
+                stream.begin_turn()
+                d.state = d.first_wait(mut stream, now)
+            }
+            .Delay { until } => {
+                if now < until { return .Waiting(.Some(until)) }
+                d.state = .SendImage
+            }
+            .AwaitEvent { deadline } => {
+                let after = if d.scenario.turns[d.turn].send_after is .Some(a) { a.clone() } else { EvalSendAfter {} }
+                let event = (after.event ?? "").clone()
+                let name = repr_str(event)
+                if stream.latest_at(event) is .Some(at) {
+                    d.state = .Delay { until: std.u64.saturating_add(at, after.delay_ms * 1_000_000) }
+                } else if stream.bot_has_ended {
+                    d.send_failed(event, "the bot ended the call before $name fired", "bot_ended", mut stream, now)
+                } else if stream.harness_error is .Some(error) {
+                    d.send_failed(event, error.clone(), "error", mut stream, now)
+                } else if now >= deadline {
+                    d.send_failed(event, "send_after never fired: event $name not seen within 30000ms", "send_after_timeout", mut stream, now)
+                } else { return .Waiting(.Some(deadline)) }
+            }
+            .Quiet { until, observing } => {
+                if stream.bot_speaking && now < until { return .Waiting(.Some(until)) }
+                if stream.bot_speaking && !observing {
+                    stream.log(now, "send: bot still speaking after 30s, sending")
+                    d.state = .SendImage
+                    continue
+                }
+                if !observing && !stream.bot_transcribed() { stream.log(now, "send: waiting for the bot's speech to be transcribed") }
+                d.state = .Transcribed { until: std.u64.saturating_add(now, BOT_QUIET_MAX_WAIT_NS), observing }
+            }
+            .Transcribed { until, observing } => {
+                let done = stream.bot_transcribed()
+                if !done && now < until { return .Waiting(.Some(until)) }
+                if observing {
+                    stream.drop_pending_bot_output("the previous reply", now)
+                    stream.observing_boundary(now)
+                } else if !done {
+                    stream.log(now, "send: bot speech still being transcribed after 30s (${stream.bot_speech_outstanding()}), sending")
+                }
+                d.state = .SendImage
+            }
+            .SendImage => {
+                // Before the turn, so that the bot can have it as soon as it asks.
+                if d.scenario.turns[d.turn].image is .Some(path) {
+                    d.state = .Sending { image: true }
+                    return .Send { input: .Image { path: path.clone() } }
+                }
+                d.state = .SendInput
+            }
+            .SendInput => {
+                let t = d.scenario.turns[d.turn]
+                if t.user is .Some(text) {
+                    let input = say_input(text, t.audio, t.parts, d.speaks, mut stream, now)
+                    d.state = .Sending { image: false }
+                    return .Send { input }
+                }
+                if t.dtmf is .Some(keys) {
+                    stream.drop_pending_bot_output("before send", now)
+                    stream.log(now, "send: dtmf ${repr_str(keys)}")
+                    d.state = .Sending { image: false }
+                    return .Send { input: .Keys { keys: keys.clone() } }
+                }
+                // Nothing to send: what the bot has queued is what the turn is about.
+                d.begin_matching(now)
+            }
+            .Sending { .. } => return .Waiting(.None),
+            .NextExpectation => {
+                let expect = d.scenario.turns[d.turn].expect
+                if d.expectation >= expect.len() {
+                    d.end_turn(mut stream, now)
+                    continue
+                }
+                let e = expect[d.expectation]
+                d.state = .Matching
+                if d.matcher.begin(e, d.anchor, d.budget_ms(e), mut stream, !judges.is_empty(), now) is .Some(step) { d.resolve(step, mut stream, now) }
+            }
+            .Matching => {
+                let e = d.scenario.turns[d.turn].expect[d.expectation]
+                let step = d.matcher.step(e, mut stream, mut judges, mut ctx)
+                if step is .Waiting(until) { return .Waiting(until) }
+                d.resolve(step, mut stream, now)
+            }
+            .Done => return .Done,
+        }
+    }
+}
+
+priv fn EvalScriptDriver.budget_ms(d: EvalScriptDriver, e: EvalExpectation) -> u64 {
+    let own = e.within_ms ?? 0
+    if own == 0 { d.default_timeout_ms } else { own }
+}
+
+/// What a turn waits for before it is sent.
+priv fn EvalScriptDriver.first_wait(d: EvalScriptDriver, mut stream: EvalEventStream, now: u64) -> DriverState {
+    let t = d.scenario.turns[d.turn]
+    let until = std.u64.saturating_add(now, BOT_QUIET_MAX_WAIT_NS)
+    if t.send_after is .Some(after) {
+        let .Some(event) = after.event else {
+            stream.log(now, "send_after: waiting ${after.delay_ms}ms")
+            return .Delay { until: std.u64.saturating_add(now, after.delay_ms * 1_000_000) }
+        }
+        stream.log(now, "send_after: waiting for ${repr_str(event)} + ${after.delay_ms}ms")
+        return .AwaitEvent { deadline: std.u64.saturating_add(now, SEND_AFTER_MAX_WAIT_NS) }
+    }
+    if t.user.is_some() || t.dtmf.is_some() {
+        // A caller waits for the bot to finish. A turn that means to talk over it says so with `send_after`.
+        if stream.bot_speaking { stream.log(now, "send: waiting for the bot to finish speaking") }
+        return .Quiet { until, observing: false }
+    }
+    // The first turn keeps the bot's greeting.
+    if d.turn == 0 || (!stream.bot_speaking && stream.bot_transcribed()) { return .SendImage }
+    stream.log(now, "observe: waiting for the bot to finish the previous reply")
+    .Quiet { until, observing: true }
+}
+
+priv fn EvalScriptDriver.send_failed(mut d: EvalScriptDriver, event: str, reason: str, kind: str, mut stream: EvalEventStream, now: u64) {
+    stream.log(now, "FAIL: $event: $reason")
+    d.report(-1, event, if kind == "send_after_timeout" { "timeout" } else { "failed" }, reason)
+    d.turn_failures.push(EvalAssertionFailure { turn_index: d.turn.to_i64(), expectation_index: -1, event_name: event.clone(), reason: reason.clone(), kind: kind.clone() })
+    d.end_turn(mut stream, now)
+}
+
+/// An expectation came to something.
+priv fn EvalScriptDriver.resolve(mut d: EvalScriptDriver, step: MatchStep, mut stream: EvalEventStream, now: u64) {
+    let e = d.scenario.turns[d.turn].expect[d.expectation]
+    let event = e.event.clone()
+    let index = d.expectation.to_i64()
+    let budget = d.budget_ms(e)
+    let name = repr_str(event)
+    // One that fails its check leaves the others to be matched; one that never came ends the turn.
+    let (reason, kind, ends) = match step {
+        .Waiting(_) => return,
+        .Passed => {
+            let matched = d.matcher.last_match_text.clone()
+            d.turns[d.turn].expectations.push(EvalExpectationResult { expectation_index: index, event_name: event.clone(), passed: true, matched: matched.clone() })
+            d.report(index, event, "matched", matched)
+            d.expectation += 1
+            d.state = .NextExpectation
+            return
+        }
+        .Failed { reason, kind } => (reason.clone(), kind.clone(), false),
+        .TimedOut => ("no matching $name event arrived within ${budget}ms", "timeout", true),
+        .BotEnded => ("the bot ended the call before a matching $name event", "bot_ended", true),
+        .HarnessFailed(error) => (error.clone(), "error", true),
+    }
+    d.turns[d.turn].expectations.push(EvalExpectationResult { expectation_index: index, event_name: event.clone(), passed: false })
+    stream.log(now, "FAIL: $event: $reason")
+    d.report(index, event, if kind == "timeout" { "timeout" } else { "failed" }, reason)
+    d.turn_failures.push(EvalAssertionFailure { turn_index: d.turn.to_i64(), expectation_index: index, event_name: move event, reason, kind })
+    d.expectation = if ends { d.scenario.turns[d.turn].expect.len() } else { d.expectation + 1 }
+    d.state = .NextExpectation
+}
+
+priv fn EvalScriptDriver.end_turn(mut d: EvalScriptDriver, mut stream: EvalEventStream, now: u64) {
+    let failed = !d.turn_failures.is_empty()
+    d.turns[d.turn].status = if failed { .Failed } else { .Passed }
+    d.turns[d.turn].duration_ms = (now - d.turn_started) / 1_000_000
+    for f in d.turn_failures { d.failures.push(f.clone()) }
+    d.turns[d.turn].failures = std.mem.take(mut d.turn_failures)
+    d.state = .NextTurn
+    if !failed { return }
+    if d.scenario.stop_on_failure {
+        stream.log(now, "turn ${d.turn} failed; stopping scenario (stop_on_failure)")
+        d.state = .Done
+    } else {
+        stream.log(now, "turn ${d.turn} failed; continuing (stop_on_failure: false)")
+    }
+}
+
+/// Score a failure of the run itself against the turn it interrupted, if there is one.
+pub fn EvalScriptDriver.record_failure(mut d: EvalScriptDriver, f: EvalAssertionFailure) {
+    if f.turn_index < 0 || f.turn_index.to_u64() >= d.turns.len() { return }
+    let i = f.turn_index.to_u64()
+    d.turns[i].status = .Failed
+    d.turns[i].failures.push(f.clone())
+}
+
+/// The bot's reports of metrics, as a result has them.
+pub fn bot_metrics(stream: EvalEventStream) -> Vec<std.json.Value> {
+    [pipecat.context.object_value([("at", field(m, "at")), ("data", field(m, "data"))]) for m in stream.metrics]
+}
+
+/// The script's result: passed when nothing failed and it was not skipped. `failures` are the run's, its own included.
+pub fn EvalScriptDriver.result(d: EvalScriptDriver, failures: Vec<EvalAssertionFailure>, duration_ms: u64, stream: EvalEventStream, skipped: Option<str>) -> EvalScriptResult {
+    EvalScriptResult {
+        scenario_name: d.scenario.name.clone(), passed: failures.is_empty() && skipped.is_none(), failures: failures.clone(), turns: d.turns.clone(), duration_ms,
+        events_seen: stream.events_seen.clone(), debug_log: stream.trace.lines.clone(), skipped: skipped.clone(), bot_metrics: bot_metrics(stream),
+    }
+}
