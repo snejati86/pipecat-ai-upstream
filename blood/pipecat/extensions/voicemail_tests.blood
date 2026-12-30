@@ -1,0 +1,203 @@
+/// Ports `tests/test_voicemail_detector.py`, with a scripted LLM.
+namespace pipecat.extensions
+
+/// Notes its calls, and leaves a message.
+priv struct CallLog { calls: Vec<str> = [] }
+
+impl VoicemailHandler for CallLog {
+    fn conversation_detected(mut h: CallLog, mut ctx: pipecat.Ctx) { h.calls.push("conversation") }
+    fn voicemail_detected(mut h: CallLog, mut ctx: pipecat.Ctx) {
+        h.calls.push("voicemail")
+        ctx.down(.TTSSpeak(pipecat.TTSSpeakFrame { text: "Please call me back." }))
+        ctx.up(.EndWorker(pipecat.EndWorkerFrame {}))
+    }
+}
+
+priv const MS: u64 = 1_000_000
+
+priv fn detector() -> VoicemailDetector<LLMClassifier<pipecat.llm.OpenAIDialect, pipecat.llm.NoTools>, CallLog> {
+    let llm = pipecat.llm.LLMService.new(pipecat.llm.OpenAIDialect { api_key: "k" }, pipecat.llm.NoTools {}, pipecat.llm.openai_settings("m"), pipecat.llm.ServiceOptions {})
+    VoicemailDetector.new(LLMClassifier.new(move llm), CallLog {})
+}
+
+priv fn begin<S: pipecat.Stage>(move stage: S) -> pipecat.Pipeline<S> {
+    let p = pipecat.Pipeline.new(move stage)
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let _ = p.take_down()
+    p
+}
+
+priv fn heard<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, text: str) { p.send_kind(.Transcription(pipecat.TranscriptionFrame { text: text.clone() })) }
+priv fn starts<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) { p.send_kind(.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {})) }
+priv fn stops<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) { p.send_kind(.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {})) }
+
+/// The transcripts put to the LLM since the last call, and the last request's number.
+priv fn questions_asked<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let last: u64 = 0
+    for r in p.take_io() {
+        if r.command is .Http { op, request } {
+            last = op
+            let body = std.json.Value.parse(std.text.from_utf8_lossy(request.body)) catch { std.json.Bad { .. } => continue }
+            let messages = body.get("messages") ?? .Null
+            let text = pipecat.context.message_text(messages.at(messages.len() - 1) ?? .Null)
+            let end = text.find("\n\n") ?? text.len()
+            out.push(text[7..end].clone())
+        }
+    }
+    (move out, last)
+}
+
+/// Answer request `op` with a verdict, or with an error that is not worth another try.
+priv fn answer_with<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, op: u64, choice: str) {
+    let ok = !choice.is_empty()
+    let status: u64 = if ok { 200 } else { 401 }
+    p.deliver(1, .HttpHead { op, status, headers: [] })
+    if ok {
+        let reply = "{\"voicemail\": {\"choice\": \"$choice\", \"probabilities\": {\"$choice\": 0.9}}}"
+        let message = pipecat.context.object_value([("message", pipecat.context.object_value([("content", .Str(reply))]))])
+        p.deliver(1, .HttpChunk { op, data: std.bytes.of_str(pipecat.context.object_value([("choices", pipecat.context.list_value([message]))]).encode()) })
+    }
+    p.deliver(1, .HttpDone { op })
+}
+
+test "a voicemail verdict calls the handler after the greeting" {
+    let p = begin(pipecat.Node.new(detector()))
+    heard(mut p, " Hi, you've reached Sam. ")
+    let (asked, op) = questions_asked(mut p)
+    assert asked == ["Hi, you've reached Sam."]
+    p.advance(100 * MS)
+    answer_with(mut p, op, "voicemail")
+    let down = p.take_down()
+    assert pipecat.class_names(down) == "TranscriptionFrame MetricsFrame"
+    assert down[1].kind is .Metrics(m) && m.data[0].processor == "LLMClassifier" && m.data[0].model == .Some("m")
+        && m.data[0].value == .Processing { secs: 0.1 }
+    p.advance(899 * MS)
+    assert p.take_down().is_empty() && p.stage.inner.verdict().is_none()
+    p.advance(1 * MS)
+    assert p.stage.inner.verdict() == .Some(.Voicemail)
+    assert pipecat.class_names(p.take_down()) == "InterruptionFrame" && pipecat.class_names(p.take_up()) == "InterruptionFrame"
+    p.advance(1999 * MS)
+    assert p.stage.inner.handler.calls.is_empty()
+    p.advance(1 * MS)
+    assert p.stage.inner.handler.calls == ["voicemail"]
+    assert pipecat.class_names(p.take_down()) == "TTSSpeakFrame" && pipecat.class_names(p.take_up()) == "EndWorkerFrame"
+    // A beep heard after the message started does not leave it again.
+    starts(mut p)
+    stops(mut p)
+    p.advance(5000 * MS)
+    assert p.stage.inner.handler.calls.len() == 1
+    // Input stays out of the conversation, but the pipeline can be controlled.
+    let _ = p.take_down()
+    heard(mut p, "mailbox full")
+    p.send_kind(.LLMText(pipecat.LLMTextFrame { text: "x" }))
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert pipecat.class_names(p.take_down()) == "EndFrame"
+    assert questions_asked(mut p).0.is_empty()
+}
+
+test "a conversation verdict lets the call go on" {
+    let p = begin(pipecat.Node.new(detector()))
+    heard(mut p, "Hello?")
+    let (_, op) = questions_asked(mut p)
+    answer_with(mut p, op, "conversation")
+    p.advance(1000 * MS)
+    assert p.stage.inner.handler.calls == ["conversation"]
+    let _ = p.take_down()
+    heard(mut p, "Who is this?")
+    stops(mut p)
+    p.advance(5000 * MS)
+    // The speaking frames are system frames.
+    assert pipecat.class_names(p.take_down()) == "TranscriptionFrame UserStoppedSpeakingFrame"
+    assert questions_asked(mut p).0.is_empty() && p.stage.inner.handler.calls.len() == 1
+}
+
+test "what is said while the classifier thinks is asked about together, and the last answer counts" {
+    let p = begin(pipecat.Node.new(detector()))
+    starts(mut p)
+    heard(mut p, "Hi,")
+    let (first, one) = questions_asked(mut p)
+    heard(mut p, "you've reached Sam.")
+    heard(mut p, "Leave a message.")
+    assert first == ["Hi,"] && questions_asked(mut p).0.is_empty()
+    answer_with(mut p, one, "conversation")
+    let (second, two) = questions_asked(mut p)
+    assert second == ["Hi, you've reached Sam. Leave a message."]
+    // The caller still speaks, so not even a certain answer acts.
+    p.advance(3000 * MS)
+    answer_with(mut p, two, "voicemail")
+    p.advance(3000 * MS)
+    assert p.stage.inner.verdict().is_none()
+    stops(mut p)
+    p.advance(1000 * MS)
+    assert p.stage.inner.verdict() == .Some(.Voicemail)
+}
+
+test "silence waits for the answer in flight" {
+    let p = begin(pipecat.Node.new(detector()))
+    heard(mut p, "Hello?")
+    let (_, op) = questions_asked(mut p)
+    p.advance(4000 * MS)
+    assert p.stage.inner.verdict().is_none()
+    answer_with(mut p, op, "voicemail")
+    assert p.stage.inner.verdict() == .Some(.Voicemail)
+}
+
+test "more speech restarts the wait" {
+    let p = begin(pipecat.Node.new(detector()))
+    heard(mut p, "Hi, this is Sam.")
+    let (_, op) = questions_asked(mut p)
+    answer_with(mut p, op, "voicemail")
+    p.advance(900 * MS)
+    starts(mut p)
+    p.advance(5000 * MS)
+    assert p.stage.inner.verdict().is_none()
+    // So it does while the answer is awaited.
+    heard(mut p, "Bye.")
+    let (_, late) = questions_asked(mut p)
+    stops(mut p)
+    p.advance(1500 * MS)
+    starts(mut p)
+    answer_with(mut p, late, "voicemail")
+    assert p.stage.inner.verdict().is_none()
+}
+
+test "without an answer a person is assumed" {
+    let p = begin(pipecat.Node.new(detector()))
+    heard(mut p, "Hello?")
+    let (_, op) = questions_asked(mut p)
+    answer_with(mut p, op, "")
+    assert pipecat.class_names(p.take_down()) == "TranscriptionFrame"
+    p.advance(1000 * MS)
+    assert p.stage.inner.handler.calls == ["conversation"]
+    // A classifier that never answers gives up in the end.
+    p = begin(pipecat.Node.new(detector()))
+    heard(mut p, "Hello?")
+    let (_, silent) = questions_asked(mut p)
+    p.advance(9999 * MS)
+    assert p.stage.inner.verdict().is_none()
+    p.advance(1 * MS)
+    assert p.stage.inner.handler.calls == ["conversation"]
+    assert p.take_io().any({ r => r.command is .Close { op: o } && o == silent })
+}
+
+test "the gate holds the bot's speech until the verdict" {
+    let speech: Vec<pipecat.FrameKind> = [
+        .TTSStarted(pipecat.TTSStartedFrame {}), .TTSText(pipecat.TTSTextFrame { text: "Hi, this is Alex." }), .LLMText(pipecat.LLMTextFrame { text: "aside" }),
+        .TTSStopped(pipecat.TTSStoppedFrame {}),
+    ]
+    for verdict in ["conversation", "voicemail"] {
+        let p = begin(voicemail_pipeline(detector(), pipecat.Node.new(pipecat.Passthrough {})))
+        for f in speech { p.send_kind(f.clone()) }
+        assert pipecat.class_names(p.take_down()) == "LLMTextFrame"
+        heard(mut p, "Hello?")
+        let (_, op) = questions_asked(mut p)
+        answer_with(mut p, op, verdict)
+        let _ = p.take_down()
+        p.advance(1000 * MS)
+        let released = pipecat.class_names(p.take_down())
+        assert released == (if verdict == "conversation" { "TTSStartedFrame TTSTextFrame TTSStoppedFrame" } else { "InterruptionFrame" })
+        p.send_kind(.TTSStarted(pipecat.TTSStartedFrame {}))
+        assert pipecat.class_names(p.take_down()) == (if verdict == "conversation" { "TTSStartedFrame" } else { "" })
+    }
+}

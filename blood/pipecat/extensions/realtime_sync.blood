@@ -1,0 +1,615 @@
+/// Keeping a realtime provider's copy of the conversation the same as ours. Ports `services/realtime_context_sync.py`.
+namespace pipecat.extensions
+
+/// What a provider item stands for.
+@derive(Eq, Show) pub enum ItemOf {
+    /// The message at this place in the list the service was given.
+    Message { index: u64 },
+    /// The messages of a function call.
+    FunctionCall { tool_call_id: str },
+}
+
+/// An item of the provider's conversation, by the provider's id.
+@derive(Eq, Show) pub struct ProviderItem { pub id: str, pub of: ItemOf }
+
+/// What a realtime service does at its provider when `RealtimeContextSync` says so. It sends what the session can take;
+/// a session that is not set up yet starts from `RealtimeContextSync.current_context`, which holds every change. Ports the
+/// event handlers.
+pub trait RealtimeProvider {
+    /// The first context arrived: start the session from it. Call `conversation_set_up` once the provider has its messages.
+    fn seed_session(mut p: Self, context: pipecat.LLMContext, mut ctx: pipecat.Ctx)
+    /// Add messages to the end of the provider's conversation, without asking for an answer. Returns the items made.
+    fn append_messages(mut p: Self, messages: Vec<std.json.Value>, run_llm: Option<bool>, mut ctx: pipecat.Ctx) -> Vec<ProviderItem>
+    /// `run_llm` tells whether the result asks the model to respond.
+    fn send_function_call_result(mut p: Self, tool_call_id: str, result: str, is_final: bool, run_llm: bool, mut ctx: pipecat.Ctx)
+    /// Have the provider stop waiting for a result.
+    fn cancel_function_call(mut p: Self, tool_call_id: str, run_llm: bool, mut ctx: pipecat.Ctx)
+    /// Ask the provider for a response.
+    fn request_response(mut p: Self, mut ctx: pipecat.Ctx)
+    /// Whether the provider's conversation can lose items.
+    fn deletes_items(p: Self) -> bool { false }
+    fn delete_item(mut p: Self, id: str, mut ctx: pipecat.Ctx) {}
+    /// Whether the provider's conversation can gain items anywhere but at the end.
+    fn inserts_messages(p: Self) -> bool { false }
+    /// Add a message after the item `after`, or at the start. Returns the items made, for message 0.
+    fn insert_message(mut p: Self, message: std.json.Value, after: Option<str>, mut ctx: pipecat.Ctx) -> Vec<ProviderItem> { [] }
+}
+
+/// What the provider's conversation can and cannot do.
+pub struct RealtimeSyncOptions {
+    /// Opens the warnings.
+    pub service_name: str = "RealtimeService",
+    /// The provider answers a function call result unasked.
+    pub function_call_results_trigger_response: bool = false,
+    /// Only its last items can go. Deleting others changes those after them.
+    pub removes_from_end_only: bool = false,
+    /// It can put an item only behind another one.
+    pub inserts_after_an_item_only: bool = false,
+    /// Roles of messages it cannot gain once it is set up.
+    pub cannot_add_roles: Vec<str> = [],
+}
+
+/// A message with a number of its own: equal messages are still different ones.
+priv struct TrackedMessage { key: u64, value: std.json.Value }
+
+priv struct TrackedInsertion { after: Option<u64>, messages: Vec<TrackedMessage> }
+
+/// A `RealtimePatch` whose messages are numbered.
+priv struct TrackedPatch {
+    removals: Vec<u64> = [],
+    insertions: Vec<TrackedInsertion> = [],
+    appends: Vec<TrackedMessage> = [],
+}
+
+priv struct ItemRecord { id: str, call: Option<str> = .None, messages: Vec<u64> = [] }
+
+/// Takes each change of the conversation to a realtime provider as the frame that carries it passes the service.
+///
+/// The provider can answer from its own copy at any moment, and the aggregators write our `LLMContext` only after the fact.
+/// So the service hands over every frame it processes (`handle_frame`) and every frame it pushes (`handle_pushed_frame`).
+/// Appends, updates, transforms and function call results go to the provider at once. An append, update or transform also
+/// gets a `realtime_patch` (see `pipecat.context.RealtimePatch`), which its frame carries to whoever keeps the context, and
+/// can then not be dropped by an interruption. A context frame that travels upstream asks for a response to what the
+/// provider was given.
+///
+/// To make an update at the provider, the sync must know which items stand for which messages: the service returns or records
+/// the items it makes, and reports those the provider makes. An update is made there whole or not at all; when it cannot be, only
+/// the context changes, and `take_warnings` says why.
+///
+/// Our `LLMContext` is a value, so the sync knows it as of the last context frame, plus the messages reported as written
+/// since. It tells which patches a context has applied by comparing it with what each would make of it.
+pub struct RealtimeContextSync {
+    pub options: RealtimeSyncOptions = RealtimeSyncOptions {},
+    /// Settings of the last context, without its messages.
+    priv context: Option<pipecat.LLMContext> = .None,
+    priv seeded: bool = false,
+    /// The context's messages as last seen.
+    priv record: Vec<TrackedMessage> = [],
+    /// Messages the context gained since, by what the aggregators said.
+    priv written: Vec<TrackedMessage> = [],
+    /// For each written message, how many of the unapplied patches had been made.
+    priv patches_before: Vec<u64> = [],
+    /// Patches the context has yet to apply, oldest first.
+    priv unapplied: Vec<TrackedPatch> = [],
+    priv last_key: u64 = 0,
+    priv unanswered: bool = false,
+    priv set_up: bool = false,
+    /// In the order they were recorded.
+    priv items: Vec<ItemRecord> = [],
+    /// Items of the user's speech that an update deleted before the turn's message was written.
+    priv deleted_speech: Vec<str> = [],
+    /// Messages known to have no item.
+    priv without_item: Vec<u64> = [],
+    priv warnings: Vec<str> = [],
+}
+
+pub fn RealtimeContextSync.new(move options: RealtimeSyncOptions) -> RealtimeContextSync { RealtimeContextSync { options: move options } }
+
+priv fn track(values: Vec<std.json.Value>, mut last_key: u64) -> Vec<TrackedMessage> {
+    let out: Vec<TrackedMessage> = []
+    for v in values {
+        last_key += 1
+        out.push(TrackedMessage { key: last_key, value: v.clone() })
+    }
+    out
+}
+
+priv fn values_of(messages: Vec<TrackedMessage>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for m in messages { out.push(m.value.clone()) }
+    out
+}
+
+priv fn place_of(messages: Vec<TrackedMessage>, key: u64) -> Option<u64> { messages.find_index({ m => m.key == key }) }
+
+/// Ports `LLMContextRealtimePatch.apply`.
+priv fn TrackedPatch.apply(p: TrackedPatch, move messages: Vec<TrackedMessage>) -> Vec<TrackedMessage> {
+    messages.retain { m => !p.removals.contains(m.key) }
+    for back in 0..p.insertions.len() {
+        let g = p.insertions[p.insertions.len() - 1 - back]
+        let at: u64 = if g.after is .Some(key) { if place_of(messages, key) is .Some(i) { i + 1 } else { messages.len() } } else { 0 }
+        let out: Vec<TrackedMessage> = []
+        for i in 0..at { out.push(messages[i].clone()) }
+        for m in g.messages { out.push(m.clone()) }
+        for i in at..messages.len() { out.push(messages[i].clone()) }
+        messages = move out
+    }
+    for m in p.appends { messages.push(m.clone()) }
+    messages
+}
+
+/// The context if it has applied the first `applied` patches, after it gained the first `before` of the written messages.
+priv fn RealtimeContextSync.assume(s: RealtimeContextSync, applied: u64, before: u64) -> Vec<TrackedMessage> {
+    let out = s.record.clone()
+    for i in 0..before { out.push(s.written[i].clone()) }
+    for i in 0..applied { out = s.unapplied[i].apply(move out) }
+    for i in before..s.written.len() { out.push(s.written[i].clone()) }
+    out
+}
+
+/// The context if it has applied the first `applied` patches, each as soon as it was made.
+priv fn RealtimeContextSync.in_order(s: RealtimeContextSync, applied: u64) -> Vec<TrackedMessage> {
+    let out = s.record.clone()
+    for n in 0..applied + 1 {
+        for i in 0..s.written.len() { if s.patches_before[i] == n || (n == applied && s.patches_before[i] > n) { out.push(s.written[i].clone()) } }
+        if n < applied { out = s.unapplied[n].apply(move out) }
+    }
+    out
+}
+
+/// The conversation: the context with every change made so far. A context applies a patch right after the service sees it,
+/// so what it gained later is taken to follow.
+priv fn RealtimeContextSync.current(s: RealtimeContextSync) -> Vec<TrackedMessage> {
+    s.in_order(s.unapplied.len())
+}
+
+/// The conversation to set a session up from. `.None` before the first context.
+pub fn RealtimeContextSync.current_context(s: RealtimeContextSync) -> Option<pipecat.LLMContext> {
+    if !s.seeded { return .None }
+    let .Some(settings) = s.context else { return .None }
+    let c = settings.clone()
+    c.messages = values_of(s.current())
+    .Some(c)
+}
+
+/// Whether the provider holds content it has not answered.
+pub fn RealtimeContextSync.has_unanswered_content(s: RealtimeContextSync) -> bool { s.unanswered }
+
+pub fn RealtimeContextSync.is_set_up(s: RealtimeContextSync) -> bool { s.set_up }
+
+/// The provider started a response, which answers all it holds.
+pub fn RealtimeContextSync.response_started(mut s: RealtimeContextSync) { s.unanswered = false }
+
+/// Why changes were not made at the provider, for the log.
+pub fn RealtimeContextSync.take_warnings(mut s: RealtimeContextSync) -> Vec<str> { std.mem.take(mut s.warnings) }
+
+/// The provider now has the messages of `current_context`, as these items. From here on changes are made there.
+pub fn RealtimeContextSync.conversation_set_up(mut s: RealtimeContextSync, items: Vec<ProviderItem>) {
+    let messages = s.current()
+    s.record_items(items, messages)
+    s.set_up = true
+    if s.seeded { s.note_without_item(messages) }
+}
+
+/// The session is over, and its items with it.
+pub fn RealtimeContextSync.session_ended(mut s: RealtimeContextSync) {
+    s.set_up = false
+    s.items = []
+    s.deleted_speech = []
+    s.without_item = []
+}
+
+/// The provider made an item for a function call of the model's: the call itself, or a result.
+pub fn RealtimeContextSync.record_function_call_item(mut s: RealtimeContextSync, item_id: str, tool_call_id: str) {
+    let record = ItemRecord { id: item_id.clone(), call: .Some(tool_call_id.clone()) }
+    if s.items.find_index({ x => x.id == item_id }) is .Some(i) { s.items[i] = move record } else { s.items.push(move record) }
+}
+
+/// The provider made an item for something the user said. An aggregator tells later which message it became. An update that
+/// removes the conversation's last message in between deletes the item too: a function that resets the context must not leave
+/// the request that called it.
+pub fn RealtimeContextSync.record_user_speech_item(mut s: RealtimeContextSync, item_id: str) {
+    if !s.items.any({ x => x.id == item_id }) { s.items.push(ItemRecord { id: item_id.clone() }) }
+}
+
+priv fn RealtimeContextSync.record_message_item(mut s: RealtimeContextSync, item_id: str, key: u64) {
+    if s.items.find_index({ x => x.id == item_id }) is .Some(i) {
+        if s.items[i].call.is_some() { s.items[i].messages = [] }
+        s.items[i].call = .None
+        s.items[i].messages.push(key)
+    } else {
+        s.items.push(ItemRecord { id: item_id.clone(), messages: [key] })
+    }
+}
+
+/// Record what the service made of `messages`.
+priv fn RealtimeContextSync.record_items(mut s: RealtimeContextSync, items: Vec<ProviderItem>, messages: Vec<TrackedMessage>) {
+    for x in items {
+        match x.of {
+            .Message { index } => if index < messages.len() { s.record_message_item(x.id, messages[index].key) },
+            .FunctionCall { tool_call_id } => s.record_function_call_item(x.id, tool_call_id),
+        }
+    }
+}
+
+/// Take in a context as an aggregator sent it: find the patches it has applied, and the messages that are new.
+priv fn RealtimeContextSync.observe(mut s: RealtimeContextSync, context: pipecat.LLMContext) {
+    let best: Vec<TrackedMessage> = []
+    let kept: Vec<Option<u64>> = []
+    let cost: Option<u64> = .None
+    let applied: u64 = 0
+    for n in 0..s.unapplied.len() + 1 {
+        // It may have gained the messages before it applied the patches, all or some.
+        for order in 0..s.written.len() + 2 {
+            if cost == .Some(0) { break }
+            let base = if order == 0 { s.in_order(n) } else { s.assume(n, order - 1) }
+            let pairs = pipecat.context.pair_kept(values_of(base), context.messages)
+            let c = base.len() + context.messages.len() - 2 * pairs.count({ k => k.is_some() })
+            if cost is .Some(least) && c >= least { continue }
+            cost = .Some(c)
+            best = move base
+            kept = move pairs
+            applied = n
+        }
+    }
+    let record: Vec<TrackedMessage> = []
+    for i in 0..context.messages.len() {
+        let key: u64 = if kept[i] is .Some(at) { best[at].key } else {
+            s.last_key += 1
+            s.last_key
+        }
+        record.push(TrackedMessage { key, value: context.messages[i].clone() })
+    }
+    s.record = move record
+    s.written = []
+    s.patches_before = []
+    let left: Vec<TrackedPatch> = []
+    for i in applied..s.unapplied.len() { left.push(s.unapplied[i].clone()) }
+    s.unapplied = move left
+    let settings = context.clone()
+    settings.messages = []
+    s.context = .Some(move settings)
+}
+
+/// Act on a frame the service processes, before it passes the frame on. Returns the frame, with a patch if it needs one.
+pub fn RealtimeContextSync.handle_frame<P: RealtimeProvider>(mut s: RealtimeContextSync, move frame: pipecat.Frame, dir: pipecat.Direction, mut provider: P, mut ctx: pipecat.Ctx) -> pipecat.Frame {
+    let class = frame.kind.class_name()
+    let patch: std.json.Value = .Null
+    match frame.kind {
+        .LLMContext(f) => {
+            s.observe(f.context)
+            if !s.seeded {
+                s.seeded = true
+                if s.current_context() is .Some(c) { provider.seed_session(c, mut ctx) }
+            } else if dir == .Upstream && s.unanswered {
+                provider.request_response(mut ctx)
+            }
+        },
+        // Until the first context frame, changes are worked out from this one.
+        .LLMContextRealtimeAttach(f) => if !s.seeded { s.observe(f.context) },
+        .LLMContextRealtimeMessageWritten(f) => s.message_written(f),
+        .LLMMessagesAppend(f) => {
+            if !f.realtime_patch.is_null() { return frame }
+            let appends = track(f.messages, mut s.last_key)
+            let p = TrackedPatch { appends: appends.clone() }
+            let before = s.current()
+            patch = shown_patch(p, before, ctx.next_id())
+            s.unapplied.push(move p)
+            if s.refused_role(f.messages) is .Some(reason) {
+                s.warn_context_only(class, reason)
+            } else {
+                s.append(appends, f.run_llm, mut provider, mut ctx)
+                s.unanswered = true
+            }
+        },
+        .LLMMessagesUpdate(f) => {
+            if !f.realtime_patch.is_null() || s.context.is_none() { return frame }
+            patch = s.change(class, f.messages, f.run_llm, mut provider, mut ctx)
+        },
+        .LLMMessagesTransform(f) => {
+            if !f.realtime_patch.is_null() || s.context.is_none() { return frame }
+            let c = pipecat.LLMContext { messages: values_of(s.current()) }
+            pipecat.context.transform_messages(mut c, f.transform)
+            patch = s.change(class, c.messages, f.run_llm, mut provider, mut ctx)
+        },
+        _ => {},
+    }
+    if patch.is_null() { return frame }
+    // Whoever keeps the context needs the frame, or never gets the change.
+    frame.meta.interruptible = false
+    frame.kind = match move frame.kind {
+        .LLMMessagesAppend(f) => .LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { realtime_patch: move patch, ..move f }),
+        .LLMMessagesUpdate(f) => .LLMMessagesUpdate(pipecat.LLMMessagesUpdateFrame { realtime_patch: move patch, ..move f }),
+        .LLMMessagesTransform(f) => .LLMMessagesTransform(pipecat.LLMMessagesTransformFrame { realtime_patch: move patch, ..move f }),
+        other => other,
+    }
+    frame
+}
+
+/// Act on a frame the service pushes, before it does: the outcome of a function call on its way down.
+pub fn RealtimeContextSync.handle_pushed_frame<P: RealtimeProvider>(mut s: RealtimeContextSync, frame: pipecat.Frame, dir: pipecat.Direction, mut provider: P, mut ctx: pipecat.Ctx) {
+    if dir != .Downstream { return }
+    match frame.kind {
+        .FunctionCallResult(f) => {
+            let result = if f.result.is_null() { "COMPLETED" } else { pipecat.context.json_dumps(f.result, false) }
+            let is_final = if f.properties is .Some(p) { p.is_final } else { true }
+            let asks: Option<bool> = if f.properties is .Some(p) { p.run_llm } else { .None }
+            provider.send_function_call_result(f.tool_call_id, result, is_final, asks ?? (f.run_llm ?? true), mut ctx)
+            if !s.options.function_call_results_trigger_response { s.unanswered = true }
+        },
+        .FunctionCallCancel(f) => {
+            if !s.options.function_call_results_trigger_response { s.unanswered = true }
+            provider.cancel_function_call(f.tool_call_id, f.run_llm, mut ctx)
+        },
+        _ => {},
+    }
+}
+
+/// Note which items a message was written from. One written from deleted items only has none.
+priv fn RealtimeContextSync.message_written(mut s: RealtimeContextSync, f: pipecat.LLMContextRealtimeMessageWrittenFrame) {
+    // It is the last of the context's messages, unless a context frame already brought it.
+    let known: Option<u64> = .None
+    for m in s.record {
+        if pipecat.context.values_equal(m.value, f.message) && !s.items.any({ x => x.messages.contains(m.key) }) && !s.without_item.contains(m.key) { known = .Some(m.key) }
+    }
+    if known.is_none() {
+        s.last_key += 1
+        s.written.push(TrackedMessage { key: s.last_key, value: f.message.clone() })
+        s.patches_before.push(s.unapplied.len())
+    }
+    let key = known ?? s.last_key
+    let lost = false
+    let held = false
+    for id in f.provider_item_ids {
+        if s.deleted_speech.contains(id) {
+            lost = true
+        } else {
+            held = true
+            s.record_message_item(id, key)
+        }
+    }
+    s.deleted_speech.retain { id => !f.provider_item_ids.contains(id) }
+    if lost && !held { s.without_item.push(key) }
+}
+
+/// A patch as the frame carries it: messages by what they say, in the conversation it was worked out from.
+priv fn shown_patch(p: TrackedPatch, messages: Vec<TrackedMessage>, id: u64) -> std.json.Value {
+    let out = pipecat.context.RealtimePatch { id, appends: values_of(p.appends) }
+    for key in p.removals { if shown_ref(messages, key) is .Some(r) { out.removals.push(r) } }
+    for g in p.insertions {
+        let after: Option<pipecat.context.MessageRef> = if g.after is .Some(key) { shown_ref(messages, key) } else { .None }
+        out.insertions.push(pipecat.context.PatchInsertion { after: move after, messages: values_of(g.messages) })
+    }
+    out.to_json()
+}
+
+priv fn shown_ref(messages: Vec<TrackedMessage>, key: u64) -> Option<pipecat.context.MessageRef> {
+    let at = place_of(messages, key)?
+    let nth: u64 = 0
+    for i in 0..at { if pipecat.context.values_equal(messages[i].value, messages[at].value) { nth += 1 } }
+    .Some(pipecat.context.MessageRef { value: messages[at].value.clone(), nth })
+}
+
+/// Turn the conversation into `new_messages`, here and at the provider. Returns the patch for the frame.
+priv fn RealtimeContextSync.change<P: RealtimeProvider>(mut s: RealtimeContextSync, class: str, new_messages: Vec<std.json.Value>, run_llm: Option<bool>, mut provider: P, mut ctx: pipecat.Ctx) -> std.json.Value {
+    let before = s.current()
+    let kept = pipecat.context.pair_kept(values_of(before), new_messages)
+    let p = TrackedPatch {}
+    for i in 0..before.len() { if !kept.any({ k => k == .Some(i) }) { p.removals.push(before[i].key) } }
+    let after: Option<u64> = .None
+    let group: Vec<std.json.Value> = []
+    for i in 0..new_messages.len() + 1 {
+        let stays: Option<u64> = if i < new_messages.len() { kept[i] } else { .None }
+        if (stays.is_some() || i == new_messages.len()) && !group.is_empty() {
+            p.insertions.push(TrackedInsertion { after, messages: track(std.mem.take(mut group), mut s.last_key) })
+        }
+        if stays is .Some(at) { after = .Some(before[at].key) } else if i < new_messages.len() { group.push(new_messages[i].clone()) }
+    }
+    let patch = shown_patch(p, before, ctx.next_id())
+    s.unapplied.push(p.clone())
+    if s.edit(class, p, before, run_llm, mut provider, mut ctx) { s.unanswered = true }
+    patch
+}
+
+/// The role of a message, `.None` for one written for a single provider.
+priv fn role_of(message: std.json.Value) -> Option<str> {
+    if pipecat.context.is_specific(message) { return .None }
+    if pipecat.context.str_field(message, "role") is .Some(r) { .Some(r.to_owned()) } else { .None }
+}
+
+/// Why the provider cannot gain these messages. Before it is set up there is nothing against them.
+priv fn RealtimeContextSync.refused_role(s: RealtimeContextSync, messages: Vec<std.json.Value>) -> Option<str> {
+    if !s.set_up { return .None }
+    for m in messages {
+        if role_of(m) is .Some(role) && s.options.cannot_add_roles.contains(role) {
+            return .Some("this service can't add ${if role == "assistant" { "an" } else { "a" }} $role message to the provider's conversation")
+        }
+    }
+    .None
+}
+
+priv fn RealtimeContextSync.warn_context_only(mut s: RealtimeContextSync, class: str, reason: str) {
+    s.warnings.push("${s.options.service_name}: $class changes the context only: $reason. The provider's conversation is unchanged, so the model still has the earlier messages.")
+}
+
+priv fn RealtimeContextSync.append<P: RealtimeProvider>(mut s: RealtimeContextSync, messages: Vec<TrackedMessage>, run_llm: Option<bool>, mut provider: P, mut ctx: pipecat.Ctx) {
+    let items = provider.append_messages(values_of(messages), run_llm, mut ctx)
+    s.record_items(items, messages)
+    if s.set_up { s.note_without_item(messages) }
+}
+
+/// Note those of the messages just handled that got no item.
+priv fn RealtimeContextSync.note_without_item(mut s: RealtimeContextSync, messages: Vec<TrackedMessage>) {
+    for m in messages { if s.items_of(m).is_empty() { s.without_item.push(m.key) } }
+}
+
+/// The places in `items` of those that stand for a message, oldest first.
+priv fn RealtimeContextSync.items_of(s: RealtimeContextSync, m: TrackedMessage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let calls = function_call_ids(m.value)
+    for i in 0..s.items.len() {
+        let stands = if s.items[i].call is .Some(id) { calls.contains(id) } else { s.items[i].messages.contains(m.key) }
+        if stands { out.push(i) }
+    }
+    out
+}
+
+/// The ids of the function calls a message belongs to, as the call, its result, or a word about it. Ports `_function_call_ids`.
+priv fn function_call_ids(message: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if pipecat.context.is_specific(message) { return out }
+    let calls = message.get("tool_calls") ?? .Null
+    for i in 0..calls.len() { if calls.at_view(i) is .Some(c) && pipecat.context.str_field(c, "id") is .Some(id) { out.push(id.to_owned()) } }
+    if pipecat.context.str_field(message, "tool_call_id") is .Some(id) && !id.is_empty() { out.push(id.to_owned()) }
+    if pipecat.context.parse_async_message(message) is .Some(p) { out.push(p.tool_call_id.clone()) }
+    out
+}
+
+/// A change that cannot be made at the provider, and why.
+priv struct CannotEdit { reason: str }
+
+/// What to do at the provider for a change.
+priv struct EditPlan { deletes: Vec<str>, speech: Vec<str>, places: Vec<Option<str>> }
+
+/// Make a change at the provider, whole or not at all. False if only the context changes. Ports `_edit_conversation`.
+priv fn RealtimeContextSync.edit<P: RealtimeProvider>(mut s: RealtimeContextSync, class: str, p: TrackedPatch, messages: Vec<TrackedMessage>, run_llm: Option<bool>, mut provider: P, mut ctx: pipecat.Ctx) -> bool {
+    // A conversation that is not set up yet starts from `current_context`, which has the change.
+    if !s.set_up { return true }
+    let kept: Vec<TrackedMessage> = []
+    for m in messages { if !p.removals.contains(m.key) { kept.push(m.clone()) } }
+    // A system message put first is a deprecated way to give instructions. The rest of the change is made.
+    let opening: Option<u64> = .None
+    for g in p.insertions { if g.after.is_none() && role_of(g.messages[0].value) == .Some("system") { opening = .Some(g.messages[0].key) } }
+    let insertions: Vec<TrackedInsertion> = []
+    for g in p.insertions {
+        let left: Vec<TrackedMessage> = []
+        for m in g.messages { if opening != .Some(m.key) { left.push(m.clone()) } }
+        if !left.is_empty() { insertions.push(TrackedInsertion { after: g.after, messages: move left }) }
+    }
+    let appended: Vec<TrackedMessage> = []
+    if !provider.inserts_messages() {
+        // It still takes what is added at the end.
+        let last: Option<u64> = if kept.is_empty() { .None } else { .Some(kept[kept.len() - 1].key) }
+        if insertions.find_index({ g => g.after == last }) is .Some(at) {
+            appended = insertions[at].messages.clone()
+            insertions.retain { g => g.after != last }
+        }
+    }
+    let added: Vec<TrackedMessage> = []
+    for g in p.insertions { for m in g.messages { added.push(m.clone()) } }
+    let planned: Result<EditPlan, CannotEdit> = try s.plan(p, messages, kept, insertions, added, provider.deletes_items(), provider.inserts_messages())
+    // The context loses these either way.
+    s.without_item.retain { key => !p.removals.contains(key) }
+    let plan = match move planned {
+        .Ok(plan) => plan,
+        .Err(e) => {
+            s.warn_context_only(class, e.reason)
+            for m in added { s.without_item.push(m.key) }
+            return false
+        },
+    }
+    if opening is .Some(key) {
+        s.warnings.push("${s.options.service_name}: $class puts a system message at the start of the context, which the provider doesn't get. A system message at the start of the context is deprecated: set a session's instructions with `system_instruction` on the LLM service.")
+        s.without_item.push(key)
+    }
+    for id in plan.deletes {
+        provider.delete_item(id, mut ctx)
+        s.items.retain { x => x.id != id }
+    }
+    s.deleted_speech.append_cloned(plan.speech)
+    // Insertions around a message without an item follow the same item. A later one goes behind the earlier one's last item.
+    let ends: Vec<(Option<str>, Option<str>)> = []
+    for i in 0..insertions.len() {
+        let place = plan.places[i].clone()
+        let previous = place.clone()
+        for e in ends { if e.0 == place { previous = e.1.clone() } }
+        for m in insertions[i].messages {
+            let made = provider.insert_message(m.value, previous, mut ctx)
+            s.record_items(made, [m.clone()])
+            let mine = s.items_of(m)
+            if mine.is_empty() { s.without_item.push(m.key) } else { previous = .Some(s.items[mine[mine.len() - 1]].id.clone()) }
+        }
+        ends.push((move place, move previous))
+    }
+    if !appended.is_empty() { s.append(appended, run_llm, mut provider, mut ctx) }
+    true
+}
+
+priv fn RealtimeContextSync.plan(
+    s: RealtimeContextSync, p: TrackedPatch, messages: Vec<TrackedMessage>, kept: Vec<TrackedMessage>, insertions: Vec<TrackedInsertion>, added: Vec<TrackedMessage>, deletes: bool,
+    inserts: bool,
+) -> EditPlan fails { CannotEdit } {
+    if s.refused_role(values_of(added)) is .Some(reason) { fail CannotEdit { reason } }
+    let ids = s.items_to_delete(p, messages, kept, deletes)?
+    let speech: Vec<str> = []
+    if !messages.is_empty() && p.removals.contains(messages[messages.len() - 1].key) {
+        // What the user said since follows the last message, and goes with it, newest first.
+        for x in s.items { if x.call.is_none() && x.messages.is_empty() { speech.push(x.id.clone()) } }
+        speech.reverse()
+        let all = speech.clone()
+        all.append_move(move ids)
+        ids = move all
+    }
+    let places: Vec<Option<str>> = []
+    for g in insertions { places.push(s.place_for(g.after, messages, kept, inserts)?) }
+    if s.options.inserts_after_an_item_only && places.any({ x => x.is_none() }) && s.items.any({ x => !ids.contains(x.id) }) {
+        fail CannotEdit { reason: "this service can't add messages at the start of the provider's conversation" }
+    }
+    EditPlan { deletes: move ids, speech: move speech, places: move places }
+}
+
+/// The keys of the messages an item stands for.
+priv fn ItemRecord.stands_for(x: ItemRecord, messages: Vec<TrackedMessage>) -> Vec<u64> {
+    let .Some(call) = x.call else { return x.messages.clone() }
+    let out: Vec<u64> = []
+    for m in messages { if function_call_ids(m.value).contains(call) { out.push(m.key) } }
+    out
+}
+
+/// Ports `_items_to_delete`.
+priv fn RealtimeContextSync.items_to_delete(s: RealtimeContextSync, p: TrackedPatch, messages: Vec<TrackedMessage>, kept: Vec<TrackedMessage>, deletes: bool) -> Vec<str> fails { CannotEdit } {
+    if p.removals.is_empty() { return [] }
+    if !deletes { fail CannotEdit { reason: "this service can't remove messages at the provider" } }
+    if s.options.removes_from_end_only {
+        for i in kept.len()..messages.len() {
+            if place_of(kept, messages[i].key).is_some() { fail CannotEdit { reason: "this service can only remove messages from the end of the provider's conversation" } }
+        }
+    }
+    let ids: Vec<str> = []
+    for m in messages {
+        if !p.removals.contains(m.key) { continue }
+        let places = s.items_of(m)
+        if places.is_empty() && !s.without_item.contains(m.key) { fail CannotEdit { reason: "it removes a message whose item at the provider isn't known" } }
+        for at in places {
+            if ids.contains(s.items[at].id) { continue }
+            if s.items[at].stands_for(messages).any({ key => place_of(kept, key).is_some() }) {
+                fail CannotEdit {
+                    reason: if s.items[at].call.is_some() { "it removes some of a function call's messages and keeps others, and a call's messages go together at the provider" } else {
+                        "it removes a message that shares an item at the provider with messages it keeps"
+                    },
+                }
+            }
+            ids.push(s.items[at].id.clone())
+        }
+    }
+    if s.options.removes_from_end_only { ids.reverse() }
+    ids
+}
+
+/// The item that messages added after `after` follow, `.None` for the start. Ports `_item_to_insert_after`.
+priv fn RealtimeContextSync.place_for(s: RealtimeContextSync, after: Option<u64>, messages: Vec<TrackedMessage>, kept: Vec<TrackedMessage>, inserts: bool) -> Option<str> fails { CannotEdit } {
+    if !inserts { fail CannotEdit { reason: "this service can only add messages at the end of the provider's conversation" } }
+    let .Some(from) = after else { return .None }
+    let at = place_of(kept, from) ?? 0
+    // A message without an item has no place at the provider.
+    while s.without_item.contains(kept[at].key) {
+        if at == 0 { return .None }
+        at -= 1
+    }
+    let places = s.items_of(kept[at])
+    if places.is_empty() { fail CannotEdit { reason: "it inserts after a message whose item at the provider isn't known" } }
+    let item = s.items[places[places.len() - 1]].clone()
+    let stands = item.stands_for(messages)
+    if stands[stands.len() - 1] != kept[at].key { fail CannotEdit { reason: "it inserts between messages that share an item at the provider" } }
+    .Some(item.id.clone())
+}
