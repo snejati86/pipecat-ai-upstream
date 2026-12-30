@@ -131,6 +131,9 @@ pub fn PipelineWorker.new<S: pipecat.Stage, O: Observer>(move stage: S, move obs
 
 priv fn to_ns(secs: f64) -> u64 { (secs * 1_000_000_000.0).to_u64() }
 
+/// `ns` after `now`, or never: a timeout may be as good as endless.
+priv fn later(now: u64, ns: u64) -> u64 { now.saturating_add(ns) }
+
 /// A repeating timer's period. At least 1 ms, so that time can move past it.
 priv fn period_ns(secs: f64) -> u64 { std.num.max(to_ns(secs), 1_000_000) }
 
@@ -177,7 +180,8 @@ pub fn PipelineWorker.run<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S
         report_only_initial_ttfb: w.config.report_only_initial_ttfb,
     }))
     start.meta.metadata = w.config.start_metadata.clone()
-    w.phase = .Starting { frame: start.clone(), until: w.now() + to_ns(w.config.start_timeout_secs) }
+    w.pipeline.identify(mut start)
+    w.phase = .Starting { frame: start.clone(), until: later(w.now(), to_ns(w.config.start_timeout_secs)) }
     w.pipeline.enqueue(move start, .Downstream)
     w.settle()
 }
@@ -221,7 +225,7 @@ pub fn PipelineWorker.flush<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker
         return id
     }
     let timeout_ns = to_ns(timeout_secs)
-    w.flushes.push(Flush { id, timeout_ns, until: w.now() + timeout_ns, frames: w.frames_reaching_sink, reports: 0, reports_seen: 0 })
+    w.flushes.push(Flush { id, timeout_ns, until: later(w.now(), timeout_ns), frames: w.frames_reaching_sink, reports: 0, reports_seen: 0 })
     let probe = pipecat.PipelineFlushFrame { origin: .Some(w.config.name.clone()), flush_id: id }
     w.put(pipecat.Frame.new(.PipelineFlush(move probe)), .Downstream)
     w.settle()
@@ -266,7 +270,8 @@ pub fn PipelineWorker.advance<S: pipecat.Stage, O: Observer>(mut w: PipelineWork
         w.run_own_timers()
         w.settle()
     }
-    if w.now() < end { w.pipeline.run_timers(end) }
+    // Not the stage's timers: none is due, and once the worker is over none may run.
+    if w.now() < end { w.pipeline.jump(end) }
 }
 
 priv fn PipelineWorker.own_deadline<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> Option<u64> {
@@ -303,12 +308,12 @@ priv fn PipelineWorker.run_own_timers<S: pipecat.Stage, O: Observer>(mut w: Pipe
     if due(w.heartbeat_at, now) {
         // Straight into the pipeline: the push queue stands still while an EndFrame drains.
         w.pipeline.enqueue(pipecat.Frame.new(.Heartbeat(pipecat.HeartbeatFrame { timestamp: (now - w.started_at).to_i64() })), .Downstream)
-        w.heartbeat_at = .Some(now + period_ns(w.config.heartbeats_period_secs))
+        w.heartbeat_at = .Some(later(now, period_ns(w.config.heartbeats_period_secs)))
         w.settle()
     }
     if due(w.heartbeat_missed_at, now) {
         w.events.push(.HeartbeatTimeout)
-        w.heartbeat_missed_at = .Some(now + period_ns(w.config.heartbeats_monitor_secs))
+        w.heartbeat_missed_at = .Some(later(now, period_ns(w.config.heartbeats_monitor_secs)))
     }
     if due(w.idle_at, now) { w.idle_timed_out() }
     w.check_flushes()
@@ -328,7 +333,7 @@ priv fn PipelineWorker.idle_timed_out<S: pipecat.Stage, O: Observer>(mut w: Pipe
 
 priv fn PipelineWorker.restart_idle_timer<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
     let now = w.now()
-    if w.config.idle_timeout_secs is .Some(secs) && secs > 0.0 { w.idle_at = .Some(now + period_ns(secs)) }
+    if w.config.idle_timeout_secs is .Some(secs) && secs > 0.0 { w.idle_at = .Some(later(now, period_ns(secs))) }
 }
 
 /// Give up on flushes that saw no progress for a whole timeout.
@@ -341,7 +346,7 @@ priv fn PipelineWorker.check_flushes<S: pipecat.Stage, O: Observer>(mut w: Pipel
         if f.frames == frames && f.reports == f.reports_seen {
             given_up.push(f.id)
         } else {
-            f.until = now + f.timeout_ns
+            f.until = later(now, f.timeout_ns)
             f.frames = frames
             f.reports_seen = f.reports
         }
@@ -355,7 +360,13 @@ priv fn PipelineWorker.check_flushes<S: pipecat.Stage, O: Observer>(mut w: Pipel
 priv fn PipelineWorker.put<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move frame: pipecat.Frame, dir: pipecat.Direction) {
     match dir {
         .Downstream => w.push_queue.push_back(move frame),
-        .Upstream => w.pipeline.enqueue(move frame, .Upstream),
+        .Upstream => {
+            // Nothing observes the pipeline until it runs, so such a frame is first seen where it is first processed.
+            let unseen = w.phase is .Created
+            if unseen { w.pipeline.observe(false) }
+            w.pipeline.enqueue(move frame, .Upstream)
+            if unseen { w.pipeline.observe(true) }
+        }
     }
 }
 
@@ -399,8 +410,9 @@ priv fn PipelineWorker.settle<S: pipecat.Stage, O: Observer>(mut w: PipelineWork
 priv fn PipelineWorker.feed<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
     while w.phase is .Running && w.push_queue.pop_front() is .Some(frame) {
         let is_cancel = frame.kind is .Cancel(_)
+        w.pipeline.identify(mut frame)
         if is_cancel || frame.kind is .End(_) | .Stop(_) {
-            let until: Option<u64> = if is_cancel { .Some(w.now() + to_ns(w.config.cancel_timeout_secs)) } else { .None }
+            let until: Option<u64> = if is_cancel { .Some(later(w.now(), to_ns(w.config.cancel_timeout_secs))) } else { .None }
             w.phase = .Closing { frame: frame.clone(), until }
         }
         w.pipeline.enqueue(move frame, .Downstream)
@@ -421,6 +433,7 @@ priv fn PipelineWorker.watch<S: pipecat.Stage, O: Observer>(mut w: PipelineWorke
     let active = false
     for e in move w.pipeline.take_events() {
         if w.observer.notify(e) && w.idle_at.is_some() {
+            active = active || e.frame.kind is .Start(_)
             for c in w.config.idle_timeout_frames { active = active || e.frame.is_a(c) }
         }
     }
@@ -487,8 +500,11 @@ priv fn PipelineWorker.at_sink<S: pipecat.Stage, O: Observer>(mut w: PipelineWor
             w.closed()
         }
         .Heartbeat(v) => {
-            w.last_heartbeat_ns = .Some(w.now() - w.started_at - v.timestamp.to_u64())
-            if w.heartbeat_missed_at.is_some() { w.heartbeat_missed_at = .Some(w.now() + period_ns(w.config.heartbeats_monitor_secs)) }
+            // Anyone can queue one, with any timestamp.
+            let running = w.now() - w.started_at
+            let sent = v.timestamp.to_u64()
+            if v.timestamp >= 0 && sent <= running { w.last_heartbeat_ns = .Some(running - sent) }
+            if w.heartbeat_missed_at.is_some() { w.heartbeat_missed_at = .Some(later(w.now(), period_ns(w.config.heartbeats_monitor_secs))) }
         }
         .EndWorker(v) => w.put(pipecat.Frame.new(.EndWorker(pipecat.EndWorkerFrame { reason: v.reason.clone() })), .Upstream),
         .EndTask(v) => w.put(pipecat.Frame.new(.EndWorker(pipecat.EndWorkerFrame { reason: v.reason.clone() })), .Upstream),
@@ -519,8 +535,8 @@ priv fn PipelineWorker.started<S: pipecat.Stage, O: Observer>(mut w: PipelineWor
     let now = w.now()
     if w.config.enable_heartbeats {
         w.pipeline.enqueue(pipecat.Frame.new(.Heartbeat(pipecat.HeartbeatFrame { timestamp: (now - w.started_at).to_i64() })), .Downstream)
-        w.heartbeat_at = .Some(now + period_ns(w.config.heartbeats_period_secs))
-        w.heartbeat_missed_at = .Some(now + period_ns(w.config.heartbeats_monitor_secs))
+        w.heartbeat_at = .Some(later(now, period_ns(w.config.heartbeats_period_secs)))
+        w.heartbeat_missed_at = .Some(later(now, period_ns(w.config.heartbeats_monitor_secs)))
     }
     w.restart_idle_timer()
     if w.config.enable_metrics && w.config.send_initial_empty_metrics {
