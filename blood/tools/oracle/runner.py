@@ -355,11 +355,44 @@ def values():
             sock.side_effect = OSError
         with patch.object(run.socket, "socket", sock):
             yield {"what": "mobile", "given": [host, lan], "is": run._mobile_link(argparse.Namespace(host=host, port=7860, transport=None))}
+    import yaml
+
+    for text in ["", "a: 1", "{\"a\": [1, null, true], \"b\": {\"c\": 1.5}}", "- a\n- 2\n- ~\n", "3", "hello", "image: /tmp/x.png\nnested:\n  list: [1, two, \"3\"]\n  x: no\n  y1: yes\n", "a: |\n  x\n  y\nb: >\n  p\n  q\n", "a: 0x10\nb: 1e3\nc: 1_000\nd: .5\ne: +3\nf: 010\n", "a: 'it''s'\nb: \"\\u00e9\\n\"\n", "a: &x {k: 1}\nb: *x\n", "a: 1 # c\n# d\nb: 'x # y'\n",
+                 "a: true\nb: True\nc: 'true'\nd: null\ne:\n", "sip_client:\n  username: u\n  password: \"007\"\n  domain: d.example\n"]:
+        yield {"what": "yaml", "given": text, "is": yaml.safe_load(text)}
+    B = f"multipart/form-data; boundary={BOUNDARY}"
+    CD = "Content-Disposition: form-data; "
+    whole = form((CD + 'name="other"', b"zz"), (CD + 'name="file"; filename="a b.txt"\r\nContent-Type: text/plain; charset=utf-8', b"line1\r\n--xx\r\nline2\r\n"), (CD + 'name="last"', b"q"))
+    for kind, body in [(B, whole), (f'multipart/form-data; boundary="{BOUNDARY}"', whole), (f"Multipart/Form-Data; charset=utf-8; Boundary={BOUNDARY}", whole), (B, "preamble\r\n" + whole), (B, whole + "epilogue"), (B, whole.removesuffix("--\r\n")), (B, whole.replace("\r\n", "\n")),
+                       ("multipart/form-data", whole), ("multipart/form-data; boundary=no", whole), ("application/x-www-form-urlencoded", "file=abc"), (B, ""), (B, form((CD + 'name="file"; filename=""', b""))), (B, form((CD + 'name="file"; filename="x\\"y.png"', b"1"))), (B, form(("content-disposition: form-data; filename=u.bin; name=file\r\nX-Other: 1", b""))),
+                       (B, form((CD + 'name="file"; filename="caf\u00e9.png"'.encode().decode("latin-1"), b"1"))), (B, form((CD + 'name="file"; filename="1"', b"a"), (CD + 'name="file"; filename="2"', b"b"))), (B, form((CD + "name=\"file\"; filename*=utf-8''na%20me.txt", b"a"))), (B, form(("X: 1", b"a"))), (B, form((CD + 'name="FILE"; filename="1"', b"a")))]:
+        yield {"what": "form", "given": [kind, body], "is": asyncio.run(uploaded(kind, body))}
+    lan = MagicMock()
+    lan.return_value.__enter__.return_value.getsockname.return_value = ("10.0.0.9", 1)
+    host = ["--host", "10.0.0.1"]
+    for argv in [[], host, ["-t", "daily"], ["-t", "daily", *host], ["-t", "daily", "--no-dialin"], ["-t", "webrtc"], ["-t", "livekit"], ["-t", "websocket"], ["-t", "websocket", *host, "--ws-auth", "token"], ["-t", "twilio"], ["-t", "telnyx", "-x", "p.example"], ["-t", "plivo", "-x", "p.example", "--allowed-origins", "a", "b"],
+                 ["-t", "amazon_connect"], ["-t", "exotel", "--ws-auth", "token"], ["-t", "moq"], ["-t", "moq", "--moq-connect", "https://r.example/a"], ["-t", "moq", "--moq-connect", "https://r.example/a", "--moq-namespace", "n"], ["-t", "sip"], ["-t", "vonage"], ["-d"], ["-d", "-t", "sip"], ["--ws-auth", "token", "--allowed-origins", "a"], ["--host", "0.0.0.0"]]:
+        with patch.object(run.socket, "socket", lan), runner(argv, {}, [g for g in GROUPS if g != "livekit"]) as r:
+            yield {"what": "startup", "given": argv, "is": r.out.getvalue().split("\n")}
     for i, text in enumerate(DOTENV):
         import dotenv
 
         with patch.dict(os.environ, {"HOME_X": "env", "EMPTY_X": ""}, clear=True):
             yield {"what": "dotenv", "given": text, "is": [[k, v] for k, v in dotenv.dotenv_values(stream=io.StringIO(text), interpolate=True).items() if v is not None]}
+
+
+async def uploaded(kind, body):
+    """The field `file`, as Starlette reads it."""
+    from starlette.requests import Request
+
+    async def receive():
+        return {"type": "http.request", "body": body.encode("utf-8"), "more_body": False}
+
+    try:
+        got = (await Request({"type": "http", "method": "POST", "headers": [(b"content-type", kind.encode())]}, receive).form()).get("file")
+        return None if got is None or isinstance(got, str) else [got.filename, got.content_type, (await got.read()).decode()]
+    except Exception:
+        return None
 
 
 DOTENV = [
