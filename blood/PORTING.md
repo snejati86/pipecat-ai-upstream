@@ -97,4 +97,5 @@ The last compares every class name, base class and default with upstream's own c
 has goes into `EXTRA_FIELDS` or `EXTRA_FRAMES`, with its reason. `tools/oracle/kernel.py` records how upstream's
 `FrameProcessor` queues, pauses and interrupts, for `kernel_oracle_tests.blood`.
 
-`.github/workflows/blood.yml` runs `blood check` and `blood test` on every change here.
+`tools/github-workflow.yml` is a GitHub workflow that runs `blood check` and `blood test`; it has to be copied to
+`.github/workflows/blood.yml` by someone with permission to add workflows.
