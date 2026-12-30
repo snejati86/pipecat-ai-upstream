@@ -99,36 +99,51 @@ priv fn with_key(object: std.json.Value, key: str, move value: std.json.Value) -
 
 // ---- JSON as Python reads and writes it ----
 
-/// `json.loads(text)`, or `.None` for malformed JSON.
-priv fn loads(text: [u8]) -> Option<std.json.Value> {
+/// The digits Python converts to an `int`, by default.
+priv const MAX_INT_DIGITS: u64 = 4300
+
+/// `json.loads(text)`, or `.None` for malformed JSON. Fails on an integer of more digits than Python
+/// converts, a `ValueError` that is not a `JSONDecodeError`.
+priv fn loads(text: [u8]) -> Option<std.json.Value> fails { WireError } {
     let value = std.json.decode_value_bytes(text, std.json.MAX_VALUE_DEPTH) catch { std.json.Bad { .. } => return .None }
-    .Some(unique_keys(move value))
+    .Some(unique_keys(move value)?)
 }
 
-/// `json.loads` of a message. A UTF-8 byte order mark is dropped from bytes, but malformed in text.
+/// `json.loads` of a message, or `.None` for any `ValueError`. A UTF-8 byte order mark is dropped from bytes, but malformed in text.
 priv fn loads_message(message: Message) -> Option<std.json.Value> {
-    match message {
-        .Text { text } => loads(text),
-        .Binary { data } => {
-            if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { return loads(data[3..data.len()]) }
-            loads(data)
+    try {
+        match message {
+            .Text { text } => loads(text)?,
+            .Binary { data } => {
+                let marked = data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
+                loads(data[if marked { 3 } else { 0 }..data.len()])?
+            }
         }
-    }
+    } catch { WireError.Shape { .. } | WireError.Value { .. } => .None }
 }
 
 /// Keep the last value of a repeated key, in the place of the first.
-priv fn unique_keys(move value: std.json.Value) -> std.json.Value {
+priv fn unique_keys(move value: std.json.Value) -> std.json.Value fails { WireError } {
     match value {
+        .Number(n) => {
+            let digits = if n.text.starts_with("-") { n.text.len() - 1 } else { n.text.len() }
+            if digits > MAX_INT_DIGITS && !is_float_text(n.text) {
+                fail .Value {
+                    message: "Exceeds the limit ($MAX_INT_DIGITS digits) for integer string conversion: value has $digits digits; use sys.set_int_max_str_digits() to increase the limit",
+                }
+            }
+            value.clone()
+        }
         .List { items } => {
             let out: Vec<std.json.Value> = []
-            for i in 0..items.len() { out.push(unique_keys(items[i].clone())) }
+            for i in 0..items.len() { out.push(unique_keys(items[i].clone())?) }
             list_value(move out)
         }
         .Object { keys, values } => {
             let at: Map<str, u64> = Map.new()
             let fields: Vec<(str, std.json.Value)> = []
             for i in 0..keys.len() {
-                let field = (keys[i].clone(), unique_keys(values[i].clone()))
+                let field = (keys[i].clone(), unique_keys(values[i].clone())?)
                 if at.lookup(keys[i]) is .Some(first) {
                     fields[first] = move field
                 } else {
@@ -240,6 +255,57 @@ priv fn contains(value: std.json.Value, key: str) -> bool fails { WireError } {
     }
 }
 
+/// `item in value`
+priv fn contains_value(value: std.json.Value, item: std.json.Value) -> bool fails { WireError } {
+    if item is .Str(key) { return contains(value, key)? }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { if equal(items[i], item) { return true } }
+            false
+        }
+        .Str(_) => fail .Shape { message: "'in <string>' requires string as left operand, not ${type_name(item)}" },
+        .Object { .. } => {
+            if item.is_array() || item.is_object() { fail .Shape { message: "unhashable type: '${type_name(item)}'" } }
+            false
+        }
+        _ => fail .Shape { message: "argument of type '${type_name(value)}' is not iterable" },
+    }
+}
+
+/// `a == b`, where `1`, `1.0` and `True` are equal.
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Str(x), .Str(y)) => x == y,
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !equal(x[i], y[i]) { return false } }
+            true
+        }
+        (.Object { keys, values }, .Object { .. }) => {
+            if a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys[i]) else { return false }
+                if !equal(values[i], other) { return false }
+            }
+            true
+        }
+        _ => number_of(a) is .Some(x) && number_of(b) is .Some(y) && x == y,
+    }
+}
+
+/// A number, or a bool as the number Python takes it for. One past the range of `f64` is infinite.
+priv fn number_of(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Number(n) => {
+            let huge = if n.text.starts_with("-") { -std.f64.INFINITY } else { std.f64.INFINITY }
+            .Some(value.as_f64() ?? huge)
+        }
+        _ => .None,
+    }
+}
+
 /// `value == text`
 priv fn is_text(value: Option<view std.json.Value>, text: str) -> bool {
     let .Some(v) = value else { return false }
@@ -326,17 +392,20 @@ priv fn base64_digit(b: u8) -> Option<u64> {
 
 /// `base64.b64decode(text, validate=strict)`, or `.None` when Python raises `ValueError`. Without
 /// `strict`, characters outside the alphabet are skipped and input after the padding is ignored.
+/// With it, padding may still follow a whole group, as in Python 3.12.
 priv fn unbase64(text: str, strict: bool) -> Option<Vec<u8>> {
     let bytes: [u8] = text
     for b in bytes { if b >= 128 { return .None } }
     let out: Vec<u8> = Vec.with_capacity<u8>(text.len() / 4 * 3 + 3)
     let quad: u64 = 0
     let pads: u64 = 0
+    let padded = false
     let left: u64 = 0
     for i in 0..bytes.len() {
         let b = bytes[i]
         if b == '=' {
-            if strict && quad < 2 { return .None }
+            if strict && i == 0 { return .None }
+            padded = true
             if quad >= 2 {
                 pads += 1
                 if quad + pads >= 4 {
@@ -349,7 +418,7 @@ priv fn unbase64(text: str, strict: bool) -> Option<Vec<u8>> {
             if strict { return .None }
             continue
         }
-        if strict && pads > 0 { return .None }
+        if strict && padded { return .None }
         pads = 0
         if quad == 1 { out.push(((left << 2) | (v >> 4)).to_u8()) }
         if quad == 2 { out.push(((left << 4) | (v >> 2)).to_u8()) }
