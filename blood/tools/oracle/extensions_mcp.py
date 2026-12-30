@@ -3,7 +3,7 @@
     python -I tools/oracle/extensions_mcp.py testdata/extensions/mcp.json DIR_WITH_THE_MCP_PACKAGE
 
 Each scenario has the client's options, `replies` (JSON-RPC method: the [status, headers, body] of each request in turn, the
-last of which repeats; `$ID` is the request's id, and GET stands for the request that resumes a stream), the `calls` to make,
+last of which repeats, and with status 0 the connection breaks; `$ID` is the request's id, and GET stands for the request that resumes a stream), the `calls` to make,
 the `requests` seen, the `tools` and `results`. `schemas` holds [input schema, fixed arguments, properties, required].
 """
 
@@ -53,6 +53,7 @@ TOOLS = result(
     }
 )
 NOTE = '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"x"}}'
+PING = '{"jsonrpc":"2.0","id":"p","method":"ping"}'
 BASE = {
     "initialize": [[200, {**JSON, **SESSION}, HELLO]],
     "notifications/initialized": [[202, {}, ""]],
@@ -89,6 +90,11 @@ SCENARIOS = [
         {"tools/call": [[200, SSE, "id: 7\nretry: 20\ndata:\n\n"]], "GET": [[200, SSE, event(text("resumed"))]]},
     ),
     http("resuming fails", TWICE, {"tools/call": [[200, SSE, "id: 7\nretry: 20\ndata:\n\n"], [200, JSON, text("later")]], "GET": [[500, {}, ""]]}),
+    http("resuming gets no stream", TWICE, {"tools/call": [[200, SSE, "id: 7\nretry: 20\ndata:\n\n"], [200, JSON, text("later")]], "GET": [[200, JSON, text("odd")]]}),
+    # The code of a lost connection, which servers also use for errors of their own.
+    http("server's own error", TWICE, {"tools/call": [[200, JSON, error(-32000, "Too many requests")], [200, JSON, text("ok")]]}),
+    http("cut off", TWICE, {"tools/call": [[0, {}, ""], [200, JSON, text("ok")]]}),
+    http("server asks", CALL, {"tools/call": [[200, SSE, event(PING) + event(text("asked"))]], "answer": [[202, {}, ""]]}),
     {
         "name": "sse transport",
         "transport": "sse",
@@ -137,9 +143,11 @@ async def run(s):
         elif request.method == "GET" and "last-event-id" not in request.headers:
             return web.Response(status=405)
         seen.append([request.method, request.path_qs, {k: request.headers[k] for k in WANTED if k in request.headers}, body])
-        key = request.method if request.method != "POST" else body["method"]
+        key = request.method if request.method != "POST" else body.get("method", "answer")
         # A stream has one request behind it, so any id does.
         status, headers, text = reply(key, body.get("id") if body else 0)
+        if status == 0:
+            request.transport.abort()
         if s["transport"] == "sse":
             if text:
                 await streams[0].write(event(text).encode())

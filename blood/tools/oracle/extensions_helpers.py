@@ -67,7 +67,7 @@ addresses = [
     "fc00::1", "fdff::1", "fe80::1", "fe80::1%eth0", "febf::1", "fec0::1", "ff02::1", "2606:4700:4700::1111",
     "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8",
     "", "1.2.3", "1.2.3.4.5", "01.2.3.4", "256.1.1.1", "1.2.3.x", "1:2:3", ":::", "1::2::3", "12345::", "g::", ":1:2:3:4:5:6:7",
-    "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8::", "::1%", "::1%a%b", "1.2.3.4%a", "::1.2.3", "::1.2.3.4:5",
+    "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8::", "::1%", "::1%a%b", "1.2.3.4%a", "::1.2.3", "::1.2.3.4:5", "1.2.3.4::", "1:1.2.3.4::1",
 ]
 
 
@@ -88,12 +88,28 @@ urls = [
     "https://example.com/doc.pdf", "http://User:pa@ss@Example.COM:8080/x@y", "http://[::1]:80/a", "//host/x", "not-a-url", "",
     "http://", "http:///x", "https://a.b?x=//c", "https://a.b#frag", "file:///etc/passwd", "http://127.0.0.1", "s3://bucket/key",
     "http://host:/", "http://@host/",
+    "http://ho\tst\n/", " \x1f http://host/", "\u00a0http://host/", "ht\ttp://host/", "1a://host", "a_b://host/", "://host", ":x//host",
+    "http://a[::1]/", "http://[::1]x/", "http://[::1", "http://::1]", "http://[]@host/", "http://u[::1]@[::2]:80/", "http://[1.2.3.4]/",
+    "http://[v1.a]/", "http://[v1a]/", "http://[vg.a]/", "http://[v1.]/", "http://[FE80::1%Eth0]:80/", "http://HOST%Zone/", "http://a\uff0fb/",
+    "http://a\uff20b/", "http://a\u2100b/", "http://u@A\\b/", "x http://host/",
 ]
+
+
+def hostname(url):
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
 networks = []
 for network in ["10.0.0.0/8", "192.168.0.0/16", "10.0.0.5", "0.0.0.0/0", "fd00::/8", "2001:db8::/33", "::/0", "::1", "10.1.2.128/25"]:
     for address in ["10.0.0.5", "10.255.0.1", "11.0.0.1", "192.168.255.255", "10.1.2.200", "10.1.2.1", "fd12::1", "fe80::1", "2001:db8::1", "2001:db8:8000::1", "::1"]:
         networks.append([network, address, ipaddress.ip_address(address) in ipaddress.ip_network(network)])
-for bad in ["10.0.0.5/8", "10.0.0.0/33", "x", "::/129", "10.0.0.0/", "", "fd00::1/8", "10.0.0.0/-1"]:
+networks += [["10.0.0.0/08", "10.1.2.3", True], ["10.0.0.0/008", "11.1.2.3", False]]
+for network, address, holds in networks[-2:]:
+    assert (ipaddress.ip_address(address) in ipaddress.ip_network(network)) == holds
+for bad in ["10.0.0.5/8", "10.0.0.0/+8", "10.0.0.0/8/8", "10.0.0.0/00033", "10.0.0.0/33", "x", "::/129", "10.0.0.0/", "", "fd00::1/8", "10.0.0.0/-1"]:
     try:
         ipaddress.ip_network(bad)
         raise SystemExit(f"{bad} is fine")
@@ -104,7 +120,7 @@ json.dump(
     {
         "redaction": [[t, redact_secrets(t)] for t in dict.fromkeys(texts)],
         "addresses": [[a, is_global(a)] for a in addresses],
-        "hosts": [[u, urlsplit(u).hostname] for u in urls],
+        "hosts": [[u, hostname(u)] for u in urls],
         "networks": networks,
     },
     open(sys.argv[1], "w"),

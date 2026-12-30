@@ -4,7 +4,7 @@
 
 `images`: the settings of an `OpenAIImageGenService` or a `FalImageGenService`, the `answers` its requests get in turn as
 `[status, body, base64]`, the `requests`, and the frames that a text frame leads to, in the order they were pushed.
-`mem0`: a `Mem0MemoryService` that gets context frames, with the client of mem0ai 2.2.1, whose telemetry headers are left out.
+`mem0`: a `Mem0MemoryService` that gets context frames, all of one context if it `grows` (`messages` leaves out the memories), with the client of mem0ai 2.2.1, whose telemetry headers are left out.
 """
 
 import asyncio
@@ -94,6 +94,7 @@ CASES = [
     ["openai", {}, [images({"b64_json": b64(picture("L"))})]],
     ["openai", {}, [images({"b64_json": b64(picture("P"))})]],
     ["openai", {"quality": "low", "moderation": "low", "complexity": "low", "image_size": "1024x1536", "model": "gpt-image-1"}, [images({"url": URL}), hosted(RGB)]],
+    ["openai", {}, [images({"b64_json": "\n".join(b64(RGB)[i : i + 64] for i in range(0, len(b64(RGB)), 64))})]],
     ["openai", {"complexity": "high"}, [images({})]],
     ["openai", {}, [images()]],
     ["openai", {}, [[200, "{}", False]]],
@@ -204,7 +205,9 @@ MEMORIES = [
     [OWNER, {}, SOME, [[user("hello")]]],
     [{"user_id": "u1", "agent_id": "a", "run_id": "r"}, {"search_limit": 3, "search_threshold": 0.5}, SOME, [[{"role": "system", "content": "Hi."}, user(" hello "), bot("yes"), *TOOL]]],
     [{"agent_id": "a"}, {"add_as_system_message": False, "position": 0, "system_prompt": "Known:\n"}, SOME, [[user("hello"), bot("é"), user("and?")]]],
-    [{"run_id": "r"}, {"position": 9}, SOME, [[user("a")], [user("a"), bot("b")], [user("a"), bot("b"), user("c")]]],
+    [{"run_id": "r"}, {"position": 9}, SOME, [[user("a")], [bot("b")], [user("c")]], "grows"],
+    [OWNER, {}, SOME, [[{"role": "system", "content": "Hi."}, user("a")], TOOL, [bot("b"), user("c")], []], "grows"],
+    [OWNER, {"add_as_system_message": False, "position": 2}, SOME, [[user("a")], TOOL, [bot("b"), user("c")]], "grows"],
     [OWNER, {"position": -4}, [200, [{"memory": "bare"}, {"id": 1}, {"memory": None}]], [[user("a"), bot("b")]]],
     [OWNER, {}, SOME, [[bot("b")], [], [user("")], [user("  ")], [PARTS], [user("a"), PARTS]]],
     [OWNER, {}, [500, {"error": "x"}], [[user("a")]]],
@@ -213,7 +216,7 @@ MEMORIES = [
 ]
 
 
-async def memory_case(owner, params, answer, contexts):
+async def memory_case(owner, params, answer, contexts, grows=None):
     requests = []
 
     def respond(request):
@@ -229,12 +232,17 @@ async def memory_case(owner, params, answer, contexts):
     service = cls(api_key="key", **owner, params=cls.InputParams(**params))
     httpx2.Client = made
     steps = []
-    for messages in contexts:
+    context = LLMContext()
+    for i, messages in enumerate(contexts):
         requests.clear()
-        context = LLMContext(messages=json.loads(json.dumps(messages)))
+        if grows:
+            context.add_messages(json.loads(json.dumps(messages)))
+            messages = [m for added in contexts[: i + 1] for m in added]
+        else:
+            context = LLMContext(messages=json.loads(json.dumps(messages)))
         await run_once(service, context)
         # The search and the storage run in other threads, in this order.
-        steps.append({"messages": messages, "after": context.get_messages(), "requests": list(requests)})
+        steps.append({"messages": messages, "after": list(context.get_messages()), "requests": list(requests)})
     listed = await service.get_memories()
     return {"owner": owner, "params": params, "answer": answer, "steps": steps, "listing": requests[-1], "listed": listed}
 

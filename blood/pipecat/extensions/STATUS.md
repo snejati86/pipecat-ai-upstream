@@ -9,7 +9,8 @@ the cloud requests of mem0ai 2.2.1, the Keenable web search, `services/image_ser
 
 Tests replay recordings of upstream in `testdata/extensions`, made by `tools/oracle/extensions_*.py`. `extensions_mcp.py` and
 `extensions_media.py` need the `mcp` and `mem0ai` packages, unpacked in a directory. The realtime sync was also run once
-against 2,000 random scenarios; 50 are kept.
+against 3,500 random scenarios; 50 are kept. Redaction, hosts, addresses, networks, classifier replies, IVR scripts and endpoint
+URLs were run once against several thousand more random cases of upstream.
 
 ## Using it
 
@@ -26,7 +27,12 @@ against 2,000 random scenarios; 50 are kept.
 - An MCP server's tools are offered from the first inference after the server listed them. Upstream waits for the list.
 - A cancelled call of an extension from within its own output is ignored without a log line.
 - A frame that a second, later copy of an extension would swallow is still forwarded.
+- An event of an MCP server's stream may be larger than the 1 MiB the SDK allows; a message ends at 16 MiB.
 - Mem0's API key is not checked with a ping, and its telemetry and client identification headers are not sent.
+- What Mem0 remembered stays in the conversation as upstream has it, but the memory processor keeps it: a context's owner does not
+  see the messages it adds. It drops them when a context gets shorter or no longer has the message they stood behind.
+- The LLM classifier does not read `NaN` and `Infinity` in a reply's JSON, numbers too large for a float, or numbers in text with
+  underscores or other than ASCII digits.
 - An image that cannot be read is reported as "cannot identify image file", without Python's object name. A palette image from Fal comes as RGB;
   upstream passes on the palette's indexes. JPEGs are decoded by Blood's `image` package, so pixels can differ slightly from Pillow's.
 - `RealtimeContextSync` sees the context only in frames, as values. It works out from each context frame which patches the context has
