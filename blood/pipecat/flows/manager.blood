@@ -92,8 +92,8 @@ priv enum Work {
 
 /// What a task waits for.
 priv struct Waits {
-    /// Nodes its handler asked for that are not set yet.
-    nodes: u64 = 0,
+    /// A node its handler asked for, to be set.
+    node: bool = false,
     /// The application, to finish what a handler started.
     handler: bool = false,
     /// Every ongoing action.
@@ -110,6 +110,8 @@ priv struct Task {
     waits: Waits = Waits {},
     /// What went wrong while the task waited.
     failure: Option<str> = .None,
+    /// Nodes its handler asked for that come after the one being set.
+    queued: Vec<NodeConfig> = [],
 }
 
 priv struct PendingTransition { node: NodeConfig, via: str }
@@ -139,6 +141,7 @@ pub struct FlowManager {
     priv in_progress: Vec<str> = [],
     /// Calls that led to another node.
     priv moving_calls: Vec<str> = [],
+    /// In the order upstream's coroutines would go on in: one that starts to wait goes last.
     priv tasks: Vec<Task> = [],
     priv markers: Map<u64, Marker> = Map.new(),
     /// Nodes asked for by a handler that is running.
@@ -243,7 +246,6 @@ pub fn FlowManager.initialize<H: FlowHandler>(mut m: FlowManager, mut h: H, move
 /// Move the conversation to `node`. Fails when it cannot be set, which leaves the flow where it was.
 /// False when it is still being set. Ports `set_node_from_config`.
 pub fn FlowManager.set_node<H: FlowHandler>(mut m: FlowManager, mut h: H, move node: NodeConfig) -> bool fails { FlowError } {
-    if !m.initialized { fail uninitialized() }
     m.enter(mut h, move node, false)?
 }
 
@@ -270,7 +272,7 @@ priv fn FlowManager.begin_call(mut m: FlowManager, call: pipecat.FunctionCall) {
     m.start(.Call {
         call: FlowCall { name: call.function_name.clone(), handler: move handler, tool_call_id: call.tool_call_id.clone(), arguments: call.arguments.clone() },
         outcome: .None,
-    }, .None)
+    })
 }
 
 /// End a call whose handler returned `.Pending`. One that is over, such as a cancelled one, is ignored.
@@ -345,14 +347,14 @@ pub fn FlowManager.on_downstream<H: FlowHandler>(mut m: FlowManager, mut h: H, f
             match move m.markers.remove(p.flush_id) {
                 .None => {},
                 .Some(.ActionFinished) => m.action_finished(),
-                .Some(.RunInline { action }) => m.start(.Inline { action: action.clone(), started: false }, .None),
+                .Some(.RunInline { action }) => m.start(.Inline { action: action.clone(), started: false }),
                 .Some(.CallSettled { tool_call_id, with_result }) => m.call_settled(tool_call_id, with_result),
             }
         },
         // The bot's turn is over, unless an action was what it was saying.
         .BotStoppedSpeaking(_) => if m.ongoing == 0 && !m.deferred.is_empty() {
             let actions = std.mem.take(mut m.deferred)
-            m.start(.Actions(ActionRun { actions: move actions }), .None)
+            m.start(.Actions(ActionRun { actions: move actions }))
         },
         _ => {},
     }
@@ -415,16 +417,19 @@ priv fn FlowManager.next_id(mut m: FlowManager) -> u64 {
     m.last_id
 }
 
-priv fn FlowManager.start(mut m: FlowManager, move work: Work, parent: Option<u64>) {
+priv fn FlowManager.start(mut m: FlowManager, move work: Work) {
     let id = m.next_id()
-    m.tasks.push(Task { id, parent, work: move work })
+    m.tasks.push(Task { id, work: move work })
 }
 
 priv fn FlowManager.start_setup(mut m: FlowManager, move node: NodeConfig, via: Option<str>, parent: Option<u64>, is_first: bool) -> u64 {
     if node.name.is_none() { m.unnamed += 1 }
     let name = if node.name is .Some(n) { n.clone() } else { "node-${m.unnamed}" }
-    m.start(.Setup(Setup { node: move node, name: move name, via: via.clone(), is_first }), parent)
-    m.last_id
+    let id = m.next_id()
+    let task = Task { id, parent, work: .Setup(Setup { node: move node, name: move name, via: via.clone(), is_first }) }
+    // What a handler asked for comes at once.
+    m.tasks.insert(if parent.is_some() { 0 } else { m.tasks.len() }, move task) catch { NotFound {..} => {} }
+    id
 }
 
 /// Queue a probe that comes back when everything queued before it has been through the pipeline. An
@@ -471,7 +476,7 @@ priv fn FlowManager.action_finished(mut m: FlowManager) {
 priv enum Progress { Waiting, Done, Failed { error: FlowError } }
 
 priv fn Task.is_ready(t: Task) -> bool {
-    t.waits.nodes == 0 && !t.waits.handler && t.waits.summary.is_none() && !t.waits.ongoing
+    !t.waits.node && !t.waits.handler && t.waits.summary.is_none() && !t.waits.ongoing
 }
 
 /// Do everything that can be done now.
@@ -479,7 +484,7 @@ priv fn FlowManager.run<H: FlowHandler>(mut m: FlowManager, mut h: H) {
     while true {
         // Asked for outside a handler.
         for node in move std.mem.take(mut m.requested) {
-            if m.initialized { let _ = m.start_setup(move node, .None, .None, false) } else { m.events.push(.Failed(uninitialized())) }
+            let _ = m.start_setup(move node, .None, .None, false)
         }
         let next: Option<u64> = .None
         for i in 0..m.tasks.len() {
@@ -491,7 +496,7 @@ priv fn FlowManager.run<H: FlowHandler>(mut m: FlowManager, mut h: H) {
         let .Some(at) = next else { return }
         let task = m.tasks.remove(at) catch { NotFound {..} => return }
         match m.step(mut h, mut task) {
-            .Waiting => m.tasks.insert(std.num.min(at, m.tasks.len()), move task) catch { NotFound {..} => {} },
+            .Waiting => m.tasks.push(move task),
             .Done => m.settle(task, .None),
             .Failed { error } => m.settle(task, .Some(error.clone())),
         }
@@ -503,11 +508,20 @@ priv fn FlowManager.settle(mut m: FlowManager, task: Task, error: Option<FlowErr
     if task.work is .Inline { .. } { m.action_finished() }
     if error is .Some(e) && task.work is .Setup(s) && s.is_first { m.initialized = false }
     if task.parent is .Some(parent) {
-        for t in mut m.tasks {
-            if t.id != parent { continue }
-            if t.waits.nodes > 0 { t.waits.nodes -= 1 }
-            if error is .Some(e) && t.failure.is_none() { t.failure = .Some(e.message.clone()) }
+        let found: Option<u64> = .None
+        for i in 0..m.tasks.len() { if m.tasks[i].id == parent { found = .Some(i) } }
+        let .Some(at) = found else { return }
+        // It goes on at once, or with the next node it asked for.
+        let t = m.tasks.remove(at) catch { NotFound {..} => return }
+        t.waits.node = false
+        if error is .Some(e) {
+            if t.failure.is_none() { t.failure = .Some(e.message.clone()) }
+            t.queued = []
         }
+        let next: Option<NodeConfig> = if t.queued.is_empty() { .None } else { (try t.queued.remove(0)).ok() }
+        t.waits.node = next.is_some()
+        m.tasks.insert(0, move t) catch { NotFound {..} => {} }
+        if move next is .Some(node) { let _ = m.start_setup(node.clone(), .None, .Some(parent), false) }
         return
     }
     let .Some(e) = error else { return }
@@ -516,15 +530,13 @@ priv fn FlowManager.settle(mut m: FlowManager, task: Task, error: Option<FlowErr
 
 /// After a handler ran: whether the task has to wait for nodes the handler asked for.
 priv fn FlowManager.adopt(mut m: FlowManager, mut task: Task) -> bool {
-    for node in move std.mem.take(mut m.requested) {
-        if !m.initialized {
-            if task.failure.is_none() { task.failure = .Some(uninitialized().message.clone()) }
-            continue
-        }
-        let _ = m.start_setup(move node, .None, .Some(task.id), false)
-        task.waits.nodes += 1
-    }
-    task.waits.nodes > 0
+    let asked = std.mem.take(mut m.requested)
+    if asked.is_empty() { return false }
+    let first = asked.remove(0) catch { NotFound {..} => return false }
+    task.queued = move asked
+    task.waits.node = true
+    let _ = m.start_setup(move first, .None, .Some(task.id), false)
+    true
 }
 
 priv fn FlowManager.step<H: FlowHandler>(mut m: FlowManager, mut h: H, mut task: Task) -> Progress {
@@ -709,11 +721,12 @@ priv fn FlowManager.run_actions<H: FlowHandler>(mut m: FlowManager, mut h: H, mu
     .Done
 }
 
-/// The action's text, if there is any.
-priv fn action_text(a: FlowAction) -> str { if a.fields.get_view("text") is .Some(t) && !t.is_null() { pipecat.context.python_str(t) } else { "" } }
+/// The action's text, if there is any. As upstream, a value that Python takes as false is none.
+priv fn action_text(a: FlowAction) -> str { if a.fields.get_view("text") is .Some(t) && pipecat.stt.is_truthy(t) { pipecat.context.python_str(t) } else { "" } }
 
 priv fn speech(a: FlowAction) -> pipecat.Frame {
-    let append = if a.fields.get_view("append_text_to_context") is .Some(.Bool(b)) { b } else { true }
+    // Null is the default, as it is for upstream's frame.
+    let append = if a.fields.get_view("append_text_to_context") is .Some(v) { v.is_null() || pipecat.stt.is_truthy(v) } else { true }
     pipecat.Frame.new(.TTSSpeak(pipecat.TTSSpeakFrame { text: action_text(a), append_to_context: append }))
 }
 
@@ -776,6 +789,7 @@ priv fn FlowManager.adopt_actions(mut m: FlowManager, actions: Vec<FlowAction>) 
 
 /// Ports `_set_node`.
 priv fn FlowManager.step_setup<H: FlowHandler>(mut m: FlowManager, mut h: H, mut task: Task, mut s: Setup) -> Progress {
+    if s.stage is .Begin && !m.initialized { return .Failed(uninitialized()) }
     let progress = m.advance_setup(mut h, mut task, mut s) catch { e => .Failed(e.clone()) }
     let .Failed { error } = progress else { return progress }
     // A pre-action may have moved the flow itself, which leaves the previous node's actions behind.

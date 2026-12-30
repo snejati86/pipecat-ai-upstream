@@ -24,7 +24,7 @@ A `FlowManager` holds no pipeline: it takes frames and calls in, and gives frame
 
 - Handlers are names, which one `FlowHandler` runs. `Pending` stands for a handler that awaits something.
 - A handler can't wait for `set_node_from_config`. `queue_node` enters the node once the handler returns, and what
-  the handler returned takes effect after that. A failure to enter it fails the handler, as upstream's exception would.
+  the handler returned takes effect after that. Several nodes are entered one after the other. A failure to enter it fails the handler, as upstream's exception would.
 - A node without a name is called `node-1`, `node-2` and so on. Upstream uses a UUID.
 - Upstream's `FunctionActionFrame` and `ActionFinishedFrame` are `PipelineFlushFrame`s whose origin is `pipecat.flows`,
   so observers see that name. An interruption drops them no more than upstream's.
@@ -39,6 +39,15 @@ A `FlowManager` holds no pipeline: it takes frames and calls in, and gives frame
 - An empty summary prompt is refused when a node is entered. Upstream refuses it when the strategy is made.
 - Errors in actions and transitions that upstream logs come out as `Failed` and `Warning` events, apart from the frames,
   so their order against the frames isn't kept.
+- When a node is entered while the model is still responding, such as to another call's result, the functions of the node
+  before are forgotten or replaced at once. Upstream's service goes on knowing them until the new context reaches it.
+- When several nodes or actions wait at once, one that comes to ask for a summary does so before the others go on.
+  Upstream asks after them.
+- Infinities and NaN have no JSON value: metadata with `.inf` or `.nan` is refused, in an action they read as text, and
+  JSON text with `Infinity` or `NaN` is not valid. Upstream keeps them. Dates in an action's other fields are text too.
+- Invalid JSON is reported without Python's details of where and why.
+- Numbers of more than 4300 digits, which PyYAML fails on, are read as text. Documents nested more than 64 deep, and those
+  that aliases or merges make larger than 200,000 values, are refused.
 - Errors in YAML syntax have this parser's wording. A plain `=` is read as text, where PyYAML fails.
 
 ## Checked against upstream
@@ -52,5 +61,9 @@ Scripts in `tools/oracle/` write `testdata/flows/`, and the tests compare all of
   them twice.
 - `flows_runs.py`: 141 conversations, 120 of them random, on `FlowManager` with and without a config: each frame,
   handler call, result and error, step by step.
+
+- `flows_verify.py`: more of each, with YAML merges, anchors, tags and huge numbers, values of the wrong type in actions,
+  handlers that move the flow twice, and nodes that are set at the same time. Its optional arguments, a scale and a seed,
+  make other and larger sets.
 
 `runner_tests.blood` runs flows on real pipelines, with interruptions, timeouts, summaries and an `LLMService`.
