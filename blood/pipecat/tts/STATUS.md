@@ -130,6 +130,8 @@ providers, each provider here, what each adapter offers, random delivery markup,
 | `opening`, `on_opened` | A request when the pipeline starts, which holds back `StartFrame` |
 | `client` | The retries and errors of a provider's SDK |
 | `TtsWsDialect.goodbye`, `on_lost` | A last message before a close, and the time between a loss and the next handshake |
+| `read_delta` | Nested settings of an update, such as Fish's `prosody`, before it is applied |
+| `TtsHttpDialect.take_failure` | A response that turns out to be of no use ends the request as a failure |
 | `on_greeting`, `on_greeted` | A server that accepts a session before it is used, on a link that `greets` |
 
 ## Not ported

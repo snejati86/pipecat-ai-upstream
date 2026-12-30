@@ -37,7 +37,8 @@ Each provider's `X_language` maps a language to its code. `fish_adapter`, `minim
 `tools/oracle/tts_more.py` runs upstream's services with scripted sockets, HTTP sessions and SDK transports, and records
 what they send and push, step by step, in `testdata/tts_more`. `oracle_tests.blood` plays the same steps here.
 `table_tests.blood` has every language, adapter, MessagePack value and cut of a long text. `unit_tests.blood` has what
-upstream's own tests check beyond that. No real provider was asked.
+upstream's own tests check beyond that, and what the scripted transports cannot show, such as time that runs out.
+`verify.json` holds hostile answers, nested settings and requests that end badly. No real provider was asked.
 
 ## Not ported
 
@@ -65,4 +66,14 @@ upstream's own tests check beyond that. No real provider was asked.
 - Groq's audio may be a WAV file of any PCM or float format. Upstream passes on samples that are not 16 bits as they are.
 - Bland's WebSocket closes right after `close` is sent. Upstream waits up to 5 seconds for `done`. A session that Bland
   does not accept in time is reported in words of the port's, where Python's timeout has none.
+- Fields that are null or of the wrong type count as absent, as in `pipecat.tts`. So do an Async AI message without a
+  `context_id`, for which upstream opens a context without a name that holds up all playback until it times out, and
+  Plivo's audio for a context whose name is not UTF-8.
+- The words after the prefix are the port's when a response cannot be read: a Mistral event its SDK refuses, a MiniMax
+  event that is not UTF-8, a Google response that is not JSON, and a file from Groq that is no WAV.
+- When Resemble AI refuses the key on an open connection, upstream opens a new one twice, and the first is left unused.
+  The port opens one.
+- XTTS studio speakers that cannot be fetched or read are reported as an error. Upstream only logs it.
+- `nvidia_sagemaker_http_tts` without a key reports no usage for the text it could not ask for. Upstream does.
+- Redirects are not followed. The SDKs of Camb and Mistral do.
 - Gemini's requests go out with `alt=sse` and no SDK versions in their headers.

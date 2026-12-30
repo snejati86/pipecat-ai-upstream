@@ -86,6 +86,9 @@ say, server, do, b64, INTERRUPT, END = h.say, h.server, h.do, h.b64, h.INTERRUPT
 speechify.CALLER_HEADERS["Speechify-Caller-Version"] = "0.1.0"
 
 
+OVER = object()
+
+
 class Socket(h.Socket):
     async def send(self, message):
         if isinstance(message, bytes):
@@ -96,6 +99,18 @@ class Socket(h.Socket):
         await super().send(message)
         if json.loads(message) == {"type": "close"}:
             self.inbox.put_nowait('{"type":"done"}')
+
+    async def close(self, *args, **kwargs):
+        await super().close(*args, **kwargs)
+        self.inbox.put_nowait(OVER)
+
+    async def __anext__(self):
+        # Iterating over a connection ends once the client closes it.
+        item = await self.inbox.get() if self.state is h.State.OPEN else OVER
+        if item is OVER:
+            raise StopAsyncIteration
+        self.inbox._queue.appendleft(item)
+        return await super().__anext__()
 
     response = None
 
@@ -325,6 +340,23 @@ def make(world, provider, config):
 
 
 h.make = make
+frame_of = h.frame_of
+# Settings in a dictionary, which upstream reads through `Settings.from_mapping`.
+h.frame_of = lambda step: h.F.TTSUpdateSettingsFrame(settings=step["settings"]) if step["do"] == "settings" else frame_of(step)
+
+
+def reconnects_once(lines):
+    """Resemble's service answers a refused key with a new connection, whose reader then finds the old one closed and
+    opens yet another. The port opens one."""
+    out = []
+    for line in lines:
+        out.append(line)
+        if len(out) >= 4 and out[-1].startswith("connect ") and out[-4:-2] == ["close", line] and out[-2] == "close":
+            del out[-2:]
+        elif len(out) >= 3 and out[-3] == "close" and line.startswith("connect ") and out[-2] == line:
+            out.pop()
+    # The first of the two connections may have failed too.
+    return [line for i, line in enumerate(out) if not (line.startswith("up ErrorFrame") and line in out[i + 1:])]
 
 
 # The scenarios.
@@ -670,10 +702,70 @@ def google_http() -> list:
     ]
 
 
+def verify() -> list:
+    """What a second reader of the port tried: hostile answers, nested settings, and requests that end badly."""
+    v1 = {"settings": {"voice": "v1"}}
+    raw = lambda data: do("data", b64=base64.b64encode(data).decode())
+    event = lambda **m: do("data", text="data: " + json.dumps(m) + "\n\n")
+    given = lambda **m: do("settings", settings=m)
+    floats = lambda *f: base64.b64encode(struct.pack(f"<{len(f)}f", *f)).decode()
+    delta = lambda audio: sse("speech.audio.delta", type="speech.audio.delta", audio_data=audio)
+    spoken = lambda n, **k: sse("speech.chunk", audio=b64(n), **k)
+    r = lambda n, i=0, **k: server(type="audio", request_id=i, audio_content=b64(n), **k)
+    over = lambda i=0: server(type="audio_end", request_id=i)
+    x = lambda n, chars=None, times=None: server(type="audio.delta", delta=b64(n), **({"audio_timestamps": {"graph_chars": chars, "graph_times": times}} if chars is not None else {}))
+    bad_auth = server(type="error", request_id=0, error_name="Auth", message="bad key", status_code=403)
+    waved = base64.b64decode(wav(100))
+    streamed = waved[:40] + b"\xff\xff\xff\xff" + waved[44:]
+    unsized = waved[:4] + b"\xff\xff\xff\xff" + waved[8:40] + b"\xff\xff\xff\xff" + waved[44:]
+    noted = b"RIFF" + struct.pack("<I", 48 + 200) + waved[8:36] + b"LIST" + struct.pack("<I", 4) + b"note" + waved[36:]
+    out = [
+        ("minimax nested voice", "minimax", {"settings": {"speed": 1.5, "volume": 2.0, "emotion": "sad"}}, [given(voice_setting={"speed": 0.8}), *say("Hi."), OK, DONE, given(voice_setting={"vol": 3, "emotion": "happy"}, speed=1.1), *say("Two."), OK, DONE, given(voice_setting="odd"), *say("Three.")]),
+        ("fish nested prosody", "fish", {"settings": {"voice": "ref"}}, [given(prosody={"speed": 1.0}), given(prosody={"speed": 1.3, "normalize_loudness": True}), given(prosody={"speed": 1.3}), given(prosody="odd"), given(prosody={"speed": 0.5}, prosody_speed=1.3), given(odd=1), *say("Hi.")]),
+        ("fish odd messages", "fish", {"settings": {"voice": "ref"}}, [*say("Hi."), do("server_binary", b64=base64.b64encode(ormsgpack.packb([1])).decode()), do("server_binary", b64=""), packed(event="audio"), packed(event="audio", audio=h.tone(5)), do("server_binary", b64=base64.b64encode(b"\xdd\xff\xff\xff\xff").decode()), WAIT]),
+        ("resemble forbidden", "resembleai", v1, [*say("Hello."), r(23000), bad_auth, *say("Again."), r(60, 1), over(1), do("drop"), *say("More."), r(80, 2), over(2)]),
+        ("resemble forbidden and refused", "resembleai", {**v1, "stop_frame_timeout": 0.3}, [*say("Hello."), do("refuse", status=503, body="busy"), bad_auth, do("wait", secs=0.3), *say("Again.")]),
+        ("resemble odd times", "resembleai", v1, [*say("Hi."), r(22100, audio_timestamps={"graph_chars": ["H", "i"], "graph_times": [[0.0, 0.1], None]}), r(30, audio_timestamps={"graph_chars": ["."], "graph_times": []}), over(), over()]),
+        ("resemble odd ids", "resembleai", v1, [*say("Hi."), server(type="audio", request_id=0.0, audio_content=b64(22100)), server(type="audio_end", request_id="0"), server(type="audio_end", request_id=-1), server(type="audio_end", request_id=1e30), over()]),
+        ("resemble bad base64", "resembleai", v1, [*say("Hi."), server(type="audio", request_id=0, audio_content="abc"), WAIT]),
+        ("mistral bad base64", "mistral", {**v1, **SHORT}, [*say("Hi."), OK, delta(floats(0.5)), delta("abc"), delta(floats(0.25)), DONE, WAIT]),
+        ("mistral no number", "mistral", {**v1, **SHORT}, [*say("Hi."), OK, delta(floats(0.5)), delta(floats(0.1, float("nan"))), delta(floats(0.25)), DONE, WAIT]),
+        ("mistral infinity", "mistral", {**v1, **SHORT}, [*say("Hi."), OK, delta(floats(float("-inf"))), delta(floats(0.25)), DONE, WAIT]),
+        ("mistral part of a sample", "mistral", {**v1, **SHORT}, [*say("Hi."), OK, delta(base64.b64encode(b"abcdef").decode()), delta(floats(0.25)), DONE, WAIT]),
+        ("mistral no audio", "mistral", {**v1, **SHORT}, [*say("Hi."), OK, delta(""), delta(floats(0.25)), DONE, WAIT]),
+        ("groq streamed file", "groq", {}, [*say("Hi."), *http_answer(raw(streamed)), *say("Yo."), *http_answer(raw(unsized))]),
+        ("groq short file", "groq", SHORT, [*say("Hi."), *http_answer(raw(waved[:150])), WAIT, *say("No."), *http_answer(raw(noted)), *say("Ok."), *http_answer(raw(waved[:44])), WAIT]),
+        ("groq nothing", "groq", SHORT, [*say("Hi."), OK, DONE, WAIT]),
+        ("speechify bad base64", "speechify", SHORT, [*say("Hello there."), OK, spoken(20, speech_marks=[{"type": "word", "start": 0, "end": 5, "start_time": 0, "end_time": 100}]), sse("speech.chunk", audio="abc"), spoken(10), sse("speech.done", audio_duration_ms=700), DONE, *say("More now."), OK, spoken(30, speech_marks=[{"start": 0, "end": 4, "start_time": 0, "end_time": 90}]), DONE, WAIT]),
+        ("speechify odd marks", "speechify", {}, [*say("One two\x1cthree. Four."), OK, spoken(20, speech_marks=[{"start": 0.0, "end": 3.0, "start_time": 0.5, "end_time": 100}, {"start": 4, "end": 7, "start_time": 100, "end_time": 200}, {"start": 8, "end": 99, "value": "three.", "start_time": 200}]), DONE]),
+        ("camb created", "camb", {}, [*say("Hi."), do("head", status=201), AUDIO, DONE]),
+        ("asyncai settings in a turn", "asyncai", v1, [do("llm_start"), do("llm", text="One. "), do("update", delta={"voice": "v2"}), do("llm", text="Two. "), do("llm_end")]),
+        ("asyncai end in a turn", "asyncai", v1, [do("llm_start"), do("llm", text="One. "), do("llm_end"), server(context_id="$c1$", audio=b64(48)), do("cancel")]),
+        ("asyncai bad message in a context", "asyncai", v1, [*say("Hi."), server(context_id="$c1$", audio=b64(48)), do("server", text="oops"), *say("Yo.")]),
+        ("asyncai lost and refused", "asyncai", v1, [*say("Hi."), server(context_id="$c1$", audio=b64(48)), do("refuse", status=503, body="busy"), do("drop"), do("wait", secs=1.2)]),
+        ("fish lost and refused", "fish", {"settings": {"voice": "ref"}}, [*say("Hi."), do("refuse", status=503, body="busy"), do("drop"), do("wait", secs=1.2)]),
+        ("asyncai odd messages", "asyncai", {**v1, **SHORT}, [*say("Hi."), server(context_id="$c1$", audio="abc"), WAIT]),
+        ("asyncai final word", "asyncai", v1, [*say("Hi."), server(context_id="$c1$", audio=b64(5), final=1), server(context_id="$c1$", audio=b64(7), final=None), server(context_id=5, audio=b64(7))]),
+        ("asyncai http wav", "asyncai_http", v1, [*say("Hi."), OK, DONE, *say("Yo."), OK, raw(b"abc"), DONE]),
+        ("neuphonic invalid text", "neuphonic_http", v1, [*say("Hi."), OK, raw(b'data: {"data": {"audio": "' + b64(6).encode() + b'\xff"}}\n'), event(data={"audio": b64(20)}), event(data=[]), do("data", text="data: 5\n\n"), event(data={"audio": b64(9)}), DONE]),
+        ("xai odd times", "xai", {}, [*say("Hi you."), x(30, ["H", "i", " "], [[0, 0.1], [0.1, 0.2], [0.2, 0.3]]), x(30, ["", "y", "o"], [[0.3, 0.3], [0.3, 0.4], [0.4, 0.5]]), server(type="audio.done")]),
+        ("xai bad base64", "xai", SHORT, [*say("Hi you."), server(type="audio.delta", delta="abc"), WAIT]),
+        ("together bad base64", "together", SHORT, [*say("Hi you."), server(type="conversation.item.audio_output.delta", delta="abc"), WAIT]),
+        ("plivo odd binaries", "plivo", {}, [*say("Hi you."), do("server_binary", b64=""), do("server_binary", b64=base64.b64encode(b"$").decode()), do("server_binary", b64=base64.b64encode(b"$\x00abc").decode()), WAIT]),
+        ("plivo odd times", "plivo", SHORT, [*say("Hi you."), server(type="timestamps", context_id="$c1$", chars=["H", "i", "\x1c", "y"], start_ms=[0, 5, 6, 7], duration_ms=[5, 5, 5, 5]), WAIT]),
+        ("google no pace", "google_http", {"settings": {"speaking_rate": 1.5}}, [do("update", delta={"speaking_rate": None}), *say("Hi."), OK, do("data", text=json.dumps({"audioContent": wav(3)})), DONE, do("update", delta={"speaking_rate": 0.1, "voice": "en-US-Journey-D"}), *say("Two.")]),
+        ("gemini odd parts", "gemini", {}, [*say("Hi."), OK, sse(candidates=[]), sse(candidates=[{"content": {"parts": None}}]), sse(candidates=[{"content": {"parts": [{"inlineData": {"data": b64(9)}}, {"inlineData": {"data": base64.b64encode(b"abc").decode()}}]}}]), DONE]),
+        ("piper cut header", "piper", {**v1}, [*say("Hi."), *http_answer(raw(waved[:20]), raw(waved[20:])), *say("Yo."), *http_answer(raw(waved[:45]), raw(waved[45:]))]),
+        ("bland in a turn", "bland", {"greeting": [json.dumps({"type": "ready", "encoding": "pcm_s16le", "sample_rate": 24000})], **v1}, [do("llm_start"), do("llm", text="One. "), do("update", delta={"voice": "v2"}), do("llm", text="Two. "), do("llm_end"), do("server_binary", b64=b64(11)), do("server_binary", b64=base64.b64encode(b"abc").decode()), server(type="utterance_end", context_id="$c1$")]),
+        ("xtts odd speakers", "xtts", {**v1, **SHORT}, [OK, do("data", text="[]"), DONE, *say("Hi."), WAIT]),
+    ]
+    return out
+
+
 SCENARIOS = {
     "fish": fish, "minimax": minimax, "neuphonic": neuphonic, "asyncai": asyncai, "resembleai": resembleai, "speechify": speechify_, "camb": camb, "xai": xai,
     "together": together, "mistral": mistral, "groq": groq, "plivo": plivo, "bland": bland, "zoom_ai": zoom_ai, "piper": piper, "nvidia": nvidia, "xtts": xtts, "gemini": gemini,
-    "google_http": google_http,
+    "google_http": google_http, "verify": verify,
 }
 
 
@@ -724,7 +816,10 @@ async def main():
         recorded = []
         for name, provider, config, steps in scenarios():
             if scenario in ("", name):
-                recorded.append({"name": name, "provider": provider, "config": config, "steps": await h.play(provider, config, steps)})
+                played = [{"do": "update", "delta": s["settings"], "out": s["out"]} if s["do"] == "settings" else s for s in await h.play(provider, config, steps)]
+                if provider == "resembleai":
+                    played = [{**s, "out": reconnects_once(s["out"])} for s in played]
+                recorded.append({"name": name, "provider": provider, "config": config, "steps": played})
         if scenario:
             for r in recorded:
                 for s in r["steps"]:
