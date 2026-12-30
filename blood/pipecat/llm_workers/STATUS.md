@@ -74,6 +74,7 @@ Ports `workers/llm/`, `workers/ui/`, `workers/base_ui_worker.py`, `workers/proxy
 
 | Upstream | Reason |
 |---|---|
+| `user_params` of `LLMContextWorker` and `BackendLLMWorker` | Their user aggregator follows turns that something else decides, `BackendLLMWorker`'s default. For a worker that hears the user, give a `PipelineHost` an aggregator pair of your own |
 | Realtime (speech to speech) frontends of `LLMWithBackend`, and `llm_with_backend_role_objection` | `LLMWithBackend` hosts an `LLMService`; the `live` services are processors of another kind. `BackendConnector.new` words its instruction for either, as upstream. Only realtime services object to a role |
 | Extensions of the application's own on a `UIWorker`'s or `BackendLLMWorker`'s LLM | These workers host a plain `LLMService`. The parts of `UIStateLLMExtension` and of the backend's pairing extension are in the workers themselves |
 | Deprecated arguments and names: `messages` and `result_callback` of `end` and `activate_worker`, `@tool(timeout=..)`, `ui_job_group` and `UIJobGroupContext`, `*Task` aliases | Nothing to be compatible with. Upstream's deprecated `BaseUIWorker` and `ReplyToolMixin` are ported |
