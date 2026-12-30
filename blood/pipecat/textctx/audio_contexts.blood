@@ -1,0 +1,218 @@
+/// Audio contexts a TTS service plays one after another, ported from
+/// `utils/context/audio_context_manager.py`.
+///
+/// Upstream awaits its queues. Here `next_for_playback` and `poll` answer at once, and the caller asks
+/// again when something was queued or the deadline passes.
+namespace pipecat.textctx
+
+/// What an audio context holds: audio and other frames, and word times.
+pub enum AudioContextItem { Frame { frame: pipecat.Frame }, Word { word: WordTimestamp } }
+
+/// What to play next.
+pub enum Playback {
+    /// An audio context, now the playing one. Upstream returns an `AudioContextFrame`.
+    Context { context_id: str },
+    Frame { frame: pipecat.Frame },
+    /// `end_playback` was called, and everything before it has played.
+    Ended,
+}
+
+/// What an audio context has for its reader.
+pub enum AudioContextPoll {
+    Item { item: AudioContextItem },
+    /// The context ended, or doesn't exist.
+    Ended,
+    /// Nothing yet; ask again when something is queued, and at `deadline` at the latest.
+    Waiting { deadline: u64 },
+    /// Nothing arrived in time. Upstream raises `TimeoutError`.
+    TimedOut,
+}
+
+priv enum Queued { Item { item: AudioContextItem }, Keepalive, End }
+
+/// The bytes of a sample split across audio chunks, with their format.
+priv struct Remainder { audio: Vec<u8>, sample_rate: u64, num_channels: u64 }
+
+priv struct AudioContext {
+    id: str,
+    items: std.VecDeque<Queued>,
+    remainder: Option<Remainder> = .None,
+    /// Since when `poll` has found nothing.
+    waiting_since: Option<u64> = .None,
+}
+
+priv enum Play { Context { context_id: str, interruptible: bool }, Frame { frame: pipecat.Frame }, End }
+
+/// Audio contexts and frames, played in the order they are queued. Ports `AudioContextManager`.
+///
+/// Each context has its own queue, so its audio can arrive while an earlier one is still playing.
+pub struct AudioContextManager {
+    /// The context `next_for_playback` returned last. The caller clears it when that context stops.
+    pub playing_context_id: Option<str>,
+    priv contexts: Vec<AudioContext>,
+    priv queue: std.VecDeque<Play>,
+}
+
+pub fn AudioContextManager.new() -> AudioContextManager {
+    AudioContextManager { playing_context_id: .None, contexts: [], queue: std.VecDeque.new<Play>() }
+}
+
+/// The audio contexts that haven't finished playing.
+pub fn AudioContextManager.context_ids(m: AudioContextManager) -> Vec<str> { [c.id.clone() for c in m.contexts] }
+
+/// Whether an audio context exists and hasn't finished playing.
+pub fn AudioContextManager.available(m: AudioContextManager, context_id: str) -> bool { m.find(context_id).is_some() }
+
+priv fn AudioContextManager.find(m: AudioContextManager, context_id: str) -> Option<u64> {
+    m.contexts.find_index { c => c.id == context_id }
+}
+
+/// Create an audio context, to play after what's already queued. `reset` drops it while it waits to play,
+/// unless it is not `interruptible`.
+pub fn AudioContextManager.create(mut m: AudioContextManager, context_id: str, interruptible: bool) {
+    // A context created again keeps its split sample, but starts with an empty queue.
+    if m.find(context_id) is .Some(i) {
+        m.contexts[i].items = std.VecDeque.new<Queued>()
+        m.contexts[i].waiting_since = .None
+    } else {
+        m.contexts.push(AudioContext { id: context_id.clone(), items: std.VecDeque.new<Queued>() })
+    }
+    m.queue.push_back(.Context { context_id: context_id.clone(), interruptible })
+}
+
+/// Append a frame to an audio context. False if the context doesn't exist.
+///
+/// Audio is trimmed to whole samples, and a split sample is carried to the context's next audio frame:
+/// providers may cut their PCM stream at any byte, but consumers read audio frame by frame.
+pub fn AudioContextManager.append_frame(mut m: AudioContextManager, context_id: str, move frame: pipecat.Frame) -> bool {
+    let .Some(i) = m.find(context_id) else { return false }
+    let pipecat.Frame { meta, kind } = move frame
+    match move kind {
+        .TTSAudioRaw(audio) => {
+            if m.contexts[i].align(mut audio) { m.contexts[i].put(.Frame(pipecat.Frame { meta: move meta, kind: .TTSAudioRaw(move audio) })) }
+        },
+        .TTSStopped(stopped) => {
+            m.contexts[i].flush_remainder()
+            m.contexts[i].put(.Frame(pipecat.Frame { meta: move meta, kind: .TTSStopped(move stopped) }))
+        },
+        other => m.contexts[i].put(.Frame(pipecat.Frame { meta: move meta, kind: move other })),
+    }
+    true
+}
+
+/// Append a word time to an audio context. False if the context doesn't exist.
+pub fn AudioContextManager.append_word(mut m: AudioContextManager, context_id: str, move word: WordTimestamp) -> bool {
+    let .Some(i) = m.find(context_id) else { return false }
+    m.contexts[i].put(.Word(move word))
+    true
+}
+
+/// End an audio context once its items have played. False if the context doesn't exist.
+pub fn AudioContextManager.end(mut m: AudioContextManager, context_id: str) -> bool {
+    let .Some(i) = m.find(context_id) else { return false }
+    m.contexts[i].flush_remainder()
+    m.contexts[i].items.push_back(.End)
+    true
+}
+
+/// Restart the wait of `poll` for an audio context, if it exists.
+pub fn AudioContextManager.keepalive(mut m: AudioContextManager, context_id: str) {
+    if m.find(context_id) is .Some(i) { m.contexts[i].items.push_back(.Keepalive) }
+}
+
+/// Queue a frame to play after what's already queued.
+pub fn AudioContextManager.put_frame(mut m: AudioContextManager, move frame: pipecat.Frame) { m.queue.push_back(.Frame(move frame)) }
+
+/// End playback once everything already queued has played.
+pub fn AudioContextManager.end_playback(mut m: AudioContextManager) { m.queue.push_back(.End) }
+
+/// Take the next audio context or frame to play, or `None` when nothing is queued. Contexts removed before
+/// they play are skipped.
+pub fn AudioContextManager.next_for_playback(mut m: AudioContextManager) -> Option<Playback> {
+    while m.queue.pop_front() is .Some(next) {
+        match move next {
+            .Context { context_id, .. } => {
+                let .Some(i) = m.find(context_id) else { continue }
+                // Whoever reads it now has not waited yet.
+                m.contexts[i].waiting_since = .None
+                m.playing_context_id = .Some(context_id.clone())
+                return .Some(.Context(move context_id))
+            },
+            .Frame(frame) => return .Some(.Frame(move frame)),
+            .End => return .Some(.Ended),
+        }
+    }
+    .None
+}
+
+/// Take an audio context's next item, which may take up to `timeout_ns` to arrive. The wait starts at the
+/// first call that finds nothing, and a keepalive restarts it.
+pub fn AudioContextManager.poll(mut m: AudioContextManager, context_id: str, now: u64, timeout_ns: u64) -> AudioContextPoll {
+    let .Some(i) = m.find(context_id) else { return .Ended }
+    while m.contexts[i].items.pop_front() is .Some(next) {
+        m.contexts[i].waiting_since = .None
+        match move next {
+            .Item(item) => return .Item(move item),
+            .End => return .Ended,
+            .Keepalive => {},
+        }
+    }
+    let since = m.contexts[i].waiting_since ?? now
+    let deadline = std.u64.saturating_add(since, timeout_ns)
+    if now >= deadline {
+        m.contexts[i].waiting_since = .None
+        return .TimedOut
+    }
+    m.contexts[i].waiting_since = .Some(since)
+    .Waiting(deadline)
+}
+
+/// Remove an audio context and its queued items.
+pub fn AudioContextManager.remove(mut m: AudioContextManager, context_id: str) { m.contexts.retain({ c => c.id != context_id }) }
+
+/// Drop the frames and contexts waiting to play, and a queued end, except uninterruptible ones. The dropped
+/// contexts stay available until they are removed.
+pub fn AudioContextManager.reset(mut m: AudioContextManager) {
+    let kept = std.VecDeque.new<Play>()
+    while m.queue.pop_front() is .Some(next) {
+        let keep = match next {
+            .Context { interruptible, .. } => !interruptible,
+            .Frame(frame) => !frame.meta.interruptible,
+            .End => false,
+        }
+        if keep { kept.push_back(move next) }
+    }
+    m.queue = move kept
+}
+
+priv fn AudioContext.put(mut c: AudioContext, move item: AudioContextItem) { c.items.push_back(.Item(move item)) }
+
+priv fn block_size(num_channels: u64) -> u64 { 2 * std.num.max(num_channels, 1) }
+
+/// Trim a frame to whole samples, carrying a split one forward. False if less than one sample is left, so the
+/// frame should be dropped.
+priv fn AudioContext.align(mut c: AudioContext, mut frame: pipecat.TTSAudioRawFrame) -> bool {
+    let block = block_size(frame.num_channels)
+    let audio = if c.remainder.take() is .Some(r) { r.audio.clone() } else { Vec.new<u8>() }
+    audio.append_copy(frame.audio)
+    let whole = audio.len() - audio.len() % block
+    if whole < audio.len() {
+        c.remainder = .Some(Remainder {
+            audio: audio.view_of()[whole..].to_vec(), sample_rate: frame.sample_rate, num_channels: frame.num_channels,
+        })
+        audio.truncate(whole)
+    }
+    // An empty frame that needs no trimming passes, as upstream's does.
+    let had_sample = whole > 0 || (c.remainder.is_none() && frame.audio.len() == 0)
+    frame.audio = move audio
+    had_sample
+}
+
+/// Queue a held-back partial sample, zero-padded to a whole one.
+priv fn AudioContext.flush_remainder(mut c: AudioContext) {
+    let .Some(r) = c.remainder.take() else { return }
+    let Remainder { audio, sample_rate, num_channels } = move r
+    while audio.len() < block_size(num_channels) { audio.push(0) }
+    let frame = pipecat.TTSAudioRawFrame { audio: move audio, sample_rate, num_channels, context_id: .Some(c.id.clone()) }
+    c.put(.Frame(pipecat.Frame.new(.TTSAudioRaw(move frame))))
+}

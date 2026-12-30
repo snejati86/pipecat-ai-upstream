@@ -1,0 +1,387 @@
+/// Keeps the text a TTS service speaks, and the text it skips, in order, ported from
+/// `utils/context/aggregated_frame_sequencer.py`.
+namespace pipecat.textctx
+
+/// One `AggregatedTextFrame` on its way through the TTS. A skipped one waits for the spoken ones before it.
+priv struct Slot {
+    meta: pipecat.FrameMeta,
+    frame: pipecat.AggregatedTextFrame,
+    context_id: str,
+    spoken: bool,
+    tracker: Option<WordCompletionTracker> = .None,
+    complete: bool = false,
+    includes_inter_frame_spaces: bool = false,
+}
+
+/// A word that arrived before the sentence it belongs to had a slot.
+priv struct BufferedWord { word: str, pts: u64, context_id: Option<str>, includes_inter_frame_spaces: bool }
+
+/// A context's streamed text: its unfinished sentence, and what a sentence's slot needs.
+priv struct StreamingContext {
+    aggregator: SentenceAggregator,
+    append_to_context: bool,
+    build_tracker: bool,
+    text_type: str,
+}
+
+/// How a frame's text is spoken; the arguments of upstream's `register_spoken`.
+pub struct SpokenText {
+    /// The text sent to the TTS, which filters and transforms may have changed.
+    pub tts_text: str,
+    /// Whether the context's word frames are added to the conversation context.
+    pub append_to_context: bool,
+    /// Whether word events complete the slot. False for services without them, which call
+    /// `complete_spoken_slot`.
+    pub build_tracker: bool = true,
+    /// Whether the slot's word frames carry their own spacing. Not used when streaming.
+    pub includes_inter_frame_spaces: bool = false,
+    /// The language sentences are found in when streaming.
+    pub language: Option<str> = .None,
+}
+
+/// Sequences the frames of a TTS service so that word frames and skipped text, such as code blocks, reach
+/// the conversation context in order. Ports `AggregatedFrameSequencer`.
+///
+/// Methods return the frames to push downstream. Contexts can be in flight at the same time: the slots
+/// are one timeline across all of them, and words only reach their own context's slots. With `streaming`,
+/// each spoken frame is one token, and becomes part of a slot once its sentence ends; the service must
+/// then use one context id for the whole turn.
+pub struct AggregatedFrameSequencer {
+    /// Finds tags only the LLM's text carries, which word tracking passes over. Set by the TTS service.
+    pub llm_markup: Option<LlmMarkup>,
+    priv streaming: bool,
+    priv matcher: SentenceMatcher,
+    priv slots: Vec<Slot>,
+    /// The live contexts, and whether their words are added to the conversation context.
+    priv live: Map<str, bool>,
+    priv streams: Map<str, StreamingContext>,
+    priv buffered: Vec<BufferedWord>,
+}
+
+/// `matcher` is only used when streaming.
+pub fn AggregatedFrameSequencer.new(streaming: bool, matcher: SentenceMatcher) -> AggregatedFrameSequencer {
+    AggregatedFrameSequencer {
+        llm_markup: .None, streaming, matcher, slots: [], live: Map.new(), streams: Map.new(), buffered: [],
+    }
+}
+
+/// Register a frame sent to the TTS. `id` is the frame's, which its word frames carry as `segment_id`.
+///
+/// When streaming, returns the sentences the token completes, announced by new frames whose ids come from
+/// `ctx`, and the buffered words they unblock. Otherwise always empty.
+pub fn AggregatedFrameSequencer.register_spoken(
+    mut s: AggregatedFrameSequencer, id: u64, frame: pipecat.AggregatedTextFrame, context_id: str, mut ctx: pipecat.Ctx, spoken: SpokenText,
+) -> Vec<pipecat.Frame> {
+    let llm_text = if frame.raw_text is .Some(raw) && raw != "" { raw.clone() } else { frame.text.clone() }
+    if !s.streaming {
+        let tracker: Option<WordCompletionTracker> = if spoken.build_tracker {
+            .Some(WordCompletionTracker.new(spoken.tts_text, .Some(move llm_text), .Some(frame.text.clone()), s.llm_markup))
+        } else {
+            .None
+        }
+        s.live.insert(context_id.clone(), spoken.append_to_context)
+        s.slots.push(Slot {
+            meta: pipecat.FrameMeta { id }, frame: frame.clone(), context_id: context_id.clone(), spoken: true,
+            tracker: move tracker, includes_inter_frame_spaces: spoken.includes_inter_frame_spaces,
+        })
+        return []
+    }
+    let stream = s.streams.remove(context_id) ?? StreamingContext {
+        aggregator: sentence_aggregator(s.matcher, spoken.language),
+        append_to_context: spoken.append_to_context,
+        build_tracker: spoken.build_tracker,
+        text_type: if frame.text_type == "token" { "sentence" } else { frame.text_type.clone() },
+    }
+    stream.aggregator.scanner.language = spoken.language.clone()
+    let token = Channels { tts: spoken.tts_text.clone(), llm: move llm_text, user: frame.text.clone() }
+    let sentences = aggregate_token(mut stream.aggregator, token)
+    let out: Vec<pipecat.Frame> = []
+    for sentence in move sentences {
+        out.append_move(s.promote(move sentence, context_id, stream, mut ctx))
+    }
+    s.streams.insert(context_id.clone(), move stream)
+    out
+}
+
+/// Register a frame the TTS does not speak. The context's unfinished sentence gets its slot first, so the
+/// frame waits for it; the frame is among those returned if nothing unspoken is before it.
+pub fn AggregatedFrameSequencer.register_skipped(
+    mut s: AggregatedFrameSequencer, move meta: pipecat.FrameMeta, move frame: pipecat.AggregatedTextFrame, context_id: str,
+    transport_destination: Option<str>, mut ctx: pipecat.Ctx,
+) -> Vec<pipecat.Frame> {
+    let out = s.finalize(.Some(context_id.clone()), mut ctx)
+    frame.context_id = .Some(context_id.clone())
+    frame.append_to_context = true
+    meta.transport_destination = transport_destination.clone()
+    s.slots.push(Slot { meta: move meta, frame: move frame, context_id: context_id.clone(), spoken: false })
+    out.append_move(s.flush(.None))
+    out
+}
+
+/// Turn a context's unfinished sentence into a slot, when no more text is coming for it. The context stays
+/// live, since its words arrive during playback.
+pub fn AggregatedFrameSequencer.finalize(mut s: AggregatedFrameSequencer, context_id: Option<str>, mut ctx: pipecat.Ctx) -> Vec<pipecat.Frame> {
+    let .Some(id) = context_id else { return [] }
+    let .Some(stream) = s.streams.remove(id) else { return [] }
+    s.promote(stream.aggregator.pending.clone(), id, stream, mut ctx)
+}
+
+/// Process one word event and return its word frame, the segment's progress, and the frames it unblocks.
+///
+/// A word of an unknown or finished context is stale, and dropped. One that no slot expects is dropped too:
+/// the next word that matches carries the text it should have covered. When streaming it waits instead,
+/// since its sentence may not have a slot yet. A word can straddle two slots, or show that the provider
+/// dropped the rest of the first.
+pub fn AggregatedFrameSequencer.process_word(
+    mut s: AggregatedFrameSequencer, word: str, pts: u64, context_id: Option<str>, includes_inter_frame_spaces: bool,
+) -> Vec<pipecat.Frame> {
+    if context_id is .Some(id) && !s.live.contains(id) && !s.streams.contains(id) { return [] }
+    let .Some(i) = s.active_slot(0, context_id) else {
+        if s.streaming {
+            s.buffer(word, pts, context_id, includes_inter_frame_spaces)
+            return []
+        }
+        // Services without audio contexts pass their words through.
+        let append_to_context = s.appends(context_id)
+        return if word == "" { [] } else {
+            let text = pipecat.TTSTextFrame {
+                text: word.clone(), text_type: "word", context_id: context_id.clone(),
+                append_to_context, includes_inter_frame_spaces,
+            }
+            [timed(.TTSText(move text), pts)]
+        }
+    }
+    let .Some(tracker) = s.slots[i].tracker.take() else { return [] }
+    if !tracker.word_belongs_here(word) && !s.next_slot_expects(i, context_id, word) {
+        s.slots[i].tracker = .Some(move tracker)
+        if s.streaming { s.buffer(word, pts, context_id, includes_inter_frame_spaces) }
+        return []
+    }
+    let complete = tracker.add_word(word)
+    // The slot remembers the flag, for the text `force_complete` emits.
+    if includes_inter_frame_spaces { s.slots[i].includes_inter_frame_spaces = true }
+    let strip = !s.slots[i].includes_inter_frame_spaces
+    let text = tracker.word_for_frame(strip) ?? ""
+    let raw_text = tracker.llm_consumed(strip)
+    let overflow = tracker.overflow_word() ?? ""
+    let suppress = tracker.suppress_in_context()
+    s.slots[i].tracker = .Some(move tracker)
+
+    let out: Vec<pipecat.Frame> = []
+    // Text that is only markup has nothing to show, but the LLM's text it covers reaches the context.
+    if text != "" || raw_text.is_some() { out.push(s.word_frame(i, move text, move raw_text, suppress, pts)) }
+    if !suppress { out.push(progress_frame(s.slots[i], pts)) }
+    if complete {
+        s.slots[i].complete = true
+        out.append_move(s.flush(.Some(pts)))
+        if overflow != "" { out.append_move(s.process_word(overflow, pts, context_id, false)) }
+    }
+    out
+}
+
+/// Complete the first pending spoken slot, for services without word events, and return the skipped frames
+/// it unblocks.
+pub fn AggregatedFrameSequencer.complete_spoken_slot(mut s: AggregatedFrameSequencer) -> Vec<pipecat.Frame> {
+    if s.slots.find_index({ slot => slot.spoken && !slot.complete }) is .Some(i) { s.slots[i].complete = true }
+    s.flush(.None)
+}
+
+/// Remove the finished slots at the head of the queue, and return the skipped frames among them. They get
+/// `last_word_pts`, so they appear right after the last spoken word.
+pub fn AggregatedFrameSequencer.flush(mut s: AggregatedFrameSequencer, last_word_pts: Option<u64>) -> Vec<pipecat.Frame> {
+    let ready = s.slots.find_index({ slot => slot.spoken && !slot.complete }) ?? s.slots.len()
+    let waiting: Vec<Slot> = []
+    let out: Vec<pipecat.Frame> = []
+    let n: u64 = 0
+    for slot in move std.mem.take(mut s.slots) {
+        n += 1
+        if n > ready {
+            waiting.push(move slot)
+        } else if !slot.spoken {
+            let Slot { meta, frame, .. } = move slot
+            if last_word_pts is .Some(pts) && pts > 0 { meta.pts = .Some(pts) }
+            out.push(pipecat.Frame { meta: move meta, kind: .AggregatedText(move frame) })
+        }
+    }
+    s.slots = move waiting
+    out
+}
+
+/// Finish a context whose audio ended: emit the text no word event covered, complete its slots, and forget
+/// it, so later words are stale. Without `emit_remaining`, for a context that produced no audio, unspoken
+/// text is not emitted.
+pub fn AggregatedFrameSequencer.force_complete(
+    mut s: AggregatedFrameSequencer, context_id: str, last_word_pts: u64, emit_remaining: bool,
+) -> Vec<pipecat.Frame> {
+    if s.streaming { s.buffered.retain({ w => w.context_id != .Some(context_id.clone()) }) }
+    let out: Vec<pipecat.Frame> = []
+    for i in 0..s.slots.len() {
+        if !s.slots[i].spoken || s.slots[i].complete || s.slots[i].context_id != context_id { continue }
+        s.slots[i].complete = true
+        let .Some(tracker) = s.slots[i].tracker.take() else { continue }
+        // Words that carry their own spacing get no space put before them, so the text keeps its own.
+        let strip = !s.slots[i].includes_inter_frame_spaces
+        let rest = trim_end(chars_of(tracker.remaining_tts_text(strip))).to_vec()
+        let raw = tracker.remaining_llm_text(strip).map({ move t => str_of(trim_end(chars_of(t))) })
+        let words = strip_complete_markup(rest)
+        if raw is .Some(r) && !is_blank(words) && !contains(chars_of(s.llm_words(r)), chars_of(joined_words(words))) {
+            // The LLM's text no longer lines up with what is left to say.
+            raw = .None
+        }
+        // A slot that is only tags, such as a sound, has LLM text and nothing left to say.
+        let has_raw = if raw is .Some(r) { r != "" } else { false }
+        let emit = if rest.len() > 0 { emit_remaining } else { has_raw }
+        if emit { tracker.take_remaining_as_spoken() }
+        s.slots[i].tracker = .Some(move tracker)
+        if emit {
+            out.push(s.word_frame(i, str_of(trim_end(words)), move raw, false, last_word_pts))
+            out.push(progress_frame(s.slots[i], last_word_pts))
+        }
+    }
+    out.append_move(s.flush(.Some(last_word_pts)))
+    s.live.remove(context_id)
+    s.streams.remove(context_id)
+    out
+}
+
+/// Forget everything but `keep_contexts`, the contexts that survive an interruption.
+pub fn AggregatedFrameSequencer.clear(mut s: AggregatedFrameSequencer, keep_contexts: Vec<str>) {
+    s.slots.retain({ slot => keep_contexts.contains(slot.context_id) })
+    s.buffered.retain({ w => if w.context_id is .Some(id) { keep_contexts.contains(id) } else { false } })
+    for id in s.live.keys() {
+        if !keep_contexts.contains(id) { s.live.remove(id) }
+    }
+    for id in s.streams.keys() {
+        if !keep_contexts.contains(id) { s.streams.remove(id) }
+    }
+}
+
+/// Give a streamed sentence its slot, and replay the words waiting for it.
+///
+/// The sentence is announced by a new frame that stays out of the conversation context, which is built from
+/// the word frames. Without word events the slot completes at once, since every token was already sent, and
+/// one word frame carries the whole sentence.
+priv fn AggregatedFrameSequencer.promote(
+    mut s: AggregatedFrameSequencer, move sentence: Channels, context_id: str, stream: StreamingContext, mut ctx: pipecat.Ctx,
+) -> Vec<pipecat.Frame> {
+    let Channels { tts, llm, user } = move sentence
+    let shown = str_of(trim(chars_of(user)))
+    let written = str_of(trim(chars_of(llm)))
+    // A sentence that is only tags has no words to show, but its text still reaches the context in order.
+    if shown == "" && written == "" { return [] }
+    let llm_text: Option<str> = if llm == "" { .None } else { .Some(move llm) }
+    let tracker: Option<WordCompletionTracker> = if stream.build_tracker {
+        .Some(WordCompletionTracker.new(tts, llm_text, .Some(user.clone()), s.llm_markup))
+    } else {
+        .None
+    }
+    let frame = pipecat.AggregatedTextFrame {
+        text: move user, text_type: stream.text_type.clone(), raw_text: move llm_text, context_id: .Some(context_id.clone()),
+        will_be_spoken: true, append_to_context: false,
+    }
+    let id = ctx.next_id()
+    let out: Vec<pipecat.Frame> = []
+    if shown != "" { out.push(pipecat.Frame { meta: pipecat.FrameMeta { id }, kind: .AggregatedText(frame.clone()) }) }
+    s.live.insert(context_id.clone(), stream.append_to_context)
+    s.slots.push(Slot { meta: pipecat.FrameMeta { id }, frame: move frame, context_id: context_id.clone(), spoken: true, tracker: move tracker })
+    if !stream.build_tracker {
+        out.push(pipecat.Frame.new(.TTSText(pipecat.TTSTextFrame {
+            text: move shown, text_type: stream.text_type.clone(), raw_text: if written == "" { .None } else { .Some(move written) },
+            segment_id: .Some(id), context_id: .Some(context_id.clone()), will_be_spoken: true, append_to_context: stream.append_to_context,
+        })))
+        out.append_move(s.complete_spoken_slot())
+    }
+    // A word that still matches nothing goes back in the buffer for the next sentence.
+    for w in move std.mem.take(mut s.buffered) {
+        out.append_move(s.process_word(w.word, w.pts, w.context_id, w.includes_inter_frame_spaces))
+    }
+    out
+}
+
+priv fn AggregatedFrameSequencer.buffer(
+    mut s: AggregatedFrameSequencer, word: str, pts: u64, context_id: Option<str>, includes_inter_frame_spaces: bool,
+) {
+    s.buffered.push(BufferedWord { word: word.clone(), pts, context_id: context_id.clone(), includes_inter_frame_spaces })
+}
+
+/// The first slot from `from` waiting for this context's words. Without a context id, as from services that
+/// don't tag their words, any context's.
+priv fn AggregatedFrameSequencer.active_slot(s: AggregatedFrameSequencer, from: u64, context_id: Option<str>) -> Option<u64> {
+    for i in from..s.slots.len() {
+        let slot = s.slots[i]
+        let ours = if context_id is .Some(id) { slot.context_id == id } else { true }
+        if ours && slot.spoken && !slot.complete && slot.tracker.is_some() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn AggregatedFrameSequencer.next_slot_expects(s: AggregatedFrameSequencer, i: u64, context_id: Option<str>, word: str) -> bool {
+    let .Some(next) = s.active_slot(i + 1, context_id) else { return false }
+    if s.slots[next].tracker is .Some(t) { t.word_belongs_here(word) } else { false }
+}
+
+/// Whether a context's words are added to the conversation context.
+priv fn AggregatedFrameSequencer.appends(s: AggregatedFrameSequencer, context_id: Option<str>) -> bool {
+    let .Some(id) = context_id else { return true }
+    s.live.get(id) ?? true
+}
+
+/// The LLM's text without its own tags, with single spaces.
+priv fn AggregatedFrameSequencer.llm_words(s: AggregatedFrameSequencer, text: str) -> str {
+    let cs = chars_of(text)
+    let out: Vec<std.text.Char> = []
+    let at: u64 = 0
+    if s.llm_markup is .Some(m) {
+        let find = m.find
+        for (start, end) in find(cs) {
+            append(mut out, cs.view_of()[at..start])
+            at = end
+        }
+    }
+    append(mut out, cs.view_of()[at..])
+    joined_words(out)
+}
+
+/// `" ".join(text.split())`.
+priv fn joined_words(cs: [std.text.Char]) -> str {
+    let out = ""
+    for i in 0..cs.len() {
+        if is_space(cs[i]) { continue }
+        if i > 0 && is_space(cs[i - 1]) && out != "" { out.push(" ") }
+        out.push_char(cs[i])
+    }
+    out
+}
+
+priv fn timed(move kind: pipecat.FrameKind, pts: u64) -> pipecat.Frame {
+    let f = pipecat.Frame.new(move kind)
+    f.meta.pts = .Some(pts)
+    f
+}
+
+priv fn AggregatedFrameSequencer.word_frame(
+    s: AggregatedFrameSequencer, i: u64, move text: str, move raw_text: Option<str>, suppress: bool, pts: u64,
+) -> pipecat.Frame {
+    let slot = s.slots[i]
+    let frame = pipecat.TTSTextFrame {
+        text: move text, text_type: "word", raw_text: move raw_text, context_id: .Some(slot.context_id.clone()),
+        segment_id: .Some(slot.meta.id), speaker: slot.frame.speaker.clone(),
+        append_to_context: !suppress && s.appends(.Some(slot.context_id.clone())),
+        includes_inter_frame_spaces: slot.includes_inter_frame_spaces,
+    }
+    timed(.TTSText(move frame), pts)
+}
+
+/// How much of a slot's text is spoken now.
+priv fn progress_frame(slot: Slot, pts: u64) -> pipecat.Frame {
+    let (spoken, rest) = if slot.tracker is .Some(t) {
+        (t.accumulated_user_facing_text(), t.remaining_user_facing_text(false))
+    } else {
+        ("", slot.frame.text.clone())
+    }
+    let frame = pipecat.AggregatedTextProgressFrame {
+        segment_id: slot.meta.id, context_id: .Some(slot.context_id.clone()), text: slot.frame.text.clone(),
+        text_type: slot.frame.text_type.clone(), accumulated_text: move spoken, remaining_text: move rest, speaker: slot.frame.speaker.clone(),
+    }
+    timed(.AggregatedTextProgress(move frame), pts)
+}
