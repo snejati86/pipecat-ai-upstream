@@ -12,6 +12,9 @@ Runs a kernel `Pipeline` against real sockets and the real clock. Every other na
 - `Runtime` also serves `pipecat.transports.WebsocketTransport`, the full port of upstream's WebSocket transports. Its
   requests name two addresses of ours: `WsConnect` to `listen://host:port` opens a server that reports each client to the
   node that asked, and `accepted://client` takes over a client that is connected already.
+- `WsConnect` to `h2://host/path` opens one HTTP/2 POST whose body and answer both stream (`duplex.blood`). AWS's
+  bidirectional services use it. `duplex_tests.blood` runs it in cleartext; over TLS it was tried by hand against
+  Node's `http2` server.
 - `Runtime.request` performs an HTTP request of the driver's own.
 - `Playout` is the part of upstream's `BaseOutputTransport` that chunks and paces audio and tracks bot speech.
 
@@ -36,7 +39,7 @@ Recorded behaviour, in `testdata/live/`:
 | What | Why |
 |---|---|
 | HTTP and SOCKS proxies (`HTTPS_PROXY`) | The kernel's requests name no proxy, and `http.WsClient` has no tunnel support |
-| HTTP/2, response decompression, cookies | Neither is requested, so servers do not use them |
+| HTTP/2 for ordinary requests, response decompression, cookies | Neither is requested, so servers do not use them |
 | TLS 1.2, client certificates | The available TLS backend, `tls.Unaudited`, speaks TLS 1.3 only and has not been audited |
 | `wss` on the server side | Upstream serves plaintext too; put a TLS proxy in front |
 | WebSocket compression | `http.WsClient` does not offer it, and our server declines it |

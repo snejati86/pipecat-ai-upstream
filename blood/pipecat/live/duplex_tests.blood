@@ -1,0 +1,164 @@
+/// Streams over HTTP/2, against a small server of our own made of the `http` package's server side.
+namespace pipecat.live
+
+/// Serves one connection at a time. What it does with a stream follows from the request's path.
+priv struct H2Service {
+    listener: std.os.Fd,
+    fd: Option<std.os.Fd> = .None,
+    conn: Option<http.H2Conn> = .None,
+    path: str = "",
+    /// The request as `name: value` lines.
+    head: str = "",
+    answered: bool = false,
+    got: u64 = 0,
+}
+
+priv fn H2Service.start() -> H2Service needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.1") ?? fail std.sys.io_of(22, ""), 0), std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(fd, true) ?? {}
+    H2Service { listener: move fd }
+}
+
+priv fn H2Service.stop(move s: H2Service) needs { std.sys.Net } {
+    let H2Service { listener, fd, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
+}
+
+priv fn H2Service.hang_up(mut s: H2Service) needs { std.sys.Net } {
+    if move std.mem.replace(mut s.fd, .None) is .Some(f) { std.sys.Net.close_quiet(move f) }
+    s.conn = .None
+    s.answered = false
+    s.got = 0
+}
+
+priv fn H2Service.work(mut s: H2Service) needs { std.sys.Net } {
+    if s.fd.is_none() {
+        let got = try std.sys.Net.accept_nonblocking(s.listener)
+        if move got is .Ok(f) {
+            let old = std.mem.replace(mut s.fd, .Some(move f))
+            if move old is .Some(o) { std.sys.Net.close_quiet(move o) }
+        } else { return }
+    }
+    let input = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let ended = false
+    if s.fd is .Some(fd) { if (std.sys.Net.recv_upto(fd, mut input, 1_000_000) ?? 1) == 0 && input.len() == 0 { ended = true } }
+    let conn = s.conn.take() ?? http.H2Conn.open(.Server, http.H2Config.streaming(), mut out)
+    let at: u64 = 0
+    while true {
+        let next = conn.receive_stream(input, mut at, mut out) ?? .None
+        let .Some(event) = next else { break }
+        match event {
+            .Headers { stream, headers, .. } => {
+                for f in headers {
+                    let (name, value) = (std.text.from_utf8_lossy(f.name), std.text.from_utf8_lossy(f.value))
+                    s.head.push("$name: $value\n")
+                    if name == ":path" { s.path = value.clone() }
+                }
+                if s.path == "/refuse" {
+                    conn.send_headers(stream, [http.H2Field.new(b":status", b"403"), http.H2Field.new(b"x-amzn-errortype", b"Denied")], false, mut out) ?? {}
+                    conn.send_data(stream, b"not ", false, mut out) ?? {}
+                    conn.send_data(stream, b"you", true, mut out) ?? {}
+                }
+                if s.path == "/reset" { conn.reset(stream, .Internal, mut out) }
+            },
+            .Data { stream, bytes, end_stream } => {
+                s.got += bytes.len()
+                conn.release_stream_capacity(stream, bytes.len(), mut out) ?? {}
+                if s.path is "/echo" | "/cut" {
+                    if !s.answered { conn.send_headers(stream, [http.H2Field.new(b":status", b"200"), http.H2Field.new(b"x-id", b"7")], false, mut out) ?? {} }
+                    s.answered = true
+                    conn.send_data(stream, bytes, end_stream, mut out) ?? {}
+                    if s.path == "/cut" { ended = true }
+                }
+            },
+            _ => {},
+        }
+    }
+    s.conn = .Some(move conn)
+    if s.fd is .Some(fd) { if out.len() > 0 { let _ = try std.sys.Net.send(fd, out) } }
+    if ended { s.hang_up() }
+}
+
+/// Let the server and `b` work until `op` has logged `count` events.
+priv fn hear_h2(mut b: Bench, mut s: H2Service, op: u64, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Stdio } fails { NetError } {
+    let give_up = std.sys.Clock.now() + 8 * SECOND_NS
+    while b.heard[op].log.len() < count {
+        if std.sys.Clock.now() > give_up {
+            std.sys.Stdio.eprintln("operation $op is still waiting after: ${b.heard[op].text()}")
+            fail net_error("no answer")
+        }
+        b.turn(MS)?
+        s.work()
+    }
+}
+
+test "an HTTP/2 stream is written and read at once" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let s = H2Service.start()?
+        defer s.stop()
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        let at = "h2c://127.0.0.1:${std.sys.Net.local_port(s.listener)?}"
+        let headers: Vec<pipecat.Header> = [pipecat.Header { name: "Content-Type", value: "application/x-test" }, pipecat.Header { name: "Host", value: "example.test" }]
+        b.perform(.WsConnect { op: 1, url: "$at/echo?a=b", headers, protocol: .None })
+        // Sent before there is a connection, let alone an answer.
+        b.perform(.WsSendBinary { op: 1, data: std.bytes.of_str("one") })
+        s.path = ""
+        while s.got < 3 { b.turn(MS)?; s.work() }
+        std.test.assert_eq_str("the request", s.head, ":method: POST\n:scheme: http\n:authority: example.test\n:path: /echo?a=b\ncontent-type: application/x-test\n")
+        assert b.heard[1].log.is_empty()
+        b.perform(.Abort { op: 1 })
+        s.hang_up()
+
+        b.dial(2, "$at/echo")
+        b.perform(.WsSendBinary { op: 2, data: std.bytes.of_str("one") })
+        hear_h2(mut b, mut s, 2, 2)?
+        b.perform(.WsSendBinary { op: 2, data: std.bytes.of_str("three") })
+        hear_h2(mut b, mut s, 2, 3)?
+        std.test.assert_eq_str("echo", b.heard[2].text(), "open; binary 3; binary 5")
+        // Closing ends the body. What the server says after that is not reported.
+        s.got = 0
+        b.perform(.Close { op: 2 })
+        while b.net.busy() > 0 { b.turn(MS)?; s.work() }
+        std.test.assert_eq_str("closed", b.heard[2].text(), "open; binary 3; binary 5")
+        s.hang_up()
+
+        b.dial(3, "$at/refuse")
+        hear_h2(mut b, mut s, 3, 1)?
+        std.test.assert_eq_str("refused", b.heard[3].text(), "refused 403 not you")
+        assert header_value(b.heard[3].headers, "x-amzn-errortype") is .Some("Denied")
+        s.hang_up()
+
+        b.dial(4, "$at/reset")
+        hear_h2(mut b, mut s, 4, 1)?
+        std.test.assert_eq_str("reset", b.heard[4].text(), "failed the server reset the stream with code 2")
+        s.hang_up()
+
+        b.dial(5, "$at/cut")
+        b.perform(.WsSendBinary { op: 5, data: std.bytes.of_str("x") })
+        hear_h2(mut b, mut s, 5, 3)?
+        std.test.assert_eq_str("cut", b.heard[5].text(), "open; binary 1; closed 1006 server disconnected")
+    }
+}
+
+test "an HTTP/2 stream carries more than one window" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let s = H2Service.start()?
+        defer s.stop()
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        b.dial(1, "h2c://127.0.0.1:${std.sys.Net.local_port(s.listener)?}/hold")
+        for _ in 0..200 {
+            b.perform(.WsSendBinary { op: 1, data: [7u8 for _ in 0..50_000] })
+            b.turn(MS)?
+            s.work()
+        }
+        let give_up = std.sys.Clock.now() + 8 * SECOND_NS
+        while s.got < 10_000_000 && std.sys.Clock.now() < give_up { b.turn(MS)?; s.work() }
+        assert s.got == 10_000_000
+        assert b.heard[1].log.is_empty()
+    }
+}
