@@ -69,13 +69,16 @@ priv fn EventDecoder.end_event(mut d: EventDecoder, mut out: Vec<Event>) {
     if d.data.is_empty() { return }
     let data = std.text.join(std.mem.take(mut d.data), "\n")
     if data == "[DONE]" { return out.push(.End) }
-    let value = std.json.Value.parse(data) catch {
+    let value = pipecat.llm.parse_json(data) catch {
         std.json.Bad {..} => {
             out.push(.Other)
             return
         },
     }
-    out.push(if value.is_object() { .Json(move value) } else { .Other })
+    if !value.is_object() { return out.push(.Other) }
+    // To the SDK an event that does not say what it is is an error.
+    if value.get_view("event_type").is_none() { value = pipecat.context.with_field(value, "event_type", pipecat.context.str_value("error")) }
+    out.push(.Json(move value))
 }
 
 /// Follows a response over several requests. Ports `StreamContinuation`.
@@ -173,8 +176,9 @@ fn ResponseState.new() -> ResponseState { ResponseState {} }
 /// The text of the SDK's exception.
 fn interactions_error_text(failure: pipecat.llm.HttpFailure) -> str {
     let .Some(status) = failure.status else { return failure.detail.clone() }
+    if failure.detail == "null" { return "Error code: $status" }
     if !failure.body.is_null() { return "Error code: $status - ${pipecat.context.python_str(failure.body)}" }
-    if failure.detail.is_empty() { "Error code: $status" } else { failure.detail.clone() }
+    if failure.detail.is_empty() { "Error code: $status" } else { pipecat.context.python_strip(failure.detail) }
 }
 
 impl pipecat.llm.Dialect for InteractionsDialect {
@@ -190,7 +194,7 @@ impl pipecat.llm.Dialect for InteractionsDialect {
         d.response = ResponseState.new()
     }
     fn map_event(mut d: InteractionsDialect, event: pipecat.llm.SseEvent) -> Vec<pipecat.llm.LlmDelta> {
-        let value = std.json.Value.parse(event.data) catch { std.json.Bad {..} => return d.deltas([.Other]) }
+        let value = pipecat.llm.parse_json(event.data) catch { std.json.Bad {..} => return d.deltas([.Other]) }
         d.deltas([.Json(move value)])
     }
     fn read(mut d: InteractionsDialect, mut parser: pipecat.llm.SseParser, chunk: Vec<u8>) -> Vec<pipecat.llm.LlmDelta> {
@@ -232,6 +236,7 @@ impl pipecat.llm.Dialect for InteractionsDialect {
     fn policy(d: InteractionsDialect) -> pipecat.llm.ClientPolicy {
         pipecat.llm.ClientPolicy {
             max_retries: 4, retries_lost_connections: false, max_retry_after_secs: .None, reads_should_retry: false, read_timeout_secs: .None,
+            only_200: true, only_event_streams: true, times_conversion: false,
             limits: .EventsFromHead(d.stream_idle_timeout_secs),
             usage_unless_sent: .Some(pipecat.TokenUsage {}), measures_processing: false,
         }
@@ -243,6 +248,13 @@ impl pipecat.llm.Dialect for InteractionsDialect {
         if code == 400 && pipecat.llm.has_unaccepted_file(context) { .Application } else { pipecat.llm.category_of_status(code) }
     }
 }
+
+/// The fields that the SDK takes for a request.
+priv const BODY_FIELDS: [str; 21] = [
+    "agent", "agent_config", "background", "cached_content", "continuation_token", "environment", "generation_config", "input", "labels",
+    "model", "previous_interaction_id", "response_format", "response_mime_type", "response_modalities", "safety_settings", "service_tier",
+    "store", "stream", "system_instruction", "tools", "webhook_config",
+]
 
 /// Ports `_build_request`.
 priv fn InteractionsDialect.body(
@@ -278,12 +290,21 @@ priv fn InteractionsDialect.body(
         out.insert("safety_settings", pipecat.context.list_value(own))
     }
     for e in settings.extra() {
-        if e.0 == "thinking" || e.0 == "safety_settings" || e.1.is_null() { continue }
-        if e.0 == "generation_config" && e.1.is_object() { config = merged(config, e.1) } else { out.insert(e.0.clone(), e.1.clone()) }
+        if e.0 == "thinking" || e.0 == "safety_settings" { continue }
+        if !is_among(BODY_FIELDS, e.0) {
+            fail refused("create() got unexpected keyword argument(s): ${e.0}. Use extra_body=... to send additional request body fields.")
+        }
+        if e.1.is_null() { continue }
+        if e.0 == "generation_config" && e.1.is_object() { config = without_nulls(merged(config, e.1)) } else { out.insert(e.0.clone(), e.1.clone()) }
     }
     let wants_default = settings.get("use_provider_thinking_default") is .Some(own) && is_truthy(own)
     if config.get_view("thinking_level").is_none() && !wants_default { config = merged(config, thinking_default(model, true)) }
     if is_truthy(config) { out.insert("generation_config", move config) }
+    if out.contains("generation_config") && out.contains("agent_config") { fail refused("Cannot supply both 'generation_config' and 'agent_config'.") }
+    for step in params.input {
+        let is_call = pipecat.context.field_is(step, "type", "function_call")
+        if is_call && step.get_view("arguments") is .Some(a) && !a.is_object() { fail refused(NOT_AN_OBJECT) }
+    }
     out
 }
 
@@ -391,7 +412,7 @@ priv fn InteractionsDialect.event_deltas(mut d: InteractionsDialect, event: std.
             if d.response.calls.remove(index) is .Some(call) {
                 d.response.has_call = true
                 let arguments = if call.arguments.is_empty() { call.initial.clone() } else {
-                    std.json.Value.parse(call.arguments) catch { std.json.Bad {..} => call.initial.clone() }
+                    pipecat.llm.parse_json(call.arguments) catch { std.json.Bad {..} => call.initial.clone() }
                 }
                 out.push(.Call(pipecat.FunctionCall { function_name: call.name.clone(), tool_call_id: call.id.clone(), arguments: move arguments }))
             } else if d.response.signed_text == .Some(index) {
@@ -425,10 +446,10 @@ priv fn ResponseState.store_signature(mut r: ResponseState, kind: str, value: st
 /// Ports `_token_usage`.
 priv fn interaction_usage(u: std.json.Value) -> pipecat.TokenUsage {
     let thoughts = count(u, "total_thought_tokens")
-    let prompt = count(u, "total_input_tokens") + count(u, "total_tool_use_tokens")
-    let completion = count(u, "total_output_tokens") + thoughts
+    let prompt = std.u64.saturating_add(count(u, "total_input_tokens"), count(u, "total_tool_use_tokens"))
+    let completion = std.u64.saturating_add(count(u, "total_output_tokens"), thoughts)
     pipecat.TokenUsage {
-        prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion,
+        prompt_tokens: prompt, completion_tokens: completion, total_tokens: std.u64.saturating_add(prompt, completion),
         cache_read_input_tokens: .Some(count(u, "total_cached_tokens")), reasoning_tokens: .Some(thoughts),
     }
 }

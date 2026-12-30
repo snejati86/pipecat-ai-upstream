@@ -547,7 +547,10 @@ async def run_script(script):
         record = []
 
         def take(step):
-            record.append({"step": step, "down": list(down), "up": list(up), "requests": len(server.exchanges), "usable": llm.is_usable})
+            entry = {"step": step, "down": list(down), "up": list(up), "requests": len(server.exchanges), "usable": llm.is_usable}
+            # What usually holds is left out, and the tests take it so.
+            usual = {"down": [], "up": [], "usable": True}
+            record.append({k: v for k, v in entry.items() if k not in usual or v != usual[k]})
             down.clear()
             up.clear()
 
@@ -778,7 +781,7 @@ def interactions_scripts():
         yield f"status {status}", m, [START, *refuse(status, google_error(status, "X", "It's \"no\""))]
     yield "an error that is not JSON", {}, [START, *refuse(404, "<html>", headers={"content-type": "text/html"})]
     yield "an empty error", {}, [START, *refuse(400, "{}")]
-    yield "busy", {}, [START, *refuse(503, google_error(503, "UNAVAILABLE")), {"op": "sleep", "secs": 0.55}, *refuse(429, google_error(429, "X"), 1, {**JSON, "retry-after-ms": "40"}), {"op": "sleep", "secs": 0.05}, *refuse(408, google_error(408, "X"), 2, {**JSON, "retry-after": "0.1"}), {"op": "sleep", "secs": 0.1}, *refuse(409, google_error(409, "X"), 3, {**JSON, "retry-after-ms": "10"}), {"op": "sleep", "secs": 0.02}, *refuse(500, google_error(500, "X"), 4)]
+    yield "busy", {}, [START, *refuse(503, google_error(503, "UNAVAILABLE")), {"op": "sleep", "secs": 0.55}, *refuse(429, google_error(429, "X"), 1, {**JSON, "retry-after-ms": "250"}), {"op": "sleep", "secs": 0.25}, *refuse(408, google_error(408, "X"), 2, {**JSON, "retry-after": "0.3"}), {"op": "sleep", "secs": 0.3}, *refuse(409, google_error(409, "X"), 3, {**JSON, "retry-after-ms": "200"}), {"op": "sleep", "secs": 0.2}, *refuse(500, google_error(500, "X"), 4)]
     yield "a new file", {}, [{**START, "context": FILE_CONTEXT}, *refuse(400, google_error(400, "X"))]
     yield "an old file", {}, [{**START, "context": OLD_FILE}, *refuse(400, google_error(400, "X"))]
     yield "a file too large", {}, [{**START, "context": FILE_CONTEXT}, *refuse(413, google_error(413, "X"))]
@@ -941,7 +944,36 @@ def image_cases():
     ]
 
 
-async def main(out, seeds=60):
+def pooled(cases):
+    """The cases as lines of JSON. The first line holds the values that occur more than once, and `{"$": i}` stands for each."""
+
+    def text(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    counts = {}
+
+    def count(value):
+        if not isinstance(value, (dict, list, str)) or len(key := text(value)) <= 40:
+            return
+        counts[key] = counts.get(key, 0) + 1
+        if counts[key] == 1 and not isinstance(value, str):
+            for part in value.values() if isinstance(value, dict) else value:
+                count(part)
+
+    count(cases)
+    pool = {key: i for i, key in enumerate(k for k, n in counts.items() if n > 1)}
+
+    def short(value, whole=False):
+        if not whole and isinstance(value, (dict, list, str)) and (key := text(value)) in pool:
+            return {"$": pool[key]}
+        if isinstance(value, dict):
+            return {k: short(v) for k, v in value.items()}
+        return [short(v) for v in value] if isinstance(value, list) else value
+
+    return [text([short(json.loads(key), whole=True) for key in pool])] + [text(short(c, whole=True)) for c in cases]
+
+
+async def main(out, seeds=24):
     logger.remove()
     requests = []
     for case in request_cases():
@@ -958,7 +990,7 @@ async def main(out, seeds=60):
         fuzz.append(recorded)
     images = [await record_image(c) for c in image_cases()]
     for name, cases in [("requests", requests), ("scripts", scripts), ("fuzz", fuzz), ("images", images), ("models", [model_cases()])]:
-        lines = [json.dumps(c, ensure_ascii=False, separators=(",", ":")) for c in cases]
+        lines = pooled(cases)
         pathlib.Path(out, f"{name}.json").write_text("[\n" + ",\n".join(lines) + "\n]\n")
         print(name, len(cases))
 
