@@ -4,7 +4,7 @@ usage: python3 tools/oracle/bots_check.py <bot> [<scenario> ...]
        python3 tools/oracle/bots_check.py <bot> [<scenario> ...] -- <command that starts the bot> [args]
        python3 tools/oracle/bots_check.py --record <bot> [<scenario> ...] -- <command that starts upstream's bot> [args]
 
-Without a command it builds and runs pipecat.bots.<bot>.main. Two scenarios run at a time, however many
+Without a command it builds and runs bots.<bot>.main. Two scenarios run at a time, however many
 of these scripts do. One that goes differently is given three more tries, which stderr tells. A recording is made when two runs in a row were
 the same. Without any named, all of the bot's do. Prints the differences and exits with 1 if there
 are any.
@@ -95,7 +95,7 @@ def build(bot, folder):
     """Compile the bot. Its path."""
     blood = os.environ.get("BLOOD") or shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
     out = str(Path(folder) / bot)
-    done = subprocess.run([blood, "build", f"pipecat.bots.{bot}.main", "--dev", "-o", out], cwd=DATA.parents[1], capture_output=True, text=True)
+    done = subprocess.run([blood, "build", f"bots.{bot}.main", "--dev", "-o", out], cwd=DATA.parents[1], capture_output=True, text=True)
     if done.returncode:
         sys.exit(f"{bot} does not build:\n{done.stdout}{done.stderr}")
     return out

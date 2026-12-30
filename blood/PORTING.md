@@ -123,9 +123,10 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
 | A transport | `pipecat.transports.WebsocketTransport` (server, accepted client, client, RTVI client) between two ends of a pipeline; implement `FrameWriter` for `InputTransport` and `OutputTransport` on another kind of connection |
 | Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt`; for many at once `pipecat.live.Switchboard` |
+| A server that runs a bot for each caller | `pipecat.runner`: implement `Bot`, call `run_bot`. `Session.open` and `Talk.run` do the transport, RTVI, recording and the transcript; `voice_aggregators` finds the user's turns. `pipecat init` (`pipecat.cli`) writes such a program |
 | An avatar | `pipecat.avatars`: `HeyGenVideo`, `TavusVideo` or `SimliVideo` in the pipeline, or `AvatarTransport` around it with a `HeyGenLink`, `TavusLink` or `LemonSliceLink`. Its media need an implementation of `MediaRoom` |
 | Rooms and tokens of Daily and LiveKit, calls over WhatsApp | `pipecat.avatars`: `DailyRest`, `DailySetup`, `livekit_token`, `configure_livekit`, `WhatsAppClient` |
-| A complete bot to start from | `pipecat.bots`: phone, app, realtime and flow |
+| A complete bot to start from | `pipecat.bots`: phone, app, realtime and flow. Their `main`s are in `bots/`, a package of the same workspace: one that provides host services cannot be in a package that others fetch |
 | Files by URL, with checks of the host | `pipecat.extensions.FileResolver` |
 | Testing a bot with scenario files | `pipecat.evals`: `EvalScenarioFile.load`, `run_script`, `EvalJudge`, `EvalSuite`. Another way to play a conversation is an `EvalPlayer` in an `EvalCall` |
 

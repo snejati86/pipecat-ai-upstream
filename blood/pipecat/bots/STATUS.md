@@ -4,13 +4,16 @@ Complete bots, assembled from the public parts of the other areas, and the proof
 
 | Program | Client | Hears, thinks, speaks |
 |---|---|---|
-| `pipecat.bots.cascade.main` | Twilio | Deepgram, OpenAI with two functions, Cartesia |
-| `pipecat.bots.rtvi.main` | an app, RTVI over protobuf | Deepgram, Anthropic with two functions, ElevenLabs |
-| `pipecat.bots.realtime.main` | Twilio | OpenAI Realtime with two functions |
-| `pipecat.bots.flow.main` | Twilio | the first, led through an order by `pipecat.flows` |
+| `bots.cascade.main` | Twilio | Deepgram, OpenAI with two functions, Cartesia |
+| `bots.rtvi.main` | an app, RTVI over protobuf | Deepgram, Anthropic with two functions, ElevenLabs |
+| `bots.realtime.main` | Twilio | OpenAI Realtime with two functions |
+| `bots.flow.main` | Twilio | the first, led through an order by `pipecat.flows` |
 
-    blood build pipecat.bots.cascade.main --release -o cascade-bot
+    blood build bots.cascade.main --release -o cascade-bot
     DEEPGRAM_API_KEY=.. OPENAI_API_KEY=.. CARTESIA_API_KEY=.. CARTESIA_VOICE=.. TWILIO_ACCOUNT_SID=.. TWILIO_AUTH_TOKEN=.. ./cascade-bot
+
+The `main`s are in the package `bots`, next to this one, because projects that depend on `pipecat` may not get programs with it
+that provide host services such as `std.tasks.PoolTasks`.
 
 `BotConfig.from_env` lists all variables: keys, models, and the address of every provider. A bot takes any number of
 calls at once, prints its port and then a journal of each call as JSON lines.

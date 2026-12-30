@@ -19,6 +19,9 @@ Runs a kernel `Pipeline` against real sockets and the real clock. Every other na
 - `WsConnect` to `h2://host/path` opens one HTTP/2 POST whose body and answer both stream (`duplex.blood`). AWS's
   bidirectional services use it. `duplex_tests.blood` runs it in cleartext; over TLS it was tried by hand against
   Node's `http2` server.
+- `WorkerRuntime.adopt` does what `Runtime` does for a `pipecat.flow_control.PipelineWorker`.
+- `Net.take_client` moves an accepted WebSocket to a `Net` of its own, such as for another thread. `Reception.over` goes on
+  from there.
 - `Runtime.request` performs an HTTP request of the driver's own.
 - `Playout` is the part of upstream's `BaseOutputTransport` that chunks and paces audio and tracks bot speech.
 
