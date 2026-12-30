@@ -20,7 +20,7 @@ Ported: `base_serializer.py`, `twilio.py`, `telnyx.py`, `plivo.py`, `vonage.py`,
 
 - The resampler reproduces the `generic` kernel of pipecat-resampler 0.4.0 exactly. Its SIMD kernels, which upstream
   uses on most CPUs, differ from that by 1 in the last bit of about 1 sample in 2000.
-- JSON bytes in UTF-16 or UTF-32, which Python's `json.loads` detects, are ignored as malformed. So are `NaN`,
-  `Infinity` and more than 256 nested containers, which Python accepts.
-- A jambonz `sampleRate` above 2^64 is ignored; upstream fails on the first audio.
+- JSON containing `NaN` or `Infinity`, or more than 256 nested containers, is ignored as malformed; Python accepts it.
+  An integer of more than 4300 digits is accepted; Python raises.
+- A jambonz `sampleRate` above 2^64 reads as 2^64 - 1. Either way the first audio fails, as upstream.
 - `call_sid` and `trace_id` are `.None` when jambonz sends a value that is not a string. `call_meta` still has it.

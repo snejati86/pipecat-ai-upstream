@@ -117,7 +117,7 @@ async def run(provider, options, params, rate, steps):
                 if result:
                     step["gives"] = result[0]
             except Exception as e:
-                step["raises"] = "message is not UTF-8" if isinstance(e, UnicodeDecodeError) else str(e)
+                step["raises"] = "undecodable" if isinstance(e, UnicodeDecodeError) else str(e)
             if session.requests:
                 [step["request"]] = session.requests
     return {"provider": provider, "options": options, "params": params, "rate": rate, "steps": steps}
