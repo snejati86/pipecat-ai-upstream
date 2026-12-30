@@ -88,6 +88,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | One with a protocol of its own | `pipecat.openai_realtime.RealtimeBase` (connection, prompt, settings, functions, metrics), or `pipecat.llm.Output` and `Calls` by themselves, as `pipecat.gemini_live` does. Ask `Output.watch_calls` and `take_call_news` for the calls to report |
 | A provider that keeps the conversation itself | `pipecat.context.RealtimeContextSync` with a `SyncTarget`: seeds the session, and makes edits, results and cancellations there. `SyncOptions` says what the provider can do |
 | A WebSocket for any service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals |
+| Telephone calls over SIP | `pipecat.sip.SipTransport` with `SipRuntime`, or `SipStack` with `SipSockets` for calls without a pipeline |
 | Contexts and tools in a provider's format | `pipecat.context`: `LLMAdapter`, `OpenAIAdapter`, `provider_tools`, `tool_to_json`, `FileCache` |
 | Reaching Google with an API key, or Vertex AI with a token | `pipecat.google.GoogleClient` |
 | An addition to an LLM service (turn completion, an MCP server's tools, web search) | `pipecat.extensions.ExtendedLLM` with an `LLMExtension`; `MCPTools` over HTTP, SSE or a child process (`MCPServer.stdio`) |

@@ -1,0 +1,123 @@
+namespace pipecat.sip
+
+priv const M: u64 = 1_000_000
+
+priv fn voice(seq: u16, ts: u32) -> RtpPacket { RtpPacket { sequence: seq, timestamp: ts, ssrc: 9, payload: [seq.to_u8()] } }
+
+test "packets are written and read" {
+    let p = RtpPacket { marker: true, payload_type: 101, sequence: 65_535, timestamp: 0xffff_fff0, ssrc: 0x8000_0001, payload: [1, 2, 3] }
+    assert RtpPacket.decode(p.encode().view_of()) == .Some(p.clone())
+    // Sources, an extension and padding are skipped.
+    let odd: Vec<u8> = [0xb1, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0xbe, 0xde, 0, 1, 1, 2, 3, 4, 42, 0, 2]
+    let q = RtpPacket.decode(odd.view_of()) ?? RtpPacket {}
+    assert q.payload == [42] && q.ssrc == 3
+    for n in 0..odd.len() { let _ = RtpPacket.decode(odd[..n]) }
+    assert RtpPacket.decode([0x80, 0, 0]) is .None && RtpPacket.decode([0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) is .None
+}
+
+/// Push each packet at its time, and list what plays at every millisecond: a payload byte, or -1.
+priv fn play(mut r: Reorder, arrivals: Vec<(u64, u16, u32)>, until_ms: u64) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = []
+    for ms in 0..until_ms {
+        for (at, seq, ts) in arrivals { if at == ms { r.push(voice(seq, ts), 1_000 * M + ms * M) } }
+        while r.pop(1_000 * M + ms * M) is .Some(p) {
+            match p { .Packet { packet } => out.push((ms, packet.payload[0].to_i64())), .Lost => out.push((ms, -1)) }
+        }
+    }
+    out
+}
+
+test "a fixed buffer holds its minimum, orders, and fills losses" {
+    let r = Reorder.new(JitterBuffer {}, 8_000)
+    let got = play(mut r, [(0, 1, 0), (45, 3, 320), (46, 2, 160), (85, 5, 640)], 200)
+    assert got == [(40, 1), (60, 2), (80, 3), (120, -1), (120, 5)]
+    assert r.lost == 1 && r.late == 0
+}
+
+test "a fixed buffer drops what comes more than a packet late" {
+    let r = Reorder.new(JitterBuffer {}, 8_000)
+    // Due at 60 with 20 of grace.
+    let got = play(mut r, [(0, 1, 0), (75, 2, 160), (105, 3, 320)], 200)
+    assert got == [(40, 1), (75, 2)]
+    assert r.late == 1
+}
+
+test "an adaptive buffer widens" {
+    let r = Reorder.new(JitterBuffer { mode: .Adaptive, min_ms: 20, max_ms: 100 }, 8_000)
+    let got = play(mut r, [(0, 1, 0), (20, 2, 160), (90, 3, 320), (91, 4, 480), (92, 5, 640), (102, 6, 800)], 300)
+    assert got == [(20, 1), (40, 2), (90, 3), (110, 4), (130, 5), (150, 6)]
+}
+
+test "sequence numbers and timestamps wrap" {
+    let r = Reorder.new(JitterBuffer {}, 8_000)
+    let got = play(mut r, [(0, 65_535, 0xffff_ff60), (20, 0, 0), (40, 1, 160)], 200)
+    assert got == [(40, 255), (60, 0), (80, 1)]
+}
+
+test "a new stream and a jump of the clock start over" {
+    let r = Reorder.new(JitterBuffer {}, 8_000)
+    assert play(mut r, [(0, 1, 0), (20, 900, 900_000), (40, 901, 900_160)], 200).len() == 3
+}
+
+test "without a buffer packets pass at once" {
+    let r = Reorder.new(JitterBuffer { mode: .Off, min_ms: 0, max_ms: 0 }, 8_000)
+    assert play(mut r, [(3, 7, 0), (3, 6, 0)], 5) == [(3, 7), (3, 6)]
+}
+
+test "digits go out as 100 ms events with 120 ms between" {
+    let t = ToneSender.new()
+    for d in ["1", "#"] { t.digits.push_back(dtmf_event(d) ?? 99) }
+    let rx = ToneReceiver {}
+    let heard: Vec<(u64, str)> = []
+    let marks: Vec<u64> = []
+    let last: Vec<u8> = []
+    for i in 0..30 {
+        let now = i * 20 * M
+        for (marker, ts, payload) in t.tick(now, (i * 160).to_u32()) {
+            if marker { marks.push(i * 20) }
+            last = payload.clone()
+            for k in rx.receive(RtpPacket { timestamp: ts, payload: payload.clone() }, now) { heard.push((i * 20, k.clone())) }
+        }
+    }
+    assert marks == [0, 220] && heard.len() == 2
+    assert heard[0].1 == "1" && heard[0].0 == 80 && heard[1].1 == "#" && heard[1].0 == 300
+    assert last == [11, 0x8a, 3, 32]
+}
+
+test "a digit whose end is lost still counts, once" {
+    let rx = ToneReceiver {}
+    let first = RtpPacket { timestamp: 100, payload: [5, 10, 0, 160] }
+    assert rx.receive(first, 0).is_empty()
+    assert rx.receive(RtpPacket { timestamp: 900, payload: [6, 10, 0, 160] }, 1).len() == 1
+    assert rx.receive(first, 2).is_empty()
+    assert rx.expire(1) is .None
+    assert rx.expire(TONE_LOST_NS + 1) == .Some("6")
+    assert rx.deadline() is .None
+}
+
+test "reports tell loss, jitter and round trip" {
+    let r = Reception {}
+    for seq in [10u16, 11, 13, 14] { r.note(voice(seq, (seq.to_u32() - 10) * 160), 8_000, 1_000 * M + (seq.to_u64() - 10) * 20 * M) }
+    assert r.lost() == 1 && r.jitter < 1.0
+    let packet = write_rtcp(mut r, 77, "me", 1_700_000_000_500_000_000, 5, 3, 480, .Some((0x1234_5678, 0)), 500 * M, true)
+    assert packet.len() % 4 == 0 && is_rtcp(packet.view_of())
+    let news = read_rtcp(packet.view_of(), 9) ?? RtcpNews {}
+    assert news.bye
+    assert news.sender == .Some((77, ntp_middle(1_700_000_000_500_000_000)))
+    let .Some((lost, _, seen, delay)) = news.report else {
+        assert false
+        return
+    }
+    assert lost == 1 && seen == 0x1234_5678 && delay == 32_768
+    for n in 0..packet.len() { let _ = read_rtcp(packet[..n], 9) }
+}
+
+/// From `CallStats.mos_estimate` of the binding; see tools/oracle/sip.py.
+test "the quality estimate is upstream's" {
+    let cases: [(u64, i64, f64, f64, f64)] = [
+        (0, 0, 0.0, 0.0, 4.4), (100, 0, 1.0, 1.344, 4.4), (100, 5, 20.0, 80.0, 3.99), (1000, 100, 60.0, 400.0, 2.55), (10, 40, 0.0, 0.0, 1.0), (500, 3, 7.5, 33.3, 4.36),
+    ]
+    for (rx, lost, jitter, rtt, want) in cases {
+        assert CallStats { rx_packets: rx, rx_lost: lost, rx_jitter_ms: jitter, rtt_ms: rtt }.mos_estimate() == want
+    }
+}

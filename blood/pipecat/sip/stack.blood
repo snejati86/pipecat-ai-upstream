@@ -1,0 +1,2167 @@
+/// A SIP endpoint as a state machine: transactions, registration, and calls with their media. It does
+/// what baresip does below upstream's `SIPConnection`, and what `SIPConnection` makes of it.
+///
+/// It touches no network and no clock. Whoever runs it hands it what arrives and the time, and performs
+/// the `SipCommand`s it leaves; `pipecat.sip.SipRuntime` does so with sockets, and tests by hand.
+namespace pipecat.sip
+
+priv const SEC: u64 = 1_000_000_000
+/// The timers of RFC 3261 17.
+priv const T1: u64 = 500 * MS
+priv const T2: u64 = 4 * SEC
+priv const T4: u64 = 5 * SEC
+/// How long `dial` waits for an answer.
+priv const ESTABLISH_TIMEOUT_NS: u64 = 30 * SEC
+priv const REGISTER_TIMEOUT_NS: u64 = 10 * SEC
+/// How long a closing endpoint waits for its registrar. Ports `_UNREGISTER_TIMEOUT`.
+priv const UNREGISTER_TIMEOUT_NS: u64 = 2 * SEC
+/// How long a closing endpoint waits for the answers to its hang-ups.
+priv const FAREWELL_NS: u64 = 1 * SEC
+priv const TRANSFER_TIMEOUT_NS: u64 = 60 * SEC
+/// Empty lines that keep the way through a NAT open.
+priv const UDP_KEEPALIVE_NS: u64 = 15 * SEC
+priv const STREAM_KEEPALIVE_NS: u64 = 20 * SEC
+/// Addresses are looked up again after this.
+priv const HOST_TTL_NS: u64 = 60 * SEC
+/// The longest body of an INFO request that is taken.
+priv const INFO_LIMIT: u64 = 8_192
+
+/// The close reason of a call that received no audio for `rtp_timeout` seconds. Ports
+/// `RTP_TIMEOUT_CLOSE_REASON`.
+pub const RTP_TIMEOUT_CLOSE_REASON: str = "rtp timeout"
+/// baresip's texts, which upstream passes on.
+priv const LOCAL_HANGUP: str = "Rejected by user"
+priv const REMOTE_HANGUP: str = "Connection reset by peer [104]"
+priv const TIMED_OUT: str = "Connection timed out [110]"
+priv const TRANSFERRED: str = "Call transfered"
+
+priv const ALLOW: str = "INVITE,ACK,BYE,CANCEL,OPTIONS,NOTIFY,INFO,UPDATE,REFER"
+priv const AGENT: str = "pipecat-sip"
+
+/// Something for the network, or a question to it.
+pub enum SipCommand {
+    /// Send a SIP message from the endpoint's UDP socket.
+    SendUdp { to: Endpoint, data: Vec<u8> },
+    /// Open a TCP connection, with TLS if `tls`, to be checked against `host`.
+    OpenStream { stream: u64, to: Endpoint, tls: bool, host: str },
+    SendStream { stream: u64, data: Vec<u8> },
+    CloseStream { stream: u64 },
+    /// Find the IPv4 address of a host, and the address of this one that packets to it come from.
+    /// `SipStack.resolved` takes the answer.
+    Resolve { host: str },
+    /// Bind a pair of UDP ports for the media of a call: an even one, and the next. `SipStack.media_opened`
+    /// takes the answer.
+    OpenMedia { call: u64, ip: u32 },
+    SendMedia { call: u64, rtcp: bool, to: Endpoint, data: Vec<u8> },
+    CloseMedia { call: u64 },
+}
+
+/// The first number of a stream the far end opened. Those the endpoint opens count from 1.
+pub const ACCEPTED_STREAM: u64 = 1 << 32
+
+/// Something from the network, or the answer to a command.
+pub enum SipArrival {
+    /// The SIP socket is bound to this port.
+    Started { port: u64 },
+    StartFailed { message: str },
+    Udp { from: Endpoint, data: Vec<u8> },
+    StreamOpen { stream: u64 },
+    /// `from` is `.None` when the driver cannot tell; the first request's `Via` is believed then.
+    StreamAccepted { stream: u64, from: Option<Endpoint> },
+    StreamData { stream: u64, data: Vec<u8> },
+    StreamClosed { stream: u64, why: str },
+    /// The address of a host and ours towards it, or `.None` if there is no such host.
+    Resolved { host: str, answer: Option<(u32, u32)> },
+    /// The lower of two ports for the media of a call.
+    MediaOpened { call: u64, port: Option<u64> },
+    Media { call: u64, rtcp: bool, data: Vec<u8> },
+}
+
+/// Who a call is between, and which it is. Ports the payload of `SIPConnection`'s call events.
+@derive(Eq, Show) pub struct CallData {
+    pub session_id: str = "",
+    pub sip_call_id: str = "",
+    pub incoming: bool = false,
+    /// The account's address of record: `sipTo` of an incoming call, `origin` of another.
+    pub account: str = "",
+    /// The far end: `sipFrom` of an incoming call, `destination` of another.
+    pub peer: str = "",
+    /// The headers of `expose_headers`, as `name: value` pairs.
+    pub sip_headers: Vec<(str, str)> = [],
+}
+
+/// Why an outgoing call never was established. Ports the binding's `CallFailed` and its subclasses.
+@derive(Eq, Show) pub struct CallFailure {
+    /// `CallFailed`, `CallBusy`, `CallDeclined` or `CallTimeout`.
+    pub error: str,
+    pub message: str,
+    pub status: Option<u64> = .None,
+    pub reason: str = "",
+}
+
+/// What happened, on which line. Ports the event handlers of `SIPConnection`.
+@derive(Eq, Show) pub enum SipEvent {
+    /// Ports `connected`.
+    Connected { line: u64 },
+    /// Upstream raises this from `connect`.
+    ConnectFailed { line: u64, message: str },
+    /// Ports `registered`.
+    Registered { line: u64, aor: str },
+    /// Ports `incoming`.
+    Incoming { line: u64, call: CallData },
+    /// Ports `call_progress`.
+    Progress { line: u64, call: CallData },
+    /// Ports `call_answered`.
+    Answered { line: u64, call: CallData },
+    /// The call is answered and audio flows. Ports `call_established`.
+    Established { line: u64, call: CallData },
+    /// Ports `call_closed`, with `final_stats`.
+    Closed { line: u64, call: CallData, reason: str, established: bool, transferred: bool, stats: CallStats },
+    /// Ports `call_failed`. `Closed` follows.
+    Failed { line: u64, call: CallData, failure: CallFailure },
+    /// Ports `dtmf`.
+    Dtmf { line: u64, session_id: str, key: str },
+    /// Ports `info`.
+    Info { line: u64, session_id: str, content_type: str, body: Vec<u8> },
+    /// Ports `remote_hold`.
+    RemoteHold { line: u64, call: CallData, on: bool },
+    /// Ports `renegotiated`; `offer` tells the far end's offer from its answer to ours.
+    Renegotiated { line: u64, call: CallData, offer: bool },
+    /// The audio has another format now. Ports `media_restarted`.
+    MediaRestarted { line: u64 },
+    /// `transfer` or `attended_transfer` came to nothing, and the call goes on. Upstream raises it.
+    TransferFailed { line: u64, session_id: str, message: str, status: Option<u64> },
+}
+
+/// Where a message goes.
+@derive(Copy, Eq) priv enum Path { Udp { to: Endpoint }, Stream { id: u64 } }
+
+@derive(Copy, Eq) priv enum Purpose { Register, Invite { call: u64 }, Refresh { call: u64 }, Bye, Cancel, Info { call: u64 }, Refer { call: u64 }, Notify }
+
+/// A request of ours, until it is answered for good.
+priv struct ClientTx {
+    purpose: Purpose,
+    request: Message,
+    next_hop: Uri,
+    branch: str,
+    bytes: Vec<u8> = [],
+    path: Option<Path> = .None,
+    send_at: Option<u64> = .None,
+    interval: u64 = 0,
+    over_at: u64,
+    provisional: bool = false,
+    /// Tries with credentials.
+    tries: u64 = 0,
+    /// The final answer has come; what is left are repetitions.
+    done: bool = false,
+    ack: Vec<u8> = [],
+}
+
+/// A request of the far end, and the answer it gets each time it is repeated.
+priv struct ServerTx {
+    key: str,
+    request: Message,
+    path: Path,
+    to_tag: str,
+    answer: Vec<u8> = [],
+    status: u64 = 0,
+    send_at: Option<u64> = .None,
+    interval: u64 = 0,
+    over_at: u64,
+}
+
+priv struct Stream { id: u64, to: Endpoint, tls: bool, open: bool, ours: bool, queue: Vec<Vec<u8>> = [], reader: MessageStream = MessageStream {}, ping_at: u64 = 0 }
+
+/// A host, and what is known of its address.
+priv struct Host { name: str, ip: Option<u32> = .None, local: u32 = 0, failed: Option<str> = .None, asked: bool = true, until: u64 = 0 }
+
+/// One of the calls an endpoint can have at a time. Ports what is particular to one `SIPConnection`.
+priv struct Line { route_inbound: bool, connected: bool = false, announced: bool = false, closed: bool = false, call: Option<u64> = .None }
+
+@derive(Copy, Eq, Show) priv enum Phase {
+    /// Waiting for an address and ports before the INVITE goes.
+    Preparing,
+    /// Our INVITE is out.
+    Calling,
+    /// The far end's INVITE waits for `answer`.
+    Ringing,
+    /// We have answered, and wait for the ACK.
+    Accepted,
+    Up,
+    /// Over for the application; the protocol may have something left.
+    Over,
+}
+
+priv struct Transfer { over_at: u64, status: str = "" }
+
+priv struct Call {
+    id: u64,
+    line: u64,
+    incoming: bool,
+    phase: Phase,
+    sip_call_id: str,
+    peer: str,
+    exposed: Vec<(str, str)> = [],
+    // The dialog.
+    from: str = "",
+    to: str = "",
+    local_tag: str = "",
+    remote_tag: str = "",
+    target: str = "",
+    routes: Vec<str> = [],
+    cseq: u64,
+    remote_cseq: u64 = 0,
+    path: Option<Path> = .None,
+    local_ip: u32 = 0,
+    invite: Message = Message {},
+    invite_cseq: u64 = 0,
+    ack: Vec<u8> = [],
+    // The session.
+    offer: Option<Sdp> = .None,
+    offer_index: u64 = 0,
+    session: u64,
+    version: u64,
+    crypto: Vec<CryptoLine> = [],
+    ports: Option<u64> = .None,
+    mapped: Vec<Option<Endpoint>> = [.None, .None],
+    stun_at: u64 = 0,
+    stun_tries: u64 = 0,
+    stun_id: Vec<u8> = [],
+    answer_wanted: bool = false,
+    hold: bool = false,
+    remote_hold: bool = false,
+    /// A re-INVITE of ours is out.
+    refreshing: bool = false,
+    refresh_wanted: bool = false,
+    refresh_at: u64 = 0,
+    // What the application sees.
+    answered: bool = false,
+    established: bool = false,
+    cancelled: bool = false,
+    cancel_sent: bool = false,
+    bye_wanted: bool = false,
+    bye_reason: str = "",
+    started_at: u64,
+    answered_at: Option<u64> = .None,
+    replaces: bool = false,
+    transfer: Option<Transfer> = .None,
+    close_headers: Vec<pipecat.Header> = [],
+    info_digits: std.VecDeque<str>,
+    info_at: u64 = 0,
+    media: Media,
+}
+
+/// The registration with the provider.
+priv struct Registration {
+    call_id: str = "",
+    tag: str = "",
+    cseq: u64 = 0,
+    interval: u64 = 0,
+    /// Registering for the first time ends here.
+    first_by: Option<u64> = .None,
+    up: bool = false,
+    next_at: Option<u64> = .None,
+    failures: u64 = 0,
+    pending: bool = false,
+    leaving: bool = false,
+    ping_at: u64 = 0,
+    /// What the registrar asked last, answered in advance the next time, and how often it has been answered.
+    challenge: Option<Challenge> = .None,
+    answers: u64 = 0,
+}
+
+/// The endpoint of one account, with a line for each call it may have at a time. Ports `_SharedRuntime`
+/// and `SIPConnection` for one address of record.
+pub struct SipStack {
+    pub config: SipConfig,
+    priv outbound: Option<Uri>,
+    priv nat: Option<(str, u64)>,
+    priv now: u64,
+    priv wall_ns: u64,
+    priv key: Vec<u8>,
+    priv drawn: u64,
+    /// The local SIP port, 0 before `started`.
+    priv port: u64,
+    priv lines: Vec<Line>,
+    priv calls: Vec<Call>,
+    priv next_call: u64,
+    priv next_stream: u64,
+    priv client: Vec<ClientTx>,
+    priv server: Vec<ServerTx>,
+    priv streams: Vec<Stream>,
+    priv hosts: Vec<Host>,
+    priv registration: Registration,
+    priv closing_by: Option<u64>,
+    priv commands: Vec<SipCommand>,
+    priv events: Vec<SipEvent>,
+}
+
+/// An endpoint. `entropy` must be 32 random bytes nobody else knows: SRTP keys and tags are made from it.
+pub fn SipStack.new(move config: SipConfig, entropy: Vec<u8>) -> SipStack fails { SipError } {
+    config.validate()?
+    if entropy.len() < 32 { fail SipError { message: "a SIP endpoint needs 32 bytes of entropy" } }
+    let (outbound, nat) = (config.outbound()?, config.nat()?)
+    SipStack {
+        config: move config, outbound: move outbound, nat: move nat, now: 0, wall_ns: 0, key: entropy.clone(), drawn: 0, port: 0,
+        lines: [], calls: [], next_call: 1, next_stream: 1, client: [], server: [], streams: [], hosts: [], registration: Registration {},
+        closing_by: .None, commands: [], events: [],
+    }
+}
+
+/// What to do on the network, oldest first.
+pub fn SipStack.take_commands(mut s: SipStack) -> Vec<SipCommand> { std.mem.take(mut s.commands) }
+
+/// What has happened, oldest first.
+pub fn SipStack.take_events(mut s: SipStack) -> Vec<SipEvent> { std.mem.take(mut s.events) }
+
+// Random values.
+
+fn SipStack.random(mut s: SipStack, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < n {
+        let block: Vec<u8> = []
+        block.push_u64_be(s.drawn)
+        s.drawn += 1
+        out.push_bytes(std.crypto.hmac_sha256(s.key.view_of(), block.view_of()))
+    }
+    out.truncate(n)
+    out
+}
+
+fn SipStack.random_hex(mut s: SipStack) -> str { std.text.to_hex(s.random(8)) }
+
+fn SipStack.random_below(mut s: SipStack, n: u64) -> u64 {
+    let b = s.random(4)
+    be32(b.view_of(), 0).to_u64() % n
+}
+
+/// Take something from the network at this time. The other functions for that do one thing each.
+pub fn SipStack.arrive(mut s: SipStack, move a: SipArrival, now: u64, wall_ns: u64) {
+    match move a {
+        .Started { port } => s.started(port, now, wall_ns),
+        .StartFailed { message } => s.failed(message),
+        .Udp { from, data } => s.receive_udp(from, data.view_of(), now, wall_ns),
+        .StreamOpen { stream } => s.stream_open(stream, now, wall_ns),
+        .StreamAccepted { stream, from } => s.stream_accepted(stream, from),
+        .StreamData { stream, data } => s.receive_stream(stream, data.view_of(), now, wall_ns),
+        .StreamClosed { stream, why } => s.stream_closed(stream, why, now, wall_ns),
+        .Resolved { host, answer } => s.resolved(host, answer, now, wall_ns),
+        .MediaOpened { call, port } => s.media_opened(call, port, now, wall_ns),
+        .Media { call, rtcp, data } => s.receive_media(call, rtcp, data.view_of(), now, wall_ns),
+    }
+}
+
+// Lines.
+
+/// Add a line. Its `Connected` event, after `Registered` if the account registers, says that it can be
+/// used. Ports `connect`; a line without `route_inbound` gets no incoming calls, as `consult_connection`.
+pub fn SipStack.connect(mut s: SipStack, route_inbound: bool) -> u64 {
+    let line = s.lines.len()
+    // The place of a line that is closed serves again, so that transfers do not pile lines up.
+    for i in 0..s.lines.len() { if s.lines[i].closed && line == s.lines.len() { line = i } }
+    if line == s.lines.len() { s.lines.push(Line { route_inbound }) } else { s.lines[line] = Line { route_inbound } }
+    if s.port != 0 { s.announce() }
+    line
+}
+
+/// The SIP socket is bound, to this port for UDP and TCP.
+pub fn SipStack.started(mut s: SipStack, port: u64, now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    s.port = port
+    if s.config.reg_interval > 0 {
+        s.registration.interval = s.config.reg_interval
+        s.registration.call_id = s.random_hex()
+        s.registration.tag = s.random_hex()
+        s.registration.cseq = 1 + s.random_below(60_000)
+        s.registration.first_by = .Some(now + REGISTER_TIMEOUT_NS)
+        s.send_register(s.config.reg_interval)
+    }
+    s.announce()
+}
+
+/// The SIP socket cannot be bound.
+pub fn SipStack.failed(mut s: SipStack, message: str) {
+    for i in 0..s.lines.len() {
+        if !s.lines[i].closed { s.events.push(.ConnectFailed { line: i, message: message.clone() }) }
+        s.lines[i].closed = true
+    }
+}
+
+fn SipStack.announce(mut s: SipStack) {
+    if s.config.reg_interval > 0 && !s.registration.up { return }
+    for i in 0..s.lines.len() {
+        if s.lines[i].announced || s.lines[i].closed { continue }
+        s.lines[i].announced = true
+        s.lines[i].connected = true
+        if s.config.reg_interval > 0 { s.events.push(.Registered { line: i, aor: s.config.aor() }) }
+        s.events.push(.Connected { line: i })
+    }
+}
+
+/// Whether the endpoint has something for the network.
+fn SipStack.has_commands(s: SipStack) -> bool { !s.commands.is_empty() }
+
+pub fn SipStack.is_connected(s: SipStack, line: u64) -> bool { line < s.lines.len() && s.lines[line].connected }
+
+/// Hang up and give the line up. The last line ends the registration; `draining` tells when all is said.
+/// Ports `disconnect`.
+pub fn SipStack.disconnect(mut s: SipStack, line: u64) {
+    if s.lines[line].closed { return }
+    let _ = try s.hangup(line)
+    s.lines[line].closed = true
+    s.lines[line].connected = false
+    for l in s.lines { if !l.closed { return } }
+    let leaves = s.registration.up || s.registration.pending
+    s.closing_by = .Some(s.now + if leaves { UNREGISTER_TIMEOUT_NS } else { FAREWELL_NS })
+    s.registration.next_at = .None
+    s.registration.first_by = .None
+    if leaves && !s.registration.leaving {
+        s.registration.leaving = true
+        for i in 0..s.client.len() { if s.client[i].purpose is .Register { s.client[i].done = true } }
+        s.send_register(0)
+    }
+}
+
+/// Whether something is still to be said after the last `disconnect`.
+pub fn SipStack.draining(s: SipStack) -> bool {
+    let .Some(by) = s.closing_by else { return false }
+    if s.now >= by { return false }
+    for c in s.client { if !c.done { return true } }
+    false
+}
+
+/// All lines are closed and nothing is left to say.
+pub fn SipStack.is_over(s: SipStack) -> bool { s.closing_by.is_some() && !s.draining() }
+
+// The call of a line.
+
+fn SipStack.find(s: SipStack, id: u64) -> Option<u64> {
+    for i in 0..s.calls.len() { if s.calls[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn SipStack.active(s: SipStack, line: u64) -> Option<u64> { if line < s.lines.len() && s.lines[line].call is .Some(id) { s.find(id) } else { .None } }
+
+fn SipStack.require(s: SipStack, line: u64) -> u64 fails { SipError } { s.active(line) ?? fail SipError { message: "SIPConnection has no active call" } }
+
+/// Ports `has_active_call`.
+pub fn SipStack.has_call(s: SipStack, line: u64) -> bool { s.active(line).is_some() }
+
+/// The number of the line's call. Ports `session_id`.
+pub fn SipStack.session_id(s: SipStack, line: u64) -> Option<str> { if s.active(line) is .Some(i) { .Some("${s.calls[i].id}") } else { .None } }
+
+/// Whether the line's call came in. Ports `call_direction`.
+pub fn SipStack.is_incoming(s: SipStack, line: u64) -> bool { if s.active(line) is .Some(i) { s.calls[i].incoming } else { false } }
+
+/// Whether the call's audio flows and it is answered.
+pub fn SipStack.is_established(s: SipStack, line: u64) -> bool { if s.active(line) is .Some(i) { s.calls[i].established } else { false } }
+
+/// Whether the far end has answered, or we have. Ports `wait_established`'s condition.
+pub fn SipStack.is_answered(s: SipStack, line: u64) -> bool { if s.active(line) is .Some(i) { s.calls[i].answered } else { false } }
+
+/// Ports `call_data`.
+pub fn SipStack.call_data(s: SipStack, line: u64) -> CallData { if s.active(line) is .Some(i) { s.data(i) } else { CallData {} } }
+
+/// Ports `media_encrypted`.
+pub fn SipStack.media_encrypted(s: SipStack, line: u64) -> bool { if s.active(line) is .Some(i) { !s.calls[i].media.rx_srtp.is_empty() } else { false } }
+
+/// Ports `audio_info`; `.None` without a call whose audio is agreed.
+pub fn SipStack.audio_info(s: SipStack, line: u64) -> Option<AudioInfo> {
+    let i = s.active(line) ?? return .None
+    if s.calls[i].media.live { .Some(s.calls[i].media.info()) } else { .None }
+}
+
+/// Audio received, at most so many bytes. Ports `read_audio`.
+pub fn SipStack.read_audio(mut s: SipStack, line: u64, most: u64) -> Vec<u8> {
+    let i = s.active(line) ?? return []
+    s.calls[i].media.read(most)
+}
+
+/// Queue audio to send, and tell how many bytes were taken. Ports `write_audio`.
+pub fn SipStack.write_audio(mut s: SipStack, line: u64, pcm: [u8]) -> u64 {
+    let i = s.active(line) ?? return 0
+    if s.calls[i].media.bridged.is_some() { return 0 }
+    s.calls[i].media.write(pcm)
+}
+
+/// Drop the audio that is not sent yet. Ports `flush_tx`.
+pub fn SipStack.flush_tx(mut s: SipStack, line: u64) {
+    let i = s.active(line) ?? return
+    if s.calls[i].media.bridged.is_none() { s.calls[i].media.flush_tx() }
+}
+
+/// The statistics of the line's call so far.
+pub fn SipStack.statistics(s: SipStack, line: u64) -> CallStats { if s.active(line) is .Some(i) { s.stats(i) } else { CallStats {} } }
+
+fn SipStack.stats(s: SipStack, i: u64) -> CallStats {
+    let out = s.calls[i].media.statistics()
+    if s.calls[i].answered_at is .Some(at) {
+        out.duration_s = (s.now - at) / SEC
+        out.setup_s = (at - s.calls[i].started_at) / SEC
+    }
+    out
+}
+
+fn SipStack.data(s: SipStack, i: u64) -> CallData {
+    let c = s.calls[i].view_call()
+    CallData { session_id: "${c.id}", sip_call_id: c.sip_call_id.clone(), incoming: c.incoming, account: s.config.aor(), peer: c.peer.clone(), sip_headers: c.exposed.clone() }
+}
+
+priv fn Call.view_call(c: Call) -> view Call from { c } { c }
+
+fn SipStack.new_call(mut s: SipStack, line: u64, incoming: bool, peer: str, sip_call_id: str) -> u64 {
+    let id = s.next_call
+    s.next_call += 1
+    let r = s.random(16)
+    let ssrc = be32(r.view_of(), 0)
+    let media = Media.new(s.config.jitter_buffer, ssrc, be16(r.view_of(), 4) & 0x7fff, be32(r.view_of(), 6), s.config.aor())
+    let (tag, session, cseq) = (s.random_hex(), be32(r.view_of(), 10).to_u64(), 1 + s.random_below(60_000))
+    s.calls.push(Call {
+        id, line, incoming, phase: if incoming { .Ringing } else { .Preparing }, sip_call_id: sip_call_id.clone(), peer: peer.clone(),
+        local_tag: move tag, cseq, session, version: session, started_at: s.now, info_digits: std.VecDeque.new<str>(), media: move media,
+    })
+    s.lines[line].call = .Some(id)
+    s.calls.len() - 1
+}
+
+/// Call `uri`. What comes of it arrives as events. A bare user part is completed with the account's
+/// domain. Ports `dial`; the result is the session id.
+pub fn SipStack.dial(mut s: SipStack, line: u64, uri: str, headers: Vec<pipecat.Header>, display_name: Option<str>) -> str fails { SipError } {
+    if !s.is_connected(line) { fail SipError { message: "SIPConnection is not connected" } }
+    if s.has_call(line) { fail SipError { message: "SIPConnection already has an active call" } }
+    if uri.is_empty() || uri.contains("\r") || uri.contains("\n") { fail SipError { message: "uri must be non-empty and single-line" } }
+    check_headers(headers)?
+    if display_name is .Some(n) { check_display_name(n)? }
+    let text = uri.trim()
+    if text.starts_with("<") { text = NameAddr.parse(text)?.uri }
+    if !text.lower().starts_with("sip:") && !text.lower().starts_with("sips:") { text = if text.contains("@") { "sip:$text" } else { "sip:$text@${s.config.domain}" } }
+    let target = Uri.parse(text)?
+    if param(target.params, "transport").is_none() && target.scheme == "sip" { target.params.push(Param { name: "transport", value: .Some(s.config.transport.text()) }) }
+    let call_id = s.random_hex()
+    let i = s.new_call(line, false, target.text(), call_id)
+    let from = NameAddr { display: display_name.clone(), uri: s.config.aor(), params: [Param { name: "tag", value: .Some(s.calls[i].local_tag.clone()) }] }
+    if from.display.is_none() { from.display = s.config.display_name.clone() }
+    s.calls[i].from = from.text()
+    s.calls[i].to = "<${target.text()}>"
+    s.calls[i].target = target.text()
+    if s.outbound is .Some(o) { s.calls[i].routes.push("<${o.text()};lr>") }
+    s.calls[i].invite.headers = headers.clone()
+    let id = s.calls[i].id
+    s.prepare(id)
+    "$id"
+}
+
+/// Answer the line's incoming call. Ports `answer`.
+pub fn SipStack.answer(mut s: SipStack, line: u64) fails { SipError } {
+    let i = s.require(line)?
+    if !s.calls[i].incoming || !(s.calls[i].phase is .Ringing) { fail SipError { message: "answer failed: Invalid argument" } }
+    s.calls[i].answer_wanted = true
+    s.calls[i].answered = true
+    s.calls[i].answered_at = .Some(s.now)
+    let id = s.calls[i].id
+    s.prepare(id)
+    s.look_established(id)
+}
+
+/// Refuse the line's incoming call. Ports `reject`, whose defaults are 486 and its usual reason.
+pub fn SipStack.reject(mut s: SipStack, line: u64, status: u64, reason: Option<str>, headers: Vec<pipecat.Header>) fails { SipError } {
+    let i = s.require(line)?
+    check_headers(headers)?
+    if status < 300 || status > 699 { fail SipError { message: "status must be a 3xx-6xx SIP code, got $status" } }
+    if reason is .Some(r) && (r.is_empty() || r.contains("\r") || r.contains("\n")) { fail SipError { message: "reason must be a single, non-empty line" } }
+    if !(s.calls[i].phase is .Ringing) { fail SipError { message: "reject failed: Invalid argument" } }
+    let phrase = reason.clone() ?? reason_phrase(status)
+    let id = s.calls[i].id
+    s.refuse(id, status, phrase, headers)
+    s.close(id, phrase, false)
+}
+
+/// End the line's call, whatever its state. Ports `hangup`.
+pub fn SipStack.hangup(mut s: SipStack, line: u64) fails { SipError } {
+    let i = s.require(line)?
+    s.end_call(s.calls[i].id, LOCAL_HANGUP, false)
+}
+
+/// Headers for the message that ends the call, whichever side ends it. Ports `set_hangup_headers`.
+pub fn SipStack.set_hangup_headers(mut s: SipStack, line: u64, headers: Vec<pipecat.Header>) fails { SipError } {
+    let i = s.require(line)?
+    if !s.calls[i].answered { fail SipError { message: "SIPConnection: hang-up headers need an answered call" } }
+    check_headers(headers)?
+    s.calls[i].close_headers = headers.clone()
+}
+
+/// Send DTMF digits, one after the other. Ports `send_dtmf`.
+pub fn SipStack.send_dtmf(mut s: SipStack, line: u64, digits: str) fails { SipError } {
+    let i = s.require(line)?
+    let keys: Vec<str> = []
+    for k in 0..digits.len {
+        // A character of several bytes is no digit either way.
+        if digits.byte(k) >= 0x80 { fail SipError { message: "'$digits' is not a DTMF digit" } }
+        let key = digits[k..k + 1].upper()
+        if dtmf_event(key).is_none() { fail SipError { message: "'${digits[k..k + 1]}' is not a DTMF digit" } }
+        keys.push(move key)
+    }
+    if !(s.calls[i].phase is .Up | .Accepted) { fail SipError { message: "sending DTMF failed: Invalid argument" } }
+    let in_media = s.calls[i].media.events_tx.is_some()
+    if s.config.dtmf_mode is .RtpEvent && !in_media { fail SipError { message: "sending DTMF failed: the far end takes no telephone events" } }
+    let as_info = s.config.dtmf_mode is .Info || !in_media
+    for k in keys {
+        if as_info { s.calls[i].info_digits.push_back(k.clone()) } else if dtmf_event(k) is .Some(e) { s.calls[i].media.tones.digits.push_back(e) }
+    }
+    if as_info { s.send_info_digit(s.calls[i].id) }
+}
+
+/// Put the call on hold, or take it back. Ports `hold` and `resume`. While another change is under way
+/// this one waits for it.
+pub fn SipStack.set_hold(mut s: SipStack, line: u64, on: bool) fails { SipError } {
+    let i = s.require(line)?
+    if s.calls[i].hold == on { return }
+    if !(s.calls[i].phase is .Up) { fail SipError { message: "${if on { "hold" } else { "resume" }} requires an established call" } }
+    s.calls[i].hold = on
+    s.calls[i].refresh_wanted = true
+    s.calls[i].refresh_at = s.now
+    s.refresh(s.calls[i].id)
+}
+
+/// Ask the far end to call `uri` instead (REFER). The call closes as transferred when it has, and
+/// `TransferFailed` tells if it has not. Ports `transfer`.
+pub fn SipStack.transfer(mut s: SipStack, line: u64, uri: str, headers: Vec<pipecat.Header>) fails { SipError } {
+    let i = s.require(line)?
+    check_headers(headers)?
+    let target = transfer_target(uri, headers, s.config.domain)?
+    if !(s.calls[i].phase is .Up) { fail SipError { message: "transfer requires an established call" } }
+    s.refer(i, target)?
+}
+
+/// Join the far end of `line` with the one of `consult`. Both calls are put on hold first. Ports
+/// `attended_transfer`.
+pub fn SipStack.attended_transfer(mut s: SipStack, line: u64, consult: u64) fails { SipError } {
+    let i = s.require(line)?
+    let k = s.active(consult) ?? fail SipError { message: "consult SIPConnection has no active call" }
+    if i == k { fail SipError { message: "cannot transfer a call to itself" } }
+    if !(s.calls[i].phase is .Up) || !(s.calls[k].phase is .Up) { fail SipError { message: "attended transfer requires both calls established" } }
+    if !s.calls[i].replaces { fail SipError { message: "peer does not support the Replaces header" } }
+    if s.calls[i].transfer.is_some() { fail SipError { message: "a transfer is already in progress on this call" } }
+    // The far end of the consultation sees its own tag as the local one.
+    let replaces = "${s.calls[k].sip_call_id};to-tag=${s.calls[k].remote_tag};from-tag=${s.calls[k].local_tag}"
+    let address = Uri.parse(s.calls[k].target)?
+    address.headers = "Replaces=${escape_header(replaces)}"
+    s.set_hold(line, true)?
+    s.set_hold(consult, true)?
+    s.refer(i, "<${address.text()}>")?
+}
+
+fn SipStack.refer(mut s: SipStack, i: u64, target: str) fails { SipError } {
+    if s.calls[i].transfer.is_some() { fail SipError { message: "a transfer is already in progress on this call" } }
+    s.calls[i].transfer = .Some(Transfer { over_at: s.now + TRANSFER_TIMEOUT_NS })
+    let id = s.calls[i].id
+    let m = s.dialog_request(i, "REFER")
+    m.add("Refer-To", target)
+    m.add("Referred-By", "<${s.config.aor()}>")
+    s.send_in_dialog(i, move m, .Refer { call: id })
+}
+
+/// Connect the calls of two lines, so that their far ends hear each other. Neither can be read or written
+/// while they are joined. Ports `bridge`.
+pub fn SipStack.bridge(mut s: SipStack, line: u64, other: u64) fails { SipError } {
+    let i = s.require(line)?
+    let k = s.active(other) ?? fail SipError { message: "the other SIPConnection has no active call" }
+    if i == k { fail SipError { message: "a call cannot be bridged with itself" } }
+    if !(s.calls[i].phase is .Up | .Accepted) || !(s.calls[k].phase is .Up | .Accepted) || !s.calls[i].media.live || !s.calls[k].media.live {
+        fail SipError { message: "both calls must be established to be bridged" }
+    }
+    if s.calls[i].media.bridged.is_some() || s.calls[k].media.bridged.is_some() { fail SipError { message: "a call is already bridged" } }
+    let (a, b) = (s.calls[i].id, s.calls[k].id)
+    s.calls[i].media.bridged = .Some(b)
+    s.calls[k].media.bridged = .Some(a)
+    for n in [i, k] {
+        s.calls[n].media.flush_tx()
+        let _ = s.calls[n].media.read(AUDIO_CAPACITY)
+    }
+}
+
+/// Take the calls of a bridge apart. Ports `unbridge`.
+pub fn SipStack.unbridge(mut s: SipStack, line: u64) { if s.active(line) is .Some(i) { s.unjoin(i) } }
+
+/// Ports `bridged`.
+pub fn SipStack.is_bridged(s: SipStack, line: u64) -> bool { if s.active(line) is .Some(i) { s.calls[i].media.bridged.is_some() } else { false } }
+
+fn SipStack.unjoin(mut s: SipStack, i: u64) {
+    let .Some(other) = s.calls[i].media.bridged else { return }
+    s.calls[i].media.bridged = .None
+    s.calls[i].media.flush_tx()
+    if s.find(other) is .Some(k) {
+        s.calls[k].media.bridged = .None
+        s.calls[k].media.flush_tx()
+    }
+}
+
+// The end of a call.
+
+/// Tell the application that a call is over, and give its line back.
+fn SipStack.close(mut s: SipStack, id: u64, reason: str, transferred: bool) {
+    let i = s.find(id) ?? return
+    if s.calls[i].phase is .Over { return }
+    s.unjoin(i)
+    let (line, data, stats) = (s.calls[i].line, s.data(i), s.stats(i))
+    if s.calls[i].media.live {
+        let out: Vec<Outgoing> = []
+        s.calls[i].media.report(s.now, s.wall_ns, true, mut out)
+        s.send_media(id, move out)
+    }
+    if s.calls[i].ports.is_some() { s.commands.push(.CloseMedia { call: id }) }
+    s.calls[i].phase = .Over
+    s.lines[line].call = .None
+    if s.calls[i].transfer.is_some() && !transferred {
+        s.events.push(.TransferFailed { line, session_id: data.session_id.clone(), message: "call closed before the transfer completed: $reason", status: .None })
+    }
+    s.events.push(.Closed { line, call: move data, reason: reason.clone(), established: s.calls[i].established, transferred, stats })
+}
+
+/// End a call from this side: BYE, CANCEL, a refusal, or nothing yet to end.
+fn SipStack.end_call(mut s: SipStack, id: u64, reason: str, transferred: bool) {
+    let i = s.find(id) ?? return
+    match s.calls[i].phase {
+        .Preparing | .Over => {},
+        .Calling => {
+            s.calls[i].cancelled = true
+            s.cancel(id)
+        },
+        .Ringing => {
+            let headers = s.calls[i].close_headers.clone()
+            s.refuse(id, 486, "Busy Here", headers)
+        },
+        .Accepted => s.calls[i].bye_wanted = true,
+        .Up => s.bye(id),
+    }
+    s.close(id, reason, transferred)
+}
+
+fn SipStack.bye(mut s: SipStack, id: u64) {
+    let i = s.find(id) ?? return
+    s.calls[i].bye_wanted = false
+    let m = s.dialog_request(i, "BYE")
+    if !s.calls[i].bye_reason.is_empty() { m.add("Reason", s.calls[i].bye_reason) }
+    for h in s.calls[i].close_headers { m.headers.push(h.clone()) }
+    s.send_in_dialog(i, move m, .Bye)
+}
+
+/// Cancel our INVITE, once the far end has shown that it got it.
+fn SipStack.cancel(mut s: SipStack, id: u64) {
+    let i = s.find(id) ?? return
+    if s.calls[i].cancel_sent { return }
+    for t in 0..s.client.len() {
+        if s.client[t].purpose != (Purpose.Invite { call: id }) || s.client[t].done || !s.client[t].provisional { continue }
+        s.calls[i].cancel_sent = true
+        let invite = s.client[t].request.clone_message()
+        let m = Message { method: "CANCEL", uri: invite.uri.clone() }
+        for name in ["Via", "Route"] { for h in invite.headers { if h.name == name { m.headers.push(h.clone()) } } }
+        m.add("Max-Forwards", "70")
+        for name in ["To", "From", "Call-ID"] { m.add(name, invite.header(name) ?? "") }
+        m.add("CSeq", "${(invite.cseq() ?? (0, "")).0} CANCEL")
+        m.add("User-Agent", AGENT)
+        let (branch, path, hop) = (s.client[t].branch.clone(), s.client[t].path, s.client[t].next_hop.clone())
+        // The INVITE ends with a 487, but only if the far end plays along.
+        s.client[t].over_at = std.num.min(s.client[t].over_at, s.now + 64 * T1)
+        s.client.push(ClientTx { purpose: .Cancel, request: move m, next_hop: move hop, branch: move branch, path, over_at: s.now + 64 * T1 })
+        let last = s.client.len() - 1
+        s.client[last].bytes = s.client[last].request.encode()
+        s.launch(last)
+        return
+    }
+}
+
+fn Message.clone_message(m: Message) -> Message { Message { method: m.method.clone(), uri: m.uri.clone(), status: m.status, reason: m.reason.clone(), headers: m.headers.clone(), body: m.body.clone() } }
+
+// Requests of ours.
+
+/// A request within the dialog of a call. The Via and Contact headers come when it is sent.
+fn SipStack.dialog_request(mut s: SipStack, i: u64, method: str) -> Message {
+    if method != "ACK" { s.calls[i].cseq += 1 }
+    let m = Message { method: method.clone(), uri: s.calls[i].target.clone() }
+    for r in s.calls[i].routes { m.add("Route", r) }
+    m.add("Max-Forwards", "70")
+    m.add("To", s.calls[i].to)
+    m.add("From", s.calls[i].from)
+    m.add("Call-ID", s.calls[i].sip_call_id)
+    m.add("CSeq", "${s.calls[i].cseq} $method")
+    m.add("User-Agent", AGENT)
+    m
+}
+
+/// The server a request of a call goes to first.
+fn SipStack.next_hop(s: SipStack, i: u64) -> Uri fails { SipError } {
+    if !s.calls[i].routes.is_empty() { return Uri.parse(NameAddr.parse(s.calls[i].routes[0])?.uri)? }
+    Uri.parse(s.calls[i].target)?
+}
+
+fn SipStack.send_in_dialog(mut s: SipStack, i: u64, move m: Message, purpose: Purpose) {
+    let hop = s.next_hop(i) catch { _ => return }
+    // Along a stream the far end opened there may be no other way to it.
+    let path: Option<Path> = if s.calls[i].path is .Some(.Stream { id }) && s.stream_index(id).is_some() { .Some(Path.Stream { id }) } else { .None }
+    s.send_request(move m, move hop, purpose, path)
+}
+
+fn SipStack.send_request(mut s: SipStack, move m: Message, move hop: Uri, purpose: Purpose, path: Option<Path>) {
+    let branch = "z9hG4bK${s.random_hex()}"
+    s.client.push(ClientTx { purpose, request: move m, next_hop: move hop, branch: move branch, path, over_at: s.now + 64 * T1 })
+    s.route(s.client.len() - 1)
+}
+
+/// Find a request's way and send it, or leave it until the address of its host is known.
+fn SipStack.route(mut s: SipStack, t: u64) {
+    if s.client[t].done || !s.client[t].bytes.is_empty() { return }
+    let kind = s.client[t].next_hop.transport(s.config.transport)
+    let host = s.client[t].next_hop.host.clone()
+    let h = s.host(host)
+    if s.hosts[h].failed is .Some(why) {
+        let why = why.clone()
+        s.client[t].done = true
+        s.lost(s.client[t].purpose, why)
+        return
+    }
+    let .Some(ip) = s.hosts[h].ip else { return }
+    let local = s.hosts[h].local
+    let to = Endpoint { ip, port: s.client[t].next_hop.port ?? kind.default_port() }
+    let path = s.client[t].path ?? if kind is .Udp { Path.Udp { to } } else { Path.Stream { id: s.stream_to(to, kind is .Tls, host) } }
+    s.client[t].path = .Some(path)
+    let shown = match path { .Udp { .. } => SipTransportKind.Udp, .Stream { id } => if s.stream_index(id) is .Some(k) && s.streams[k].tls { SipTransportKind.Tls } else { SipTransportKind.Tcp } }
+    let me = "${ip_text(local)}:${s.port}"
+    s.client[t].request.headers.insert(0, pipecat.Header { name: "Via", value: "SIP/2.0/${shown.text().upper()} $me;branch=${s.client[t].branch};rport" }) catch { _ => {} }
+    match s.client[t].request.method {
+        "INVITE" | "REFER" | "UPDATE" => s.client[t].request.add("Contact", s.contact(local, shown)),
+        "REGISTER" => {
+            let c = s.contact(local, shown)
+            if s.config.instance_id is .Some(id) { c.push(";+sip.instance=\"<urn:uuid:$id>\"") }
+            s.client[t].request.add("Contact", "$c;expires=${s.client[t].request.header("Expires") ?? "0"}")
+        },
+        _ => {},
+    }
+    s.client[t].bytes = s.client[t].request.encode()
+    s.launch(t)
+}
+
+fn SipStack.contact(s: SipStack, local: u32, kind: SipTransportKind) -> str {
+    let suffix = if kind is .Udp { "" } else { ";transport=${kind.text()}" }
+    "<sip:${s.config.user}@${ip_text(local)}:${s.port}$suffix>"
+}
+
+/// Send a request whose bytes are ready, and set its timers.
+fn SipStack.launch(mut s: SipStack, t: u64) {
+    let .Some(path) = s.client[t].path else { return }
+    s.transmit(path, s.client[t].bytes.clone())
+    if path is .Udp { .. } {
+        s.client[t].interval = T1
+        s.client[t].send_at = .Some(s.now + T1)
+    }
+}
+
+fn SipStack.transmit(mut s: SipStack, path: Path, move data: Vec<u8>) {
+    match path {
+        .Udp { to } => s.commands.push(.SendUdp { to, data: move data }),
+        .Stream { id } => {
+            let k = s.stream_index(id) ?? return
+            if s.streams[k].open { s.commands.push(.SendStream { stream: id, data: move data }) } else { s.streams[k].queue.push(move data) }
+        },
+    }
+}
+
+/// The entry of a host, which is looked up if it is new or old.
+fn SipStack.host(mut s: SipStack, name: str) -> u64 {
+    for i in 0..s.hosts.len() {
+        if s.hosts[i].name != name { continue }
+        if !s.hosts[i].asked && s.now >= s.hosts[i].until {
+            // What is known serves until the answer is there, unless it is a failure.
+            s.hosts[i].asked = true
+            s.hosts[i].failed = .None
+            s.commands.push(.Resolve { host: name.clone() })
+        }
+        return i
+    }
+    s.hosts.push(Host { name: name.clone() })
+    s.commands.push(.Resolve { host: name.clone() })
+    s.hosts.len() - 1
+}
+
+/// The answer to `SipCommand.Resolve`: the host's address, and ours towards it.
+pub fn SipStack.resolved(mut s: SipStack, host: str, answer: Option<(u32, u32)>, now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    for i in 0..s.hosts.len() {
+        if s.hosts[i].name != host { continue }
+        s.hosts[i].asked = false
+        s.hosts[i].until = now + HOST_TTL_NS
+        match answer {
+            .Some((ip, local)) => {
+                s.hosts[i].ip = .Some(ip)
+                s.hosts[i].local = local
+            },
+            .None => if s.hosts[i].ip.is_none() {
+                s.hosts[i].failed = .Some("could not resolve $host")
+                s.hosts[i].until = now + 5 * SEC
+            },
+        }
+    }
+    for t in 0..s.client.len() { s.route(t) }
+    for id in [c.id for c in s.calls] { s.prepare(id) }
+}
+
+fn SipStack.stream_index(s: SipStack, id: u64) -> Option<u64> {
+    for i in 0..s.streams.len() { if s.streams[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn SipStack.stream_to(mut s: SipStack, to: Endpoint, tls: bool, host: str) -> u64 {
+    for x in s.streams { if x.ours && x.to == to && x.tls == tls { return x.id } }
+    let id = s.next_stream
+    s.next_stream += 1
+    s.streams.push(Stream { id, to, tls, open: false, ours: true })
+    s.commands.push(.OpenStream { stream: id, to, tls, host: host.clone() })
+    id
+}
+
+/// A request got no answer, or could not be sent.
+fn SipStack.lost(mut s: SipStack, purpose: Purpose, why: str) {
+    match purpose {
+        .Register => s.register_failed(why),
+        .Invite { call } => {
+            let i = s.find(call) ?? return
+            if s.calls[i].phase is .Over { return }
+            s.fail_call(call, why)
+        },
+        .Refresh { call } => if s.find(call) is .Some(i) {
+            s.calls[i].refreshing = false
+            // The far end does not answer within the call, so it is gone (RFC 3261 12.2.1.2).
+            s.drop_call(call, why)
+        },
+        .Refer { call } => s.transfer_failed(call, why),
+        .Info { call } => s.after_info(call),
+        _ => {},
+    }
+}
+
+/// The far end is gone, and a BYE has nobody to go to.
+fn SipStack.drop_call(mut s: SipStack, id: u64, why: str) {
+    if s.find(id) is .Some(_) { s.close(id, why, false) }
+}
+
+/// An outgoing call ends without an answer. Ports `_watch_established` with `CallFailed.from_close_reason`.
+fn SipStack.fail_call(mut s: SipStack, id: u64, why: str) {
+    let i = s.find(id) ?? return
+    if s.calls[i].phase is .Over { return }
+    s.events.push(.Failed { line: s.calls[i].line, call: s.data(i), failure: failure_of(why) })
+    s.close(id, why, false)
+}
+
+/// Read `486 Busy Here` as the binding does.
+fn split_status(text: str) -> (Option<u64>, str) {
+    if text.len >= 3 && (text.len == 3 || text.byte(3) == ' ') {
+        let digits = true
+        for i in 0..3 { if !std.text.is_ascii_digit(text.byte(i)) { digits = false } }
+        if digits { return (.Some(std.text.parse_u64(text[..3]) ?? 0), if text.len > 4 { text[4..].clone() } else { "" }) }
+    }
+    (.None, text.clone())
+}
+
+fn failure_of(why: str) -> CallFailure {
+    let (status, reason) = split_status(why)
+    let error = match status { .Some(486) => "CallBusy", .Some(603) => "CallDeclined", _ => "CallFailed" }
+    CallFailure { error, message: "call failed: ${if why.is_empty() { "no reason given" } else { why.clone() }}", status, reason }
+}
+
+// Registration.
+
+fn SipStack.send_register(mut s: SipStack, expires: u64) {
+    s.registration.pending = true
+    s.registration.cseq += 1
+    let domain = Uri.parse("sip:${s.config.domain}") catch { _ => return }
+    let m = Message { method: "REGISTER", uri: domain.text() }
+    if s.outbound is .Some(o) { m.add("Route", "<${o.text()};lr>") }
+    m.add("Max-Forwards", "70")
+    m.add("To", "<${s.config.aor()}>")
+    m.add("From", "<${s.config.aor()}>;tag=${s.registration.tag}")
+    m.add("Call-ID", s.registration.call_id)
+    m.add("CSeq", "${s.registration.cseq} REGISTER")
+    m.add("User-Agent", AGENT)
+    m.add("Allow", ALLOW)
+    if s.config.instance_id.is_some() { m.add("Supported", "gruu,outbound,path") }
+    m.add("Expires", "$expires")
+    if s.registration.challenge.clone() is .Some(c) {
+        s.registration.answers += 1
+        let cnonce = s.random_hex()
+        m.add(if c.proxy { "Proxy-Authorization" } else { "Authorization" },
+            c.answer("REGISTER", m.uri, s.config.auth_user.clone() ?? s.config.user, s.config.password, cnonce, s.registration.answers))
+    }
+    let hop = if s.outbound is .Some(o) { o.clone() } else { domain.clone() }
+    s.send_request(move m, move hop, .Register, .None)
+}
+
+fn SipStack.register_failed(mut s: SipStack, why: str) {
+    s.registration.pending = false
+    if s.registration.leaving { return }
+    if s.registration.first_by.is_some() {
+        s.registration.first_by = .None
+        s.failed("registration failed: $why")
+        return
+    }
+    // As baresip: longer each time, and not all endpoints at once.
+    let secs = std.num.min(1800, 30 << std.num.min(s.registration.failures, 6))
+    s.registration.failures += 1
+    s.registration.next_at = .Some(s.now + secs * (500 + s.random_below(501)) * MS)
+}
+
+fn SipStack.register_answered(mut s: SipStack, m: Message) {
+    if m.status == 423 && m.header("Min-Expires") is .Some(text) && !s.registration.leaving {
+        let least = std.text.parse_u64(text) catch { _ => 0 }
+        if least > s.registration.interval {
+            s.registration.interval = least
+            s.send_register(least)
+            return
+        }
+    }
+    if m.status >= 300 {
+        s.register_failed("${m.status} ${m.reason}")
+        return
+    }
+    s.registration.pending = false
+    if s.registration.leaving { return }
+    let granted = s.registration.interval
+    if m.header("Expires") is .Some(text) { granted = std.text.parse_u64(text) catch { _ => granted } }
+    let mine = "sip:${s.config.user}@"
+    for c in m.all("Contact") {
+        let a = NameAddr.parse(c) catch { _ => continue }
+        if !a.uri.starts_with(mine) || !a.uri.contains(":${s.port}") { continue }
+        if param(a.params, "expires") is .Some(text) { granted = std.text.parse_u64(text) catch { _ => granted } }
+    }
+    s.registration.up = true
+    s.registration.failures = 0
+    s.registration.first_by = .None
+    s.registration.next_at = .Some(s.now + std.num.max(granted, 10) * 900 * MS)
+    s.registration.ping_at = s.now + UDP_KEEPALIVE_NS
+    s.announce()
+}
+
+// What arrives.
+
+/// The time as the endpoint last heard it.
+fn SipStack.time(s: SipStack) -> u64 { s.now }
+
+fn SipStack.set_time(mut s: SipStack, now: u64, wall_ns: u64) {
+    s.now = std.num.max(s.now, now)
+    s.wall_ns = wall_ns
+}
+
+/// A datagram came to the SIP socket.
+pub fn SipStack.receive_udp(mut s: SipStack, from: Endpoint, data: [u8], now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    let m = Message.decode(data) catch { _ => return }
+    s.receive(move m, .Udp { to: from }, from)
+}
+
+/// Bytes came on a stream.
+pub fn SipStack.receive_stream(mut s: SipStack, stream: u64, data: [u8], now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    let k = s.stream_index(stream) ?? return
+    let messages = s.streams[k].reader.feed(data) catch {
+        _ => {
+            s.commands.push(.CloseStream { stream })
+            s.stream_closed(stream, "not a SIP peer", now, wall_ns)
+            return
+        },
+    }
+    let from = s.streams[k].to
+    for m in move messages { s.receive(move m, .Stream { id: stream }, from) }
+}
+
+/// A stream asked for by `SipCommand.OpenStream` is up.
+pub fn SipStack.stream_open(mut s: SipStack, stream: u64, now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    let k = s.stream_index(stream) ?? return
+    s.streams[k].open = true
+    s.streams[k].ping_at = s.now + STREAM_KEEPALIVE_NS
+    for data in move std.mem.take(mut s.streams[k].queue) { s.commands.push(.SendStream { stream, data: move data }) }
+}
+
+/// Someone has connected to the SIP port. `id` counts from `ACCEPTED_STREAM`.
+pub fn SipStack.stream_accepted(mut s: SipStack, id: u64, from: Option<Endpoint>) {
+    s.streams.push(Stream { id, to: from ?? Endpoint { ip: 0, port: 0 }, tls: false, open: true, ours: false, ping_at: u64.MAX })
+}
+
+/// A stream is gone, or never came to be.
+pub fn SipStack.stream_closed(mut s: SipStack, stream: u64, why: str, now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    let k = s.stream_index(stream) ?? return
+    let _ = try s.streams.remove(k)
+    let hit: Vec<Purpose> = []
+    for t in 0..s.client.len() {
+        if s.client[t].done || s.client[t].path != .Some(Path.Stream { id: stream }) { continue }
+        s.client[t].done = true
+        hit.push(s.client[t].purpose)
+    }
+    for p in hit { s.lost(p, why) }
+    // Calls can only come in on the connection of the registration.
+    if s.registration.up && !s.registration.leaving && !s.registration.pending && !(s.config.transport is .Udp) { s.registration.next_at = .Some(s.now + SEC) }
+}
+
+fn SipStack.receive(mut s: SipStack, move m: Message, path: Path, from: Endpoint) {
+    for name in ["Via", "From", "To", "Call-ID", "CSeq"] { if m.header(name).is_none() { return } }
+    if m.is_request() { s.receive_request(move m, path, from) } else { s.receive_answer(move m) }
+}
+
+// Answers to requests of ours.
+
+fn SipStack.receive_answer(mut s: SipStack, move m: Message) {
+    let (branch, method) = (m.branch(), (m.cseq() ?? (0, "")).1)
+    let found: Option<u64> = .None
+    for t in 0..s.client.len() { if s.client[t].branch == branch && s.client[t].request.method == method { found = .Some(t) } }
+    let .Some(t) = found else {
+        if method == "INVITE" && m.status >= 200 && m.status < 300 { s.repeat_ack(m) }
+        return
+    }
+    let purpose = s.client[t].purpose
+    if m.status < 200 {
+        if s.client[t].done { return }
+        s.client[t].provisional = true
+        if method == "INVITE" {
+            s.client[t].send_at = .None
+            // An answer may take as long as people take; the call has its own limit.
+            s.client[t].over_at = s.now + 180 * SEC
+        }
+        if purpose is .Invite { call } { s.progress(call, m) }
+        return
+    }
+    if s.client[t].done {
+        // Our ACK was lost.
+        if method == "INVITE" && m.status >= 300 {
+            if s.client[t].path is .Some(path) { s.transmit(path, s.client[t].ack.clone()) }
+        } else if method == "INVITE" {
+            s.repeat_ack(m)
+        }
+        return
+    }
+    s.client[t].done = true
+    s.client[t].send_at = .None
+    s.client[t].over_at = s.now + if method == "INVITE" { 32 * SEC } else { T4 }
+    if method == "INVITE" && m.status >= 300 { s.ack_refusal(t, m) }
+    if (m.status == 401 || m.status == 407) && s.authenticate(t, m) { return }
+    match purpose {
+        .Register => s.register_answered(m),
+        .Invite { call } => if m.status < 300 { s.accepted(call, m) } else { s.fail_call(call, "${m.status} ${m.reason}") },
+        .Refresh { call } => s.refreshed(call, m),
+        .Refer { call } => if m.status >= 300 { s.transfer_failed(call, "${m.status} ${m.reason}") } else if (m.header("Refer-Sub") ?? "").lower() == "false" { s.transferred(call) },
+        .Info { call } => s.after_info(call),
+        _ => {},
+    }
+}
+
+/// Acknowledge a refusal, within the transaction of the INVITE.
+fn SipStack.ack_refusal(mut s: SipStack, t: u64, answer: Message) {
+    let invite = s.client[t].request.clone_message()
+    let m = Message { method: "ACK", uri: invite.uri.clone() }
+    for name in ["Via", "Route"] { for h in invite.headers { if h.name == name { m.headers.push(h.clone()) } } }
+    m.add("Max-Forwards", "70")
+    m.add("To", answer.header("To") ?? "")
+    for name in ["From", "Call-ID"] { m.add(name, invite.header(name) ?? "") }
+    m.add("CSeq", "${(invite.cseq() ?? (0, "")).0} ACK")
+    s.client[t].ack = m.encode()
+    if s.client[t].path is .Some(path) { s.transmit(path, s.client[t].ack.clone()) }
+}
+
+/// Send a request again with credentials. False if they do not help.
+fn SipStack.authenticate(mut s: SipStack, t: u64, answer: Message) -> bool {
+    let proxy = answer.status == 407
+    let (asks, gives) = if proxy { ("Proxy-Authenticate", "Proxy-Authorization") } else { ("WWW-Authenticate", "Authorization") }
+    let old = s.client[t].request.clone_message()
+    let (tries, purpose, hop, path) = (s.client[t].tries, s.client[t].purpose, s.client[t].next_hop.clone(), s.client[t].path)
+    if s.config.password.is_empty() || tries >= 4 { return false }
+    // A call that is given up needs no second INVITE.
+    if purpose is .Invite { call } && s.find(call) is .Some(i) && s.calls[i].phase is .Over { return false }
+    // Credentials sent unasked answer an earlier challenge, and that one may be out of date.
+    let known = old.header(gives).is_some() && tries > 0
+    for h in answer.headers {
+        if !h.name.eq_ignore_ascii_case(asks) { continue }
+        let c = Challenge.parse(h.value, proxy) ?? continue
+        if known && !c.stale { return false }
+        let cseq = (old.cseq() ?? (0, "")).0 + 1
+        let m = Message { method: old.method.clone(), uri: old.uri.clone(), body: old.body.clone() }
+        for x in old.headers {
+            match x.name { "Via" | "CSeq" | "Contact" => continue, _ => {} }
+            if x.name != gives { m.headers.push(x.clone()) }
+        }
+        m.add("CSeq", "$cseq ${old.method}")
+        let cnonce = s.random_hex()
+        m.add(gives, c.answer(old.method, old.uri, s.config.auth_user.clone() ?? s.config.user, s.config.password, cnonce, 1))
+        match purpose {
+            .Register => {
+                s.registration.cseq = cseq
+                s.registration.challenge = .Some(c.clone())
+                s.registration.answers = 1
+            },
+            .Invite { call } | .Refresh { call } => if s.find(call) is .Some(i) {
+                s.calls[i].cseq = cseq
+                s.calls[i].invite_cseq = cseq
+            },
+            _ => {
+                let id = old.header("Call-ID") ?? ""
+                for i in 0..s.calls.len() { if s.calls[i].sip_call_id == id { s.calls[i].cseq = std.num.max(s.calls[i].cseq, cseq) } }
+            },
+        }
+        s.send_request(move m, hop.clone(), purpose, path)
+        // The new request is the last one, whether it has gone out or waits.
+        let last = s.client.len() - 1
+        s.client[last].tries = tries + 1
+        return true
+    }
+    false
+}
+
+/// The far end works on our INVITE.
+fn SipStack.progress(mut s: SipStack, id: u64, m: Message) {
+    let i = s.find(id) ?? return
+    if s.calls[i].phase is .Over {
+        if s.calls[i].cancelled { s.cancel(id) }
+        return
+    }
+    if m.status == 100 { return }
+    // Sound before the answer, such as ringing.
+    if !m.body.is_empty() { let _ = s.take_answer(i, m) }
+    s.events.push(.Progress { line: s.calls[i].line, call: s.data(i) })
+}
+
+/// The far end has answered our INVITE.
+fn SipStack.accepted(mut s: SipStack, id: u64, m: Message) {
+    let i = s.find(id) ?? return
+    s.calls[i].to = m.header("To") ?? ""
+    s.calls[i].remote_tag = tag_of(s.calls[i].to)
+    s.learn_target(i, m)
+    let routes = m.all("Record-Route")
+    routes.reverse()
+    s.calls[i].routes = move routes
+    s.calls[i].replaces = supports(m, "replaces")
+    s.send_ack(i)
+    if s.calls[i].phase is .Over {
+        // It crossed our CANCEL.
+        s.bye(id)
+        return
+    }
+    s.calls[i].phase = .Up
+    s.calls[i].answered = true
+    s.calls[i].answered_at = .Some(s.now)
+    s.calls[i].media.heard_at = s.now
+    if !s.take_answer(i, m) {
+        s.events.push(.Failed { line: s.calls[i].line, call: s.data(i), failure: failure_of("the answer has no audio we can use") })
+        s.end_call(id, "the answer has no audio we can use", false)
+        return
+    }
+    s.events.push(.Answered { line: s.calls[i].line, call: s.data(i) })
+    s.look_established(id)
+}
+
+priv fn supports(m: Message, what: str) -> bool {
+    for v in m.all("Supported") { if v.eq_ignore_ascii_case(what) { return true } }
+    false
+}
+
+fn SipStack.learn_target(mut s: SipStack, i: u64, m: Message) {
+    let contacts = m.all("Contact")
+    if contacts.is_empty() { return }
+    let a = NameAddr.parse(contacts[0]) catch { _ => return }
+    let _ = Uri.parse(a.uri) catch { _ => return }
+    s.calls[i].target = a.uri.clone()
+}
+
+/// Acknowledge the answer to an INVITE of ours.
+fn SipStack.send_ack(mut s: SipStack, i: u64) {
+    let m = s.dialog_request(i, "ACK")
+    for h in s.calls[i].invite.headers { match h.name { "Authorization" | "Proxy-Authorization" => m.headers.push(h.clone()), _ => {} } }
+    let hop = s.next_hop(i) catch { _ => return }
+    let kind = hop.transport(s.config.transport)
+    let h = s.host(hop.host)
+    let ip = s.hosts[h].ip ?? Endpoint.parse_ip(hop.host) ?? {
+        // The address is not known yet. The far end repeats its answer until it is.
+        return
+    }
+    let to = Endpoint { ip, port: hop.port ?? kind.default_port() }
+    let path = if s.calls[i].path is .Some(.Stream { id }) && s.stream_index(id).is_some() { Path.Stream { id } } else if kind is .Udp { Path.Udp { to } } else { Path.Stream { id: s.stream_to(to, kind is .Tls, hop.host) } }
+    let shown = if path is .Udp { .. } { "UDP" } else if kind is .Tls { "TLS" } else { "TCP" }
+    m.headers.insert(0, pipecat.Header { name: "Via", value: "SIP/2.0/$shown ${ip_text(s.calls[i].local_ip)}:${s.port};branch=z9hG4bK${s.random_hex()};rport" }) catch { _ => {} }
+    s.calls[i].ack = m.encode()
+    s.transmit(path, s.calls[i].ack.clone())
+}
+
+/// The far end has not got our ACK.
+fn SipStack.repeat_ack(mut s: SipStack, m: Message) {
+    let (id, tag) = (m.header("Call-ID") ?? "", tag_of(m.header("From") ?? ""))
+    for i in 0..s.calls.len() { if s.calls[i].sip_call_id == id && s.calls[i].local_tag == tag && (m.cseq() ?? (0, "")).0 == s.calls[i].cseq { s.send_ack(i) } }
+}
+
+// Requests of the far end.
+
+priv fn server_key(m: Message, method: str) -> str { "${m.branch()} ${m.via_host()} $method" }
+
+fn SipStack.receive_request(mut s: SipStack, move m: Message, path: Path, from: Endpoint) {
+    let method = m.method.clone()
+    let key = server_key(m, if method == "ACK" { "INVITE" } else { method.clone() })
+    for t in 0..s.server.len() {
+        if s.server[t].key != key { continue }
+        if method == "ACK" { s.server[t].send_at = .None } else if !s.server[t].answer.is_empty() { s.transmit(s.server[t].path, s.server[t].answer.clone()) }
+        return
+    }
+    let own = s.dialog_of(m)
+    if method == "ACK" {
+        if own is .Some(id) { s.acknowledged(id, m) }
+        return
+    }
+    let from = from
+    if from.ip == 0 { from.ip = Endpoint.parse_ip(m.via_host().split(":")[0]) ?? 0 } else { s.note_source(mut m, ip_text(from.ip), from.port) }
+    let t = s.server.len()
+    let to_tag = tag_of(m.header("To") ?? "")
+    if to_tag.is_empty() { to_tag = s.random_hex() }
+    s.server.push(ServerTx { key: move key, request: move m, path, to_tag: move to_tag, over_at: s.now + 64 * T1 })
+    if method == "CANCEL" {
+        s.cancelled(t)
+        return
+    }
+    let required = s.server[t].request.all("Require")
+    if !required.is_empty() {
+        s.respond(t, 420, "Bad Extension", [pipecat.Header { name: "Unsupported", value: std.text.join(required, ", ") }], [])
+        return
+    }
+    if own is .Some(id) {
+        s.within_dialog(t, id)
+        return
+    }
+    if !tag_of(s.server[t].request.header("To") ?? "").is_empty() {
+        s.answer_plain(t, 481)
+        return
+    }
+    match method {
+        "INVITE" => s.ring(t, from),
+        "OPTIONS" => s.respond(t, 200, "OK", [pipecat.Header { name: "Allow", value: ALLOW.clone() }, pipecat.Header { name: "Accept", value: "application/sdp" }], []),
+        "BYE" | "INFO" | "UPDATE" | "REFER" | "NOTIFY" => s.answer_plain(t, 481),
+        _ => s.respond(t, 405, "Method Not Allowed", [pipecat.Header { name: "Allow", value: ALLOW.clone() }], []),
+    }
+}
+
+/// Note where a request really came from (RFC 3261 18.2.1 and RFC 3581).
+fn SipStack.note_source(s: SipStack, mut m: Message, ip: str, port: u64) {
+    for i in 0..m.headers.len() {
+        if !m.headers[i].name.eq_ignore_ascii_case("Via") { continue }
+        let vias = split_outside(m.headers[i].value, ',')
+        let first = vias[0].clone()
+        if m.via_params_has("rport") { first = first.replace(";rport", ";rport=$port") }
+        vias[0] = "$first;received=$ip"
+        m.headers[i].value = std.text.join(vias, ", ")
+        return
+    }
+}
+
+/// Whether the topmost Via has a parameter without a value.
+priv fn Message.via_params_has(m: Message, name: str) -> bool {
+    for p in m.via_params() { if p.name.eq_ignore_ascii_case(name) && p.value.is_none() { return true } }
+    false
+}
+
+/// The call whose dialog a request belongs to.
+fn SipStack.dialog_of(s: SipStack, m: Message) -> Option<u64> {
+    let (id, ours, theirs) = (m.header("Call-ID") ?? "", tag_of(m.header("To") ?? ""), tag_of(m.header("From") ?? ""))
+    if ours.is_empty() { return .None }
+    for c in s.calls { if c.sip_call_id == id && c.local_tag == ours && (c.remote_tag == theirs) { return .Some(c.id) } }
+    .None
+}
+
+fn SipStack.answer_plain(mut s: SipStack, t: u64, status: u64) { s.respond(t, status, reason_phrase(status), [], []) }
+
+/// Answer a request of the far end.
+fn SipStack.respond(mut s: SipStack, t: u64, status: u64, reason: str, headers: Vec<pipecat.Header>, body: Vec<u8>) {
+    let m = Message { status, reason: reason.clone(), body: body.clone() }
+    let request = s.server[t].request.clone_message()
+    for h in request.headers {
+        match h.name.lower() {
+            "via" | "from" | "call-id" | "cseq" => m.headers.push(h.clone()),
+            "record-route" => if status < 300 { m.headers.push(h.clone()) },
+            "to" => m.headers.push(pipecat.Header { name: "To", value: if tag_of(h.value).is_empty() && status > 100 { "${h.value};tag=${s.server[t].to_tag}" } else { h.value.clone() } }),
+            _ => {},
+        }
+    }
+    m.add("Server", AGENT)
+    for h in headers { m.headers.push(h.clone()) }
+    let data = m.encode()
+    let path = s.server[t].path
+    s.server[t].answer = data.clone()
+    s.server[t].status = status
+    s.transmit(path, move data)
+    if request.method != "INVITE" || status < 200 { return }
+    s.server[t].over_at = s.now + 64 * T1
+    // An answer that is accepted is repeated until the ACK comes, whatever it travels on.
+    if status < 300 || path is .Udp { .. } {
+        s.server[t].interval = T1
+        s.server[t].send_at = .Some(s.now + T1)
+    }
+}
+
+/// The transaction of a call's INVITE from the far end that has no final answer.
+fn SipStack.open_invite(s: SipStack, id: u64) -> Option<u64> {
+    let i = s.find(id) ?? return .None
+    for t in 0..s.server.len() {
+        let r = s.server[t].view_tx()
+        if r.request.method == "INVITE" && r.status < 200 && r.request.header("Call-ID") == .Some(s.calls[i].sip_call_id.clone()) && tag_of(r.request.header("From") ?? "") == s.calls[i].remote_tag { return .Some(t) }
+    }
+    .None
+}
+
+priv fn ServerTx.view_tx(t: ServerTx) -> view ServerTx from { t } { t }
+
+fn SipStack.refuse(mut s: SipStack, id: u64, status: u64, reason: str, headers: Vec<pipecat.Header>) {
+    if s.open_invite(id) is .Some(t) { s.respond(t, status, reason, headers, []) }
+}
+
+/// A new call comes in.
+fn SipStack.ring(mut s: SipStack, t: u64, from: Endpoint) {
+    let m = s.server[t].request.clone_message()
+    if s.closing_by.is_some() || s.port == 0 {
+        s.answer_plain(t, 503)
+        return
+    }
+    let called = Uri.parse(m.uri) catch { _ => {
+        s.answer_plain(t, 416)
+        return
+    } }
+    // A trunk calls the numbers it has, so any user is for us without a registration.
+    if s.config.reg_interval > 0 && called.user != s.config.user {
+        s.answer_plain(t, 404)
+        return
+    }
+    let live: u64 = 0
+    for c in s.calls { if !(c.phase is .Over) { live += 1 } }
+    let line: Option<u64> = .None
+    for i in 0..s.lines.len() { if line.is_none() && s.lines[i].connected && s.lines[i].route_inbound && s.lines[i].call.is_none() { line = .Some(i) } }
+    let .Some(line) = line else {
+        s.answer_plain(t, 486)
+        return
+    }
+    if s.config.max_concurrent_calls is .Some(most) && live >= most {
+        s.answer_plain(t, 486)
+        return
+    }
+    let offer: Option<Sdp> = .None
+    let index: u64 = 0
+    if !m.body.is_empty() {
+        let read = s.read_offer(m.body) ?? {
+            s.answer_plain(t, 488)
+            return
+        }
+        index = read.1
+        offer = .Some(read.0)
+    }
+    let caller = NameAddr.parse(m.header("From") ?? "") catch { _ => {
+        s.answer_plain(t, 400)
+        return
+    } }
+    let i = s.new_call(line, true, caller.uri, m.header("Call-ID") ?? "")
+    s.calls[i].from = "${m.header("To") ?? ""};tag=${s.calls[i].local_tag}"
+    s.calls[i].to = m.header("From") ?? ""
+    s.calls[i].remote_tag = tag_of(s.calls[i].to)
+    s.calls[i].target = caller.uri.clone()
+    s.learn_target(i, m)
+    s.calls[i].routes = m.all("Record-Route")
+    s.calls[i].remote_cseq = (m.cseq() ?? (0, "")).0
+    s.calls[i].replaces = supports(m, "replaces")
+    s.calls[i].path = .Some(s.server[t].path)
+    s.calls[i].offer = move offer
+    s.calls[i].offer_index = index
+    s.server[t].to_tag = s.calls[i].local_tag.clone()
+    s.server[t].over_at = u64.MAX
+    for name in s.config.expose_headers { if m.header(name) is .Some(v) { s.calls[i].exposed.push((name.clone(), v.clone())) } }
+    let id = s.calls[i].id
+    if s.server[t].path is .Stream { id } { if s.stream_index(id) is .Some(k) && s.streams[k].to.ip == 0 { s.streams[k].to.ip = from.ip } }
+    let _ = s.host(ip_text(from.ip))
+    s.prepare(id)
+    s.respond(t, 180, "Ringing", [pipecat.Header { name: "Allow", value: ALLOW.clone() }], [])
+    s.events.push(.Incoming { line, call: s.data(i) })
+}
+
+/// Read an offer. `.None` if there is nothing in it we can take: no audio, no common codec, or no
+/// encryption where there must be.
+fn SipStack.read_offer(s: SipStack, body: Vec<u8>) -> Option<(Sdp, u64)> {
+    let sdp = Sdp.parse(body.view_of()) catch { _ => return .None }
+    let index = sdp.audio_index() ?? return .None
+    let a = sdp.audio(index) catch { _ => return .None }
+    if common_formats(a.formats, s.config.audio_codecs).is_empty() { return .None }
+    if a.secure && a.crypto.is_empty() || !a.secure && s.config.media_encryption is .Srtp { return .None }
+    .Some((move sdp, index))
+}
+
+fn SipStack.cancelled(mut s: SipStack, t: u64) {
+    let key = server_key(s.server[t].request, "INVITE")
+    let found = false
+    let hit: Option<u64> = .None
+    for k in 0..s.server.len() {
+        if s.server[k].key != key { continue }
+        found = true
+        if s.server[k].status >= 200 { continue }
+        let (id, tag) = (s.server[k].request.header("Call-ID") ?? "", s.server[k].to_tag.clone())
+        for c in s.calls { if c.sip_call_id == id && c.local_tag == tag { hit = .Some(c.id) } }
+    }
+    s.answer_plain(t, if found { 200 } else { 481 })
+    if hit is .Some(id) {
+        s.refuse(id, 487, "Request Terminated", [])
+        s.close(id, REMOTE_HANGUP, false)
+    }
+}
+
+/// The far end has our answer to its INVITE.
+fn SipStack.acknowledged(mut s: SipStack, id: u64, m: Message) {
+    let i = s.find(id) ?? return
+    let number = (m.cseq() ?? (0, "")).0
+    for t in 0..s.server.len() {
+        if s.server[t].request.method == "INVITE" && (s.server[t].request.cseq() ?? (0, "")).0 == number && s.server[t].to_tag == s.calls[i].local_tag { s.server[t].send_at = .None }
+    }
+    if s.calls[i].bye_wanted {
+        s.bye(id)
+        return
+    }
+    if !(s.calls[i].phase is .Accepted) { return }
+    s.calls[i].phase = .Up
+    s.calls[i].media.heard_at = s.now
+    // Without an offer in the INVITE, the ACK has the answer to ours.
+    if s.calls[i].offer.is_none() && !s.take_answer(i, m) { s.end_call(id, "the answer has no audio we can use", false) }
+}
+
+/// A request within a call.
+fn SipStack.within_dialog(mut s: SipStack, t: u64, id: u64) {
+    let i = s.find(id) ?? return
+    let m = s.server[t].request.clone_message()
+    let number = (m.cseq() ?? (0, "")).0
+    if number < s.calls[i].remote_cseq {
+        s.answer_plain(t, 500)
+        return
+    }
+    s.calls[i].remote_cseq = number
+    let over = s.calls[i].phase is .Over
+    match m.method {
+        "BYE" => {
+            let headers = s.calls[i].close_headers.clone()
+            s.respond(t, 200, "OK", headers, [])
+            s.calls[i].bye_wanted = false
+            for k in 0..s.server.len() { if s.server[k].to_tag == s.calls[i].local_tag && s.server[k].status >= 200 { s.server[k].send_at = .None } }
+            if s.calls[i].phase is .Ringing { s.refuse(id, 487, "Request Terminated", []) }
+            s.close(id, REMOTE_HANGUP, false)
+        },
+        _ => if over { s.answer_plain(t, 481) } else {
+            match m.method {
+                "INVITE" => s.renegotiate(t, id, m),
+                "UPDATE" => if m.body.is_empty() { s.answer_plain(t, 200) } else { s.renegotiate(t, id, m) },
+                "INFO" => s.take_info(t, id, m),
+                "OPTIONS" => s.respond(t, 200, "OK", [pipecat.Header { name: "Allow", value: ALLOW.clone() }], []),
+                "REFER" => s.referred(t, id, m),
+                "NOTIFY" => {
+                    s.answer_plain(t, 200)
+                    s.notified(id, m)
+                },
+                _ => s.respond(t, 405, "Method Not Allowed", [pipecat.Header { name: "Allow", value: ALLOW.clone() }], []),
+            }
+        },
+    }
+}
+
+/// The far end changes the session: a re-INVITE or an UPDATE.
+fn SipStack.renegotiate(mut s: SipStack, t: u64, id: u64, m: Message) {
+    let i = s.find(id) ?? return
+    if !(s.calls[i].phase is .Up) || s.calls[i].refreshing {
+        s.answer_plain(t, 491)
+        return
+    }
+    if m.body.is_empty() {
+        // It asks for an offer. The one we have stands.
+        s.calls[i].offer = .None
+        s.learn_target(i, m)
+        s.server[t].to_tag = s.calls[i].local_tag.clone()
+        let body = std.bytes.of_str(s.write_session(i, .None))
+        s.respond(t, 200, "OK", s.session_headers(i), body)
+        return
+    }
+    let .Some((sdp, index)) = s.read_offer(m.body) else {
+        s.answer_plain(t, 488)
+        return
+    }
+    let a = sdp.audio(index) catch { _ => return }
+    s.learn_target(i, m)
+    s.server[t].to_tag = s.calls[i].local_tag.clone()
+    let restarted = s.take_session(i, a, true)
+    let answer = s.write_session(i, .Some((sdp, index)))
+    s.respond(t, 200, "OK", s.session_headers(i), std.bytes.of_str(answer))
+    s.look_at_hold(i, a.direction)
+    if s.calls[i].established { s.events.push(.Renegotiated { line: s.calls[i].line, call: s.data(i), offer: true }) }
+    if restarted { s.events.push(.MediaRestarted { line: s.calls[i].line }) }
+}
+
+fn SipStack.look_at_hold(mut s: SipStack, i: u64, theirs: Direction) {
+    let on = !theirs.recv
+    if on == s.calls[i].remote_hold { return }
+    s.calls[i].remote_hold = on
+    s.events.push(.RemoteHold { line: s.calls[i].line, call: s.data(i), on })
+}
+
+fn SipStack.session_headers(s: SipStack, i: u64) -> Vec<pipecat.Header> {
+    let kind = match s.calls[i].path { .Some(.Stream { id }) => if s.stream_index(id) is .Some(k) && s.streams[k].tls { SipTransportKind.Tls } else { SipTransportKind.Tcp }, _ => SipTransportKind.Udp }
+    [
+        pipecat.Header { name: "Contact", value: s.contact(s.calls[i].local_ip, kind) }, pipecat.Header { name: "Allow", value: ALLOW.clone() },
+        pipecat.Header { name: "Content-Type", value: "application/sdp" },
+    ]
+}
+
+fn SipStack.take_info(mut s: SipStack, t: u64, id: u64, m: Message) {
+    let i = s.find(id) ?? return
+    if m.body.len() > INFO_LIMIT {
+        s.answer_plain(t, 488)
+        return
+    }
+    s.answer_plain(t, 200)
+    let (line, session_id, kind) = (s.calls[i].line, "$id", (m.header("Content-Type") ?? "").trim())
+    let bare = kind.split(";")[0].trim().lower()
+    if bare == "application/dtmf-relay" || bare == "application/dtmf" {
+        let text = std.text.from_utf8_lossy(m.body)
+        let key = if bare == "application/dtmf" { text.trim().upper() } else { "" }
+        for raw in text.split("\n") {
+            let parts = raw.splitn("=", 2)
+            if parts.len() == 2 && parts[0].trim().lower() == "signal" { key = parts[1].trim().upper() }
+        }
+        // Some write 10 and 11 for the last two.
+        if key == "10" { key = "*" } else if key == "11" { key = "#" }
+        if dtmf_event(key).is_some() { s.events.push(.Dtmf { line, session_id: move session_id, key: move key }) }
+        return
+    }
+    s.events.push(.Info { line, session_id: move session_id, content_type: move kind, body: m.body.clone() })
+}
+
+/// The far end asks this call to go elsewhere. A bridged call has another party on it, so it is refused;
+/// otherwise nothing happens, as upstream.
+fn SipStack.referred(mut s: SipStack, t: u64, id: u64, m: Message) {
+    let i = s.find(id) ?? return
+    if m.header("Refer-To").is_none() {
+        s.answer_plain(t, 400)
+        return
+    }
+    let refused = s.calls[i].media.bridged.is_some()
+    s.respond(t, 202, "Accepted", [pipecat.Header { name: "Contact", value: s.contact(s.calls[i].local_ip, s.config.transport) }], [])
+    let n = s.dialog_request(i, "NOTIFY")
+    n.add("Event", "refer")
+    n.add("Subscription-State", if refused { "terminated;reason=noresource" } else { "active;expires=60" })
+    n.add("Content-Type", "message/sipfrag;version=2.0")
+    n.body = std.bytes.of_str(if refused { "SIP/2.0 603 Decline\r\n" } else { "SIP/2.0 100 Trying\r\n" })
+    s.send_in_dialog(i, move n, .Notify)
+}
+
+/// The far end tells how its call to a transfer's target goes.
+fn SipStack.notified(mut s: SipStack, id: u64, m: Message) {
+    let i = s.find(id) ?? return
+    if s.calls[i].transfer.is_none() || !(m.header("Event") ?? "").lower().starts_with("refer") { return }
+    let text = std.text.from_utf8_lossy(m.body)
+    let line = text.split("\n")[0].trim()
+    let words = line.splitn(" ", 3)
+    let status = if words.len() >= 2 && words[0].upper() == "SIP/2.0" { std.text.parse_u64(words[1]) catch { _ => 0 } } else { 0 }
+    if status >= 300 {
+        s.transfer_failed(id, "$status ${if words.len() > 2 { words[2].clone() } else { reason_phrase(status) }}")
+    } else if status >= 200 {
+        s.transferred(id)
+    } else if (m.header("Subscription-State") ?? "").lower().starts_with("terminated") {
+        s.transfer_failed(id, "no reason given")
+    }
+}
+
+fn SipStack.transferred(mut s: SipStack, id: u64) {
+    if s.find(id) is .Some(i) && s.calls[i].transfer.is_some() { s.end_call(id, TRANSFERRED, true) }
+}
+
+fn SipStack.transfer_failed(mut s: SipStack, id: u64, why: str) {
+    let i = s.find(id) ?? return
+    if s.calls[i].transfer.is_none() { return }
+    s.calls[i].transfer = .None
+    let (status, _) = split_status(why)
+    s.events.push(.TransferFailed { line: s.calls[i].line, session_id: "$id", message: "transfer failed: $why", status })
+}
+
+// Sessions.
+
+/// Go on with a call that waits for an address or for its ports.
+fn SipStack.prepare(mut s: SipStack, id: u64) {
+    let i = s.find(id) ?? return
+    let phase = s.calls[i].phase
+    if !(phase is .Preparing | .Ringing) { return }
+    let host = if s.calls[i].incoming {
+        match s.calls[i].path { .Some(.Udp { to }) => ip_text(to.ip), .Some(.Stream { id }) => if s.stream_index(id) is .Some(k) { ip_text(s.streams[k].to.ip) } else { return }, .None => return }
+    } else {
+        let hop = s.next_hop(i) catch { e => {
+            s.fail_call(id, e.message)
+            return
+        } }
+        hop.host.clone()
+    }
+    let h = s.host(host)
+    if s.hosts[h].failed is .Some(why) {
+        let why = why.clone()
+        if phase is .Preparing { s.fail_call(id, why) }
+        return
+    }
+    if s.hosts[h].ip.is_none() { return }
+    s.calls[i].local_ip = s.hosts[h].local
+    if s.calls[i].ports.is_none() {
+        s.calls[i].ports = .Some(0)
+        s.commands.push(.OpenMedia { call: id, ip: s.calls[i].local_ip })
+        return
+    }
+    if s.calls[i].ports == .Some(0) { return }
+    if s.nat.is_some() && (s.calls[i].mapped[0].is_none() || s.calls[i].mapped[1].is_none()) {
+        s.ask_stun(id)
+        return
+    }
+    if phase is .Preparing { s.send_invite(i) } else if s.calls[i].answer_wanted { s.accept(i) }
+}
+
+/// The answer to `SipCommand.OpenMedia`: the lower port, or `.None` if there is none to be had.
+pub fn SipStack.media_opened(mut s: SipStack, call: u64, port: Option<u64>, now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    let i = s.find(call) ?? return
+    if s.calls[i].phase is .Over { return }
+    let .Some(p) = port else {
+        s.calls[i].ports = .None
+        if s.calls[i].incoming {
+            s.refuse(call, 500, "Server Internal Error", [])
+            s.close(call, "no media ports", false)
+        } else {
+            s.fail_call(call, "no media ports")
+        }
+        return
+    }
+    s.calls[i].ports = .Some(p)
+    s.prepare(call)
+}
+
+/// Ask the STUN server how the call's ports look from outside. Ports `medianat=stun`.
+fn SipStack.ask_stun(mut s: SipStack, id: u64) {
+    let i = s.find(id) ?? return
+    let .Some((host, port)) = s.nat.clone() else { return }
+    if s.now < s.calls[i].stun_at { return }
+    let h = s.host(host)
+    if s.hosts[h].failed is .Some(why) {
+        let why = "medianat: $why"
+        s.fail_media(id, why)
+        return
+    }
+    let .Some(ip) = s.hosts[h].ip else { return }
+    if s.calls[i].stun_tries >= 7 {
+        s.fail_media(id, "medianat: the STUN server does not answer")
+        return
+    }
+    if s.calls[i].stun_id.is_empty() { s.calls[i].stun_id = s.random(12) }
+    for n in 0..2 {
+        if s.calls[i].mapped[n].is_some() { continue }
+        let data: Vec<u8> = [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]
+        data.push_bytes(s.calls[i].stun_id)
+        data[8] = n.to_u8()
+        s.commands.push(.SendMedia { call: id, rtcp: n == 1, to: Endpoint { ip, port }, data: move data })
+    }
+    s.calls[i].stun_at = s.now + (500 * MS << std.num.min(s.calls[i].stun_tries, 2))
+    s.calls[i].stun_tries += 1
+}
+
+fn SipStack.fail_media(mut s: SipStack, id: u64, why: str) {
+    let i = s.find(id) ?? return
+    if s.calls[i].incoming {
+        s.refuse(id, 500, "Server Internal Error", [])
+        s.close(id, why, false)
+    } else {
+        s.fail_call(id, why)
+    }
+}
+
+/// The mapped address in the answer of a STUN server.
+fn read_stun(data: [u8], id: [u8]) -> Option<(u64, Endpoint)> {
+    if data.len < 20 || be16(data, 0) != 0x0101 || be32(data, 4) != 0x2112_a442 || id.len != 12 { return .None }
+    for k in 1..12 { if data[8 + k] != id[k] { return .None } }
+    let at: u64 = 20
+    while at + 4 <= data.len {
+        let (kind, len) = (be16(data, at), be16(data, at + 2).to_u64())
+        if at + 4 + len > data.len { return .None }
+        if len >= 8 && data[at + 5] == 1 && (kind == 0x0020 || kind == 0x0001) {
+            let (port, ip) = (be16(data, at + 6), be32(data, at + 8))
+            if kind == 0x0020 { return .Some((data[8].to_u64(), Endpoint { ip: ip ^ 0x2112_a442, port: (port ^ 0x2112).to_u64() })) }
+            return .Some((data[8].to_u64(), Endpoint { ip, port: port.to_u64() }))
+        }
+        at += 4 + (len + 3) / 4 * 4
+    }
+    .None
+}
+
+/// Our side of the audio as we describe it.
+fn SipStack.our_side(s: SipStack, i: u64) -> AudioSide {
+    let own = Endpoint { ip: s.calls[i].local_ip, port: s.calls[i].ports ?? 0 }
+    let at = s.calls[i].mapped[0] ?? own
+    let out = AudioSide { address: ip_text(at.ip), port: at.port, formats: offered_formats(s.config.audio_codecs), events: .Some(TELEPHONE_EVENT) }
+    out.direction = Direction { send: true, recv: !s.calls[i].hold }
+    if s.calls[i].mapped[1] is .Some(m) && m.port != at.port + 1 { out.rtcp_port = .Some(m.port) }
+    out
+}
+
+/// Describe the session: as an offer, or as the answer to one.
+fn SipStack.write_session(mut s: SipStack, i: u64, offer: Option<(Sdp, u64)>) -> str {
+    let a = s.our_side(i)
+    let origin = Origin { session: s.calls[i].session, version: s.calls[i].version, ssrc: s.calls[i].media.ssrc, cname: s.config.aor() }
+    s.calls[i].version += 1
+    let .Some((sdp, index)) = offer else {
+        a.secure = s.config.media_encryption is .Srtp || !s.calls[i].media.rx_srtp.is_empty()
+        if a.secure && s.calls[i].crypto.is_empty() { s.calls[i].crypto = [CryptoLine { tag: 1, suite: .AesCm80, key: s.random(SRTP_KEY_LEN) }] }
+        a.crypto = s.calls[i].crypto.clone()
+        a.rtcp_mux = false
+        return write_offer(a, origin)
+    }
+    let theirs = sdp.audio(index) catch { _ => return "" }
+    a.formats = common_formats(theirs.formats, s.config.audio_codecs)
+    a.events = theirs.events
+    a.secure = theirs.secure
+    a.crypto = s.calls[i].crypto.clone()
+    a.rtcp_mux = theirs.rtcp_mux
+    a.direction = s.calls[i].media.direction
+    write_answer(sdp, index, a, origin)
+}
+
+/// Take what the far end describes. True if the audio has another format than before.
+fn SipStack.take_session(mut s: SipStack, i: u64, theirs: AudioSide, offered: bool) -> bool {
+    let formats = common_formats(theirs.formats, s.config.audio_codecs)
+    if formats.is_empty() { return false }
+    let ip = Endpoint.parse_ip(theirs.address) ?? 0
+    s.calls[i].media.remote = if ip == 0 || theirs.port == 0 { .None } else { .Some(Endpoint { ip, port: theirs.port }) }
+    s.calls[i].media.remote_rtcp = if ip == 0 || theirs.port == 0 { .None } else { .Some(Endpoint { ip, port: theirs.rtcp_port ?? theirs.port + 1 }) }
+    s.calls[i].media.mux = theirs.rtcp_mux && offered
+    s.calls[i].media.events_rx = .Some(TELEPHONE_EVENT)
+    s.calls[i].media.direction = Direction { send: theirs.direction.recv, recv: theirs.direction.send && !s.calls[i].hold }
+    if theirs.secure && !theirs.crypto.is_empty() {
+        let line = theirs.crypto[0].clone()
+        if !offered { for c in theirs.crypto { if !s.calls[i].crypto.is_empty() && c.tag == s.calls[i].crypto[0].tag { line = c.clone() } } }
+        if s.calls[i].crypto.is_empty() || s.calls[i].crypto[0].suite != line.suite {
+            s.calls[i].crypto = [CryptoLine { tag: line.tag, suite: line.suite, key: s.random(SRTP_KEY_LEN) }]
+            s.calls[i].media.tx_srtp.clear()
+        } else if offered {
+            s.calls[i].crypto[0].tag = line.tag
+        }
+        if s.calls[i].media.tx_srtp.is_empty() { s.calls[i].media.tx_srtp = [SrtpContext.new(line.suite, s.calls[i].crypto[0].key.view_of()) catch { _ => return false }] }
+        if s.calls[i].media.rx_srtp.is_empty() || s.calls[i].media.rx_key != line.key {
+            s.calls[i].media.rx_srtp = [SrtpContext.new(line.suite, line.key.view_of()) catch { _ => return false }]
+            s.calls[i].media.rx_key = line.key.clone()
+        }
+    } else {
+        s.calls[i].media.tx_srtp.clear()
+        s.calls[i].media.rx_srtp.clear()
+    }
+    let first = formats[0]
+    s.calls[i].media.agree(first, move formats, theirs.events, s.now)
+}
+
+/// Take the far end's answer to an offer of ours. False if there is nothing in it we can use.
+fn SipStack.take_answer(mut s: SipStack, i: u64, m: Message) -> bool {
+    if m.body.is_empty() { return s.calls[i].media.live }
+    let sdp = Sdp.parse(m.body.view_of()) catch { _ => return false }
+    let index = sdp.audio_index() ?? return false
+    let a = sdp.audio(index) catch { _ => return false }
+    if common_formats(a.formats, s.config.audio_codecs).is_empty() { return false }
+    if s.calls[i].crypto.is_empty() == a.secure || a.secure && a.crypto.is_empty() { return false }
+    let restarted = s.take_session(i, a, false)
+    if s.calls[i].established {
+        s.events.push(.Renegotiated { line: s.calls[i].line, call: s.data(i), offer: false })
+        if restarted { s.events.push(.MediaRestarted { line: s.calls[i].line }) }
+    }
+    true
+}
+
+fn SipStack.send_invite(mut s: SipStack, i: u64) {
+    let own = std.mem.take(mut s.calls[i].invite.headers)
+    let body = s.write_session(i, .None)
+    let m = s.dialog_request(i, "INVITE")
+    m.add("Allow", ALLOW)
+    m.add("Supported", "norefersub")
+    m.headers.append_move(move own)
+    m.add("Content-Type", "application/sdp")
+    m.body = std.bytes.of_str(body)
+    s.calls[i].phase = .Calling
+    s.calls[i].invite_cseq = s.calls[i].cseq
+    s.send_in_dialog(i, move m, .Invite { call: s.calls[i].id })
+}
+
+/// Send the 200 that answers a call.
+fn SipStack.accept(mut s: SipStack, i: u64) {
+    let id = s.calls[i].id
+    let t = s.open_invite(id) ?? return
+    s.calls[i].answer_wanted = false
+    s.calls[i].phase = .Accepted
+    let offer: Option<(Sdp, u64)> = .None
+    if s.calls[i].offer is .Some(sdp) {
+        let index = s.calls[i].offer_index
+        let a = sdp.audio(index) catch { _ => return }
+        offer = .Some((sdp.clone_sdp(), index))
+        let _ = s.take_session(i, a, true)
+        s.calls[i].remote_hold = !a.direction.recv
+    }
+    let body = s.write_session(i, offer)
+    let headers = s.session_headers(i)
+    headers.push(pipecat.Header { name: "Supported", value: "norefersub" })
+    s.respond(t, 200, "OK", headers, std.bytes.of_str(body))
+}
+
+priv fn Sdp.clone_sdp(s: Sdp) -> Sdp {
+    let media: Vec<MediaLine> = []
+    for m in s.media { media.push(MediaLine { kind: m.kind.clone(), port: m.port, proto: m.proto.clone(), formats: m.formats.clone(), address: m.address.clone(), attributes: m.attributes.clone() }) }
+    Sdp { address: s.address.clone(), attributes: s.attributes.clone(), media: move media }
+}
+
+/// Send the re-INVITE that a hold or its end needs, if none is under way.
+fn SipStack.refresh(mut s: SipStack, id: u64) {
+    let i = s.find(id) ?? return
+    if !s.calls[i].refresh_wanted || s.calls[i].refreshing || s.now < s.calls[i].refresh_at || !(s.calls[i].phase is .Up) { return }
+    // One of the far end's may be waiting for its ACK.
+    for t in s.server { if t.request.method == "INVITE" && t.to_tag == s.calls[i].local_tag && t.send_at.is_some() { return } }
+    s.calls[i].refresh_wanted = false
+    s.calls[i].refreshing = true
+    s.calls[i].media.heard_at = s.now
+    let body = s.write_session(i, .None)
+    let m = s.dialog_request(i, "INVITE")
+    m.add("Allow", ALLOW)
+    m.add("Content-Type", "application/sdp")
+    m.body = std.bytes.of_str(body)
+    s.calls[i].invite_cseq = s.calls[i].cseq
+    s.send_in_dialog(i, move m, .Refresh { call: id })
+}
+
+fn SipStack.refreshed(mut s: SipStack, id: u64, m: Message) {
+    let i = s.find(id) ?? return
+    s.calls[i].refreshing = false
+    if m.status < 300 {
+        s.learn_target(i, m)
+        s.send_ack(i)
+        if s.calls[i].phase is .Over { return }
+        let _ = s.take_answer(i, m)
+        s.refresh(id)
+        return
+    }
+    match m.status {
+        // Both sides asked at once, so one of them waits longer.
+        491 => {
+            s.calls[i].refresh_wanted = true
+            s.calls[i].refresh_at = s.now + if s.calls[i].incoming { s.random_below(200) * 10 * MS } else { (210 + s.random_below(190)) * 10 * MS }
+        },
+        408 | 481 => s.drop_call(id, "${m.status} ${m.reason}"),
+        _ => {},
+    }
+}
+
+/// Audio flows and the call is answered: now it is one for the application. Ports `_maybe_emit_connected`.
+fn SipStack.look_established(mut s: SipStack, id: u64) {
+    let i = s.find(id) ?? return
+    if s.calls[i].established || !s.calls[i].answered || !s.calls[i].media.flowing || s.calls[i].phase is .Over { return }
+    s.calls[i].established = true
+    s.events.push(.Established { line: s.calls[i].line, call: s.data(i) })
+}
+
+// Media.
+
+/// A packet came to a port of a call's media.
+pub fn SipStack.receive_media(mut s: SipStack, call: u64, rtcp: bool, data: [u8], now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    let i = s.find(call) ?? return
+    if s.calls[i].phase is .Over || data.is_empty() { return }
+    if data[0] < 4 {
+        if read_stun(data, s.calls[i].stun_id.view_of()) is .Some((n, at)) && n < 2 && s.calls[i].mapped[n].is_none() {
+            s.calls[i].mapped[n] = .Some(at)
+            s.prepare(call)
+        }
+        return
+    }
+    if rtcp && !is_rtcp(data) { return }
+    let keys = s.calls[i].media.receive(data, s.now, wall_ns)
+    let line = s.calls[i].line
+    for key in keys { s.events.push(.Dtmf { line, session_id: "$call", key: key.clone() }) }
+    s.play(i)
+    s.look_established(call)
+}
+
+/// Let the jitter buffer out, to the application or to the other call.
+fn SipStack.play(mut s: SipStack, i: u64) {
+    let fresh = s.calls[i].media.play(s.now)
+    if fresh.is_empty() { return }
+    let .Some(other) = s.calls[i].media.bridged else { return }
+    let k = s.find(other) ?? return
+    let (rate, channels) = (s.calls[i].media.codec.rate(), s.calls[i].media.codec.channels())
+    s.calls[k].media.carry(fresh.view_of(), rate, channels)
+}
+
+fn SipStack.send_media(mut s: SipStack, call: u64, move out: Vec<Outgoing>) {
+    for o in move out {
+        let Outgoing { rtcp, to, data } = move o
+        s.commands.push(.SendMedia { call, rtcp, to, data: move data })
+    }
+}
+
+fn SipStack.send_info_digit(mut s: SipStack, id: u64) {
+    let i = s.find(id) ?? return
+    if s.now < s.calls[i].info_at || !(s.calls[i].phase is .Up) { return }
+    for c in s.client { if c.purpose == (Purpose.Info { call: id }) && !c.done { return } }
+    let key = s.calls[i].info_digits.pop_front() ?? return
+    s.calls[i].info_at = s.now + 220 * MS
+    let m = s.dialog_request(i, "INFO")
+    m.add("Content-Type", "application/dtmf-relay")
+    m.body = std.bytes.of_str("Signal=$key\r\nDuration=250\r\n")
+    s.send_in_dialog(i, move m, .Info { call: id })
+}
+
+fn SipStack.after_info(mut s: SipStack, id: u64) { s.send_info_digit(id) }
+
+// Time.
+
+/// Do what is due.
+pub fn SipStack.tick(mut s: SipStack, now: u64, wall_ns: u64) {
+    s.set_time(now, wall_ns)
+    s.tick_client()
+    s.tick_server()
+    s.tick_registration()
+    for id in [c.id for c in s.calls] { s.tick_call(id) }
+    s.tidy()
+}
+
+fn SipStack.tick_client(mut s: SipStack) {
+    let late: Vec<Purpose> = []
+    for t in 0..s.client.len() {
+        if s.client[t].done { continue }
+        if s.now >= s.client[t].over_at {
+            s.client[t].done = true
+            late.push(s.client[t].purpose)
+        } else if s.client[t].send_at is .Some(at) && s.now >= at {
+            let invite = s.client[t].request.method == "INVITE"
+            s.client[t].interval = if invite { s.client[t].interval * 2 } else if s.client[t].provisional { T2 } else { std.num.min(s.client[t].interval * 2, T2) }
+            s.client[t].send_at = .Some(s.now + s.client[t].interval)
+            if s.client[t].path is .Some(path) { s.transmit(path, s.client[t].bytes.clone()) }
+        }
+    }
+    for p in late { s.lost(p, TIMED_OUT) }
+}
+
+fn SipStack.tick_server(mut s: SipStack) {
+    let unheard: Vec<str> = []
+    for t in 0..s.server.len() {
+        if s.server[t].send_at is .Some(at) {
+            if s.now >= s.server[t].over_at {
+                s.server[t].send_at = .None
+                if s.server[t].status < 300 { unheard.push(s.server[t].to_tag.clone()) }
+            } else if s.now >= at {
+                s.server[t].interval = std.num.min(s.server[t].interval * 2, T2)
+                s.server[t].send_at = .Some(s.now + s.server[t].interval)
+                s.transmit(s.server[t].path, s.server[t].answer.clone())
+            }
+        }
+    }
+    // Nobody has acknowledged our answer, so the session is ended (RFC 3261 13.3.1.4).
+    for tag in unheard {
+        for i in 0..s.calls.len() {
+            if s.calls[i].local_tag != tag { continue }
+            let id = s.calls[i].id
+            if s.calls[i].phase is .Over {
+                if s.calls[i].bye_wanted { s.bye(id) }
+            } else {
+                s.calls[i].phase = .Up
+                s.end_call(id, TIMED_OUT, false)
+            }
+            break
+        }
+    }
+}
+
+fn SipStack.tick_registration(mut s: SipStack) {
+    if s.registration.first_by is .Some(by) && s.now >= by {
+        s.registration.first_by = .None
+        for t in 0..s.client.len() { if s.client[t].purpose is .Register { s.client[t].done = true } }
+        s.failed("no registration outcome within 10 s")
+        return
+    }
+    if s.registration.next_at is .Some(at) && s.now >= at {
+        s.registration.next_at = .None
+        s.send_register(s.registration.interval)
+    }
+    if s.closing_by.is_some() { return }
+    if s.registration.up && s.config.transport is .Udp && s.now >= s.registration.ping_at {
+        s.registration.ping_at = s.now + UDP_KEEPALIVE_NS
+        let hop = if s.outbound is .Some(o) { o.clone() } else { return }
+        let h = s.host(hop.host)
+        if s.hosts[h].ip is .Some(ip) { s.commands.push(.SendUdp { to: Endpoint { ip, port: hop.port ?? 5060 }, data: std.bytes.of_str("\r\n\r\n") }) }
+    }
+    for k in 0..s.streams.len() {
+        if !s.streams[k].open || !s.streams[k].ours || s.now < s.streams[k].ping_at { continue }
+        s.streams[k].ping_at = s.now + STREAM_KEEPALIVE_NS
+        s.commands.push(.SendStream { stream: s.streams[k].id, data: std.bytes.of_str("\r\n\r\n") })
+    }
+}
+
+fn SipStack.tick_call(mut s: SipStack, id: u64) {
+    let i = s.find(id) ?? return
+    let phase = s.calls[i].phase
+    if phase is .Over { return }
+    if phase is .Preparing | .Ringing { s.prepare(id) }
+    if phase is .Preparing | .Calling && s.now >= s.calls[i].started_at + ESTABLISH_TIMEOUT_NS {
+        s.events.push(.Failed { line: s.calls[i].line, call: s.data(i), failure: CallFailure { error: "CallTimeout", message: "call not established within 30 s" } })
+        s.end_call(id, LOCAL_HANGUP, false)
+        return
+    }
+    if s.calls[i].transfer is .Some(x) && s.now >= x.over_at {
+        s.calls[i].transfer = .None
+        s.events.push(.TransferFailed { line: s.calls[i].line, session_id: "$id", message: "no transfer outcome within 60 s", status: .None })
+    }
+    s.refresh(id)
+    s.send_info_digit(id)
+    let k = s.find(id) ?? return
+    s.play(k)
+    if s.calls[k].media.expire_tone(s.now) is .Some(key) { s.events.push(.Dtmf { line: s.calls[k].line, session_id: "$id", key: move key }) }
+    let out: Vec<Outgoing> = []
+    s.calls[k].media.tick(s.now, s.wall_ns, mut out)
+    s.send_media(id, move out)
+    let quiet = s.config.rtp_timeout * SEC
+    if quiet > 0 && s.calls[k].phase is .Up && s.now >= s.calls[k].media.heard_at + quiet {
+        s.calls[k].bye_reason = "SIP;cause=408;text=\"RTP timeout\""
+        s.end_call(id, RTP_TIMEOUT_CLOSE_REASON, false)
+    }
+}
+
+/// Forget what is over.
+fn SipStack.tidy(mut s: SipStack) {
+    let now = s.now
+    s.client.retain({ c => !c.done || now < c.over_at })
+    s.server.retain({ t => now < t.over_at })
+    let kept: Vec<Call> = []
+    for c in move std.mem.take(mut s.calls) {
+        let needed = !(c.phase is .Over) || c.bye_wanted
+        for t in s.client {
+            match t.purpose { .Invite { call } | .Refresh { call } => if call == c.id { needed = true }, _ => {} }
+            if !t.done && t.request.header("Call-ID") == .Some(c.sip_call_id.clone()) { needed = true }
+        }
+        for t in s.server { if t.to_tag == c.local_tag { needed = true } }
+        if needed { kept.push(move c) }
+    }
+    s.calls = move kept
+}
+
+/// When `tick` has something to do.
+pub fn SipStack.deadline(s: SipStack) -> Option<u64> {
+    let at: Option<u64> = s.closing_by
+    for t in s.client { if !t.done { at = pipecat.earlier(at, pipecat.earlier(.Some(t.over_at), t.send_at)) } }
+    for t in s.server { at = pipecat.earlier(at, t.send_at) }
+    at = pipecat.earlier(at, pipecat.earlier(s.registration.first_by, s.registration.next_at))
+    if s.registration.up && s.closing_by.is_none() && s.config.transport is .Udp { at = pipecat.earlier(at, .Some(s.registration.ping_at)) }
+    for k in s.streams { if k.open && k.ours { at = pipecat.earlier(at, .Some(k.ping_at)) } }
+    for c in s.calls {
+        if c.phase is .Over { continue }
+        at = pipecat.earlier(at, c.media.deadline())
+        if c.phase is .Preparing | .Calling { at = pipecat.earlier(at, .Some(c.started_at + ESTABLISH_TIMEOUT_NS)) }
+        if c.stun_tries > 0 && c.phase is .Preparing | .Ringing { at = pipecat.earlier(at, .Some(c.stun_at)) }
+        if c.transfer is .Some(x) { at = pipecat.earlier(at, .Some(x.over_at)) }
+        if c.refresh_wanted && !c.refreshing { at = pipecat.earlier(at, .Some(std.num.max(c.refresh_at, s.now + 10 * MS))) }
+        if !c.info_digits.is_empty() { at = pipecat.earlier(at, .Some(std.num.max(c.info_at, s.now + 10 * MS))) }
+        if c.phase is .Up && s.config.rtp_timeout > 0 { at = pipecat.earlier(at, .Some(c.media.heard_at + s.config.rtp_timeout * SEC)) }
+    }
+    at
+}

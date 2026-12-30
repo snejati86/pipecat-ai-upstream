@@ -1,0 +1,692 @@
+/// Ports `tests/test_sip_transport.py`. Upstream fakes the SIP stack below its transport; here the far end
+/// is a second endpoint, so the messages and the audio are real.
+namespace pipecat.sip
+
+priv const EPOCH_MS: u64 = 1_700_000_000_000
+
+/// A mixer whose sound is one value.
+priv struct Hum { rate: u64 = 0 }
+
+impl pipecat.audio.AudioMixer for Hum {
+    fn start(mut m: Hum, sample_rate: u64) { m.rate = sample_rate }
+    fn stop(mut m: Hum) { m.rate = 0 }
+    fn process_frame(mut m: Hum, frame: pipecat.Frame) {}
+    fn mix(mut m: Hum, audio: [u8]) -> Vec<u8> { tone(audio.len / 2, 5_000) }
+}
+
+/// A bot on the telephone, and the world it is connected to. Whoever is called first there is on line 0.
+priv struct Booth {
+    p: pipecat.Pipeline<SipTransport<pipecat.Node<pipecat.processors.IdentityFilter>, pipecat.transports.NoFilter, pipecat.transports.NoFilter, Hum>>,
+    world: SipStack,
+    down: Vec<pipecat.Frame> = [],
+    up: Vec<pipecat.Frame> = [],
+    said: Vec<str> = [],
+    ports: u64 = 20_000,
+}
+
+priv fn Booth.new(options: SipOptions, params: pipecat.transports.TransportParams, hum: bool) -> Booth fails { SipError } {
+    let config = SipConfig { max_concurrent_calls: .None, ..lab_config("1001") }
+    let options = SipOptions { auto_answer: options.auto_answer, trunk: options.trunk.clone(), call_transfer_max_secs: options.call_transfer_max_secs }
+    let media = pipecat.transports.Media<pipecat.transports.NoFilter, pipecat.transports.NoFilter, Hum> { in_filter: .None, out_filter: .None, mixers: [] }
+    let t = SipTransport.new(move config, lab_seed(3), move options, params, move media, if hum { .Some(Hum {}) } else { .None }, pipecat.Node.new(pipecat.processors.IdentityFilter {}))?
+    let world = SipStack.new(SipConfig { max_concurrent_calls: .None, ..lab_config("2002") }, lab_seed(150))?
+    let b = Booth { p: pipecat.Pipeline.new(move t), world: move world }
+    b.p.set_time(1_000 * T_MS, EPOCH_MS)
+    for _ in 0..3 { let _ = b.world.connect(true) }
+    b.world.started(5060, b.p.now(), EPOCH_MS * T_MS)
+    b
+}
+
+priv fn Booth.start(mut b: Booth) {
+    b.p.setup(pipecat.Setup { audio_in_sample_rate: 8_000, audio_out_sample_rate: 8_000 })
+    b.p.send_kind(.Start(pipecat.StartFrame { audio_in_sample_rate: 8_000, audio_out_sample_rate: 8_000 }))
+    b.bot(.Started { port: 5060 })
+    b.settle()
+}
+
+priv fn Booth.wall(b: Booth) -> u64 { b.p.ctx_wall() }
+
+priv fn pipecat.Pipeline.ctx_wall<S: pipecat.Stage>(p: pipecat.Pipeline<S>) -> u64 { EPOCH_MS * T_MS + p.now() }
+
+priv fn Booth.bot(mut b: Booth, move a: SipArrival) {
+    b.p.stage.sip_arrive(move a, b.p.now(), b.wall())
+    b.p.advance(0)
+}
+
+priv fn Booth.settle(mut b: Booth) {
+    for _ in 0..200 {
+        b.p.advance(0)
+        for f in move b.p.take_down() { b.down.push(move f) }
+        for f in move b.p.take_up() { b.up.push(move f) }
+        let any = false
+        for c in move b.p.stage.take_sip_commands() {
+            any = true
+            match move c {
+                .SendUdp { to, data } => {
+                    b.said.push("bot ${std.text.from_utf8_lossy(data)}")
+                    if to.ip == lab_ip(1) { b.world.receive_udp(Endpoint { ip: lab_ip(0), port: 5060 }, data.view_of(), b.p.now(), b.wall()) }
+                },
+                .Resolve { host } => b.bot(.Resolved { host: host.clone(), answer: booth_host(host, 0) }),
+                .OpenMedia { call, .. } => b.bot(.MediaOpened { call, port: .Some(20_000 + call * 2) }),
+                .SendMedia { rtcp, to, data, .. } => if to.port >= 30_000 { b.world.receive_media((to.port - 30_000) / 2, rtcp, data.view_of(), b.p.now(), b.wall()) },
+                _ => {},
+            }
+        }
+        for c in move b.world.take_commands() {
+            any = true
+            match move c {
+                .SendUdp { to, data } => {
+                    b.said.push("world ${std.text.from_utf8_lossy(data)}")
+                    b.bot(.Udp { from: Endpoint { ip: lab_ip(1), port: 5060 }, data: move data })
+                },
+                .Resolve { host } => b.world.resolved(host, booth_host(host, 1), b.p.now(), b.wall()),
+                .OpenMedia { call, .. } => b.world.media_opened(call, .Some(30_000 + call * 2), b.p.now(), b.wall()),
+                .SendMedia { rtcp, to, data, .. } => if to.port < 30_000 { b.bot(.Media { call: (to.port - 20_000) / 2, rtcp, data: move data }) },
+                _ => {},
+            }
+        }
+        if !any { return }
+    }
+    assert false
+}
+
+priv fn booth_host(host: str, n: u64) -> Option<(u32, u32)> {
+    match host { "world.test" => .Some((lab_ip(1), lab_ip(n))), "bot.test" => .Some((lab_ip(0), lab_ip(n))), _ => if Endpoint.parse_ip(host) is .Some(ip) { .Some((ip, lab_ip(n))) } else { .None } }
+}
+
+priv fn Booth.run(mut b: Booth, ms: u64) {
+    let end = b.p.now() + ms * T_MS
+    b.settle()
+    let stuck: u64 = 0
+    while b.p.now() < end {
+        let at = std.num.min(end, pipecat.earlier(b.p.deadline(), b.world.deadline()) ?? end)
+        if at <= b.p.now() { stuck += 1 }
+        at = std.num.max(at, b.p.now() + T_MS / 10)
+        b.p.advance(at - b.p.now())
+        b.world.tick(b.p.now(), b.wall())
+        b.settle()
+    }
+    // No timer is due for ever.
+    assert stuck < 100
+}
+
+/// What was reported, forgotten afterwards.
+priv fn Booth.events(mut b: Booth) -> str {
+    let out: Vec<str> = []
+    for e in move b.p.stage.take_events() { out.push(told(e)) }
+    std.text.join(out, " | ")
+}
+
+priv fn told(e: SipTransportEvent) -> str {
+    match e {
+        .OnConnected => "connected", .OnLeft => "left", .OnBeforeLeave => "before_leave", .OnError { message } => "error $message",
+        .OnCallStateUpdated { state } => "state $state", .OnDialinReady { aor } => "ready $aor", .Incoming { .. } => "incoming",
+        .OnDialinConnected { .. } => "dialin_connected", .OnDialinStopped { reason, .. } => "dialin_stopped $reason", .OnDialinError { message, .. } => "dialin_error $message",
+        .OnDialoutConnected { .. } => "dialout_connected", .OnDialoutAnswered { .. } => "dialout_answered", .OnDialoutStopped { reason, .. } => "dialout_stopped $reason",
+        .OnDialoutError { error, message, .. } => "dialout_error $error $message", .OnDtmfEvent { tone, .. } => "dtmf $tone",
+        .OnSipInfo { content_type, body, .. } => "info $content_type ${body.len()}", .OnFirstParticipantJoined { .. } => "first_joined", .OnParticipantJoined { .. } => "joined",
+        .OnParticipantLeft { reason, .. } => "participant_left $reason", .OnParticipantUpdated { on_hold, .. } => "updated ${if on_hold is .Some(h) { "hold=$h" } else { "" }}",
+        .OnClientConnected { participant } => "client_connected ${participant.user_name}", .OnClientDisconnected { .. } => "client_disconnected",
+        .OnCallQualityStats { .. } => "stats", .OnAttendedTransferAnswered { destination, .. } => "target_answered $destination",
+        .OnAttendedTransferFailed { message, .. } => "target_failed $message", .OnCallTransferInitiated { transfer } => "initiated ${transfer.to_end_point}",
+        .OnCallTransferAnswered { .. } => "bridged", .TransferFailed { message } => "transfer_failed $message",
+        .OnCallTransferCompleted { end, .. } => match end { .Completed { ended_by } => "completed $ended_by", .Failed { message, status, reason } => "not_reached $message ${status ?? 0} $reason" },
+    }
+}
+
+priv fn Booth.frames(mut b: Booth) -> str {
+    let out: Vec<str> = []
+    for f in move std.mem.take(mut b.down) { if !f.is_a(.InputAudioRaw) && !(f.kind is .BotSpeaking(_)) { out.push(f.kind.class_name()) } }
+    std.text.join(out, " ")
+}
+
+/// How loud the bot hears the call.
+priv fn Booth.heard(mut b: Booth) -> i64 {
+    let all: Vec<u8> = []
+    for f in b.down { if f.is_a(.InputAudioRaw) && f.audio_of() is .Some(a) { all.push_bytes(a.view_of()) } }
+    b.down.clear()
+    loudest(all)
+}
+
+/// How loud the far end hears the bot on this line since the last look.
+priv fn Booth.loud(mut b: Booth, line: u64) -> i64 { loudest(b.world.read_audio(line, 100_000)) }
+
+priv fn Booth.say(mut b: Booth, ms: u64) { b.p.send_kind(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: tone(8 * ms, 9_000), sample_rate: 8_000, num_channels: 1 })) }
+
+priv fn quick() -> pipecat.transports.TransportParams { pipecat.transports.TransportParams { audio_out_end_silence_secs: 0, ..sip_params() } }
+
+priv fn booth(options: SipOptions) -> Booth fails { SipError } {
+    let b = Booth.new(options, quick(), false)?
+    b.start()
+    b
+}
+
+/// The bot calls line 0 of the world, which answers.
+priv fn dialled(options: SipOptions, hum: bool) -> Booth fails { SipError } {
+    let b = Booth.new(options, quick(), hum)?
+    b.start()
+    let _ = b.p.stage.start_dialout(DialoutSettings { sip_uri: .Some("sip:9196@world.test") })?
+    b.run(50)
+    b.world.answer(0)?
+    b.run(300)
+    let _ = b.events()
+    let _ = b.frames()
+    b
+}
+
+test "a call the bot places is reported from ringing to its end" {
+    let b = booth(SipOptions {})?
+    assert b.events() == "connected"
+    assert b.frames() == "StartFrame"
+    let id = b.p.stage.start_dialout(DialoutSettings { sip_uri: .Some("sip:9196@world.test"), headers: [pipecat.Header { name: "X-A", value: "b" }] })?
+    b.run(50)
+    assert b.said[0].contains("X-A: b")
+    assert b.events() == "state ringing | dialout_connected"
+    assert b.p.stage.phone().stack.call_data(0).peer == "sip:9196@world.test;transport=udp"
+    b.world.answer(0)?
+    b.run(200)
+    assert b.events() == "state established | dialout_answered | first_joined | joined | client_connected sip:9196@world.test;transport=udp"
+    assert b.frames() == "ClientConnectedFrame"
+    assert (try b.p.stage.start_dialout(DialoutSettings { sip_uri: .Some("sip:x@world.test") })) == .Err(SipError { message: "transport already has an active call" })
+    assert (try b.p.stage.stop_dialout("999")) == .Err(SipError { message: "no such dial-out session" })
+    b.p.stage.stop_dialout(id)?
+    b.run(50)
+    assert b.events() == "state closed | stats | dialout_stopped Rejected by user | participant_left leftCall | client_disconnected"
+    // The next call has a first participant of its own.
+    let _ = b.p.stage.start_dialout(DialoutSettings { sip_uri: .Some("sip:9196@world.test") })?
+    b.run(50)
+    b.world.answer(0)?
+    b.run(200)
+    assert b.events().contains("first_joined")
+}
+
+test "a call that cannot be placed is refused, and one nobody takes stops" {
+    let b = booth(SipOptions { trunk: .Some("world.test") })?
+    assert (try b.p.stage.start_dialout(DialoutSettings {})) == .Err(SipError { message: "settings must include 'sipUri' or 'phoneNumber'" })
+    let _ = b.p.stage.start_dialout(DialoutSettings { phone_number: .Some("+15551234") })?
+    b.run(50)
+    assert b.said[0].starts_with("bot INVITE sip:+15551234@world.test")
+    b.world.reject(0, 486, .None, [])?
+    b.run(50)
+    assert b.events() == "connected | state ringing | dialout_connected | dialout_error CallBusy call failed: 486 Busy Here | state closed | stats | dialout_stopped 486 Busy Here"
+    let c = booth(SipOptions {})?
+    assert (try c.p.stage.start_dialout(DialoutSettings { phone_number: .Some("+1") })) == .Err(SipError { message: "phoneNumber dial-out requires SIPParams.trunk" })
+}
+
+test "a call that comes in is answered, or left to the application" {
+    let b = booth(SipOptions {})?
+    let _ = b.world.dial(0, "sip:1001@bot.test", [], .None)?
+    b.run(300)
+    assert b.events() == "connected | incoming | state established | dialin_connected | first_joined | joined | client_connected sip:2002@example.test"
+    b.world.hangup(0)?
+    b.run(50)
+    assert b.events() == "state closed | stats | dialin_stopped Connection reset by peer [104] | participant_left leftCall | client_disconnected"
+    let c = booth(SipOptions { auto_answer: false })?
+    let _ = c.world.dial(0, "sip:1001@bot.test", [], .None)?
+    c.run(300)
+    assert c.events() == "connected | incoming"
+    c.p.stage.reject(603, .None, [])?
+    c.run(50)
+    assert c.world.take_events().len() > 0
+    assert !c.world.has_call(0)
+    let _ = c.world.dial(0, "sip:1001@bot.test", [], .None)?
+    c.run(100)
+    c.p.stage.answer()?
+    c.run(300)
+    assert c.world.is_established(0)
+}
+
+test "the pipeline hears the call, and the call the pipeline" {
+    let b = dialled(SipOptions {}, false)?
+    let _ = b.loud(0)
+    let _ = b.heard()
+    let _ = b.world.write_audio(0, tone(1_600, 7_000).view_of())
+    b.say(200)
+    b.run(500)
+    let heard = b.heard()
+    assert heard > 6_500 && heard < 7_500
+    assert b.loud(0) > 8_500
+}
+
+/// Ports `test_write_audio_frame_sleeps_off_excess_buffer` and `test_interruption_flushes_transmit_buffer`.
+test "speech keeps just ahead of the wire, and an interruption stops it" {
+    let b = dialled(SipOptions {}, false)?
+    b.say(2_000)
+    b.run(400)
+    let waiting = (b.p.stage.phone().stack.audio_info(0) ?? AudioInfo {}).tx_buffered
+    assert waiting >= 60 * 16 && waiting <= 120 * 16
+    b.p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    b.run(1)
+    assert (b.p.stage.phone().stack.audio_info(0) ?? AudioInfo {}).tx_buffered == 0
+    b.run(100)
+    let _ = b.loud(0)
+    b.run(300)
+    assert b.loud(0) == 0
+}
+
+/// Ports `test_receive_audio_resamples_to_pipeline_rate` and `test_write_audio_frame_resamples_to_call_rate`.
+test "audio is converted between the rates and channels of call and pipeline" {
+    let b = Booth.new(SipOptions {}, pipecat.transports.TransportParams { audio_in_sample_rate: .Some(16_000), audio_out_sample_rate: .Some(24_000), audio_in_channels: 2, ..quick() }, false)?
+    b.start()
+    let _ = b.p.stage.start_dialout(DialoutSettings { sip_uri: .Some("sip:9196@world.test") })?
+    b.run(50)
+    b.world.answer(0)?
+    b.run(300)
+    b.down.clear()
+    let _ = b.loud(0)
+    let _ = b.world.write_audio(0, tone(1_600, 7_000).view_of())
+    b.p.send_kind(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: tone(4_800, 9_000), sample_rate: 24_000, num_channels: 1 }))
+    b.run(600)
+    let bytes: u64 = 0
+    for f in b.down { if f.kind is .InputAudioRaw(v) {
+        assert v.sample_rate == 16_000 && v.num_channels == 2
+        bytes += v.audio.len()
+    } }
+    // 600 ms of two channels at 16 kHz, less what the filter and the jitter buffer keep back.
+    assert bytes > 500 * 64 && bytes <= 620 * 64
+    assert b.heard() > 5_000
+    assert b.loud(0) > 6_000
+}
+
+/// Ports `test_receive_audio_waits_for_streaming_to_start`.
+test "audio waits until it is asked for" {
+    let b = Booth.new(SipOptions {}, pipecat.transports.TransportParams { audio_in_stream_on_start: false, ..quick() }, false)?
+    b.start()
+    let _ = b.p.stage.start_dialout(DialoutSettings { sip_uri: .Some("sip:9196@world.test") })?
+    b.run(50)
+    b.world.answer(0)?
+    b.run(300)
+    assert b.frames() == "StartFrame ClientConnectedFrame"
+    let _ = b.world.write_audio(0, tone(800, 7_000).view_of())
+    b.run(200)
+    assert b.heard() == 0
+    b.p.send_kind(.InputTransportStartAudioStreaming(pipecat.InputTransportStartAudioStreamingFrame {}))
+    b.run(50)
+    assert b.heard() > 6_000
+}
+
+/// Ports the tests of `send_dtmf`, `test_dtmf_event_and_frame_push` and `test_dtmf_a_to_d_filtered_but_reported`.
+test "digits go both ways" {
+    let b = booth(SipOptions {})?
+    assert (try b.p.stage.send_dtmf("1", .None, .None)) == .Err(SipError { message: "Can't send DTMF if 'sessionId' is not set" })
+    let c = dialled(SipOptions {}, false)?
+    assert (try c.p.stage.send_dtmf("", .None, .None)) == .Err(SipError { message: "Can't send DTMF if 'tones' is not set" })
+    assert (try c.p.stage.send_dtmf("1", .Some("999"), .None)) == .Err(SipError { message: "no such session" })
+    assert (try c.p.stage.send_dtmf("1", .None, .Some("sip-info"))) == .Err(SipError { message: "connection is configured for 'rtpevent' DTMF; construct SIPConnection(dtmf_mode=...) to use 'sip-info'" })
+    assert (try c.p.stage.send_dtmf("1", .None, .Some("morse"))) == .Err(SipError { message: "unknown DTMF method 'morse'" })
+    c.p.stage.send_dtmf("12", .None, .Some("telephone-event"))?
+    c.p.send_kind(.OutputDTMFUrgent(pipecat.OutputDTMFUrgentFrame { button: .Some("#") }))
+    c.p.send_kind(.OutputDTMF(pipecat.OutputDTMFFrame { buttons: ["4", "2"] }))
+    let _ = c.world.take_events()
+    c.world.send_dtmf(0, "5A")?
+    c.run(1_500)
+    assert std.text.join([event_name(e) for e in c.world.take_events()], " ") == "dtmf(1) dtmf(2) dtmf(#) dtmf(4) dtmf(2)"
+    assert c.events() == "dtmf 5 | dtmf A"
+    assert c.frames() == "OutputDTMFFrame InputDTMFFrame"
+}
+
+/// Ports `test_ending_the_pipeline_hangs_up_the_call`, `test_registered_maps_to_dialin_ready_and_before_leave_once`
+/// and `test_connect_failure_fires_on_error`.
+test "the pipeline's end hangs up once what is queued is said" {
+    let b = dialled(SipOptions {}, false)?
+    let _ = b.loud(0)
+    b.p.stage.set_hangup_headers([pipecat.Header { name: "X-Route", value: "queue" }])?
+    b.say(300)
+    b.p.send_kind(.End(pipecat.EndFrame {}))
+    b.run(150)
+    assert b.events() == "before_leave"
+    assert b.world.has_call(0)
+    b.run(400)
+    assert b.events() == "state closed | stats | dialout_stopped Rejected by user | participant_left leftCall | client_disconnected | left"
+    assert !b.world.has_call(0)
+    let bye = ""
+    for m in b.said { if m.starts_with("bot BYE") { bye = m.clone() } }
+    assert bye.contains("X-Route: queue")
+    assert !b.p.draining()
+    let c = dialled(SipOptions {}, false)?
+    c.p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    c.run(50)
+    assert !c.world.has_call(0)
+    let d = Booth.new(SipOptions {}, quick(), false)?
+    d.p.setup(pipecat.Setup {})
+    d.p.send_kind(.Start(pipecat.StartFrame {}))
+    d.settle()
+    // The start waits for the endpoint.
+    assert d.frames() == ""
+    d.bot(.StartFailed { message: "address in use" })
+    d.settle()
+    assert d.events() == "error address in use"
+    assert d.frames() == "StartFrame"
+    assert std.text.join([f.kind.class_name() for f in d.up], " ") == "ErrorFrame OutputTransportReadyFrame"
+}
+
+/// Ports `test_remote_hold_fires_participant_updated` and `test_sip_info_reaches_the_on_sip_info_handler`.
+test "hold and other requests of the far end are reported" {
+    let b = dialled(SipOptions {}, false)?
+    b.world.set_hold(0, true)?
+    b.run(50)
+    assert b.events() == "updated hold=true | updated "
+    let i = b.world.active(0) ?? 0
+    let m = b.world.dialog_request(i, "INFO")
+    m.add("Content-Type", "application/json")
+    m.body = std.bytes.of_str("{}")
+    b.world.send_in_dialog(i, move m, .Notify)
+    b.run(50)
+    assert b.events() == "info application/json 2"
+}
+
+test "a REFER is checked, sent, and its outcome reported" {
+    let b = dialled(SipOptions {}, false)?
+    let to = ReferSettings { to_end_point: "sip:carol@c.test" }
+    assert (try b.p.stage.sip_refer(ReferSettings {})) == .Err(SipError { message: "Can't transfer SIP call if 'toEndPoint' is not set" })
+    assert (try b.p.stage.sip_refer(ReferSettings { to_end_point: "sip:c@d", session_id: .Some("77") })) == .Err(SipError { message: "no such session" })
+    assert (try b.p.stage.sip_refer(ReferSettings { to_end_point: "sip:c@d?a=b", sip_headers: [pipecat.Header { name: "X-A", value: "b" }] }))
+        == .Err(SipError { message: "SIP headers were given in both toEndPoint and sipHeaders: put them all in sipHeaders" })
+    b.p.stage.sip_refer(to)?
+    b.run(50)
+    b.notify(0, "SIP/2.0 486 Busy Here")
+    assert b.events() == "transfer_failed transfer failed: 486 Busy Here"
+    b.p.stage.sip_refer(to)?
+    b.run(50)
+    b.notify(0, "SIP/2.0 200 OK")
+    assert b.events() == "state closed | stats | dialout_stopped transferred | participant_left leftCall | client_disconnected"
+}
+
+/// The world tells how far a transfer is.
+priv fn Booth.notify(mut b: Booth, line: u64, status: str) {
+    let i = b.world.active(line) ?? return
+    let n = b.world.dialog_request(i, "NOTIFY")
+    n.add("Event", "refer")
+    n.add("Subscription-State", "terminated;reason=noresource")
+    n.body = std.bytes.of_str("$status\r\n")
+    b.world.send_in_dialog(i, move n, .Notify)
+    b.run(50)
+}
+
+/// Ports `test_sip_attended_transfer_dials_consult_then_splices` and `test_sip_attended_transfer_failure_cleans_up_and_resumes`.
+test "an attended transfer by itself calls the target and splices" {
+    for (status, done) in [("SIP/2.0 200 OK", true), ("SIP/2.0 603 Decline", false)] {
+        let b = dialled(SipOptions {}, false)?
+        // The world does not claim to know `Replaces`, so take it from here that it does.
+        b.p.stage.nodes.second.second.inner.bench.writer.phone.stack.calls[0].replaces = true
+        b.p.stage.sip_attended_transfer(ReferSettings { to_end_point: "sip:carol@world.test", sip_headers: [pipecat.Header { name: "X-Case", value: "1" }] })?
+        b.run(50)
+        assert b.world.has_call(1)
+        assert b.events() == ""
+        b.world.answer(1)?
+        b.run(100)
+        // Both far ends wait, and the first is asked to take over the call with the second.
+        let refer = ""
+        for s in b.said { if s.starts_with("bot REFER") { refer = s.clone() } }
+        assert refer.contains("Refer-To: <sip:2002@10.0.0.2:5060?Replaces=")
+        assert b.world.calls[0].remote_hold && b.world.calls[1].remote_hold
+        b.notify(0, status)
+        b.run(100)
+        assert !b.world.has_call(1)
+        assert b.world.has_call(0) != done
+        if done {
+            assert b.events().contains("dialout_stopped transferred")
+        } else {
+            assert b.events().contains("transfer_failed transfer failed: 603 Decline")
+            assert !b.world.calls[0].remote_hold
+        }
+    }
+    let b = dialled(SipOptions {}, false)?
+    b.p.stage.sip_attended_transfer(ReferSettings { to_end_point: "sip:carol@world.test" })?
+    b.run(50)
+    b.world.reject(1, 486, .None, [])?
+    b.run(50)
+    assert b.events() == "transfer_failed call failed: 486 Busy Here"
+    assert b.world.has_call(0) && !b.world.calls[0].remote_hold
+    b.p.stage.sip_attended_transfer(target_of())?
+    b.run(50)
+    b.world.answer(1)?
+    b.run(100)
+    assert b.events() == "transfer_failed peer does not support the Replaces header"
+    assert b.world.has_call(0) && !b.world.has_call(1)
+}
+
+/// Ports the tests of the steered attended transfer.
+test "the bot can speak to the target of a transfer first" {
+    let b = dialled(SipOptions {}, true)?
+    for r in [try b.p.stage.sip_brief_attended_transfer(), try b.p.stage.sip_cancel_attended_transfer(), try b.p.stage.sip_complete_attended_transfer(false)] {
+        assert r == .Err(SipError { message: "no attended transfer is in progress" })
+    }
+    let target = ReferSettings { to_end_point: "sip:carol@world.test" }
+    b.p.stage.sip_start_attended_transfer(target)?
+    assert (try b.p.stage.sip_start_attended_transfer(target)) == .Err(SipError { message: "an attended transfer is already in progress" })
+    b.run(50)
+    assert (try b.p.stage.sip_complete_attended_transfer(false)) == .Err(SipError { message: "the transfer target has not answered" })
+    b.world.answer(1)?
+    b.run(200)
+    assert b.events() == "target_answered sip:carol@world.test;transport=udp"
+    b.p.stage.sip_brief_attended_transfer()?
+    for line in 0..2 { let _ = b.loud(line) }
+    b.say(200)
+    b.down.clear()
+    let _ = b.world.write_audio(0, tone(800, 3_000).view_of())
+    let _ = b.world.write_audio(1, tone(800, 7_000).view_of())
+    b.run(500)
+    // The caller hears music and the target the bot, which hears the target.
+    let (caller, target) = (b.loud(0), b.loud(1))
+    assert caller > 4_500 && caller < 5_500
+    assert target > 8_500
+    assert b.heard() > 6_500
+    b.p.stage.sip_cancel_attended_transfer()?
+    b.run(200)
+    assert !b.world.has_call(1)
+    let _ = b.loud(0)
+    b.say(100)
+    b.run(300)
+    assert b.loud(0) > 8_500
+    assert b.events() == ""
+    b.p.stage.sip_start_attended_transfer(target_of())?
+    b.run(50)
+    b.world.reject(1, 603, .None, [])?
+    b.run(50)
+    assert b.events() == "target_failed call failed: 603 Decline"
+}
+
+priv fn target_of() -> ReferSettings { ReferSettings { to_end_point: "sip:carol@world.test" } }
+
+/// Ports `test_complete_attended_transfer_by_bridge_connects_the_calls_in_the_transport` and
+/// `test_caller_hanging_up_ends_the_call_to_the_transfer_target`.
+test "a steered transfer can end in a bridge, or with the caller" {
+    let b = dialled(SipOptions {}, false)?
+    b.p.stage.sip_start_attended_transfer(target_of())?
+    b.run(50)
+    b.world.answer(1)?
+    b.run(200)
+    b.p.stage.sip_complete_attended_transfer(true)?
+    assert b.events() == "target_answered sip:carol@world.test;transport=udp | dialout_stopped transferred | participant_left leftCall | client_disconnected | bridged"
+    for line in 0..2 { let _ = b.loud(line) }
+    let _ = b.world.write_audio(0, tone(800, 7_000).view_of())
+    b.run(400)
+    assert b.loud(1) > 6_500
+    b.p.stage.sip_end_call_transfer()?
+    b.run(50)
+    assert b.events() == "completed application | state closed | stats"
+    assert !b.world.has_call(0) && !b.world.has_call(1)
+    let c = dialled(SipOptions {}, false)?
+    c.p.stage.sip_start_attended_transfer(target_of())?
+    c.run(50)
+    c.world.hangup(0)?
+    c.run(50)
+    assert !c.world.has_call(1)
+}
+
+/// Ports the tests of `sip_call_transfer`.
+test "a call transfer rings, connects, and ends with either party" {
+    for by_target in [true, false] {
+        let b = dialled(SipOptions { trunk: .Some("world.test") }, false)?
+        let _ = b.loud(0)
+        b.p.stage.sip_call_transfer(CallTransferSettings { to_end_point: "+155", caller_name: .Some("Support"), sip_headers: [pipecat.Header { name: "X-Case", value: "7" }] })?
+        assert (try b.p.stage.sip_call_transfer(CallTransferSettings { to_end_point: "sip:x@world.test" })) == .Err(SipError { message: "a call transfer is already in progress" })
+        b.run(600)
+        let invite = ""
+        for s in b.said { if s.starts_with("bot INVITE sip:+155@world.test") { invite = s.clone() } }
+        assert invite.contains("From: \"Support\" <sip:1001@example.test>") && invite.contains("X-Case: 7")
+        assert b.events() == "initiated +155"
+        // The ring tone: two sines of 4000.
+        let ringing = b.loud(0)
+        assert ringing > 6_000 && ringing < 8_300
+        // The bot speaks to nobody.
+        b.world.answer(1)?
+        b.run(200)
+        assert b.events() == "dialout_stopped transferred | participant_left leftCall | client_disconnected | bridged"
+        for line in 0..2 { let _ = b.loud(line) }
+        b.heard()
+        b.say(200)
+        let _ = b.world.write_audio(1, tone(800, 3_000).view_of())
+        let _ = b.world.write_audio(0, tone(800, 7_000).view_of())
+        b.run(500)
+        assert b.heard() == 0
+        let (caller, target) = (b.loud(0), b.loud(1))
+        assert caller > 2_500 && caller < 3_500
+        assert target > 6_500 && target < 7_500
+        // Digits cross as well.
+        let _ = b.world.take_events()
+        b.world.send_dtmf(0, "42")?
+        b.run(800)
+        assert std.text.join([event_name(e) for e in b.world.take_events()], " ") == "dtmf(4) dtmf(2)"
+        assert b.events() == ""
+        b.world.hangup(if by_target { 1 } else { 0 })?
+        b.run(100)
+        assert b.events() == if by_target { "completed target | state closed | stats" } else { "completed caller | state closed | stats" }
+        assert !b.world.has_call(0) && !b.world.has_call(1)
+        // The next call is reported in full again.
+        let _ = b.p.stage.start_dialout(DialoutSettings { sip_uri: .Some("sip:9196@world.test") })?
+        b.run(50)
+        b.world.answer(0)?
+        b.run(200)
+        b.world.hangup(0)?
+        b.run(50)
+        assert b.events().contains("dialout_stopped Connection reset by peer [104] | participant_left leftCall")
+    }
+}
+
+/// Ports `test_call_transfer_to_a_target_that_is_not_reached_ends_the_callers_call` and
+/// `test_call_transfer_returns_to_the_caller_on_failure_when_asked`.
+test "a target that is not reached costs the caller the call, unless asked otherwise" {
+    for back in [false, true] {
+        let b = dialled(SipOptions {}, false)?
+        b.p.stage.sip_call_transfer(CallTransferSettings { to_end_point: "sip:x@world.test", return_on_failure: back })?
+        b.run(100)
+        b.world.reject(1, 603, .None, [])?
+        b.run(100)
+        let told = b.events()
+        assert told.starts_with("initiated sip:x@world.test | not_reached call failed: 603 Decline 603 Decline")
+        assert b.world.has_call(0) == back
+        if back {
+            let _ = b.loud(0)
+            b.run(200)
+            assert b.loud(0) == 0
+            b.say(200)
+            b.run(300)
+            assert b.loud(0) > 8_500
+        }
+    }
+    let b = dialled(SipOptions {}, false)?
+    for (to, message) in [("", "Can't transfer SIP call if 'toEndPoint' is not set"), ("tel:1", "toEndPoint: tel:1 must start with either \"sip:\" or \"+\""), ("+1", "a phone number toEndPoint requires SIPParams.trunk")] {
+        assert (try b.p.stage.sip_call_transfer(CallTransferSettings { to_end_point: to.clone() })) == .Err(SipError { message: message.clone() })
+    }
+    assert (try b.p.stage.sip_end_call_transfer()) == .Err(SipError { message: "no call transfer is in progress" })
+}
+
+/// Ports the tests of `_SIP_FAILURE`'s use.
+test "a status is read from where a close reason has one" {
+    assert failure_status("486 Busy Here,Q.850;cause=17;text=\"USER_BUSY\"") == .Some((486, "Busy Here"))
+    assert failure_status("call failed: 603 Decline") == .Some((603, "Decline"))
+    assert failure_status("Connection refused") is .None
+    assert failure_status("rejected after 2 s") is .None
+    assert failure_status("200 OK") is .None
+}
+
+/// Ports `test_a_queued_call_transfer_starts_after_the_speech_before_it_is_sent`,
+/// `test_a_queued_call_transfer_that_cannot_start_is_an_error` and
+/// `test_a_queued_call_transfer_survives_the_caller_talking_over_the_bot`.
+test "a queued transfer starts after the speech before it" {
+    let b = dialled(SipOptions {}, false)?
+    b.say(400)
+    b.p.send(call_transfer_frame(CallTransferSettings { to_end_point: "sip:x@world.test" }), .Downstream)
+    b.run(300)
+    assert b.events() == ""
+    b.run(250)
+    assert b.events() == "initiated sip:x@world.test"
+    let c = dialled(SipOptions {}, false)?
+    c.say(400)
+    c.p.send(call_transfer_frame(CallTransferSettings { to_end_point: "sip:x@world.test" }), .Downstream)
+    c.run(100)
+    c.p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    c.run(100)
+    assert c.events() == "initiated sip:x@world.test"
+    let d = dialled(SipOptions {}, false)?
+    d.up.clear()
+    d.p.send(call_transfer_frame(CallTransferSettings { to_end_point: "nobody" }), .Downstream)
+    d.run(200)
+    let errors = [e.error.clone() for f in d.up if f.kind is .Error(e)]
+    assert errors == ["Unable to transfer SIP call: toEndPoint: nobody must start with either \"sip:\" or \"+\""]
+}
+
+/// Ports `test_the_pipelines_end_leaves_a_bridged_call_up`, `test_a_carried_call_still_ends_at_its_time_limit`,
+/// `test_the_pipelines_end_ends_a_transfer_whose_target_still_rings` and `test_a_stop_hangs_both_parties_of_a_carried_call_up`.
+test "a connected call outlives the pipeline, up to its limit" {
+    let b = dialled(SipOptions { call_transfer_max_secs: .Some(60.0) }, false)?
+    b.p.stage.sip_call_transfer(CallTransferSettings { to_end_point: "sip:x@world.test" })?
+    b.run(100)
+    b.world.answer(1)?
+    b.run(200)
+    let _ = b.events()
+    b.p.send_kind(.End(pipecat.EndFrame {}))
+    b.run(5_000)
+    assert b.events() == ""
+    assert b.p.stage.carries_call()
+    let _ = b.loud(1)
+    let _ = b.world.write_audio(0, tone(800, 7_000).view_of())
+    b.run(300)
+    assert b.loud(1) > 6_500
+    b.run(55_000)
+    assert b.events() == "completed time_limit | state closed | stats | before_leave | left"
+    assert !b.world.has_call(0) && !b.world.has_call(1)
+    let c = dialled(SipOptions {}, false)?
+    c.p.stage.sip_call_transfer(CallTransferSettings { to_end_point: "sip:x@world.test" })?
+    c.run(100)
+    c.p.send_kind(.End(pipecat.EndFrame {}))
+    c.run(100)
+    assert c.events().starts_with("initiated sip:x@world.test | not_reached the transport left the call 0  | before_leave")
+    assert !c.world.has_call(0) && !c.world.has_call(1)
+    let d = dialled(SipOptions {}, false)?
+    d.p.stage.sip_call_transfer(CallTransferSettings { to_end_point: "sip:x@world.test" })?
+    d.run(100)
+    d.world.answer(1)?
+    d.run(200)
+    d.p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    d.run(100)
+    assert d.p.stage.carries_call()
+    let _ = d.events()
+    d.p.stage.sip_shut_down(d.p.now(), d.wall())
+    d.run(100)
+    assert d.events().starts_with("completed shutdown")
+    assert !d.world.has_call(0) && !d.world.has_call(1)
+}
+
+/// Ports `test_ring_tone_is_two_seconds_on_and_four_off`.
+test "the ring tone is two seconds on and four off" {
+    for rate in [8_000u64, 16_000] {
+        let r = RingTone {}
+        r.start(rate)
+        let all: Vec<u8> = []
+        for _ in 0..600 { all.push_bytes(r.mix(std.Vec.zeroed_u8(rate / 50 * 2).view_of())) }
+        let second = rate * 2
+        assert loudest(all[..2 * second].to_vec()) > 7_500
+        assert loudest(all[2 * second..6 * second].to_vec()) == 0
+        assert all[..6 * second].to_vec() == all[6 * second..].to_vec()
+    }
+}
+
+/// Ports `test_params_default_20ms_chunks` and `test_params_reject_unsupported_channel_counts`.
+test "settings are checked" {
+    assert sip_params().audio_out_10ms_chunks == 2
+    let bad = try Booth.new(SipOptions {}, pipecat.transports.TransportParams { audio_in_channels: 3, ..quick() }, false)
+    assert bad is .Err(e) && e.message == "SIPParams.audio_in_channels must be 1 or 2"
+}

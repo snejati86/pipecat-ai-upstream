@@ -1,0 +1,273 @@
+/// The audio of one call: what goes out every 20 ms, and what comes in.
+namespace pipecat.sip
+
+/// Audio is sent in packets of this length.
+pub const FRAME_NS: u64 = 20_000_000
+/// How much 16-bit audio waits in each direction at most, in bytes. The binding's is the same.
+pub const AUDIO_CAPACITY: u64 = 32_768
+/// Reports go out about this often.
+priv const RTCP_EVERY_NS: u64 = 5_000_000_000
+/// A bridge drops audio once so much waits for the other side.
+priv const BRIDGE_LIMIT_MS: u64 = 120
+
+/// The audio of the active call. Ports `AudioInfo` of the binding.
+@derive(Copy, Eq, Show) pub struct AudioInfo {
+    pub tx_ready: bool = false,
+    pub sample_rate: u64 = 8_000,
+    pub channels: u64 = 1,
+    /// Bytes that wait to be sent.
+    pub tx_buffered: u64 = 0,
+    /// Bytes that wait to be read.
+    pub rx_buffered: u64 = 0,
+}
+
+/// A packet for the far end.
+struct Outgoing { pub rtcp: bool, pub to: Endpoint, pub data: Vec<u8> }
+
+struct Media {
+    codec: Codec = .Pcmu,
+    payload: u8 = 0,
+    formats: Vec<Format> = [],
+    events_tx: Option<u8> = .None,
+    events_rx: Option<u8> = .None,
+    remote: Option<Endpoint> = .None,
+    remote_rtcp: Option<Endpoint> = .None,
+    mux: bool = false,
+    direction: Direction = Direction {},
+    /// The keys of each direction, none without encryption.
+    tx_srtp: Vec<SrtpContext> = [],
+    rx_srtp: Vec<SrtpContext> = [],
+    rx_key: Vec<u8> = [],
+    ssrc: u32,
+    cname: str,
+    priv sequence: u16,
+    priv timestamp: u32,
+    priv next_at: Option<u64> = .None,
+    priv tx: Vec<u8> = [],
+    priv rx: Vec<u8> = [],
+    priv reorder: Reorder,
+    priv reception: Reception = Reception {},
+    tones: ToneSender,
+    priv heard: ToneReceiver = ToneReceiver {},
+    priv rtcp_at: u64 = 0,
+    priv last_sr: Option<(u32, u64)> = .None,
+    /// When the far end was last heard, or the wait for it began.
+    heard_at: u64 = 0,
+    /// Audio has come.
+    flowing: bool = false,
+    /// The codec is agreed.
+    live: bool = false,
+    bridged: Option<u64> = .None,
+    priv convert: pipecat.audio.SincStreamAudioResampler,
+    stats: CallStats = CallStats {},
+}
+
+fn Media.new(jitter: JitterBuffer, ssrc: u32, sequence: u16, timestamp: u32, cname: str) -> Media {
+    Media { ssrc, sequence, timestamp, cname: cname.clone(), reorder: Reorder.new(jitter, 8_000), tones: ToneSender.new(), convert: pipecat.audio.SincStreamAudioResampler.new() }
+}
+
+fn Media.frame_bytes(m: Media) -> u64 { m.codec.rate() / 50 * 2 * m.codec.channels() }
+
+fn Media.info(m: Media) -> AudioInfo {
+    AudioInfo { tx_ready: m.live && m.remote.is_some(), sample_rate: m.codec.rate(), channels: m.codec.channels(), tx_buffered: m.tx.len(), rx_buffered: m.rx.len() }
+}
+
+/// What the far end sends from now on, and with what. True if the audio had another format before.
+fn Media.agree(mut m: Media, format: Format, move formats: Vec<Format>, events: Option<u8>, now: u64) -> bool {
+    let changed = m.live && m.codec != format.codec
+    if !m.live || changed { m.reorder = Reorder.new(m.reorder.config, format.codec.rate()) }
+    if changed {
+        m.tx.clear()
+        m.rx.clear()
+        m.convert = pipecat.audio.SincStreamAudioResampler.new()
+    }
+    m.codec = format.codec
+    m.payload = format.payload
+    m.formats = move formats
+    m.events_tx = events
+    m.live = true
+    m.heard_at = now
+    if m.next_at.is_none() {
+        m.next_at = .Some(now)
+        m.rtcp_at = now + RTCP_EVERY_NS
+    }
+    changed
+}
+
+/// Take what fits of `pcm` for sending, whole samples only. Ports `write_audio`.
+fn Media.write(mut m: Media, pcm: [u8]) -> u64 {
+    if !m.live { return 0 }
+    let unit = 2 * m.codec.channels()
+    let n = std.num.min(pcm.len, AUDIO_CAPACITY - m.tx.len()) / unit * unit
+    m.tx.push_bytes(pcm[..n])
+    n
+}
+
+fn Media.read(mut m: Media, most: u64) -> Vec<u8> {
+    let unit = 2 * m.codec.channels()
+    let n = std.num.min(most, m.rx.len()) / unit * unit
+    let out = m.rx[..n].to_vec()
+    m.rx.consume(n)
+    out
+}
+
+fn Media.flush_tx(mut m: Media) { m.tx.clear() }
+
+priv fn Media.packet(mut m: Media, marker: bool, payload_type: u8, timestamp: u32, move payload: Vec<u8>, mut out: Vec<Outgoing>) {
+    let .Some(to) = m.remote else { return }
+    let p = RtpPacket { marker, payload_type, sequence: m.sequence, timestamp, ssrc: m.ssrc, payload: move payload }
+    m.sequence = m.sequence.wrapping_add(1)
+    m.stats.tx_packets += 1
+    m.stats.tx_bytes += p.payload.len()
+    let plain = p.encode()
+    let data = if !m.tx_srtp.is_empty() { m.tx_srtp[0].protect(plain.view_of()) } else { plain }
+    out.push(Outgoing { rtcp: false, to, data: move data })
+}
+
+/// Send what is due. The clock never stops: without audio there is silence, so that the far end and the
+/// routers between know the call is alive.
+fn Media.tick(mut m: Media, now: u64, wall_ns: u64, mut out: Vec<Outgoing>) {
+    while m.next_at is .Some(at) && at <= now {
+        // After a long pause there is no point in sending what was missed.
+        m.next_at = .Some(if now - at > 10 * FRAME_NS { now + FRAME_NS } else { at + FRAME_NS })
+        let step = (m.codec.rate() / 50).to_u32()
+        let stamp = m.timestamp
+        m.timestamp = stamp.wrapping_add(step)
+        if !m.direction.send {
+            m.tx.clear()
+            continue
+        }
+        if m.events_tx is .Some(kind) && !m.tones.is_idle(at) {
+            let events = m.tones.tick(at, stamp)
+            if !events.is_empty() {
+                for (marker, ts, payload) in events { m.packet(marker, kind, ts, payload.clone(), mut out) }
+                // The digit takes the place of the audio, which plays on.
+                let skipped = std.num.min(m.frame_bytes(), m.tx.len())
+                m.tx.consume(skipped)
+                continue
+            }
+        }
+        let size = m.frame_bytes()
+        let pcm = m.tx[..std.num.min(size, m.tx.len())].to_vec()
+        m.tx.consume(pcm.len())
+        if pcm.is_empty() { m.stats.audio_tx_silence_frames += 1 }
+        pcm.resize_u8(size, 0)
+        let (kind, payload) = (m.payload, m.codec.encode(pcm.view_of()))
+        m.packet(false, kind, stamp, move payload, mut out)
+    }
+    if m.live && now >= m.rtcp_at { m.report(now, wall_ns, false, mut out) }
+}
+
+/// Send an RTCP report, with a goodbye at the end.
+fn Media.report(mut m: Media, now: u64, wall_ns: u64, bye: bool, mut out: Vec<Outgoing>) {
+    m.rtcp_at = now + RTCP_EVERY_NS
+    let to = (if m.mux { m.remote } else { m.remote_rtcp }) ?? return
+    let plain = write_rtcp(mut m.reception, m.ssrc, m.cname, wall_ns, m.timestamp, m.stats.tx_packets, m.stats.tx_bytes, m.last_sr, now, bye)
+    let data = if !m.tx_srtp.is_empty() { m.tx_srtp[0].protect_rtcp(plain.view_of()) } else { plain }
+    out.push(Outgoing { rtcp: !m.mux, to, data: move data })
+}
+
+/// Take a packet from the network. The result is the keys let go with it.
+fn Media.receive(mut m: Media, data: [u8], now: u64, wall_ns: u64) -> Vec<str> {
+    if is_rtcp(data) {
+        m.receive_rtcp(data, now, wall_ns)
+        return []
+    }
+    if !m.live { return [] }
+    let plain = data.to_vec()
+    if !m.rx_srtp.is_empty() { plain = m.rx_srtp[0].unprotect(data) ?? return [] }
+    let p = RtpPacket.decode(plain.view_of()) ?? return []
+    if m.events_rx == .Some(p.payload_type) || m.events_tx == .Some(p.payload_type) {
+        m.heard_at = now
+        m.flowing = true
+        return m.heard.receive(p, now)
+    }
+    let known = false
+    for f in m.formats { if f.payload == p.payload_type && f.codec == m.codec { known = true } }
+    if !known { return [] }
+    m.heard_at = now
+    m.flowing = true
+    m.reception.note(p, m.codec.rate(), now)
+    m.stats.rx_packets += 1
+    m.stats.rx_bytes += p.payload.len()
+    m.reorder.push(move p, now)
+    []
+}
+
+priv fn Media.receive_rtcp(mut m: Media, data: [u8], now: u64, wall_ns: u64) {
+    let plain = data.to_vec()
+    if !m.rx_srtp.is_empty() { plain = m.rx_srtp[0].unprotect_rtcp(data) ?? return }
+    let news = read_rtcp(plain.view_of(), m.ssrc) ?? return
+    m.heard_at = now
+    if news.sender is .Some((_, ntp)) { m.last_sr = .Some((ntp, now)) }
+    if news.report is .Some((lost, jitter, seen, delay)) {
+        m.stats.tx_lost = lost
+        m.stats.tx_jitter_ms = jitter.to_f64() * 1000.0 / m.codec.rate().to_f64()
+        if seen != 0 {
+            let trip = ntp_middle(wall_ns).wrapping_sub(seen).wrapping_sub(delay)
+            // Clocks that jump make trips that look negative.
+            if trip < 0x8000_0000 { m.stats.rtt_ms = trip.to_f64() * 1000.0 / 65_536.0 }
+        }
+    }
+}
+
+/// Move what the jitter buffer lets out to where it is read. The result is the audio, for a bridge.
+fn Media.play(mut m: Media, now: u64) -> Vec<u8> {
+    let fresh: Vec<u8> = []
+    while m.reorder.pop(now) is .Some(played) {
+        match played {
+            .Packet { packet } => fresh.push_bytes(m.codec.decode(packet.payload.view_of())),
+            .Lost => fresh.append_move(std.Vec.zeroed_u8(m.frame_bytes())),
+        }
+    }
+    if m.bridged.is_some() || fresh.is_empty() { return fresh }
+    m.rx.push_bytes(fresh)
+    if m.rx.len() > AUDIO_CAPACITY {
+        let unit = 2 * m.codec.channels()
+        m.rx.consume((m.rx.len() - AUDIO_CAPACITY + unit - 1) / unit * unit)
+    }
+    fresh
+}
+
+/// A key whose end the network lost.
+fn Media.expire_tone(mut m: Media, now: u64) -> Option<str> { m.heard.expire(now) }
+
+/// Take audio from the other call of a bridge.
+fn Media.carry(mut m: Media, pcm: [u8], rate: u64, channels: u64) {
+    let (to_rate, to_channels) = (m.codec.rate(), m.codec.channels())
+    if !m.live || m.tx.len() * 1000 / (to_rate * to_channels * 2) > BRIDGE_LIMIT_MS { return }
+    let converted = convert_audio(mut m.convert, pcm, rate, channels, to_rate, to_channels)
+    let _ = m.write(converted.view_of())
+}
+
+/// Change the rate and the channels of audio, by way of one channel. Ports `_convert_audio`.
+fn convert_audio(mut resampler: pipecat.audio.SincStreamAudioResampler, pcm: [u8], rate: u64, channels: u64, to_rate: u64, to_channels: u64) -> Vec<u8> {
+    if rate == to_rate && channels == to_channels { return pcm.to_vec() }
+    let audio = if channels > 1 && (rate != to_rate || to_channels == 1) { pipecat.audio.mix_channels(pcm, channels) } else { pcm.to_vec() }
+    if rate != to_rate {
+        audio = resampler.resample(audio.view_of(), rate, to_rate) catch {
+            _ => {
+                // The rates are new, and a resampler keeps to one pair.
+                resampler = pipecat.audio.SincStreamAudioResampler.new()
+                resampler.resample(audio.view_of(), rate, to_rate) catch { _ => [] }
+            },
+        }
+    }
+    if to_channels > 1 { pipecat.audio.repeat_channels(audio.view_of(), to_channels) } else { audio }
+}
+
+/// When something is next to be done here.
+fn Media.deadline(m: Media) -> Option<u64> { pipecat.earlier(pipecat.earlier(m.next_at, m.reorder.deadline()), m.heard.deadline()) }
+
+/// The counts as they stand.
+fn Media.statistics(m: Media) -> CallStats {
+    let s = m.stats
+    s.rx_lost = m.reception.lost()
+    s.rx_jitter_ms = m.reception.jitter * 1000.0 / m.codec.rate().to_f64()
+    s.jbuf_late = m.reorder.late
+    s.jbuf_lost = m.reorder.lost
+    s.jbuf_overflow = m.reorder.overflow
+    s.jbuf_out_of_sequence = m.reorder.out_of_order
+    s.jbuf_delay_ms = m.reorder.delay_ns / 1_000_000
+    s
+}

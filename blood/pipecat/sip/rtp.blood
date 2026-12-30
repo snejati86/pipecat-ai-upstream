@@ -1,0 +1,453 @@
+/// RTP and RTCP (RFC 3550): packets, the jitter buffer, telephone events (RFC 4733) and statistics.
+namespace pipecat.sip
+
+const MS: u64 = 1_000_000
+
+/// One RTP packet.
+@derive(Eq, Show) pub struct RtpPacket {
+    pub marker: bool = false,
+    pub payload_type: u8 = 0,
+    pub sequence: u16 = 0,
+    pub timestamp: u32 = 0,
+    pub ssrc: u32 = 0,
+    pub payload: Vec<u8> = [],
+}
+
+pub fn RtpPacket.encode(p: RtpPacket) -> Vec<u8> {
+    let out: Vec<u8> = [0x80, if p.marker { p.payload_type | 0x80 } else { p.payload_type }]
+    out.push_u16_be(p.sequence)
+    out.push_u32_be(p.timestamp)
+    out.push_u32_be(p.ssrc)
+    out.push_bytes(p.payload)
+    out
+}
+
+/// Read a packet; its sources and extension are skipped. `.None` if it is no RTP.
+pub fn RtpPacket.decode(data: [u8]) -> Option<RtpPacket> {
+    let head = rtp_header_len(data) ?? return .None
+    let end = data.len
+    if data[0] & 0x20 != 0 {
+        let pad = data[end - 1].to_u64()
+        if pad == 0 || pad > end - head { return .None }
+        end -= pad
+    }
+    .Some(RtpPacket {
+        marker: data[1] & 0x80 != 0, payload_type: data[1] & 0x7f, sequence: be16(data, 2), timestamp: be32(data, 4), ssrc: be32(data, 8),
+        payload: data[head..end].to_vec(),
+    })
+}
+
+/// Whether a packet on a shared port is RTCP (RFC 5761).
+fn is_rtcp(data: [u8]) -> bool { data.len >= 8 && data[0] >> 6 == 2 && data[1] >= 192 && data[1] <= 223 }
+
+/// How far sequence number `a` is ahead of `b`; negative behind it.
+priv fn seq_ahead(a: u16, b: u16) -> i64 {
+    let d = a.wrapping_sub(b).to_i64()
+    if d >= 0x8000 { d - 0x1_0000 } else { d }
+}
+
+priv fn ts_ahead(a: u32, b: u32) -> i64 {
+    let d = a.wrapping_sub(b).to_i64()
+    if d >= 0x8000_0000 { d - 0x1_0000_0000 } else { d }
+}
+
+/// How a jitter buffer behaves. Ports `jitter_buffer_mode`.
+@derive(Copy, Eq, Show) pub enum JitterMode { Off, Fixed, Adaptive }
+
+/// Ports the pair `jitter_buffer_mode` and `jitter_buffer_ms` of `SIPConnection`.
+@derive(Copy, Eq, Show) pub struct JitterBuffer { pub mode: JitterMode = .Fixed, pub min_ms: u64 = 40, pub max_ms: u64 = 60 }
+
+/// Something the jitter buffer lets out.
+priv enum Played {
+    Packet { packet: RtpPacket },
+    /// A packet that never came.
+    Lost,
+}
+
+/// Puts packets in order and evens out their timing. A fixed buffer holds packets for its minimum and
+/// drops those that come more than a packet later; an adaptive one starts there and widens up to its
+/// maximum when packets come late.
+struct Reorder {
+    priv config: JitterBuffer,
+    priv rate: u64,
+    priv delay_ns: u64,
+    priv waiting: Vec<RtpPacket> = [],
+    /// A packet with timestamp `.0` would play without delay at `.1`.
+    priv anchor: Option<(u32, u64)> = .None,
+    priv ssrc: u32 = 0,
+    /// The next sequence number to play.
+    priv next: Option<u16> = .None,
+    priv late: u64 = 0,
+    priv lost: u64 = 0,
+    priv out_of_order: u64 = 0,
+    priv overflow: u64 = 0,
+}
+
+/// More packets than this are never held.
+priv const REORDER_LIMIT: u64 = 100
+/// A jump of the timestamps beyond this starts over.
+priv const REORDER_JUMP_NS: i64 = 2_000_000_000
+/// Losses longer than this are not filled.
+priv const REORDER_FILL: i64 = 10
+
+fn Reorder.new(config: JitterBuffer, rate: u64) -> Reorder { Reorder { config, rate, delay_ns: config.min_ms * MS } }
+
+fn Reorder.reset(mut r: Reorder) {
+    r.waiting.clear()
+    r.anchor = .None
+    r.next = .None
+    r.delay_ns = r.config.min_ms * MS
+}
+
+/// When a packet is due, before the delay is added.
+priv fn Reorder.due(r: Reorder, timestamp: u32) -> i64 {
+    let .Some((ts, at)) = r.anchor else { return 0 }
+    at.to_i64() + ts_ahead(timestamp, ts) * 1_000_000_000 / r.rate.to_i64()
+}
+
+fn Reorder.push(mut r: Reorder, move p: RtpPacket, now: u64) {
+    if r.config.mode is .Off {
+        r.waiting.push(move p)
+        return
+    }
+    if r.anchor.is_some() && p.ssrc != r.ssrc { r.reset() }
+    let early = r.due(p.timestamp) - now.to_i64()
+    if r.anchor.is_none() || early > REORDER_JUMP_NS || early < 0 - REORDER_JUMP_NS {
+        // What waited of the old stream plays first.
+        r.anchor = .Some((p.timestamp, now))
+        r.ssrc = p.ssrc
+        if r.waiting.is_empty() { r.next = .Some(p.sequence) }
+    } else if early > 0 {
+        // It took less time to come than any before, so it tells the sender's clock best. This also
+        // follows a sender whose clock is fast; one that is slow shows as packets that come late.
+        r.anchor = .Some((p.timestamp, now))
+    } else {
+        let behind = (0 - early).to_u64()
+        if behind > r.delay_ns {
+            let grace = r.delay_ns + 20 * MS
+            if r.config.mode is .Adaptive && r.delay_ns < r.config.max_ms * MS {
+                r.delay_ns = std.num.min(behind, r.config.max_ms * MS)
+            }
+            if behind > std.num.max(grace, r.delay_ns) {
+                r.late += 1
+                // A sender with a slow clock, or a route that has become longer, would lose everything.
+                if r.late_run(p.timestamp, now) { r.anchor = .Some((p.timestamp, now)) }
+                return
+            }
+        }
+    }
+    if r.next is .Some(n) && seq_ahead(p.sequence, n) < 0 && seq_ahead(p.sequence, n) > -100 {
+        r.out_of_order += 1
+        return
+    }
+    let at = r.waiting.len()
+    while at > 0 && seq_ahead(r.waiting[at - 1].sequence, p.sequence) > 0 && seq_ahead(r.waiting[at - 1].sequence, p.sequence) < 1000 { at -= 1 }
+    if at > 0 && r.waiting[at - 1].sequence == p.sequence { return }
+    if at < r.waiting.len() { r.out_of_order += 1 }
+    r.waiting.insert(at, move p) catch { _ => {} }
+    if r.waiting.len() > REORDER_LIMIT {
+        let _ = try r.waiting.remove(0)
+        r.overflow += 1
+    }
+}
+
+/// Whether packets have come late for so long that the clock must be set again.
+priv fn Reorder.late_run(mut r: Reorder, timestamp: u32, now: u64) -> bool { r.waiting.is_empty() && r.late % 5 == 0 }
+
+/// What is due now, in order.
+fn Reorder.pop(mut r: Reorder, now: u64) -> Option<Played> {
+    if r.waiting.is_empty() { return .None }
+    if r.config.mode is .Off { return .Some(.Packet { packet: r.waiting.remove(0) ?? return .None }) }
+    if r.due(r.waiting[0].timestamp) + r.delay_ns.to_i64() > now.to_i64() { return .None }
+    let gap = if r.next is .Some(n) { seq_ahead(r.waiting[0].sequence, n) } else { 0 }
+    if gap > 0 && gap <= REORDER_FILL {
+        r.lost += 1
+        r.next = .Some((r.next ?? 0).wrapping_add(1))
+        return .Some(.Lost)
+    }
+    let p = r.waiting.remove(0) ?? return .None
+    r.next = .Some(p.sequence.wrapping_add(1))
+    .Some(.Packet { packet: move p })
+}
+
+/// When `pop` has something next.
+fn Reorder.deadline(r: Reorder) -> Option<u64> {
+    if r.waiting.is_empty() { return .None }
+    if r.config.mode is .Off { return .Some(0) }
+    .Some(std.num.max(r.due(r.waiting[0].timestamp) + r.delay_ns.to_i64(), 0).to_u64())
+}
+
+/// What a receiver counts of a stream, as in RFC 3550 A.3 and A.8.
+struct Reception {
+    priv started: bool = false,
+    priv ssrc: u32 = 0,
+    priv base: u16 = 0,
+    priv highest: u16 = 0,
+    priv cycles: u64 = 0,
+    priv received: u64 = 0,
+    priv expected_before: u64 = 0,
+    priv received_before: u64 = 0,
+    priv transit: i64 = 0,
+    priv jitter: f64 = 0.0,
+}
+
+fn Reception.note(mut r: Reception, p: RtpPacket, rate: u64, now: u64) {
+    let arrival = (now / 1_000 * rate / 1_000_000).to_i64()
+    let transit = arrival - p.timestamp.to_i64()
+    if !r.started || r.ssrc != p.ssrc {
+        std.mem.replace(mut r, Reception { started: true, ssrc: p.ssrc, base: p.sequence, highest: p.sequence, received: 1, transit })
+        return
+    }
+    r.received += 1
+    if seq_ahead(p.sequence, r.highest) > 0 {
+        if p.sequence < r.highest { r.cycles += 0x1_0000 }
+        r.highest = p.sequence
+    }
+    let d = (transit - r.transit).unsigned_abs()
+    r.transit = transit
+    // A wrapped timestamp is no jitter.
+    if d < rate * 10 { r.jitter += (d.to_f64() - r.jitter) / 16.0 }
+}
+
+priv fn Reception.extended(r: Reception) -> u64 { r.cycles + r.highest.to_u64() }
+
+fn Reception.lost(r: Reception) -> i64 { if r.started { r.extended().to_i64() - r.base.to_i64() + 1 - r.received.to_i64() } else { 0 } }
+
+/// A report block about the stream, and the interval's loss with it.
+priv fn Reception.report(mut r: Reception, last_sr: u32, delay: u32) -> Vec<u8> {
+    let expected = r.extended() - r.base.to_u64() + 1
+    let (de, dr) = (expected.to_i64() - r.expected_before.to_i64(), r.received.to_i64() - r.received_before.to_i64())
+    r.expected_before = expected
+    r.received_before = r.received
+    let fraction = if de > 0 && de > dr { std.num.min((de - dr) * 256 / de, 255) } else { 0 }
+    let lost = std.num.min(std.num.max(r.lost(), -0x80_0000), 0x7f_ffff)
+    let out: Vec<u8> = []
+    out.push_u32_be(r.ssrc)
+    out.push_u32_be(fraction.to_u32() << 24 | (lost & 0xff_ffff).to_u32())
+    out.push_u32_be((r.extended() & 0xffff_ffff).to_u32())
+    out.push_u32_be(r.jitter.to_u32())
+    out.push_u32_be(last_sr)
+    out.push_u32_be(delay)
+    out
+}
+
+/// What an RTCP packet of the peer says.
+struct RtcpNews {
+    /// The peer's SSRC and the middle of its NTP time, from a sender report.
+    pub sender: Option<(u32, u32)> = .None,
+    /// The loss, jitter, and the last report of ours it saw with its delay, about our stream.
+    pub report: Option<(i64, u32, u32, u32)> = .None,
+    pub bye: bool = false,
+}
+
+fn read_rtcp(data: [u8], ours: u32) -> Option<RtcpNews> {
+    let news = RtcpNews {}
+    let at: u64 = 0
+    while at + 4 <= data.len {
+        if data[at] >> 6 != 2 { return .None }
+        let len = (be16(data, at + 2).to_u64() + 1) * 4
+        if at + len > data.len { return .None }
+        let (count, kind) = ((data[at] & 31).to_u64(), data[at + 1])
+        let blocks: u64 = 0
+        if kind == 200 && len >= 28 {
+            news.sender = .Some((be32(data, at + 4), be32(data, at + 8) << 16 | be32(data, at + 12) >> 16))
+            blocks = at + 28
+        } else if kind == 201 && len >= 8 {
+            blocks = at + 8
+        } else if kind == 203 {
+            news.bye = true
+        }
+        if blocks > 0 {
+            for i in 0..count {
+                let b = blocks + i * 24
+                if b + 24 > at + len { break }
+                if be32(data, b) != ours { continue }
+                let lost = (be32(data, b + 4) & 0xff_ffff).to_i64()
+                if lost >= 0x80_0000 { lost -= 0x100_0000 }
+                news.report = .Some((lost, be32(data, b + 12), be32(data, b + 16), be32(data, b + 20)))
+            }
+        }
+        at += len
+    }
+    .Some(move news)
+}
+
+/// The middle 32 bits of the NTP time, which reports use to measure round trips.
+fn ntp_middle(wall_ns: u64) -> u32 {
+    let secs = wall_ns / 1_000_000_000 + 2_208_988_800
+    let fraction = (wall_ns % 1_000_000_000) * 65_536 / 1_000_000_000
+    ((secs & 0xffff) << 16 | fraction).to_u32()
+}
+
+/// A compound packet of a sender or receiver report and the CNAME.
+fn write_rtcp(mut r: Reception, ssrc: u32, cname: str, wall_ns: u64, timestamp: u32, packets: u64, octets: u64, last_sr: Option<(u32, u64)>, now: u64, bye: bool) -> Vec<u8> {
+    let sending = packets > 0
+    let blocks: u64 = if r.started { 1 } else { 0 }
+    let out: Vec<u8> = [(0x80 | blocks).to_u8(), if sending { 200 } else { 201 }]
+    let own: u64 = if sending { 24 } else { 4 }
+    out.push_u16_be(((own + blocks * 24) / 4).to_u16())
+    out.push_u32_be(ssrc)
+    if sending {
+        let secs = wall_ns / 1_000_000_000 + 2_208_988_800
+        out.push_u32_be((secs & 0xffff_ffff).to_u32())
+        out.push_u32_be((((wall_ns % 1_000_000_000) << 32) / 1_000_000_000).to_u32())
+        out.push_u32_be(timestamp)
+        out.push_u32_be((packets & 0xffff_ffff).to_u32())
+        out.push_u32_be((octets & 0xffff_ffff).to_u32())
+    }
+    if blocks == 1 {
+        let (seen, delay): (u32, u32) = match last_sr { .Some((ntp, at)) => (ntp, std.num.min((now - at) / 1_000 * 65_536 / 1_000_000, 0xffff_ffff).to_u32()), .None => (0, 0) }
+        out.push_bytes(r.report(seen, delay))
+    }
+    // SDES with the CNAME, filled up to a multiple of four with at least one zero.
+    let name = cname.clone().into_bytes()
+    let used = 4 + 2 + std.num.min(name.len(), 255)
+    let padded = (used / 4 + 1) * 4
+    out.push_bytes([0x81, 202])
+    out.push_u16_be((padded / 4).to_u16())
+    out.push_u32_be(ssrc)
+    out.push(1)
+    out.push((used - 6).to_u8())
+    out.push_bytes(name.view_of()[..used - 6])
+    for _ in used..padded { out.push(0) }
+    if bye {
+        out.push_bytes([0x81, 203, 0, 1])
+        out.push_u32_be(ssrc)
+    }
+    out
+}
+
+/// The keys of telephone events in their order.
+priv const DTMF_KEYS: str = "0123456789*#ABCD"
+
+/// The event of a key, `.None` if it has none. Small letters count as large ones.
+fn dtmf_event(key: str) -> Option<u8> {
+    if key.len != 1 { return .None }
+    .Some((DTMF_KEYS.find(key.upper()) catch { _ => return .None }).to_u8())
+}
+
+fn dtmf_key(event: u8) -> Option<str> { if event < 16 { .Some(DTMF_KEYS[event.to_u64()..event.to_u64() + 1].clone()) } else { .None } }
+
+/// How long a tone sounds, and the silence before the next one. baresip's are the same.
+priv const TONE_MS: u64 = 100
+priv const TONE_GAP_MS: u64 = 120
+priv const TONE_VOLUME: u8 = 10
+
+/// Digits on their way out.
+struct ToneSender {
+    priv digits: std.VecDeque<u8>,
+    /// The event under way with the time it started and its timestamp.
+    priv current: Option<(u8, u64, u32)> = .None,
+    /// The packets of its end that are still to go.
+    priv ends: u64 = 0,
+    priv resume_at: u64 = 0,
+}
+
+fn ToneSender.new() -> ToneSender { ToneSender { digits: std.VecDeque.new<u8>() } }
+fn ToneSender.is_idle(t: ToneSender, now: u64) -> bool { t.current.is_none() && t.digits.is_empty() && now >= t.resume_at }
+
+/// The telephone event that goes instead of audio at this tick: marker, timestamp and payload.
+fn ToneSender.tick(mut t: ToneSender, now: u64, timestamp: u32) -> Vec<(bool, u32, Vec<u8>)> {
+    let first = false
+    if t.current.is_none() {
+        if now < t.resume_at { return [] }
+        let event = t.digits.pop_front() ?? return []
+        t.current = .Some((event, now, timestamp))
+        first = true
+    }
+    let .Some((event, began, ts)) = t.current else { return [] }
+    let elapsed = (now - began) / MS
+    let over = elapsed + 20 >= TONE_MS
+    // Durations count what has sounded by the end of this packet.
+    let samples = std.num.min(elapsed + 20, TONE_MS) * 8
+    let payload: Vec<u8> = [event, if over { 0x80 | TONE_VOLUME } else { TONE_VOLUME }, (samples >> 8).to_u8(), (samples & 0xff).to_u8()]
+    let out = [(first, ts, payload.clone())]
+    if over {
+        // The end goes three times, as RFC 4733 advises.
+        out.push((false, ts, payload.clone()))
+        out.push((false, ts, move payload))
+        t.current = .None
+        t.resume_at = now + (20 + TONE_GAP_MS) * MS
+    }
+    out
+}
+
+/// Digits on their way in.
+struct ToneReceiver {
+    /// The event that sounds, its timestamp, and when it was last heard.
+    priv current: Option<(u8, u32, u64)> = .None,
+    /// The timestamp of the last event that ended.
+    priv done: Option<u32> = .None,
+}
+
+/// Take a telephone event packet, and give the digits that ended with it. As upstream's `on_dtmf`,
+/// digits count when their key is let go.
+fn ToneReceiver.receive(mut t: ToneReceiver, p: RtpPacket, now: u64) -> Vec<str> {
+    if p.payload.len() < 4 { return [] }
+    let out: Vec<str> = []
+    let (event, end) = (p.payload[0], p.payload[1] & 0x80 != 0)
+    if t.done == .Some(p.timestamp) { return out }
+    if t.current is .Some((old, ts, _)) && ts != p.timestamp {
+        // The packets of its end were lost.
+        if dtmf_key(old) is .Some(k) { out.push(move k) }
+        t.done = .Some(ts)
+    }
+    if end {
+        if dtmf_key(event) is .Some(k) { out.push(move k) }
+        t.current = .None
+        t.done = .Some(p.timestamp)
+    } else {
+        t.current = .Some((event, p.timestamp, now))
+    }
+    out
+}
+
+/// A key whose end never came counts as let go after this.
+priv const TONE_LOST_NS: u64 = 1_000_000_000
+
+fn ToneReceiver.expire(mut t: ToneReceiver, now: u64) -> Option<str> {
+    if t.current is .Some((event, ts, heard)) && now >= heard + TONE_LOST_NS {
+        t.current = .None
+        t.done = .Some(ts)
+        return dtmf_key(event)
+    }
+    .None
+}
+
+fn ToneReceiver.deadline(t: ToneReceiver) -> Option<u64> { if t.current is .Some((_, _, heard)) { .Some(heard + TONE_LOST_NS) } else { .None } }
+
+/// What is known of a call's media. Ports `CallStats` of the binding, with what this port measures.
+@derive(Copy, Eq, Show) pub struct CallStats {
+    pub duration_s: u64 = 0,
+    /// From the start of the call to its answer.
+    pub setup_s: u64 = 0,
+    pub tx_packets: u64 = 0,
+    pub tx_bytes: u64 = 0,
+    pub rx_packets: u64 = 0,
+    pub rx_bytes: u64 = 0,
+    /// Packets of ours the peer says it missed.
+    pub tx_lost: i64 = 0,
+    pub rx_lost: i64 = 0,
+    pub tx_jitter_ms: f64 = 0.0,
+    pub rx_jitter_ms: f64 = 0.0,
+    pub rtt_ms: f64 = 0.0,
+    pub jbuf_late: u64 = 0,
+    pub jbuf_lost: u64 = 0,
+    pub jbuf_overflow: u64 = 0,
+    pub jbuf_out_of_sequence: u64 = 0,
+    pub jbuf_delay_ms: u64 = 0,
+    /// Packets that went out silent because no audio was there.
+    pub audio_tx_silence_frames: u64 = 0,
+}
+
+/// The quality of the call from 1 to 5, estimated from loss, jitter and round trip. Ports `mos_estimate`.
+pub fn CallStats.mos_estimate(s: CallStats) -> f64 {
+    // Fewer than none are lost when packets arrive twice, and upstream lets that count.
+    let lost = s.rx_lost.to_f64()
+    let loss = 100.0 * lost / std.f64.max(1.0, s.rx_packets.to_f64() + lost)
+    let effective = s.rtt_ms / 2.0 + 2.0 * s.rx_jitter_ms + 10.0
+    let r = 93.2 - (if effective < 160.0 { effective / 40.0 } else { (effective - 120.0) / 10.0 }) - 2.5 * loss
+    r = std.f64.max(0.0, std.f64.min(100.0, r))
+    let mos = 1.0 + 0.035 * r + 0.000007 * r * (r - 60.0) * (100.0 - r)
+    std.f64.max(1.0, std.f64.min(5.0, (mos * 100.0).round_ties_even() / 100.0))
+}

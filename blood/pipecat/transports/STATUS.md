@@ -15,6 +15,8 @@ What sits between a pipeline and a peer. Everything here is pure; sockets are in
 To answer a phone call, open a `pipecat.live.Reception`, take turns until it returns a `Visitor`, plan it, and give the
 connection to `pipecat.live.Runtime.adopt`. `pipecat/live/transport_tests.blood` does this with a Python client.
 
+`pipecat.sip` has the SIP transport.
+
 ## Recorded behaviour
 
 | File in `testdata/transports/` | Recorded from |
@@ -33,7 +35,7 @@ recorded from upstream's WebSocket output, are also played through `WebsocketTra
 
 | What | Why |
 |---|---|
-| Daily, LiveKit, SIP, WhatsApp, WebRTC, MoQ, Vonage, local audio, Tk, avatars, and their share of `create_transport` | Outside this area; most wrap native SDKs |
+| Daily, LiveKit, WhatsApp, WebRTC, MoQ, Vonage, local audio, Tk, avatars, and their share of `create_transport` | Outside this area; most wrap native SDKs |
 | SDP munging in `runner/utils.py` | Needs a WebRTC transport |
 | `register_audio_destination`, `register_video_destination` | Only transports with tracks use them. Destinations are fixed by the parameters |
 | `send_audio`, `send_image`, deprecated parameter and method names | Deprecated upstream; queue frames instead |
