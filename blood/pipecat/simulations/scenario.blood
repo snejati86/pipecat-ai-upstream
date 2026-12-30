@@ -1,0 +1,244 @@
+/// Simulated-caller scenarios. Ports `pipecat.evals.simulation`.
+///
+/// A simulation describes a caller rather than a script: who they are, what they want, and how the outcome is
+/// judged. A persona LLM holds the conversation with the bot on its own.
+namespace pipecat.simulations
+
+pub const DEFAULT_MAX_TURNS: u64 = 20
+pub const DEFAULT_MAX_DURATION_S: f64 = 300.0
+pub const DEFAULT_MAX_SILENCE_S: f64 = 30.0
+
+/// What a measured metric can measure, computed by the harness from the run. Ports `SIMULATION_MEASURES`.
+@derive(Copy, Eq, Show) pub enum Measure { Turns, Duration, Words, Latency, FunctionCalls }
+
+pub fn Measure.name(m: Measure) -> str {
+    match m { .Turns => "turns", .Duration => "duration", .Words => "words", .Latency => "latency", .FunctionCalls => "function_calls" }
+}
+
+priv fn measure_named(name: str) -> Option<Measure> {
+    for m in [Measure.Turns, .Duration, .Words, .Latency, .FunctionCalls] { if m.name() == name { return .Some(m) } }
+    .None
+}
+
+/// A function call, expected or made. Ports `EvalFunctionCall`.
+pub struct FunctionCall {
+    pub name: str,
+    /// An object. An expected call lists only the arguments that matter, and `.None` accepts any.
+    pub args: Option<std.json.Value> = .None,
+}
+
+/// The call as text, for reasons.
+pub fn FunctionCall.signature(c: FunctionCall) -> str {
+    let .Some(args) = c.args else { return c.name.clone() }
+    let .Object { keys, values } = args else { return c.name.clone() }
+    if keys.len() == 0 { return c.name.clone() }
+    "${c.name}(${std.text.join(["${keys[i]}=${repr_of(values[i])}" for i in 0..keys.len()], ", ")})"
+}
+
+/// What a metric looks at.
+pub enum MetricKind {
+    /// The judge decides `criterion` on each bot turn. A share of passed turns under `min_score` fails the run, and
+    /// without a `min_score` the score is only reported.
+    Judged { criterion: str, min_score: Option<f64> },
+    /// The harness measures the run. Both bounds are inclusive.
+    Range { measure: Measure, min_value: Option<f64>, max_value: Option<f64> },
+    /// The calls the bot should make, in any order, and no other.
+    Calls { calls: Vec<FunctionCall> },
+}
+
+/// A quality metric of a simulation. Ports `EvalSimulationMetric`.
+pub struct Metric { pub name: str, pub kind: MetricKind }
+
+/// What a conversation is judged on, without the caller a simulation plays: for a conversation the harness didn't
+/// drive, such as a production call. Ports `EvalRubric`.
+pub struct Rubric {
+    pub name: str,
+    pub success: str,
+    /// Judged ones only: a measure needs a live run.
+    pub metrics: Vec<Metric>,
+    pub judge: std.json.Value,
+}
+
+/// A parsed simulation. Ports `EvalSimulationScenario`.
+pub struct Scenario {
+    pub name: str,
+    /// Who the caller is, for the persona LLM.
+    pub persona: str,
+    /// What the caller wants from the call.
+    pub goal: str,
+    /// What counts as the bot having done its job, for the judge.
+    pub success: str,
+    /// The persona LLM's config, shaped as `judge`. Empty for the default local model.
+    pub simulator: std.json.Value = empty_object(),
+    pub metrics: Vec<Metric> = [],
+    /// The judge LLM's config.
+    pub judge: std.json.Value = default_judge(),
+    pub modalities: Modalities = Modalities {},
+    /// The functions the harness runs for the bot, as its client would.
+    pub client_functions: Vec<ClientFunction> = [],
+    /// The most turns the persona takes.
+    pub max_turns: u64 = DEFAULT_MAX_TURNS,
+    /// The longest the conversation goes on, in seconds.
+    pub max_duration_s: f64 = DEFAULT_MAX_DURATION_S,
+    /// The longest lull with nothing from either side, in seconds.
+    pub max_silence_s: f64 = DEFAULT_MAX_SILENCE_S,
+    /// How many times a suite runs the simulation. Every run must pass.
+    pub runs: u64 = 1,
+    /// Deprecated upstream: whether a bot serving the eval transport hears of the disconnection.
+    pub trigger_disconnect: bool = false,
+}
+
+/// Read a rubric from an object with a rubric entry's keys. `source` says where it came from, for errors. Ports
+/// `EvalRubric.from_dict`.
+pub fn Rubric.from_json(data: std.json.Value, source: str) -> Rubric fails { ScenarioError } {
+    let name = field(data, "name").as_str() ?? ""
+    if name.is_empty() { fail bad(source, "missing or invalid 'name:' field") }
+    let success = pipecat.text.strip(field(data, "success").as_str() ?? "").to_owned()
+    if success.is_empty() { fail bad(source, "missing or invalid 'success:' field (a non-empty string)") }
+    let (_, _, judge) = parse_judge(field(data, "judge"), source)?
+    // Upstream puts the source before the metrics' errors, which name it already.
+    let metrics = parse_metrics(field(data, "metrics"), source) catch { ScenarioError { message } => fail bad(source, message) }
+    let rubric = Rubric { name: move name, success: move success, metrics: move metrics, judge: move judge }
+    rubric.check() catch { ScenarioError { message } => fail bad(source, message) }
+    rubric
+}
+
+/// Refuse a measured metric.
+pub fn Rubric.check(r: Rubric) fails { ScenarioError } {
+    for m in r.metrics {
+        if !(m.kind is .Judged { .. }) {
+            let where = "rubric ${pipecat.context.python_repr(r.name)}: metric ${pipecat.context.python_repr(m.name)}"
+            fail ScenarioError { message: "$where is measured; a rubric's metrics are judged ('criterion:'), since a measure needs a live run" }
+        }
+    }
+}
+
+priv fn required_text(data: std.json.Value, key: str, source: str) -> str fails { ScenarioError } {
+    let text = pipecat.text.strip(field(data, key).as_str() ?? "").to_owned()
+    if text.is_empty() { fail bad(source, "missing or invalid '$key:' field (a non-empty string)") }
+    text
+}
+
+/// Read a simulation from the object its file holds. `source` says where it came from, for errors. Ports
+/// `_parse_simulation`.
+pub fn Scenario.from_json(data: std.json.Value, source: str) -> Scenario fails { ScenarioError } {
+    let simulator = field(data, "simulator")
+    if !pipecat.context.python_truth(simulator) { simulator = empty_object() }
+    if !simulator.is_object() { fail bad(source, "'simulator:' must be a mapping naming the persona LLM") }
+    let (user_audio, user_speech) = parse_user(field(data, "user"), source)?
+    if user_audio && user_speech.is_none() {
+        fail bad(source, "'user.modality: audio' requires a 'user.speech:' block (TTS service + voice) to synthesize the persona's turns")
+    }
+    let (bot_audio, transcriber, judge) = parse_judge(field(data, "judge"), source)?
+    Scenario {
+        name: required_text(data, "name", source)?,
+        persona: required_text(data, "persona", source)?,
+        goal: required_text(data, "goal", source)?,
+        simulator: move simulator,
+        success: required_text(data, "success", source)?,
+        metrics: parse_metrics(field(data, "metrics"), source)?,
+        judge: move judge,
+        modalities: Modalities { bot_audio, transcriber: move transcriber, user_audio, user_speech: move user_speech },
+        client_functions: parse_client_functions(field(data, "client_functions"), source)?,
+        max_turns: positive_int(data, "max_turns", DEFAULT_MAX_TURNS, source)?,
+        max_duration_s: positive_number(data, "max_duration_s", DEFAULT_MAX_DURATION_S, source)?,
+        max_silence_s: positive_number(data, "max_silence_s", DEFAULT_MAX_SILENCE_S, source)?,
+        runs: positive_int(data, "runs", 1, source)?,
+        trigger_disconnect: pipecat.context.python_truth(field(data, "trigger_disconnect")),
+    }
+}
+
+priv fn parse_metrics(raw: std.json.Value, source: str) -> Vec<Metric> fails { ScenarioError } {
+    if raw.is_null() { return [] }
+    let .List { items } = raw else { fail bad(source, "'metrics:' must be a list") }
+    let metrics: Vec<Metric> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if !item.is_object() { fail bad(source, "metric #$i must be a mapping") }
+        let criterion = field(item, "criterion")
+        let measure = field(item, "measure")
+        if criterion.is_null() == measure.is_null() {
+            fail bad(source, "metric #$i is judged ('criterion:') or measured ('measure:'), one of the two")
+        }
+        let name = (if has_key(item, "name") { field(item, "name") } else { measure.clone() }).as_str() ?? ""
+        if name.is_empty() { fail bad(source, "metric #$i needs a 'name:'") }
+        let quoted = pipecat.context.python_repr(name)
+        if metrics.any({ m => m.name == name }) { fail bad(source, "metric $quoted is listed twice") }
+        let kind = if !measure.is_null() { parse_measure(item, quoted, measure, source)? } else {
+            if (criterion.as_str() ?? "").is_empty() { fail bad(source, "metric $quoted needs a 'criterion:' for the judge") }
+            let min_score = field(item, "min_score")
+            let score = min_score.as_f64()
+            if !min_score.is_null() && (score is .None || (score ?? 0.0) < 0.0 || (score ?? 0.0) > 1.0) {
+                fail bad(source, "metric $quoted 'min_score:' must be a number in 0..1")
+            }
+            MetricKind.Judged { criterion: criterion.as_str() ?? "", min_score: score }
+        }
+        metrics.push(Metric { name: move name, kind: move kind })
+    }
+    metrics
+}
+
+/// A known measure and at least one bound, or the calls to compare with.
+priv fn parse_measure(item: std.json.Value, quoted: str, measure: std.json.Value, source: str) -> MetricKind fails { ScenarioError } {
+    let .Some(known) = measure_named(measure.as_str() ?? "") else {
+        fail bad(source, "metric $quoted 'measure:' must be one of turns, duration, words, latency, function_calls")
+    }
+    if has_key(item, "min_score") { fail bad(source, "metric $quoted is measured; it takes a range, not 'min_score:'") }
+    if known == .FunctionCalls { return parse_calls(item, quoted, source)? }
+    if has_key(item, "calls") { fail bad(source, "metric $quoted takes a range; 'calls:' belongs to 'measure: function_calls'") }
+    let bounds: Vec<Option<f64>> = []
+    for key in ["min_value", "max_value"] {
+        let value = field(item, key)
+        if !value.is_null() && !value.is_number() { fail bad(source, "metric $quoted '$key:' must be a number") }
+        bounds.push(value.as_f64())
+    }
+    if bounds[0].is_none() && bounds[1].is_none() { fail bad(source, "metric $quoted needs a 'min_value:' or a 'max_value:'") }
+    .Range { measure: known, min_value: bounds[0], max_value: bounds[1] }
+}
+
+priv fn parse_calls(item: std.json.Value, quoted: str, source: str) -> MetricKind fails { ScenarioError } {
+    if has_key(item, "min_value") || has_key(item, "max_value") {
+        fail bad(source, "metric $quoted compares the bot's calls with 'calls:', not a range")
+    }
+    let raw = field(item, "calls")
+    let .List { items } = raw else { fail bad(source, "metric $quoted needs a 'calls:' list, the calls the bot should make ([] for none)") }
+    let calls: Vec<FunctionCall> = []
+    for i in 0..items.len() {
+        let entry = items[i].clone()
+        let name = (if entry.is_object() { field(entry, "name") } else { entry.clone() }).as_str() ?? ""
+        if name.is_empty() { fail bad(source, "metric $quoted 'calls:' entry #$i must be a name or a mapping with 'name:'") }
+        let args = if entry.is_object() { field(entry, "args") } else { std.json.Value.Null }
+        if !args.is_null() && !args.is_object() { fail bad(source, "metric $quoted 'calls:' entry #$i 'args:' must be a mapping") }
+        calls.push(FunctionCall { name: move name, args: if args.is_null() { .None } else { .Some(move args) } })
+    }
+    .Calls(move calls)
+}
+
+priv fn positive_int(data: std.json.Value, key: str, default: u64, source: str) -> u64 fails { ScenarioError } {
+    let .Some(v) = data.get_view(key) else { return default }
+    let n = if pipecat.context.python_type(v) == "int" { v.as_u64() ?? 0 } else { 0 }
+    if n < 1 { fail bad(source, "'$key:' must be a positive integer") }
+    n
+}
+
+priv fn positive_number(data: std.json.Value, key: str, default: f64, source: str) -> f64 fails { ScenarioError } {
+    let .Some(v) = data.get_view(key) else { return default }
+    let x = v.as_f64() ?? 0.0
+    if !(x > 0.0 && x.is_finite()) { fail bad(source, "'$key:' must be a finite positive number") }
+    x
+}
+
+/// The three-line summary of a simulation printed before a run: how the persona reaches the bot and the run's caps,
+/// how the bot is judged, and the caller's goal. `color` paints the keywords. Ports `describe_simulation`.
+pub fn describe_simulation(s: Scenario, color: bool) -> str {
+    let user = user_segments(s.modalities)
+    user.push(Segment { key: "persona", value: llm_identity(s.simulator), code: EVAL_CODE })
+    user.push(Segment { key: "max_turns", value: "${s.max_turns}", code: LIMIT_CODE })
+    user.push(Segment { key: "max_duration_s", value: general(s.max_duration_s), code: LIMIT_CODE })
+    user.push(Segment { key: "max_silence_s", value: general(s.max_silence_s), code: LIMIT_CODE })
+    std.text.join([
+        config_line("user", segments_text(user, color), color),
+        config_line("judge", segments_text(judge_segments(s.modalities, s.judge), color), color),
+        config_line("goal", std.text.join(pipecat.text.split_words(s.goal), " "), color),
+    ], "\n")
+}

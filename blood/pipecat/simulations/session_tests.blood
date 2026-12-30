@@ -1,0 +1,411 @@
+/// Whole runs, with the bot and the provider scripted. Ports the text-mode parts of `tests/test_evals_session.py`
+/// about the client, and compares runs with those `tools/oracle/simulations.py` recorded.
+namespace pipecat.simulations
+
+/// A run against a bot at the other end of this struct.
+priv struct Bench {
+    run: pipecat.Pipeline<SimulationSession<ScriptedJudge, pipecat.llm.OpenAIDialect>>,
+    /// The connection's operation, 0 before there is one, and the URL it was made to.
+    line: u64 = 0,
+    url: str = "",
+    dials: u64 = 0,
+    /// What the bot got.
+    sent: Vec<std.json.Value> = [],
+    closed: bool = false,
+    /// The persona's requests not answered yet, and the messages of all.
+    asks: Vec<u64> = [],
+    contexts: Vec<std.json.Value> = [],
+    systems: Vec<str> = [],
+}
+
+const DESK: u64 = 1
+const PERSONA: u64 = 2
+
+priv fn a_scenario() -> Scenario {
+    Scenario { name: "capital", persona: "A traveler.", goal: "Learn the capital of Germany.", success: "the bot said Berlin" }
+}
+
+priv fn yes_judge() -> ScriptedJudge {
+    ScriptedJudge { script: pipecat.context.object_value([("goal", .Str("yes")), ("turns", list([]))]) }
+}
+
+priv fn bench(move scenario: Scenario, url: str, move judge: Option<ScriptedJudge>, options: RunOptions) -> Bench fails { ScenarioError } {
+    let llm = pipecat.llm.LLMService.new(pipecat.llm.OpenAIDialect { api_key: "k" }, EndCall {}, pipecat.llm.openai_settings("m"), pipecat.llm.ServiceOptions { name: "Persona" })
+    let b = Bench { run: pipecat.Pipeline.new(SimulationSession.new(move scenario, url, move llm, move judge, options)?) }
+    b.run.set_time(5_000_000_000, 0)
+    b.run.send_kind(.Start(pipecat.StartFrame {}))
+    b.collect()
+    b
+}
+
+/// Take in the commands issued since the last time. Returns what the bot got.
+priv fn Bench.collect(mut b: Bench) -> Vec<std.json.Value> {
+    let fresh: Vec<std.json.Value> = []
+    for r in b.run.take_io() {
+        match r.command {
+            .WsConnect { op, url, .. } => {
+                b.line = op
+                b.url = url.clone()
+                b.dials += 1
+            }
+            .WsSendText { text, .. } => {
+                let m = std.json.Value.parse(text) catch { std.json.Bad {..} => std.json.Value.Null }
+                b.sent.push(m.clone())
+                fresh.push(move m)
+            }
+            .Http { op, request } => {
+                b.asks.push(op)
+                let body = std.json.Value.parse(std.text.from_utf8_lossy(request.body)) catch { std.json.Bad {..} => std.json.Value.Null }
+                let messages = items_of(field(body, "messages"))
+                b.systems.push(content_of(messages[0]))
+                b.contexts.push(list([m.clone() for m in messages if role_of(m) != "system"]))
+            }
+            .Close { op } => if op == b.line { b.closed = true } else { b.asks.retain { a => a != op } },
+            _ => {}
+        }
+    }
+    fresh
+}
+
+priv fn Bench.open(mut b: Bench) -> Vec<std.json.Value> {
+    b.run.deliver(DESK, .WsOpen { op: b.line, headers: [] })
+    b.collect()
+}
+
+priv fn Bench.says(mut b: Bench, message: std.json.Value) -> Vec<std.json.Value> {
+    if b.closed { return [] }
+    let whole = pipecat.context.with_field(pipecat.context.with_field(message, "label", .Str("rtvi-ai")), "id", .Str("b"))
+    b.run.deliver(DESK, .WsText { op: b.line, text: whole.encode() })
+    b.collect()
+}
+
+priv fn report(type: str, data: std.json.Value) -> std.json.Value { pipecat.context.object_value([("type", .Str(type.clone())), ("data", data.clone())]) }
+
+/// A finished response of the bot's.
+priv fn Bench.responds(mut b: Bench, text: str) {
+    let _ = b.says(report("bot-llm-started", .Null))
+    let _ = b.says(report("bot-llm-text", pipecat.context.object_value([("text", .Str(text.clone()))])))
+    let _ = b.says(report("bot-llm-stopped", .Null))
+}
+
+priv fn Bench.streams(mut b: Bench, op: u64, delta: std.json.Value) {
+    let event = pipecat.context.object_value([("choices", list([pipecat.context.object_value([("delta", delta.clone())])]))])
+    b.run.deliver(PERSONA, .HttpChunk { op, data: std.bytes.of_str("data: ${event.encode()}\n\n") })
+}
+
+/// The persona's LLM answers its oldest request, hanging up if `end_call` isn't null.
+priv fn Bench.replies(mut b: Bench, text: str, end_call: std.json.Value) -> Vec<std.json.Value> {
+    if b.asks.is_empty() { return [] }
+    let op = b.asks.remove(0) catch { std.NotFound {..} => 0 }
+    b.run.deliver(PERSONA, .HttpHead { op, status: 200, headers: [] })
+    if !text.is_empty() { b.streams(op, pipecat.context.object_value([("content", .Str(text.clone()))])) }
+    if !end_call.is_null() {
+        let function = pipecat.context.object_value([("name", .Str(END_CALL_FUNCTION)), ("arguments", .Str(end_call.encode()))])
+        b.streams(op, pipecat.context.object_value([("tool_calls", list([pipecat.context.object_value([("index", std.json.Value.from_u64(0)), ("id", .Str("c1")), ("function", function)])]))]))
+    }
+    b.run.deliver(PERSONA, .HttpChunk { op, data: std.bytes.of_str("data: [DONE]\n\n") })
+    b.run.deliver(PERSONA, .HttpDone { op })
+    b.collect()
+}
+
+priv fn Bench.ready(mut b: Bench) {
+    let _ = b.open()
+    let _ = b.says(report("bot-ready", empty_object()))
+}
+
+priv fn Bench.advance(mut b: Bench, secs: f64) {
+    b.run.advance(pipecat.stt.nanos(secs))
+    let _ = b.collect()
+}
+
+priv fn Bench.events(b: Bench) -> Vec<str> { [type_of(e) for e in b.run.stage.desk.inner.stream.events_seen] }
+priv fn Bench.types_sent(b: Bench) -> Vec<str> {
+    [if field(m, "type").as_str() == .Some("client-message") { field(field(m, "data"), "t").as_str() ?? "" } else { field(m, "type").as_str() ?? "" } for m in b.sent]
+}
+priv fn claims(success: bool, reason: str) -> std.json.Value { pipecat.context.object_value([("success", .Bool(success)), ("reason", .Str(reason.clone()))]) }
+
+// Recorded runs
+
+/// Play the oracle's bot, which has a burst of messages for each message that wants an answer.
+priv fn wire_run(case: std.json.Value) -> std.json.Value fails { ScenarioError } {
+    let judge: Option<ScriptedJudge> = if field(case, "judge").is_null() { .None } else { .Some(ScriptedJudge { script: field(case, "judge") }) }
+    let options = RunOptions { connect_timeout_s: 2.0, bot_ready_timeout_s: 2.0 }
+    let path = field(case, "path").as_str() ?? ""
+    let b = bench(Scenario.from_json(field(case, "scenario"), "t.yaml")?, "ws://127.0.0.1:PORT$path", move judge, options)?
+    let plays = items_of(field(case, "bot"))
+    let replies = items_of(field(case, "replies"))
+    let played: u64 = 0
+    let replied: u64 = 0
+    let todo = b.open()
+    let result: Option<SimulationResult> = .None
+    for _ in 0..200 {
+        result = b.run.stage.take_result()
+        if result.is_some() { break }
+        if !todo.is_empty() {
+            let message = todo[0].clone()
+            todo = todo[1..todo.len()].to_vec()
+            let type = field(message, "type").as_str() ?? ""
+            if (type == "client-ready" || type == "send-text" || type == "llm-function-call-result") && played < plays.len() {
+                played += 1
+                for m in items_of(plays[played - 1]) {
+                    if m is .Str(_) {
+                        b.run.deliver(DESK, .WsClosed { op: b.line, code: 4000, reason: "gone" })
+                        todo.append_move(b.collect())
+                    } else { todo.append_move(b.says(m)) }
+                }
+            }
+        } else if !b.asks.is_empty() {
+            let reply = replies[replied].clone()
+            replied += 1
+            todo.append_move(b.replies((reply.at(0) ?? .Null).as_str() ?? "", reply.at(1) ?? .Null))
+        } else { b.advance(1.01) }
+    }
+    let .Some(r) = result else { return .Str("no result") }
+    let got = result_json(r)
+    let seen: Vec<std.json.Value> = []
+    for e in r.events_seen {
+        let o = std.json.object()
+        if e is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "at" && keys[i] != "started_at" { o.push(keys[i], values[i].clone()) } } }
+        seen.push(o.finish())
+    }
+    got = pipecat.context.with_field(got, "events_seen", list(seen))
+    got = pipecat.context.with_field(got, "debug_log", list([std.json.Value.Str(l[8..l.len()].clone()) for l in r.debug_log]))
+    got = pipecat.context.with_field(got, "duration_ms", .Null)
+    let whole = b.url.clone()
+    let host = "ws://127.0.0.1:PORT"
+    let asked = whole[host.len()..whole.len()].clone()
+    pipecat.context.object_value([
+        ("path", .Str(if asked.starts_with("/") { asked } else { "/$asked" })), ("sent", list(b.sent.clone())), ("contexts", list(b.contexts.clone())), ("result", got),
+    ])
+}
+
+test "runs send the bot what upstream sends, and end with its results" {
+    let wrong: Vec<str> = []
+    let n: u64 = 0
+    for case in items_of(provide { std.sys.Host } { load("wire")? }) {
+        n += 1
+        let want = field(case, "want")
+        want = pipecat.context.with_field(want, "result", pipecat.context.with_field(field(want, "result"), "duration_ms", .Null))
+        let d = difference(wire_run(case)?, want, "")
+        if !d.is_empty() { wrong.push("${field(case, "name").as_str() ?? ""}: $d") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+    assert n == 7
+}
+
+// Reaching the bot
+
+test "a bot that is not there yet is tried again until the time is up" {
+    let b = bench(a_scenario(), "ws://localhost:1", .Some(yes_judge()), RunOptions {})?
+    b.run.deliver(DESK, .Failed { op: b.line, message: "connection refused", why: .NotOpened })
+    let _ = b.collect()
+    assert b.dials == 1
+    b.advance(0.3)
+    assert b.dials == 2
+    b.advance(0.0)
+    while b.run.stage.desk.inner.result.is_none() {
+        b.run.deliver(DESK, .Failed { op: b.line, message: "connection refused", why: .NotOpened })
+        let _ = b.collect()
+        b.advance(0.25)
+        assert b.dials < 30
+    }
+    let .Some(r) = b.run.stage.take_result() else { return }
+    assert r.error == .Some("failed to connect to ws://localhost:1: connection refused")
+    assert r.failure_kind == .Some("connect_failed")
+    assert r.ended_by == .Error
+    assert !r.passed()
+    assert r.duration_ms >= 4500 && r.duration_ms <= 5000
+    // The run's end is the pipeline's too.
+    assert b.run.take_down().any({ f => f.kind is .End(_) })
+    assert b.run.stage.take_result().is_none()
+}
+
+test "a bot that comes up in time is greeted once" {
+    let b = bench(a_scenario(), "ws://localhost:1", .None, RunOptions {})?
+    b.run.deliver(DESK, .Failed { op: b.line, message: "connection refused", why: .NotOpened })
+    let _ = b.collect()
+    b.advance(0.3)
+    b.ready()
+    assert b.types_sent() == ["eval-connect", "client-ready", "eval-configure"]
+}
+
+test "a refused connection is a failure of its own kind" {
+    let b = bench(a_scenario(), "wss://bot.example/ws?token=spent", .None, RunOptions {})?
+    assert b.url == "wss://bot.example/ws?token=spent&skip_tts=true"
+    b.run.deliver(DESK, .WsRefused { op: b.line, status: 403, headers: [], body: [] })
+    let .Some(r) = b.run.stage.take_result() else { return }
+    assert r.failure_kind == .Some("connect_failed")
+    assert r.reason == "server rejected WebSocket connection: HTTP 403"
+}
+
+test "audio is refused" {
+    let refused = ""
+    let scenario = a_scenario()
+    scenario.modalities.bot_audio = true
+    try { let _ = bench(move scenario, "ws://localhost:1", .None, RunOptions {})? } catch { ScenarioError { message } => refused = message }
+    assert refused.contains("audio")
+}
+
+// The persona
+
+test "the persona is configured before it hears the bot" {
+    let b = bench(a_scenario(), "ws://localhost:1", .None, RunOptions {})?
+    let _ = b.open()
+    // The bot greets before it is ready.
+    b.responds("Hello there")
+    assert b.contexts[0].encode() == "[{\"role\":\"user\",\"content\":\"Hello there\"}]"
+    assert b.systems[0] == Persona.new("A traveler.", "Learn the capital of Germany.").instruction()
+}
+
+test "a reply is one turn, and the assistant's in the persona's context" {
+    let b = bench(a_scenario(), "ws://localhost:1", .None, RunOptions {})?
+    b.ready()
+    b.responds("Hello.")
+    let sent = b.replies(" Hi there. ", .Null)
+    assert content_of(field(sent[0], "data")) == "Hi there."
+    assert b.events() == ["llm_started", "llm_response", "persona_turn"]
+    assert [role_of(m) for m in b.run.stage.persona_context().messages] == ["user", "assistant"]
+    assert b.run.stage.desk.inner.stream.persona_asked_at.is_none()
+    // An empty response of the bot's is nothing to answer.
+    b.responds("")
+    assert b.asks.is_empty()
+}
+
+test "a persona that hung up answers nothing more" {
+    let b = bench(a_scenario(), "ws://localhost:1", .None, RunOptions {})?
+    b.ready()
+    b.responds("Hello.")
+    let sent = b.replies("Bye.", claims(true, "done"))
+    assert sent.len() == 1
+    let _ = b.says(report("bot-llm-started", .Null))
+    assert b.asks.is_empty()
+    let .Some(claim) = b.run.stage.desk.inner.driver.end_call else { return }
+    assert claim.success && claim.reason == "done"
+}
+
+test "the end of the run cuts off a reply still being written" {
+    let scenario = a_scenario()
+    scenario.max_duration_s = 2.0
+    let b = bench(move scenario, "ws://localhost:1", .Some(yes_judge()), RunOptions {})?
+    b.ready()
+    b.responds("Hello.")
+    assert b.asks.len() == 1
+    b.run.deliver(PERSONA, .HttpHead { op: b.asks[0], status: 200, headers: [] })
+    b.streams(b.asks[0], pipecat.context.object_value([("content", .Str("Well, I"))]))
+    b.advance(2.5)
+    assert b.asks.is_empty()
+    assert b.closed
+    let .Some(r) = b.run.stage.take_result() else { return }
+    assert r.ended_by == .MaxDuration
+    assert r.turns == 0
+    assert !b.types_sent().contains("send-text")
+}
+
+test "a persona's LLM that fails is the run's error" {
+    let b = bench(a_scenario(), "ws://localhost:1", .Some(yes_judge()), RunOptions {})?
+    b.ready()
+    b.responds("Hello.")
+    let op = b.asks[0]
+    b.run.deliver(PERSONA, .HttpHead { op, status: 401, headers: [] })
+    b.run.deliver(PERSONA, .HttpChunk { op, data: std.bytes.of_str("{\"error\":{\"message\":\"no such key\"}}") })
+    b.run.deliver(PERSONA, .HttpDone { op })
+    let .Some(r) = b.run.stage.take_result() else { return }
+    assert r.ended_by == .Error
+    assert r.failure_kind == .Some("error")
+    assert (r.error ?? "").contains("no such key")
+    assert !r.succeeded
+}
+
+test "a client function's answer waits out its delay" {
+    let scenario = a_scenario()
+    scenario.client_functions = [ClientFunction { name: "where", result: .Str("Oslo"), delay_ms: 300 }]
+    let b = bench(move scenario, "ws://localhost:1", .None, RunOptions {})?
+    b.ready()
+    for name in ["other", "where"] {
+        let _ = b.says(report("llm-function-call-in-progress", pipecat.context.object_value([("function_name", .Str(name.clone())), ("tool_call_id", .Str("t"))])))
+    }
+    b.advance(0.2)
+    assert b.sent.len() == 3
+    b.advance(0.2)
+    assert b.types_sent()[3] == "llm-function-call-result"
+    assert field(field(b.sent[3], "data"), "result").as_str() == .Some("Oslo")
+    assert b.events() == ["function_call", "function_call", "client_function_result"]
+}
+
+test "a pipeline stopped from outside tells the bot, and has no result" {
+    let b = bench(a_scenario(), "ws://localhost:1", .Some(yes_judge()), RunOptions {})?
+    b.ready()
+    b.run.send_kind(.End(pipecat.EndFrame {}))
+    let _ = b.collect()
+    assert b.closed
+    assert b.types_sent()[3] == "eval-cancel"
+    assert b.run.stage.desk.inner.judge[0].judge.closed
+    assert b.run.stage.take_result().is_none()
+    assert b.run.take_down().any({ f => f.kind is .End(_) })
+}
+
+// Services from configuration
+
+test "a scenario's blocks name Ollama models, and refuse the rest" {
+    let llm = llm_from_config(empty_object(), "simulator", EndCall {})?
+    assert llm.settings().model() == OLLAMA_MODEL
+    let named = llm_from_config(std.json.Value.parse("{\"model\":\"m\",\"endpoint\":\"http://gpu:1/v1\"}")?, "simulator", EndCall {})?
+    let request = named.inference_request(pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Hi")] }, pipecat.llm.InferenceOptions {})?
+    assert request.url == "http://gpu:1/v1/chat/completions"
+    assert !std.text.from_utf8_lossy(request.body).contains("reasoning_effort")
+    let usual = llm.inference_request(pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Hi")] }, pipecat.llm.InferenceOptions {})?
+    assert std.text.from_utf8_lossy(usual.body).contains("\"reasoning_effort\":\"none\"")
+    for config in ["{\"service\":\"openai\"}", "{\"service\":\"groq\"}", "{\"factory\":\"a.b\"}"] {
+        let refused = ""
+        let block = std.json.Value.parse(config)?
+        try { let _ = llm_from_config(block, "simulator", EndCall {})? } catch { ScenarioError { message } => refused = message }
+        assert refused.contains("simulator")
+    }
+    let judge = judge_from_config(default_judge())?
+    assert judge.explainer.is_some()
+}
+
+test "a persona's LLM that is still writing holds the end up for five seconds at most" {
+    let b = bench(a_scenario(), "ws://bot", .Some(yes_judge()), RunOptions {})?
+    let _ = b.open()
+    // The bot greets before it is ready, then goes. The persona has been asked by then.
+    b.responds("Hello!")
+    assert b.asks.len() == 1
+    b.run.deliver(DESK, .WsClosed { op: b.line, code: 4000, reason: "gone" })
+    let _ = b.collect()
+    assert b.run.stage.take_result().is_none()
+    b.advance(4.9)
+    assert b.run.stage.take_result().is_none()
+    b.advance(0.2)
+    let .Some(r) = b.run.stage.take_result() else { fail ScenarioError { message: "no result" } }
+    assert r.reason == "the bot closed the connection before bot-ready (4000 gone)"
+    // The request is given up, and what comes of it later is nobody's.
+    assert b.asks.is_empty()
+    b.advance(60.0)
+    assert b.run.stage.take_result().is_none()
+}
+
+test "a wait of many seconds is written in full" {
+    let b = bench(a_scenario(), "ws://bot", .Some(yes_judge()), RunOptions { bot_ready_timeout_s: 1234.5678 })?
+    let _ = b.open()
+    b.advance(1234.6)
+    let .Some(r) = b.run.stage.take_result() else { fail ScenarioError { message: "no result" } }
+    assert r.reason == "bot-ready not received within 1234567ms"
+}
+
+test "waits that no clock can hold are waits without an end" {
+    let scenario = Scenario { client_functions: [ClientFunction { name: "f", result: .Str("x"), delay_ms: std.u64.MAX }], ..a_scenario() }
+    let options = RunOptions { connect_timeout_s: 1.0e300, bot_ready_timeout_s: std.f64.INFINITY }
+    let b = bench(move scenario, "ws://bot", .Some(yes_judge()), options)?
+    b.run.deliver(DESK, .Failed { op: b.line, message: "Connection refused" })
+    let _ = b.collect()
+    b.advance(1.0)
+    assert b.dials == 2
+    b.ready()
+    let _ = b.says(report("llm-function-call-in-progress", pipecat.context.object_value([("function_name", .Str("f")), ("tool_call_id", .Str("1"))])))
+    b.advance(10.0)
+    assert !b.types_sent().contains("llm-function-call-result")
+    // A number too large for a float still has a summary.
+    assert general(std.f64.INFINITY) == "inf"
+    assert general(std.f64.NAN) == "nan"
+}
