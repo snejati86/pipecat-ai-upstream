@@ -1,0 +1,395 @@
+/// Replays what `tools/oracle/rtvi.py` recorded from upstream's RTVI processor and observer.
+namespace pipecat.rtvi
+
+/// Stop the test: the recording and the replay do not fit.
+priv fn complain(why: str) { assert why == "" }
+
+priv fn parsed(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? {
+        complain("not JSON: $text")
+        .Null
+    }
+}
+
+/// Where two JSON values differ. The order of an object's keys counts: it is the order on the wire.
+priv fn difference(want: std.json.Value, got: std.json.Value) -> Option<str> {
+    let (a, b) = (want.encode(), got.encode())
+    if a == b { .None } else { .Some("\nwant $a\ngot  $b") }
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        out.push(digits[(b / 16).to_u64()..(b / 16).to_u64() + 1])
+        out.push(digits[(b % 16).to_u64()..(b % 16).to_u64() + 1])
+    }
+    out
+}
+
+/// A message without its label, which every one starts with.
+priv fn unlabelled(m: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = m else { return m.clone() }
+    if keys.len() == 0 || keys[0] != "label" || values[0].as_str() != .Some("rtvi-ai") { complain("no label: ${m.encode()}") }
+    let rest: Vec<(str, std.json.Value)> = []
+    for i in 1..keys.len() { rest.push((keys[i].clone(), values[i].clone())) }
+    pipecat.context.object_value(rest)
+}
+
+/// What the recording says of a frame.
+priv fn content_of(f: pipecat.Frame) -> std.json.Value {
+    let d = Dump.new()
+    if rtvi_fields(f) is .Some(fields) { return fields }
+    match f.kind {
+        .OutputTransportMessageUrgent(m) => return unlabelled(m.message),
+        .InputAudioRaw(a) => {
+            d.str("audio", hex_of(a.audio))
+            d.count("sample_rate", a.sample_rate)
+            d.count("num_channels", a.num_channels)
+        },
+        .InputDTMF(k) => d.opt_str("button", k.button),
+        .ClientFunctionCallResult(r) => {
+            d.str("tool_call_id", r.tool_call_id)
+            d.any("result", r.result)
+        },
+        .LLMConfigureOutput(c) => d.bool("skip_tts", c.skip_tts),
+        .LLMMessagesAppend(m) => {
+            d.any("messages", pipecat.context.list_value(m.messages))
+            d.opt_bool("run_llm", m.run_llm)
+        },
+        .UserImageRaw(i) => {
+            d.opt_str("text", i.text)
+            d.str("image", hex_of(i.image))
+            d.any("size", pipecat.context.list_value([std.json.Value.from_u64(i.size.width), std.json.Value.from_u64(i.size.height)]))
+            d.opt_str("format", i.format)
+            d.opt_bool("append_to_context", i.append_to_context)
+            d.opt_bool("run_llm", i.run_llm)
+        },
+        .UserFileRaw(u) => {
+            d.str("text", u.text)
+            d.str("file", u.file)
+            d.str("type", if u.type == .Url { "url" } else { "bytes" })
+            d.opt_str("filename", u.filename)
+            d.str("format", u.format)
+            d.any("custom_options", u.custom_options)
+            d.opt_bool("append_to_context", u.append_to_context)
+            d.opt_bool("run_llm", u.run_llm)
+        },
+        .ClientDisconnected(c) => d.opt_str("client_id", c.client_id),
+        .Error(e) => {
+            d.str("error", e.error)
+            d.bool("fatal", e.fatal)
+        },
+        .FatalError(e) => {
+            d.str("error", e.error)
+            d.bool("fatal", e.fatal)
+        },
+        _ => {},
+    }
+    d.finish()
+}
+
+priv fn event_value(e: RtviEvent) -> std.json.Value {
+    let d = Dump.new()
+    let one = fn_name(e)
+    match e {
+        .BotStarted | .ClientReady => return pipecat.context.list_value([pipecat.context.str_value(one)]),
+        .ClientMessage { msg_id, type, data } => {
+            d.str("msg_id", msg_id)
+            d.str("type", type)
+            d.any("data", data)
+        },
+        .UIEvent { msg_id, event, payload } => {
+            let inner = Dump.new()
+            inner.str("event", event)
+            inner.any("payload", payload)
+            ui_envelope(mut d, one, msg_id, inner.finish())
+        },
+        .UISnapshot { msg_id, tree } => {
+            let inner = Dump.new()
+            inner.any("tree", tree)
+            ui_envelope(mut d, one, msg_id, inner.finish())
+        },
+        .UICancelJobGroup { msg_id, job_id, reason } => {
+            let inner = Dump.new()
+            inner.str("job_id", job_id)
+            inner.opt_str("reason", reason)
+            ui_envelope(mut d, one, msg_id, inner.finish())
+        },
+    }
+    pipecat.context.list_value([pipecat.context.str_value(one), d.finish()])
+}
+
+priv fn ui_envelope(mut d: Dump, type: str, id: str, data: std.json.Value) {
+    d.str("label", "rtvi-ai")
+    d.str("type", type)
+    d.str("id", id)
+    d.any("data", data)
+}
+
+priv fn fn_name(e: RtviEvent) -> str {
+    match e {
+        .BotStarted => "bot-started",
+        .ClientReady => "client-ready",
+        .ClientMessage { .. } => "client-message",
+        .UIEvent { .. } => "ui-event",
+        .UISnapshot { .. } => "ui-snapshot",
+        .UICancelJobGroup { .. } => "ui-cancel-job-group",
+    }
+}
+
+/// A processor and what drives it: the flush comes straight back.
+struct Desk { p: RTVIProcessor, ctx: pipecat.Ctx, about: std.json.Value }
+
+/// Give the processor a frame, and tell what it pushed and reported, as the recording does.
+fn Desk.feed(mut d: Desk, move frame: pipecat.Frame, dir: pipecat.Direction) -> std.json.Value {
+    let (pushed, events): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+    pipecat.Processor.process(mut d.p, move frame, dir, mut d.ctx)
+    while true {
+        let probes: Vec<pipecat.PipelineFlushFrame> = []
+        for (f, way) in move d.ctx.take_frames() {
+            let class = f.kind.class_name()
+            if class == "RTVIClientStateFrame" { continue }
+            if f.kind is .PipelineFlush(probe) {
+                if probe.returning { continue }
+                probes.push(pipecat.PipelineFlushFrame { origin: probe.origin.clone(), flush_id: probe.flush_id, returning: true })
+            }
+            pushed.push(pipecat.context.list_value([
+                pipecat.context.str_value(class), pipecat.context.str_value(if way == .Downstream { "down" } else { "up" }), content_of(f),
+            ]))
+        }
+        for e in d.p.take_events() {
+            events.push(event_value(e))
+            if e is .ClientReady && !d.p.config.auto_bot_ready {
+                d.p.set_bot_ready(d.about, mut d.ctx)
+                for (f, _) in d.ctx.take_frames() {
+                    pushed.push(pipecat.context.list_value([
+                        pipecat.context.str_value(f.kind.class_name()), pipecat.context.str_value("down"), content_of(f),
+                    ]))
+                }
+            }
+        }
+        let own = d.ctx.take_queued()
+        if probes.is_empty() && own.is_empty() { break }
+        for (f, way) in move own { pipecat.Processor.process(mut d.p, move f, way, mut d.ctx) }
+        for probe in move probes { pipecat.Processor.process(mut d.p, pipecat.Frame.new(.PipelineFlush(move probe)), .Downstream, mut d.ctx) }
+    }
+    pipecat.context.list_value([pipecat.context.list_value(pushed), pipecat.context.list_value(events)])
+}
+
+priv fn capabilities_from(v: std.json.Value) -> BotCapabilities {
+    BotCapabilities {
+        audio_in: flag_in(v, "audio_in"), audio_out: flag_in(v, "audio_out"), video_in: flag_in(v, "video_in"),
+        video_out: flag_in(v, "video_out"), screen_in: flag_in(v, "screen_in"), metrics: flag_in(v, "metrics"),
+    }
+}
+
+/// The differences between a recorded session and this port's.
+priv fn replay_session(case: std.json.Value) -> Vec<str> {
+    let caps = any_of(case, "caps")
+    let about = any_of(case, "about")
+    let config = RtviConfig { capabilities: capabilities_from(caps), auto_bot_ready: about.is_null() }
+    let d = Desk { p: RTVIProcessor.new(move config), ctx: pipecat.Ctx.new(), about: move about }
+    let out = values_of(case, "out")
+    let bad: Vec<str> = []
+    let start = pipecat.Frame.new(.Start(pipecat.StartFrame { enable_metrics: flag_in(case, "metrics") ?? false }))
+    if difference(out[0], d.feed(move start, .Downstream)) is .Some(why) { bad.push(why.clone()) }
+    let steps = values_of(case, "steps")
+    for i in 0..steps.len() {
+        let s: view std.json.Value = steps[i]
+        let dir: pipecat.Direction = .Downstream
+        let f = if s.get_view("m") is .Some(m) {
+            let f = pipecat.Frame.new(.InputTransportMessage(pipecat.InputTransportMessageFrame { message: m.to_owned() }))
+            if maybe_text_in(s, "pid") is .Some(who) { f.meta.metadata = pipecat.context.object_value([(PARTICIPANT_ID.clone(), pipecat.context.str_value(who))]) }
+            f
+        } else if s.get_view("left").is_some() {
+            dir = .Upstream
+            pipecat.Frame.new(.ClientDisconnected(pipecat.ClientDisconnectedFrame { client_id: maybe_text_in(s, "left") }))
+        } else if flag_in(s, "skip") is .Some(on) {
+            pipecat.Frame.new(.LLMConfigureOutput(pipecat.LLMConfigureOutputFrame { skip_tts: on }))
+        } else if maybe_text_in(s, "error") is .Some(why) {
+            dir = .Upstream
+            if flag_in(s, "fatal") ?? false { pipecat.Frame.new(.FatalError(pipecat.FatalErrorFrame { error: why.clone(), fatal: true })) }
+            else { pipecat.Frame.new(.Error(pipecat.ErrorFrame { error: why.clone() })) }
+        } else { pipecat.Frame.new(.End(pipecat.EndFrame {})) }
+        if difference(out[i + 1], d.feed(move f, dir)) is .Some(why) { bad.push("${s.encode()}$why") }
+    }
+    let version = pipecat.context.list_value([std.json.Value.from_i64(n) for n in d.p.client_version()])
+    let state = pipecat.context.list_value([.Bool(d.p.is_client_ready()), move version])
+    if difference(any_of(case, "state"), state) is .Some(why) { bad.push("state$why") }
+    bad
+}
+
+/// Replay a file of sessions, and give how many there were.
+priv fn replay_sessions(path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let (cases, bad): (u64, Vec<str>) = (0, [])
+    let text = std.sys.Fs.read_text(path)?
+    for line in text.lines() {
+        let case = parsed(line)
+        cases += 1
+        bad.append_move(replay_session(case))
+    }
+    // The assertion shows only the beginning.
+    for why in bad { std.sys.Stdio.eprintln(why) }
+    assert bad.is_empty()
+    cases
+}
+
+test "client sessions run as upstream's" {
+    assert provide { std.sys.Host } { replay_sessions("testdata/rtvi/processor.jsonl")? } > 200
+}
+
+test "hostile client messages get what upstream gives them" {
+    assert provide { std.sys.Host } { replay_sessions("testdata/rtvi/processor_edges.jsonl")? } >= 20
+}
+
+priv fn stars(x: TransformInput) -> TransformResult {
+    let progress: Option<SpokenProgress> = .None
+    if x.progress is .Some(p) { progress = .Some(SpokenProgress { accumulated_text: "*${p.accumulated_text}", remaining_text: "${p.remaining_text}*" }) }
+    TransformResult { text: "*${x.text}*", progress }
+}
+
+priv fn mask(x: TransformInput) -> TransformResult { TransformResult { text: "[${x.text_type}]", progress: .Some(SpokenProgress {}) } }
+
+priv fn shout(x: TransformInput) -> TransformResult { TransformResult { text: "${x.text}!" } }
+
+priv fn params_from(v: std.json.Value) -> RtviObserverParams {
+    let p = RtviObserverParams {}
+    let .Object { keys, values } = v else { return p }
+    for i in 0..keys.len() {
+        let x: view std.json.Value = values[i]
+        let on = x.as_bool() ?? false
+        match keys[i] {
+            "bot_output_enabled" => p.bot_output_enabled = on,
+            "bot_llm_enabled" => p.bot_llm_enabled = on,
+            "bot_llm_marker_enabled" => p.bot_llm_marker_enabled = on,
+            "bot_tts_enabled" => p.bot_tts_enabled = on,
+            "bot_speaking_enabled" => p.bot_speaking_enabled = on,
+            "bot_audio_level_enabled" => p.bot_audio_level_enabled = on,
+            "user_llm_enabled" => p.user_llm_enabled = on,
+            "user_speaking_enabled" => p.user_speaking_enabled = on,
+            "vad_user_speaking_enabled" => p.vad_user_speaking_enabled = on,
+            "user_mute_enabled" => p.user_mute_enabled = on,
+            "user_transcription_enabled" => p.user_transcription_enabled = on,
+            "user_input_enabled" => p.user_input_enabled = on,
+            "user_audio_level_enabled" => p.user_audio_level_enabled = on,
+            "metrics_enabled" => p.metrics_enabled = on,
+            "stt_raw_text_enabled" => p.stt_raw_text_enabled = on,
+            "llm_raw_text_enabled" => p.llm_raw_text_enabled = on,
+            "tts_raw_text_enabled" => p.tts_raw_text_enabled = on,
+            "audio_level_period_secs" => p.audio_level_period_secs = x.as_f64() ?? 0.0,
+            "skip_text_types" => p.skip_text_types = strings_of(x),
+            "ignored_sources" => p.ignored_sources = [.Named(name.clone()) for name in strings_of(x)],
+            "function_call_report_level" => {
+                p.function_call_report_level = []
+                if x is .Object { keys: names, values: levels } {
+                    for k in 0..names.len() {
+                        p.function_call_report_level.push((names[k].clone(), ReportLevel.from_value(levels[k].as_str() ?? "") ?? .Disabled))
+                    }
+                }
+            },
+            "bot_output_transforms" => if x is .List { items } {
+                for t in items.view_of() {
+                    let pair = strings_of(t)
+                    let run: fn(TransformInput) -> TransformResult = shout
+                    if pair[1] == "stars" { run = stars }
+                    if pair[1] == "mask" { run = mask }
+                    p.bot_output_transforms.push(BotOutputTransform { name: pair[1].clone(), text_type: pair[0].clone(), run })
+                }
+            },
+            other => complain("unknown parameter $other"),
+        }
+    }
+    p
+}
+
+/// `saw` of the script.
+priv fn saw(v: std.json.Value) -> Vec<u8> {
+    let step = count_in(v, "step").to_i64()
+    let out: Vec<u8> = []
+    for i in 0..count_in(v, "saw") {
+        let s = ((i * 37 % 2001).to_i64() - 1000) * step
+        let u = (if s < 0 { s + 65536 } else { s }).to_u64()
+        out.push((u % 256).to_u8())
+        out.push((u / 256).to_u8())
+    }
+    out
+}
+
+/// The frame of a step. The bus's reader makes the kernel's frames, from what the bus's writer upstream gave.
+priv fn frame_of(s: std.json.Value) -> pipecat.Frame {
+    let fields = any_of(s, "f")
+    if maybe_text_in(s, "rtvi") is .Some(class) {
+        if rtvi_frame(class, fields) is .Some(f) { return f }
+        complain("not read: ${s.encode()}")
+    }
+    let class = text_in(s, "k")
+    if class == "InputAudioRawFrame" { return pipecat.Frame.new(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: saw(fields), sample_rate: 16000, num_channels: 1 })) }
+    if class == "TTSAudioRawFrame" { return pipecat.Frame.new(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: saw(fields), sample_rate: 16000, num_channels: 1 })) }
+    let frame = "{\"__type__\":\"pipecat.frames.frames.$class\",\"__data__\":${fields.encode()}}"
+    let direction = "{\"__type__\":\"pipecat.processors.frame_processor.FrameDirection\",\"__data__\":\"DOWNSTREAM\"}"
+    let text = "{\"__type__\":\"pipecat.bus.messages.BusFrameMessage\",\"__data__\":{\"id\":1,\"name\":\"m\",\"source\":\"a\",\"target\":null,\"frame\":$frame,\"direction\":$direction,\"bridge\":null}}"
+    let read = pipecat.workers.deserialize_message(text) ?? .None
+    if move read is .Some(m) && move m.body is .Frame { frame: f, .. } { return f }
+    complain("not read: ${s.encode()}")
+    pipecat.Frame.new(.Interruption(pipecat.InterruptionFrame {}))
+}
+
+/// Whether both are one and the same audio level message. A level can differ in its last bit, as the loudness library
+/// upstream takes powers and logarithms with its own compiler's functions.
+priv fn same_level(want: std.json.Value, got: Vec<ServerMessage>) -> bool {
+    let .List { items } = want else { return false }
+    if items.len() != 1 || got.len() != 1 { return false }
+    let level = if got[0] is .UserAudioLevel(x) { x } else if got[0] is .BotAudioLevel(x) { x } else { return false }
+    let recorded = any_of(any_of(items[0], "data"), "value").as_f64() ?? -1.0
+    text_in(items[0], "type") == got[0].type_name() && std.f64.abs(level - recorded) < 1.0e-12
+}
+
+/// Replay a file of pushes, and give how many there were.
+priv fn replay_pushes(path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let (steps, bad): (u64, Vec<str>) = (0, [])
+    let text = std.sys.Fs.read_text(path)?
+    for line in text.lines() {
+        let case = parsed(line)
+        let o = GoogleRTVIObserver.new(params_from(any_of(case, "params")))
+        let out = values_of(case, "out")
+        let all = values_of(case, "steps")
+        for i in 0..all.len() {
+            let s: view std.json.Value = all[i]
+            steps += 1
+            if s.get_view("client") is .Some(client) && client is .List { items } && items[1] is .List { items: numbers } {
+                let v = [n.as_i64() ?? 0 for n in numbers.view_of()]
+                let state = pipecat.Frame.new(.RTVIClientState(pipecat.RTVIClientStateFrame { ready: items[0].as_bool() ?? false, major: v[0], minor: v[1], patch: v[2] }))
+                let event = pipecat.FrameEvent { source: "RTVIProcessor", destination: .Some("Source"), frame: move state, direction: .Upstream, at_ns: 0 }
+                o.see(event, true)
+            } else if maybe_text_in(s, "ignore") is .Some(name) { o.base.add_ignored_source(.Named(name.clone())) }
+            else if maybe_text_in(s, "heed") is .Some(name) { o.base.remove_ignored_source(.Named(name.clone())) }
+            else {
+                let f = frame_of(s)
+                f.meta.id = count_in(s, "id")
+                if s.get_view("sib").is_some() { f.meta.broadcast_sibling_id = .Some(1) }
+                let event = pipecat.FrameEvent {
+                    source: text_in(s, "src"), destination: .Some(maybe_text_in(s, "dst") ?? "End"), frame: move f,
+                    direction: if s.get_view("up").is_some() { .Upstream } else { .Downstream }, at_ns: count_in(s, "at"),
+                }
+                o.see(event, s.get_view("again").is_none())
+            }
+            let messages = o.base.take_messages()
+            let got = pipecat.context.list_value([unlabelled(m.to_json()) for m in messages])
+            if same_level(out[i], messages) { continue }
+            if difference(out[i], got) is .Some(why) { bad.push("${s.encode()}$why") }
+        }
+    }
+    // The assertion shows only the beginning.
+    for why in bad { std.sys.Stdio.eprintln(why) }
+    assert bad.is_empty()
+    steps
+}
+
+test "the observer reports what upstream's does" {
+    assert provide { std.sys.Host } { replay_pushes("testdata/rtvi/observer.jsonl")? } > 400
+}
+
+test "the observer reports odd frames as upstream's does" {
+    assert provide { std.sys.Host } { replay_pushes("testdata/rtvi/observer_edges.jsonl")? } > 150
+}

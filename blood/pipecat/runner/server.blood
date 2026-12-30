@@ -1,0 +1,423 @@
+/// The runner's HTTP and WebSocket server, and its `main`. Ports the rest of `runner/run.py`.
+namespace pipecat.runner
+
+priv const HEAD_NS: u64 = 10_000_000_000
+priv const BODY_NS: u64 = 60_000_000_000
+priv const WRITE_NS: u64 = 60_000_000_000
+priv const LINGER_NS: u64 = 1_000_000_000
+/// Room for a form around the largest upload.
+priv const MAX_BODY: u64 = MAX_UPLOAD_BYTES + 65_536
+/// As uvicorn has it.
+priv const MAX_WS_MESSAGE: u64 = 16_777_216
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// What a note says in the log.
+fn Note.line(n: Note) -> str { if n.level == .Error || n.level == .Warning { pipecat.security.error_line(n.text) } else { pipecat.security.log_line(n.text) } }
+
+/// Write a line of the log.
+pub fn tell(note: Note) needs { std.sys.Stdio, std.sys.Clock } {
+    let level = match note.level { .Debug => "DEBUG   ", .Info => "INFO    ", .Warning => "WARNING ", .Error => "ERROR   " }
+    let ms = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+    let of_day = (ms / 1000) % 86_400
+    std.sys.Stdio.eprintln("${two(of_day / 3600)}:${two(of_day / 60 % 60)}:${two(of_day % 60)} | $level | ${note.line()}")
+}
+
+priv fn tell_all(notes: Vec<Note>) needs { std.sys.Stdio, std.sys.Clock } { for n in notes { tell(n) } }
+
+priv struct SocketFault { message: str }
+
+priv fn socket_wait(fd: std.os.Fd, mut poller: std.sys.Poller, mut armed: u8, want: std.sys.InterestFlag, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { SocketFault } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail SocketFault { message: "timed out" } }
+    let code: u8 = if want is .Readable { 1 } else { 2 }
+    let interest = std.sys.Interest.of(want)
+    if armed == 0 {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch { e => fail SocketFault { message: "$e" } }
+    } else if armed != code {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch { e => fail SocketFault { message: "$e" } }
+    }
+    armed = code
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(until - now)) catch { e => fail SocketFault { message: "$e" } }
+}
+
+priv fn not_yet(e: std.sys.IoError) -> bool {
+    e.kind is .WouldBlock || (e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR))
+}
+
+/// Read what there is, waiting for it. False at the end of what the client sends.
+priv fn read_some(fd: std.os.Fd, mut poller: std.sys.Poller, mut armed: u8, mut rx: std.bytes.Bytes, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SocketFault } {
+    while true {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65_536) {
+            .Ok(n) => return n > 0,
+            .Err(e) => if !not_yet(e) { fail SocketFault { message: "$e" } },
+        }
+        socket_wait(fd, mut poller, mut armed, .Readable, until)?
+    }
+    false
+}
+
+priv fn write_out(fd: std.os.Fd, mut poller: std.sys.Poller, mut armed: u8, data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SocketFault } {
+    let until = std.sys.Clock.now() + WRITE_NS
+    let at: u64 = 0
+    while at < data.len() {
+        match try std.sys.Net.send_from(fd, data, at) {
+            .Ok(n) => { at += n },
+            .Err(e) => {
+                if !not_yet(e) { fail SocketFault { message: "$e" } }
+                socket_wait(fd, mut poller, mut armed, .Writable, until)?
+            },
+        }
+    }
+}
+
+/// What came in on a connection.
+priv enum Arrival {
+    Nothing,
+    Refused { status: u16 },
+    Request { request: WebRequest },
+    /// `raw` is all that was received.
+    Socket { request: WebRequest, raw: Vec<u8> },
+}
+
+priv fn receive(fd: std.os.Fd, mut poller: std.sys.Poller, mut armed: u8) -> Arrival needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SocketFault } {
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let until = std.sys.Clock.now() + HEAD_NS
+    while true {
+        match check_head(rx.view_of(), mut scanned) {
+            .Refused { status } => return .Refused { status },
+            .More => if !read_some(fd, mut poller, mut armed, mut rx, until)? { return .Nothing },
+            .Whole { end, length, chunked, upgrade } => {
+                if upgrade {
+                    let .Some(q) = read_request(rx.view_of(), end, []) else { return .Refused { status: 400 } }
+                    return .Socket { request: q, raw: rx.view_of().to_vec() }
+                }
+                if !chunked && length > MAX_BODY { return .Refused { status: 413 } }
+                let expects = read_request(rx.view_of(), end, []) is .Some(q) && q.header("expect").is_some()
+                if expects && rx.len() == end { write_out(fd, mut poller, mut armed, continue_line())? }
+                let give_up = std.sys.Clock.now() + BODY_NS
+                let body: Vec<u8> = []
+                if chunked {
+                    let decoder = http.ChunkedDecoder.new()
+                    let plain = std.bytes.Bytes.new()
+                    let fresh = std.bytes.Bytes.new()
+                    fresh.push_bytes(rx.view_of()[end..])
+                    while true {
+                        let used = decoder.feed_bounded(fresh.view_of(), mut plain, MAX_BODY) catch {
+                            http.BadReply { .. } => return .Refused { status: 400 },
+                            http.BodyTooLarge { .. } => return .Refused { status: 413 },
+                        }
+                        fresh.consume(used)
+                        if decoder.is_done() { break }
+                        if !read_some(fd, mut poller, mut armed, mut fresh, give_up)? { return .Nothing }
+                    }
+                    body = plain.view_of().to_vec()
+                } else {
+                    while rx.len() < end + length { if !read_some(fd, mut poller, mut armed, mut rx, give_up)? { return .Nothing } }
+                    body = rx.view_of()[end..end + length].to_vec()
+                }
+                let .Some(q) = read_request(rx.view_of(), end, move body) else { return .Refused { status: 400 } }
+                return .Request { request: q }
+            },
+        }
+    }
+    .Nothing
+}
+
+priv fn continue_line() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    b
+}
+
+/// Send the last answer, and give the client time to read it before the connection goes.
+priv fn part_with(move fd: std.os.Fd, mut poller: std.sys.Poller, mut armed: u8, reply: WebReply, with_body: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sent = try write_out(fd, mut poller, mut armed, reply.encode(with_body))
+    if sent.is_ok() {
+        std.sys.Net.shutdown_write(fd) catch { _ => {} }
+        let until = std.sys.Clock.now() + LINGER_NS
+        let rest = std.bytes.Bytes.new()
+        while (try read_some(fd, mut poller, mut armed, mut rest, until)) is .Ok(true) { rest.clear() }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn hang_up(mut poller: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut poller) catch { _ => {} } }
+
+/// Serve one connection: a request, and the session it starts, or a WebSocket and its session.
+priv fn attend(r: Runner, state: std.sync.Mutex<RunnerState>, move fd: std.os.Fd)
+    needs { Bot, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, tls.Tls, http.Client } {
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Ok(p) => p,
+        .Err(e) => {
+            tell(Note.error("no poller: $e"))
+            std.sys.Net.close_quiet(move fd)
+            return
+        },
+    }
+    let armed: u8 = 0
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => {} }
+    let got = try receive(fd, mut poller, mut armed)
+    match move got {
+        .Err(_) | .Ok(.Nothing) => std.sys.Net.close_quiet(move fd),
+        .Ok(.Refused { status }) => part_with(move fd, mut poller, mut armed, WebReply.refusal(status, http.reason(status)), true),
+        .Ok(.Request { request }) => {
+            let notes: Vec<Note> = []
+            let answer = r.answer(state, request, mut notes)
+            tell_all(notes)
+            let with_body = request.method != "HEAD"
+            match move answer {
+                .Reply { reply } => {
+                    add_cors(request, r.settings.allowed_origins, mut reply)
+                    tell(Note.info("${request.method} ${request.path} ${reply.status}"))
+                    part_with(move fd, mut poller, mut armed, reply, with_body)
+                },
+                .Begin { reply, session, account } => {
+                    add_cors(request, r.settings.allowed_origins, mut reply)
+                    tell(Note.info("${request.method} ${request.path} ${reply.status}"))
+                    part_with(move fd, mut poller, mut armed, reply, with_body)
+                    let id = session.id.clone()
+                    hold(move session)
+                    r.forget(state, id)
+                    if account is .Some(a) { drop_account(a) }
+                },
+            }
+        },
+        .Ok(.Socket { request, raw }) => {
+            let notes: Vec<Note> = []
+            let admission = r.admit(state, request, std.sys.Env.var("AMAZON_CONNECT_A2A_API_KEY") ?? "", mut notes)
+            tell_all(notes)
+            match admission {
+                .Refused { reply } => part_with(move fd, mut poller, mut armed, reply, true),
+                .Welcome { phone, generic } => {
+                    // The connection moves to the session's own poller.
+                    if armed != 0 { std.sys.Poll.deregister_fd(mut poller, fd.borrow()) catch { _ => {} } }
+                    let met = try r.connect(move fd, request, raw, phone, generic)
+                    match move met { .Ok(session) => hold(move session), .Err(e) => tell(Note.error(e.message)) }
+                },
+            }
+        },
+    }
+    hang_up(mut poller)
+}
+
+/// Accept a WebSocket, and make a session of it.
+priv fn Runner.connect(r: Runner, move fd: std.os.Fd, q: WebRequest, raw: Vec<u8>, phone: bool, generic: bool) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls } fails { RunnerError } {
+    let ready = try r.socket_setup()
+    let (id, body) = match move ready {
+        .Ok(x) => x,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let opened = try pipecat.live.Net.open(pipecat.live.NetConfig {})
+    let net = match move opened {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail RunnerError { message: e.message }
+        },
+    }
+    // Origins have been checked.
+    let peer = pipecat.live.WsPeer.new(MAX_WS_MESSAGE, [])
+    if phone && !generic { peer.answer_headers.push(pipecat.Header { name: "a2a-extensions", value: pipecat.wire.CONNECT_EXTENSION_URI }) }
+    let taken = try net.take_client(move fd, move peer, raw)
+    let client = match taken {
+        .Ok(c) => c,
+        .Err(e) => {
+            net.close()
+            fail RunnerError { message: e.message.clone() }
+        },
+    }
+    let line = Line { net: move net, client, phone, generic_telephony: generic, headers: q.headers.clone() }
+    r.new_session(id, body, .Socket { line: move line })
+}
+
+priv fn Runner.socket_setup(r: Runner) -> (str, std.json.Value) needs { std.sys.Random, std.sys.Fs } fails { RunnerError } {
+    let id = new_session_id()?
+    let body = read_runner_body(r.settings.runner_body)?
+    (id, body)
+}
+
+/// The contents of the `--runner-body` file, or null. Ports `_runner_body`.
+pub fn read_runner_body(path: Option<str>) -> std.json.Value needs { std.sys.Fs } fails { RunnerError } {
+    let given = path ?? ""
+    if given == "" { return .Null }
+    let text = std.sys.Fs.read_text(given) catch { _ => fail RunnerError { message: "cannot read $given" } }
+    pipecat.flows.yaml_value(text) catch { e => fail RunnerError { message: "$given: ${e.message()}" } }
+}
+
+priv fn hold(move session: Session) needs { Bot, std.sys.Stdio, std.sys.Clock } {
+    let id = session.id.clone()
+    tell(Note.info("Session $id starts"))
+    let ran = try Bot.run(move session)
+    if ran is .Err(e) { tell(Note.error("Session $id: ${e.message}")) }
+    tell(Note.info("Session $id is over"))
+}
+
+priv fn drop_account(a: SipAccount) needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client } {
+    let notes: Vec<Note> = []
+    cleanup_sip(a, mut notes)
+    tell_all(notes)
+}
+
+/// Accept connections and serve them, until the listener fails or the task is cancelled.
+priv fn work(listener: std.os.Fd, r: Runner, state: std.sync.Mutex<RunnerState>)
+    needs { Bot, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    provide { std.sys.Env.Fixed(r.env.clone()), http.ClientFetch(http.ClientFetchConfig {}) } {
+        while !std.tasks.scope_cancelled() {
+            let got = try std.sys.Net.accept(listener)
+            match move got {
+                .Ok(fd) => attend(r, state, move fd),
+                .Err(e) => {
+                    // Too many files are open, say: others may close.
+                    if std.tasks.scope_cancelled() { return }
+                    tell(Note.warning("cannot accept a connection: $e"))
+                    std.sys.Clock.sleep(std.time.millis(200))
+                },
+            }
+        }
+    }
+}
+
+/// Serve clients on `listener` for as long as the task runs.
+pub fn serve_on(listener: std.os.Fd, r: Runner)
+    needs { Bot, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    let state = std.sync.Mutex.new(RunnerState {})
+    let workers = std.num.min(std.num.max(r.max_sessions, 1), 64)
+    std.tasks.for_n_unordered(workers, workers, { _ => work(listener, r, state) })
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Listen where `r.settings` says, and serve.
+pub fn serve(r: Runner)
+    needs { Bot, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { RunnerError } {
+    let s = r.settings
+    let host = if s.host.contains(":") { "[${s.host}]" } else { s.host.clone() }
+    let addr = pipecat.live.listen_address("$host:${s.port}") catch { e => fail RunnerError { message: e.message } }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { e => fail RunnerError { message: "cannot listen on ${s.host}:${s.port}: $e" } }
+    serve_on(listener, r)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// The environment, with what `.env` in the current folder says instead. `ENV` is `local`, as with upstream's runner.
+priv fn dotenv_over(move env: std.sys.EnvMap) -> std.sys.EnvMap needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(".env") catch { _ => "" }
+    for kv in parse_dotenv(text, env) {
+        let next = try env.clone().set(kv.0, kv.1)
+        if next is .Ok(e) { env = e.clone() }
+    }
+    if (try env.clone().set("ENV", "local")) is .Ok(e) { env = e.clone() }
+    env
+}
+
+/// Settle the options and make the runner.
+pub fn Runner.from_options(move options: ParsedOptions, move env: std.sys.EnvMap, mut notes: Vec<Note>) -> Runner needs { Bot, std.sys.Random } fails { RunnerError } {
+    let settings = provide { std.sys.Env.Fixed(env.clone()) } { RunnerSettings.from_options(move options, mut notes)? }
+    let uploads: Option<pipecat.extensions.LocalFileStorage> = if settings.uploads_folder is .Some(folder) {
+        .Some(pipecat.extensions.LocalFileStorage { folder: folder.clone(), max_files: settings.uploads_folder_max_files })
+    } else { .None }
+    Runner { settings: move settings, brought: Bot.transports(), uploads: move uploads, secret: random_hex(32)?, env: move env }
+}
+
+/// Run the bot as the command line `args` says, with `more` options besides the runner's. Returns the exit status. Ports
+/// `main`. What the bot's own options were set to is in `Session.options`.
+pub fn run_bot(args: Vec<str>, more: Vec<OptionSpec>)
+    -> u8 needs { Bot, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    let options = runner_options()
+    options.append_move(more.clone())
+    let parsed = try parse_options(options, args)
+    let given = match move parsed {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${pipecat.security.redact_secrets(e.message)}")
+            return 2
+        },
+    }
+    if given.help {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(options_help("bot", "Pipecat Development Runner", options))) catch { _ => false }
+        return 0
+    }
+    let notes: Vec<Note> = []
+    let made = try Runner.from_options(move given, dotenv_over(std.sys.Env.snapshot()), mut notes)
+    tell_all(notes)
+    match move made {
+        .Err(e) => {
+            tell(Note.error(e.message))
+            1
+        },
+        .Ok(r) => {
+            for line in startup_lines(r, lan_address()) { std.sys.Stdio.eprintln(line) }
+            let direct = r.settings.direct || r.settings.transport == .Some(.Vonage)
+            let ran = try { if direct { run_direct(r)? } else { serve(r)? } }
+            if ran is .Err(e) {
+                tell(Note.error(e.message))
+                return 1
+            }
+            0
+        },
+    }
+}
+
+/// This machine's address in its network.
+priv fn lan_address() -> Option<str> needs { std.sys.Net } {
+    let all = std.sys.Net.local_addrs() catch { _ => [] }
+    for a in all {
+        let text = std.sys.IpAddr.V4(a).text()
+        if !text.starts_with("127.") { return .Some(text) }
+    }
+    .None
+}
+
+/// Hold one session without a server. Ports `--direct` and `-t vonage`.
+pub fn run_direct(r: Runner)
+    needs { Bot, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { RunnerError } {
+    let kind = r.settings.transport ?? Transport.Daily
+    if !r.brought.contains(kind) { fail RunnerError { message: "This bot has no ${kind.name()} transport" } }
+    provide { std.sys.Env.Fixed(r.env.clone()), http.ClientFetch(http.ClientFetchConfig {}) } { direct_session(r, kind)? }
+}
+
+/// Meet the user at the place that the environment names, or a new one.
+priv fn direct_session(r: Runner, kind: Transport) needs { Bot, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, http.Client } fails { RunnerError } {
+    let notes: Vec<Note> = []
+    let id = new_session_id()?
+    match kind {
+        .Sip => {
+            let given = read_runner_body(r.settings.runner_body)?
+            let body = if given.is_null() { no_fields() } else { given }
+            let account = configure_sip(body, SIP_CLIENT_HOURS, mut notes)?
+            tell_all(notes)
+            notes.clear()
+            let ready = try SipSession.of(account, mut notes)
+            tell_all(notes)
+            match move ready {
+                .Ok(s) => {
+                    std.sys.Stdio.eprintln("SIP account: ${account.user}@${account.domain}")
+                    if account.sip_uri is .Some(uri) { std.sys.Stdio.eprintln("Dial-in URI: $uri") }
+                    hold(r.new_session(id, body, .Sip { account: s }))
+                    drop_account(account)
+                },
+                .Err(e) => {
+                    drop_account(account)
+                    fail e
+                },
+            }
+        },
+        .Vonage => {
+            let account = VonageSession.from_env()?
+            std.sys.Stdio.eprintln("Joining Vonage session: ${account.session_id}")
+            hold(r.new_session(id, no_fields(), .Vonage { account }))
+        },
+        _ => {
+            let room = configure_daily(DailyRoomOptions { room_exp_hours: ROOM_HOURS }, mut notes)?
+            tell_all(notes)
+            std.sys.Stdio.eprintln("Joining Daily room: ${room.room_url}\n   (Direct connection - no web server needed)")
+            hold(r.new_session(id, no_fields(), .Daily { room_url: room.room_url, token: room.token }))
+        },
+    }
+}

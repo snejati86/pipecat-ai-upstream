@@ -1,0 +1,481 @@
+/// Running the functions a model calls. Ports the registry and runner of `services/llm_service.py`.
+namespace pipecat.llm
+
+/// How calls of one function behave. Ports `FunctionCallRegistryItem` without its handler.
+@derive(Copy) pub struct FunctionOptions {
+    /// False makes the call asynchronous: the conversation goes on, and the result joins it when it comes.
+    pub cancel_on_interruption: bool = true,
+    /// Overrides the service's limit.
+    pub timeout_secs: Option<f64> = .None,
+    /// Give the model a `cancel_<name>` tool. Only for asynchronous functions; ignored on others.
+    pub cancellable_by_llm: bool = false,
+    /// The client runs it: the call waits for a `ClientFunctionCallResult` frame.
+    pub client: bool = false,
+    /// `run_llm` for a client's result.
+    pub run_llm: Option<bool> = .None,
+    /// Pass a client's result to `ToolHandler.client_result` rather than using it as it is.
+    pub client_result_handler: bool = false,
+}
+
+/// What a handler did with a call.
+pub enum ToolOutcome {
+    Result { value: std.json.Value },
+    ResultWith { value: std.json.Value, properties: pipecat.FunctionCallResultProperties },
+    /// The call goes on, and the application reports with a `DeferredFunctionCallResult` frame, sent
+    /// from either end or by another processor, or with `LLMService.resolve_call`. Interruptions, timeouts and cancellations apply meanwhile.
+    Pending,
+    /// The handler is done but a result may still come: nothing cancels the call or limits it, and in a
+    /// sequential service the next one starts. Upstream's handler that returns without a result.
+    Detached,
+    /// The handler failed. The model is told so without the message, which goes into an error frame.
+    Failed { message: str },
+}
+
+/// The application's functions.
+pub trait ToolHandler {
+    /// Run `call`, or start it and return `.Pending`. `context` is what the model last saw.
+    fn call(mut h: Self, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> ToolOutcome
+    /// The client answered a call of a function registered with `client_result_handler`.
+    fn client_result(mut h: Self, call: pipecat.FunctionCall, result: std.json.Value) -> ToolOutcome
+    /// A pending call was cancelled. A result reported for it from now on is ignored.
+    fn cancelled(mut h: Self, call: pipecat.FunctionCall)
+    /// What the last `call` or `client_result` wants to push, which goes out before its result: something to say, or an
+    /// `EndWorker` frame going up. Upstream's handler calls `params.llm.push_frame`.
+    fn take_frames(mut h: Self) -> Vec<(pipecat.FrameKind, pipecat.Direction)> { [] }
+}
+
+priv fn Output.push_from_handler<H: ToolHandler>(mut out: Output, mut handler: H, mut ctx: pipecat.Ctx) {
+    for (kind, dir) in move handler.take_frames() { out.push(pipecat.Frame.new(move kind), dir, mut ctx) }
+}
+
+/// For a service whose model calls no functions.
+@derive(Copy) pub struct NoTools {}
+
+impl ToolHandler for NoTools {
+    fn call(mut h: NoTools, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> ToolOutcome {
+        .Failed("no tool handler for ${call.function_name}")
+    }
+    fn client_result(mut h: NoTools, call: pipecat.FunctionCall, result: std.json.Value) -> ToolOutcome { .Result(result.clone()) }
+    fn cancelled(mut h: NoTools, call: pipecat.FunctionCall) {}
+}
+
+@derive(Eq, Show) pub struct RegisterError { pub message: str }
+
+/// `extension` is set for a tool of an extension's: whether the start of its calls is announced.
+priv struct Registered { name: Option<str>, options: FunctionOptions, extension: Option<bool> = .None }
+
+/// What a called name turned out to be.
+priv enum Target { Function { key: Option<str>, options: FunctionOptions }, CancelTool, Missing }
+
+priv struct Call {
+    call: pipecat.FunctionCall,
+    /// The registry entry behind it, `.None` when there is none.
+    key: Option<Option<str>> = .None,
+    options: FunctionOptions = FunctionOptions {},
+    group_id: Option<str> = .None,
+    deadline: Option<u64> = .None,
+    /// The handler is gone, but may have kept the means to report a result.
+    detached: bool = false,
+    /// The client's answer has been taken.
+    answered: bool = false,
+    /// Cancelled before it started, by a call of the same response. It never runs, but is still announced.
+    doomed: bool = false,
+    /// An extension runs it, rather than the application's handler.
+    extension: bool = false,
+}
+
+/// What a call of a cancel tool set out to cancel. Calls that share an id go together.
+priv struct Cancellation { tool: Call, target: str, id: str, calls: Vec<(pipecat.FunctionCall, FunctionOptions)> }
+
+/// A result reported from outside, waiting for the service's next turn.
+priv struct Report { id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str> }
+
+/// A cancel tool's result is always for the model to act on.
+const RUN_AGAIN: pipecat.FunctionCallResultProperties = pipecat.FunctionCallResultProperties { run_llm: .Some(true) }
+
+/// How many finished or detached calls to remember.
+const REMEMBERED: u64 = 256
+
+/// The functions a service knows, and the calls it is running.
+pub struct Calls {
+    priv registry: Vec<Registered> = [],
+    priv parallel: bool = true,
+    priv grouped: bool = true,
+    priv timeout_secs: Option<f64> = .None,
+    /// Calls that have not started.
+    priv queue: std.VecDeque<Call> = std.VecDeque.new<Call>(),
+    priv active: Vec<Call> = [],
+    /// Ids whose results are now too late.
+    priv settled: std.VecDeque<str> = std.VecDeque.new<str>(),
+    priv reports: Vec<Report> = [],
+    /// Calls of extensions' tools that have started, or were cancelled, since the extensions were last asked.
+    priv for_extensions: Vec<ExtensionCall> = [],
+}
+
+/// The arguments are `ServiceOptions`' `run_in_parallel`, `group_parallel_tools` and `function_call_timeout_secs`.
+pub fn Calls.new(parallel: bool, grouped: bool, timeout_secs: Option<f64>) -> Calls { Calls { parallel, grouped, timeout_secs } }
+
+/// Register a function by name, or every other one with `.None`. Registering a name again replaces it.
+fn Calls.register(mut c: Calls, name: Option<str>, options: FunctionOptions) fails { RegisterError } {
+    if name is .Some(n) && c.is_cancel_tool(n) {
+        fail RegisterError { message: "'$n' is a built-in tool of the service and cannot be registered" }
+    }
+    if name is .Some(n) && c.registry.any({ r => r.extension.is_some() && r.name == .Some(n.clone()) }) {
+        fail RegisterError { message: "'$n' is a reserved built-in tool name and cannot be registered by user code." }
+    }
+    if options.client_result_handler && options.run_llm.is_some() {
+        fail RegisterError { message: "a client function takes client_result_handler or run_llm, not both" }
+    }
+    // A synchronous call holds the model until it returns, so the model could never ask to cancel it.
+    let kept = FunctionOptions { cancellable_by_llm: options.cancellable_by_llm && !options.cancel_on_interruption, ..options }
+    for i in 0..c.registry.len() {
+        if c.registry[i].name == name {
+            c.registry[i].options = kept
+            return
+        }
+    }
+    c.registry.push(Registered { name: name.clone(), options: kept })
+}
+
+fn Calls.unregister(mut c: Calls, name: Option<str>) { c.registry.retain { r => r.name != name } }
+
+fn Calls.options_of(c: Calls, name: Option<str>) -> Option<FunctionOptions> {
+    for r in c.registry {
+        if r.name == name { return .Some(r.options) }
+    }
+    .None
+}
+
+fn Calls.has_async(c: Calls) -> bool { c.registry.any({ r => !r.options.cancel_on_interruption }) }
+
+/// The cancellable functions whose cancel tool's name is not taken by a function of the user's.
+fn Calls.cancellable(c: Calls) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in c.registry {
+        if r.name is .Some(n) && r.options.cancellable_by_llm && c.options_of(.Some(cancel_tool_name(n))).is_none() { out.push(n.clone()) }
+    }
+    out
+}
+
+fn Calls.is_cancel_tool(c: Calls, name: str) -> bool { c.cancellable().any({ n => cancel_tool_name(n) == name }) }
+
+fn Calls.target(c: Calls, name: str) -> Target {
+    if c.options_of(.Some(name.clone())) is .Some(options) { return .Function { key: .Some(name.clone()), options } }
+    if c.is_cancel_tool(name) { return .CancelTool }
+    if c.options_of(.None) is .Some(options) { return .Function { key: .None, options } }
+    .Missing
+}
+
+/// Announce the calls of one response and queue them. `Calls.start` runs them. Ports `run_function_calls`.
+fn Calls.request(mut c: Calls, move calls: Vec<pipecat.FunctionCall>, mut out: Output, mut ctx: pipecat.Ctx) {
+    if calls.is_empty() { return }
+    if out.gate.is_speculating() {
+        // A tool's side effects cannot be taken back, so withdraw the speculation. The inference for the
+        // finished turn calls the tool again.
+        out.broadcast(.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {}), mut ctx)
+        return
+    }
+    // A shared group makes the aggregator run the model once, after the last result.
+    let group_id: Option<str> = if c.grouped { .Some("${out.name}-calls-${ctx.next_id()}") } else { .None }
+    let visible: Vec<pipecat.FunctionCall> = []
+    for call in calls {
+        if !c.is_cancel_tool(call.function_name) && !c.is_unannounced(call.function_name) { visible.push(call.clone()) }
+    }
+    if !visible.is_empty() {
+        out.broadcast(.FunctionCallsStarted(pipecat.FunctionCallsStartedFrame { function_calls: move visible, group_id: group_id.clone() }), mut ctx)
+    }
+    for call in move calls { c.queue.push_back(Call { call: move call, group_id: group_id.clone() }) }
+}
+
+/// Start every queued call that may run now. In a parallel service the calls of one response run together, so a
+/// cancel tool sees all of them as running, even those after its own. What it cancels ends once all have started.
+fn Calls.start<H: ToolHandler>(mut c: Calls, mut handler: H, context: pipecat.LLMContext, mut out: Output, mut ctx: pipecat.Ctx) {
+    let cancellations: Vec<Cancellation> = []
+    while c.parallel || !c.active.any({ a => !a.detached }) {
+        let .Some(call) = c.queue.pop_front() else { break }
+        if call.doomed {
+            c.active.push(move call)
+            continue
+        }
+        if c.run(move call, mut handler, context, mut out, mut ctx) is .Some(x) { cancellations.push(move x) }
+    }
+    for x in move cancellations { c.carry_out(move x, mut handler, mut out, mut ctx) }
+}
+
+fn Calls.carry_out<H: ToolHandler>(mut c: Calls, move x: Cancellation, mut handler: H, mut out: Output, mut ctx: pipecat.Ctx) {
+    let doomed = [(a.call.clone(), a.options) for a in c.active if a.doomed && a.call.tool_call_id == x.id]
+    for (call, options) in doomed { out.announce(call, options, x.tool.group_id, mut ctx) }
+    let was_running = c.active.any({ a => !a.detached && a.call.tool_call_id == x.id })
+    c.cancel({ a => a.call.tool_call_id == x.id }, false, mut handler, mut out, mut ctx)
+    // A second request of the same response finds the call still winding down, and reports it cancelled again.
+    if !was_running {
+        for (call, options) in x.calls { out.announce_cancelled(call, options, false, mut ctx) }
+    }
+    c.active.push(move x.tool)
+    let value = json_object([("cancelled", json_str(x.id)), ("function_name", json_str(x.target))])
+    c.report(c.active.len() - 1, value, .Some(RUN_AGAIN), .None, mut out, mut ctx)
+}
+
+/// Ports `_run_function_call`. The name is looked up now, as it may have been unregistered while queued.
+/// Returns what a cancel tool still has to do.
+fn Calls.run<H: ToolHandler>(mut c: Calls, move call: Call, mut handler: H, context: pipecat.LLMContext, mut out: Output, mut ctx: pipecat.Ctx) -> Option<Cancellation> {
+    let target = c.target(call.call.function_name)
+    if target is .Function { key, options } {
+        call.key = .Some(key.clone())
+        call.options = options
+    }
+    let options = call.options
+    out.announce(call.call, options, call.group_id, mut ctx)
+    let limit = if options.timeout_secs is .Some(t) && t != 0.0 { options.timeout_secs } else { c.timeout_secs }
+    if limit is .Some(t) && t != 0.0 { call.deadline = .Some(after(ctx.now(), t)) }
+    let outcome: ToolOutcome = match target {
+        .Missing => .Result(.Str("The function `${call.call.function_name}` is not currently available.")),
+        .CancelTool => if call.call.arguments.is_object() {
+            match c.choose_cancelled(call.call) {
+                .Refused { value } => .ResultWith { value, properties: RUN_AGAIN },
+                .Chosen { target: name, id } => {
+                    let calls = c.doom(id)
+                    return .Some(Cancellation { tool: move call, target: name, id, calls: move calls })
+                },
+            }
+        } else {
+            // Upstream's handler trips over these, and says so in Python's words.
+            .Failed("'${pipecat.context.python_type(call.call.arguments)}' object has no attribute 'get'")
+        },
+        .Function { .. } => if options.client { .Pending } else if c.is_extension_tool(call.call.function_name) {
+            call.extension = true
+            c.for_extensions.push(ExtensionCall { call: call.call.clone() })
+            .Pending
+        } else {
+            let done = handler.call(call.call, context)
+            out.push_from_handler(mut handler, mut ctx)
+            move done
+        },
+    }
+    c.active.push(move call)
+    c.apply(c.active.len() - 1, move outcome, mut out, mut ctx)
+    .None
+}
+
+/// Act on what the handler of the active call `at` returned.
+fn Calls.apply(mut c: Calls, at: u64, move outcome: ToolOutcome, mut out: Output, mut ctx: pipecat.Ctx) {
+    match move outcome {
+        .Result { value } => c.report(at, value, .None, .None, mut out, mut ctx),
+        .ResultWith { value, properties } => c.report(at, value, .Some(properties), .None, mut out, mut ctx),
+        .Pending => {},
+        .Detached => {
+            c.active[at].detached = true
+            c.active[at].deadline = .None
+            let detached: u64 = 0
+            for a in c.active { if a.detached { detached += 1 } }
+            if detached > REMEMBERED { c.forget_oldest_detached() }
+        },
+        .Failed { message } => c.fail_call(at, message, mut out, mut ctx),
+    }
+}
+
+fn Calls.forget_oldest_detached(mut c: Calls) {
+    for i in 0..c.active.len() {
+        if c.active[i].detached {
+            let gone = c.active.remove(i) catch { std.NotFound {..} => return }
+            c.settle(gone.call.tool_call_id)
+            return
+        }
+    }
+}
+
+fn Calls.fail_call(mut c: Calls, at: u64, message: str, mut out: Output, mut ctx: pipecat.Ctx) {
+    let name = c.active[at].call.function_name.clone()
+    // The application's code failed, not the service.
+    ctx.push_error("Error executing function call [$name]: $message", .Application)
+    c.report(at, .Str("The function `$name` failed and returned no result."), .None, .Some(message.clone()), mut out, mut ctx)
+}
+
+/// Broadcast a result of the active call `at`, which ends the call unless more are to come.
+fn Calls.report(mut c: Calls, at: u64, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, move error: Option<str>, mut out: Output, mut ctx: pipecat.Ctx) {
+    let is_final = !(properties is .Some(p) && !p.is_final)
+    let is_async = !c.active[at].options.cancel_on_interruption
+    // Only an asynchronous call can have intermediate results.
+    if !is_final && !is_async { return }
+    let call = c.active[at].call.clone()
+    if is_final {
+        c.settle(call.tool_call_id)
+        let _ = c.active.remove(at) catch { std.NotFound {..} => return }
+    }
+    let work_id = call.tool_call_id.clone()
+    let pipecat.FunctionCall { function_name, tool_call_id, arguments } = move call
+    out.broadcast(.FunctionCallResult(pipecat.FunctionCallResultFrame {
+        function_name: move function_name, tool_call_id: move tool_call_id, arguments: move arguments,
+        result: value.clone(), properties, error: move error,
+    }), mut ctx)
+    if is_final && is_async { out.broadcast(.BackgroundWorkFinished(pipecat.BackgroundWorkFinishedFrame { work_id: move work_id }), mut ctx) }
+}
+
+/// Remember that results for `id` are too late.
+fn Calls.settle(mut c: Calls, id: str) {
+    c.settled.push_back(id.clone())
+    if c.settled.len() > REMEMBERED { let _ = c.settled.pop_front() }
+}
+
+fn Calls.find(c: Calls, id: str) -> Option<u64> {
+    for i in 0..c.active.len() {
+        if c.active[i].call.tool_call_id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether results for `id` are this service's to report or to ignore.
+fn Calls.knows(c: Calls, id: str) -> bool {
+    if c.find(id).is_some() { return true }
+    for i in 0..c.settled.len() {
+        if c.settled.get(i) is .Some(s) && s == id { return true }
+    }
+    false
+}
+
+/// A result from outside. One for a call that is over, or that waits for the client, is ignored.
+fn Calls.accept(mut c: Calls, move r: Report, mut out: Output, mut ctx: pipecat.Ctx) {
+    let .Some(at) = c.find(r.id) else { return }
+    if c.active[at].options.client && !c.active[at].answered { return }
+    if r.error is .Some(message) { return c.fail_call(at, message, mut out, mut ctx) }
+    c.report(at, r.value, r.properties, .None, mut out, mut ctx)
+}
+
+/// The client's answer. Only a client function that is still waiting takes it.
+fn Calls.accept_client<H: ToolHandler>(mut c: Calls, answer: pipecat.ClientFunctionCallResultFrame, mut handler: H, mut out: Output, mut ctx: pipecat.Ctx) {
+    let .Some(at) = c.find(answer.tool_call_id) else { return }
+    let options = c.active[at].options
+    if !options.client || c.active[at].answered { return }
+    c.active[at].answered = true
+    if options.client_result_handler {
+        let outcome = handler.client_result(c.active[at].call, answer.result)
+        out.push_from_handler(mut handler, mut ctx)
+        return c.apply(at, move outcome, mut out, mut ctx)
+    }
+    let properties: Option<pipecat.FunctionCallResultProperties> = if options.run_llm.is_some() {
+        .Some(pipecat.FunctionCallResultProperties { run_llm: options.run_llm })
+    } else {
+        .None
+    }
+    c.report(at, answer.result, properties, .None, mut out, mut ctx)
+}
+
+/// Cancel the running calls that `wanted` picks. Queued and detached ones are not running.
+/// Ports `_cancel_function_call_tasks`.
+fn Calls.cancel<H: ToolHandler>(mut c: Calls, wanted: Call -> bool, run_llm: bool, mut handler: H, mut out: Output, mut ctx: pipecat.Ctx) {
+    let kept: Vec<Call> = []
+    let gone: Vec<Call> = []
+    for a in move std.mem.take(mut c.active) {
+        if !a.detached && wanted(a) { gone.push(move a) } else { kept.push(move a) }
+    }
+    c.active = move kept
+    for a in move gone {
+        c.settle(a.call.tool_call_id)
+        if a.extension { c.for_extensions.push(ExtensionCall { call: a.call.clone(), cancelled: true }) }
+        else if !a.doomed { handler.cancelled(a.call) }
+        out.announce_cancelled(a.call, a.options, run_llm, mut ctx)
+    }
+}
+
+/// Tell the pipeline that a call runs.
+fn Output.announce(mut out: Output, call: pipecat.FunctionCall, options: FunctionOptions, group_id: Option<str>, mut ctx: pipecat.Ctx) {
+    out.broadcast(.FunctionCallInProgress(pipecat.FunctionCallInProgressFrame {
+        function_name: call.function_name.clone(), tool_call_id: call.tool_call_id.clone(),
+        arguments: call.arguments.clone(), cancel_on_interruption: options.cancel_on_interruption,
+        group_id: group_id.clone(), client_function: options.client,
+    }), mut ctx)
+    if !options.cancel_on_interruption {
+        out.broadcast(.BackgroundWorkStarted(pipecat.BackgroundWorkStartedFrame { work_id: call.tool_call_id.clone() }), mut ctx)
+    }
+}
+
+/// Tell the pipeline that a call was cancelled.
+fn Output.announce_cancelled(mut out: Output, call: pipecat.FunctionCall, options: FunctionOptions, run_llm: bool, mut ctx: pipecat.Ctx) {
+    out.broadcast(.FunctionCallCancel(pipecat.FunctionCallCancelFrame { function_name: call.function_name.clone(), tool_call_id: call.tool_call_id.clone(), run_llm }), mut ctx)
+    if !options.cancel_on_interruption {
+        out.broadcast(.BackgroundWorkFinished(pipecat.BackgroundWorkFinishedFrame { work_id: call.tool_call_id.clone() }), mut ctx)
+    }
+}
+
+/// Cancel what an interruption cancels, function by function in the order they were registered.
+fn Calls.interrupt<H: ToolHandler>(mut c: Calls, mut handler: H, mut out: Output, mut ctx: pipecat.Ctx) {
+    let keys = [r.name.clone() for r in c.registry if r.options.cancel_on_interruption]
+    for key in keys { c.cancel({ a => a.key == .Some(key.clone()) }, false, mut handler, mut out, mut ctx) }
+}
+
+/// Cancel the calls past their deadline. The model runs again, or it would never learn that they are over.
+fn Calls.expire<H: ToolHandler>(mut c: Calls, mut handler: H, mut out: Output, mut ctx: pipecat.Ctx) {
+    let now = ctx.now()
+    // As upstream, one call's timeout takes others with the same id along.
+    let due = [a.call.tool_call_id.clone() for a in c.active if is_due(a.deadline, now)]
+    if due.is_empty() { return }
+    c.cancel({ a => due.contains(a.call.tool_call_id) }, true, mut handler, mut out, mut ctx)
+}
+
+fn Calls.deadline(c: Calls) -> Option<u64> {
+    // A report from outside is due at once.
+    if !c.reports.is_empty() { return .Some(0) }
+    let at: Option<u64> = .None
+    for a in c.active { at = pipecat.earlier(at, a.deadline) }
+    at
+}
+
+/// Drop calls without telling the pipeline, which is shutting down. `every` includes parallel ones.
+fn Calls.abandon<H: ToolHandler>(mut c: Calls, every: bool, mut handler: H) {
+    if !every && c.parallel { return }
+    c.queue.clear()
+    for a in move std.mem.take(mut c.active) {
+        if a.extension { c.for_extensions.push(ExtensionCall { call: a.call.clone(), cancelled: true }) }
+        else if !a.detached { handler.cancelled(a.call) }
+        c.settle(a.call.tool_call_id)
+    }
+}
+
+priv enum Choice { Chosen { target: str, id: str }, Refused { value: std.json.Value } }
+
+/// What a call of a `cancel_<name>` tool cancels, or why nothing. Ports `AsyncToolLLMExtension._cancel`.
+fn Calls.choose_cancelled(c: Calls, call: pipecat.FunctionCall) -> Choice {
+    let tool = call.function_name.clone()
+    let target = tool[CANCEL_TOOL_PREFIX.len()..tool.len()].clone()
+    let running = [a.call.clone() for a in c.active if !a.detached && a.options.cancellable_by_llm && a.call.function_name == target]
+    if c.parallel && c.cancellable().contains(target) {
+        for i in 0..c.queue.len() {
+            if c.queue.get(i) is .Some(q) && q.call.function_name == target { running.push(q.call.clone()) }
+        }
+    }
+    if running.is_empty() { return .Refused(refusal("no $target call is running", [])) }
+    let id = running[0].tool_call_id.clone()
+    if call.arguments.get_view("tool_call_id") is .Some(asked) && pipecat.context.python_truth(asked) {
+        id = asked.as_str() ?? ""
+        if asked.as_str_view().is_none() || !running.any({ r => r.tool_call_id == id }) { return .Refused(refusal("no running $target call has that tool_call_id", [])) }
+    } else if running.len() > 1 {
+        let choices = std.text.join(["${r.tool_call_id} (called with ${python_json(r.arguments)})" for r in running], "; ")
+        let listed = [json_object([("tool_call_id", json_str(r.tool_call_id)), ("arguments", r.arguments.clone())]) for r in running]
+        let reason = "${running.len()} $target calls are running: $choices. Call $tool again with tool_call_id set to the one to stop."
+        return .Refused(refusal(reason, [("running", json_list(move listed))]))
+    }
+    .Chosen { target, id }
+}
+
+/// Keep the queued calls with this id from running, and return them and the running ones.
+fn Calls.doom(mut c: Calls, id: str) -> Vec<(pipecat.FunctionCall, FunctionOptions)> {
+    let out = [(a.call.clone(), a.options) for a in c.active if !a.detached && a.call.tool_call_id == id]
+    if !c.parallel { return out }
+    let queue = std.VecDeque.new<Call>()
+    while c.queue.pop_front() is .Some(q) {
+        if q.call.tool_call_id == id {
+            q.doomed = true
+            q.options = c.options_of(.Some(q.call.function_name.clone())) ?? FunctionOptions {}
+            out.push((q.call.clone(), q.options))
+        }
+        queue.push_back(move q)
+    }
+    c.queue = move queue
+    out
+}
+
+priv fn refusal(reason: str, move more: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("cancelled", .Null), ("reason", json_str(reason))]
+    fields.append_move(move more)
+    json_object(move fields)
+}

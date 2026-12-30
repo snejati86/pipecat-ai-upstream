@@ -1,0 +1,133 @@
+/// Replays what upstream's Live service did, as recorded by `tools/oracle/openai_live.py`.
+namespace pipecat.openai_realtime
+
+/// The backend at the other end of the requests.
+priv struct FakeBackend { session: u64 = 0, attached: bool = false, refusal: Option<str> = .None }
+
+priv fn live_delegation(d: std.json.Value) -> LiveDelegation {
+    if field(d, "client").as_f64() is .Some(secs) { return .Client { backend: "backend", timeout_secs: secs } }
+    let settings = field(d, "responses")
+    if settings.is_null() { return .Declined }
+    if settings.get_view("extra") is .Some(.Object { keys, values }) {
+        let flat = pipecat.context.without_field(settings, "extra")
+        for i in 0..keys.len() { flat = pipecat.context.with_field(flat, keys[i], values[i].clone()) }
+        settings = move flat
+    }
+    .Responses { settings: pipecat.llm.LLMSettings.from_json(settings), service_tier: field(d, "service_tier").as_str() }
+}
+
+/// Carry out what the service asks of its backend, and write it down as the harness does.
+priv fn serve(mut p: pipecat.Pipeline<pipecat.Node<LiveLLMService<Scripted>>>, mut b: FakeBackend) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    while true {
+        let requests = p.stage.inner.take_backend_requests()
+        if requests.is_empty() { return out }
+        for r in requests {
+            match r {
+                .Attach { session, backend } => {
+                    b = FakeBackend { session }
+                    out.push(jl([jt("backend"), jt("attach"), jt(backend)]))
+                },
+                .Send { session, request } => {
+                    let act = "Act on the user's most recent request in the conversation above. If it asks for something, tell the user the result as soon as you have it, before going on with other work, in a message that begins with >>. If it only stops or changes work already under way, tell them nothing: the assistant already has."
+                    out.push(jl([jt("backend"), jt("send"), jt(std.text.replace(request, act, "<act on it>"))]))
+                    if b.refusal.take() is .Some(why) { p.stage.inner.report_backend(session, .Refused { error: why }) }
+                },
+                .Detach { .. } => out.push(jl([jt("backend"), jt("detach")])),
+            }
+        }
+        p.advance(0)
+    }
+    out
+}
+
+priv fn FakeBackend.play(mut b: FakeBackend, step: std.json.Value, mut s: LiveLLMService<Scripted>) {
+    let text = at(step, 2).as_str() ?? ""
+    match at(step, 1).as_str() ?? "" {
+        "attached" => {
+            if !b.attached { s.report_backend(b.session, .Attached) }
+            b.attached = true
+        },
+        "refuse" => b.refusal = .Some(move text),
+        _ if !b.attached => {},
+        "output" => s.report_backend(b.session, .Output { text: move text, prefers_spoken: at(step, 3).as_bool() ?? true }),
+        "idle" => s.report_backend(b.session, .Idle),
+        "failed" => s.report_backend(b.session, .Failed { error: move text }),
+        "gone" => s.report_backend(b.session, .Gone),
+        _ => s.report_backend(b.session, .ToolCall { frame: .ExternalFunctionCallInProgress(pipecat.ExternalFunctionCallInProgressFrame { function_name: "f", tool_call_id: "x" }) }),
+    }
+}
+
+/// Recorded and played steps are lists of what was sent, pushed and asked of the backend. The last may be absent.
+priv fn live_step(v: std.json.Value) -> std.json.Value {
+    let ways = sorted_ways(v)
+    jl([at(ways, 0), at(ways, 1), jl(items_in(at(v, 2)))])
+}
+
+priv fn replay_live(c: std.json.Value) -> str fails { pipecat.llm.RegisterError, LiveError } {
+    let options = field(c, "options")
+    let service = LiveLLMService.new("key", Scripted {}, field(c, "settings"), LiveOptions {
+        delegation: live_delegation(field(c, "delegation")), store: field(options, "store").as_bool(), safety_identifier: field(options, "safety_identifier").as_str(),
+    })?
+    let own = pipecat.llm.FunctionOptions {}
+    for (name, o) in [
+        ("quick", own), ("nothing", own), ("slow", own), ("later", pipecat.llm.FunctionOptions { cancel_on_interruption: false }), ("brief", pipecat.llm.FunctionOptions { timeout_secs: .Some(2.0) }),
+    ] { service.register_function(name, o)? }
+    let world = World { p: pipecat.Pipeline.new(pipecat.Node.new(move service)), context: pipecat.LLMContext { tools: tools_named(field(c, "tools")) }, refuse: field(c, "refuse").as_str() }
+    let backend = FakeBackend {}
+    world.p.set_time(0, 1_700_000_000_000)
+    world.p.setup(pipecat.Setup { enable_metrics: true, enable_usage_metrics: true })
+    world.p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    let steps: Vec<std.json.Value> = [jt("setup")]
+    steps.append_move(items_in(field(c, "script")))
+    let want = items_in(field(c, "want"))
+    for i in 0..steps.len() {
+        if i > 0 && !world.play(steps[i]) {
+            match at(steps[i], 0).as_str() ?? "" {
+                "result" => {
+                    let partial = at(steps[i], 3) == jt("partial")
+                    world.p.stage.inner.resolve_call(at(steps[i], 1).as_str() ?? "", at(steps[i], 2),
+                        if partial { .Some(pipecat.FunctionCallResultProperties { is_final: false }) } else { .None }, .None)
+                },
+                "reset" => world.p.stage.inner.reset_conversation(),
+                _ => backend.play(steps[i], mut world.p.stage.inner),
+            }
+        }
+        world.p.advance(0)
+        let asked = serve(mut world.p, mut backend)
+        let taken = world.take()
+        asked.append_move(serve(mut world.p, mut backend))
+        let got = live_step(jl([at(taken, 0), at(taken, 1), jl(move asked)]))
+        let expected = live_step(want[i])
+        if !same(got, expected) {
+            return "${field(c, "name").as_str() ?? ""}, step $i ${steps[i].encode()}\n got  ${got.encode()}\n want ${expected.encode()}\n log ${std.text.join(world.p.stage.inner.take_warnings(), "; ")}"
+        }
+    }
+    ""
+}
+
+test "live conversations match upstream step by step" {
+    provide { std.sys.Host } {
+        let path = "testdata/openai_realtime/live.json"
+        let wrong: Vec<str> = []
+        for c in items_in(std.json.Value.parse(std.sys.Fs.read_text(path)?)?) {
+            let difference = replay_live(c)?
+            if !difference.is_empty() {
+                std.sys.Stdio.eprintln(difference)
+                wrong.push(field(c, "name").as_str() ?? "")
+            }
+        }
+        std.test.assert_eq_str("cases that differ", std.text.join(wrong, ", "), "")
+    }
+}
+
+test "long context is split as upstream splits it" {
+    provide { std.sys.Host } {
+        let path = "testdata/openai_realtime/live_values.json"
+        for c in items_in(std.json.Value.parse(std.sys.Fs.read_text(path)?)?) {
+            let text = at(c, 0).as_str() ?? ""
+            let got = jl([jt(x) for x in chunk_text(text, at(c, 1).as_u64() ?? 0)])
+            std.test.assert_eq_str(at(c, 0).encode(), got.encode(), at(c, 2).encode())
+        }
+    }
+}

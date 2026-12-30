@@ -1,0 +1,371 @@
+/// Ports the behaviour in upstream's test_stt_service.py, test_stt_keepalive.py,
+/// test_stt_usage_metrics.py, test_websocket_stt_connect_failure.py and
+/// test_websocket_stt_reconnect.py.
+namespace pipecat.stt
+
+/// The smallest provider: every message is a transcript, but "!x" fails, "~x" is an interim one,
+/// "?" asks to reconnect and "." confirms a finalization.
+@derive(Copy) priv struct Echo { rate: Option<u64> = .None }
+
+impl SttDialect for Echo {
+    fn label(d: Echo) -> str { "EchoSTT" }
+    fn connect(mut d: Echo, core: SttCore) -> WsEndpoint { WsEndpoint { url: "ws://echo/${core.settings.text("language") ?? "auto"}" } }
+    fn send_rate(d: Echo, sample_rate: u64) -> u64 { d.rate ?? sample_rate }
+    fn on_message(mut d: Echo, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        if std.text.starts_with(text, "!") { return .Some(text[1..].clone()) }
+        if std.text.starts_with(text, "~") {
+            s.core.push_interim(text[1..].clone(), .None, .Str("raw"), mut ctx)
+        } else if text == "?" {
+            s.core.request_reconnect()
+        } else if text == "." {
+            s.core.confirm_finalize()
+            s.core.push_finalized(mut ctx)
+        } else {
+            s.core.push_transcript(pipecat.TranscriptionFrame { text: text.clone(), user_id: s.core.user_id.clone(), result: .Str("raw") }, mut ctx)
+        }
+        .None
+    }
+}
+
+priv fn echo_settings() -> SttSettings { SttSettings.new([("model", .Str("m")), ("language", .Str("en"))]) }
+
+priv fn echo(move d: Echo, move options: SttOptions, move link: WsLinkOptions) -> pipecat.Pipeline<pipecat.Node<SttStream<Echo>>> {
+    pipecat.Pipeline.new(pipecat.Node.new(SttStream.new(move d, move options, echo_settings(), move link, 0.8)))
+}
+
+/// Start the pipeline and open the connection, and forget all of it.
+priv fn begin<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) {
+    p.set_time(0, 1_000_000)
+    p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    p.deliver(1, .WsOpen { op: 1 })
+    let _ = p.take_io()
+    let _ = p.take_down()
+    let _ = p.take_up()
+}
+
+priv fn say<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, op: u64, text: str) { p.deliver(1, .WsText { op, text: text.clone() }) }
+
+/// The TTFB values reported.
+priv fn ttfbs(frames: Vec<pipecat.Frame>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for f in frames { if f.kind is .Metrics(m) { for d in m.data { if d.value is .Ttfb(s) { out.push(s) } } } }
+    out
+}
+
+test "the service announces itself, connects on start and says goodbye at the end" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions { farewell: ["bye"] })
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    assert pipecat.class_names(p.take_down()) == "StartFrame STTMetadataFrame"
+    let up = p.take_up()
+    assert up[0].kind is .STTMetadata(m) && m.service_name == "EchoSTT" && m.ttfs_p99_latency == 0.8
+    p.deliver(1, .WsOpen { op: 1 })
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert io_lines(p.take_io()) == ["connect 1 ws://echo/en", "text 1 bye", "close 1"]
+    assert pipecat.class_names(p.take_down()) == "EndFrame"
+    assert p.deadline().is_none()
+}
+
+test "setup connects early, and the start waits for it" {
+    for opens in [true, false] {
+        let p = echo(Echo {}, SttOptions {}, WsLinkOptions { jitter: .Some(0.0) })
+        p.setup(pipecat.Setup { audio_in_sample_rate: 8000 })
+        assert io_lines(p.take_io()) == ["connect 1 ws://echo/en"]
+        p.send_kind(.Start(pipecat.StartFrame { audio_in_sample_rate: 8000 }))
+        p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: silence(320), sample_rate: 8000, num_channels: 1 }))
+        assert p.take_down().is_empty()
+        if opens { p.deliver(1, .WsOpen { op: 1 }) } else { p.deliver(1, .Failed { op: 1, message: "down" }) }
+        let down = pipecat.class_names(p.take_down())
+        assert down == "StartFrame STTMetadataFrame InputAudioRawFrame"
+        assert p.stage.inner.session.core.sample_rate == 8000
+        assert error_lines(p.take_up()).len() == if opens { 0u64 } else { 1 }
+        // No second connection of its own: only the retry of the failed one.
+        assert io_lines(p.take_io()) == if opens { ["binary 1 640"] } else { ["connect 2 ws://echo/en"] }
+    }
+}
+
+test "a cancellation ends a setup that hangs" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    p.setup(pipecat.Setup {})
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.advance(10 * SEC)
+    // The handshake's own limit has passed, so the pipeline runs while the link retries.
+    assert pipecat.class_names(p.take_down()) == "StartFrame STTMetadataFrame"
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    assert io_lines(p.take_io()) == ["connect 1 ws://echo/en", "close 1", "connect 2 ws://echo/en", "close 2"]
+}
+
+test "audio is sent and passed on, except from the bot" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    p.send_kind(input_audio(silence(320)))
+    p.send_kind(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: silence(320), sample_rate: 16000, num_channels: 1 }))
+    assert io_lines(p.take_io()) == ["binary 1 640"]
+    assert pipecat.class_names(p.take_down()) == "InputAudioRawFrame TTSAudioRawFrame"
+    let q = echo(Echo {}, SttOptions { audio_passthrough: false }, WsLinkOptions {})
+    begin(mut q)
+    q.send_kind(input_audio(silence(320)))
+    q.send_kind(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: silence(320), sample_rate: 16000, num_channels: 1 }))
+    assert pipecat.class_names(q.take_down()) == "TTSAudioRawFrame"
+}
+
+test "audio is resampled to the send rate, and counted at it" {
+    let p = echo(Echo { rate: .Some(8000) }, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    for _ in 0..50 { p.send_kind(input_audio(silence(320))) }
+    let bytes = 0u64
+    for r in p.take_io() { if r.command is .WsSendBinary { op, data } { bytes += data.len() } }
+    // A second at 8 kHz, less what the resampler still holds.
+    assert bytes <= 16000 && bytes > 15000
+    p.send_kind(.End(pipecat.EndFrame {}))
+    let core = p.stage.inner.session.core
+    assert core.usage_reports == 1 && core.usage_reported == bytes.to_f64() / 16000.0
+}
+
+test "muting drops audio and starts the resampled audio afresh" {
+    let p = echo(Echo { rate: .Some(8000) }, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    p.send_kind(input_audio(tone(320)))
+    p.send_kind(mute(true))
+    let _ = p.take_io()
+    p.send_kind(input_audio(tone(320)))
+    assert p.take_io().is_empty()
+    p.send_kind(mute(false))
+    p.send_kind(input_audio(tone(320)))
+    let fresh = StreamResampler {}
+    let want = resample_stream(mut fresh, tone(320), 16000, 8000)
+    let sent = p.take_io()
+    assert sent.len() == 1 && sent[0].command is .WsSendBinary { op, data } && data == want
+}
+
+test "an idle connection gets silence, which counts as usage" {
+    let p = echo(Echo {}, SttOptions { keepalive_timeout: .Some(3.0), keepalive_interval: 1.0 }, WsLinkOptions {})
+    begin(mut p)
+    p.advance(2 * SEC)
+    p.send_kind(input_audio(silence(320)))
+    let _ = p.take_io()
+    p.advance(2 * SEC)
+    assert p.take_io().is_empty()
+    p.advance(SEC)
+    let sent = io_lines(p.take_io())
+    assert sent == ["binary 1 3200"]
+    p.advance(3 * SEC)
+    assert io_lines(p.take_io()).len() == 1
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert p.stage.inner.session.core.usage_reported == 7040.0 / 32000.0
+}
+
+test "TTFB runs from the end of speech to a finalized transcript" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    p.send_kind(started())
+    // Wall clock 1000 s; the user stopped 0.2 s ago.
+    p.send_kind(.VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: 0.2, timestamp: 1000.0 }))
+    p.advance(300 * MS)
+    p.set_time(300 * MS, 1_000_300)
+    say(mut p, 1, "hello")
+    assert ttfbs(p.take_down()).is_empty()
+    p.advance(2 * SEC)
+    let got = ttfbs(p.take_down())
+    assert got.len() == 1 && std.f64.abs(got[0] - 0.5) < 1.0e-6
+}
+
+test "a confirmed finalization reports TTFB at once, and an interruption reports it as of then" {
+    for interrupted in [false, true] {
+        let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+        begin(mut p)
+        p.send_kind(started())
+        p.send_kind(.VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: 0.2, timestamp: 1000.0 }))
+        if interrupted {
+            // What is being measured is reported ahead of the interruption, as any processor does
+            // upstream. The transcript that follows reports nothing more.
+            let _ = p.take_down()
+            p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+            let down = p.take_down()
+            assert ttfbs(down).len() == 1 && pipecat.class_names(down) == "MetricsFrame InterruptionFrame"
+        }
+        p.stage.inner.session.core.request_finalize()
+        say(mut p, 1, ".")
+        let down = p.take_down()
+        assert heard_lines(down) == ["TranscriptionFinalizedFrame"]
+        assert ttfbs(down).len() == (if interrupted { 0u64 } else { 1 })
+    }
+}
+
+test "a confirmation nobody asked for finalizes nothing, and new speech withdraws a request" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    say(mut p, 1, ".")
+    say(mut p, 1, "a")
+    p.stage.inner.session.core.request_finalize()
+    p.send_kind(started())
+    say(mut p, 1, ".")
+    assert heard_lines(p.take_down()) == ["final|a||-|False|-"]
+}
+
+test "a dropped connection is replaced by one new connection, and frames keep flowing" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions { jitter: .Some(0.0) })
+    begin(mut p)
+    p.advance(10 * SEC)
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    p.deliver(1, .Failed { op: 2, message: "down" })
+    p.send_kind(input_audio(silence(320)))
+    p.send_kind(.Text(pipecat.TextFrame { text: "t" }))
+    assert pipecat.class_names(p.take_down()) == "InputAudioRawFrame TextFrame"
+    p.advance(500 * MS)
+    p.deliver(1, .WsOpen { op: 3 })
+    p.send_kind(input_audio(silence(160)))
+    assert io_lines(p.take_io()) == ["connect 2 ws://echo/en", "connect 3 ws://echo/en", "binary 3 320"]
+    assert error_lines(p.take_up()) == [
+        "Unable to connect: down",
+        "EchoSTT reconnection attempt 1 failed: EchoSTT websocket reconnection failed verification",
+    ]
+}
+
+test "a first connect that keeps failing gives up as permanent" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions { jitter: .Some(0.0) })
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    for op in 1..7 {
+        p.deliver(1, .Failed { op, message: "down" })
+        p.advance(4 * SEC)
+    }
+    let errors = error_lines(p.take_up())
+    assert errors.contains("EchoSTT failed to connect 6 times in a row: down")
+    assert !p.stage.inner.session.core.usable
+    assert io_lines(p.take_io()).len() == 6
+    // A settings change gives it another chance.
+    p.send_kind(delta("{\"language\":\"es\"}"))
+    assert io_lines(p.take_io()) == ["connect 7 ws://echo/es"]
+}
+
+test "ending the pipeline stops a reconnect that waits" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    p.deliver(1, .Failed { op: 2, message: "down" })
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    let _ = p.take_io()
+    p.advance(60 * SEC)
+    assert p.take_io().is_empty()
+}
+
+test "a settings change reconnects, holding frames and replaying audio" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    p.send_kind(delta("{\"language\":\"es\"}"))
+    p.send_kind(input_audio(silence(160)))
+    p.send_kind(.Text(pipecat.TextFrame { text: "t" }))
+    assert io_lines(p.take_io()) == ["close 1", "connect 2 ws://echo/es"]
+    assert pipecat.class_names(p.take_down()) == "InputAudioRawFrame"
+    p.deliver(1, .WsOpen { op: 2 })
+    assert io_lines(p.take_io()) == ["binary 2 320"]
+    assert pipecat.class_names(p.take_down()) == "TextFrame"
+    // The same value again changes nothing.
+    p.send_kind(delta("{\"language\":\"es\"}"))
+    assert p.take_io().is_empty()
+}
+
+test "a reconnect waits for the user's turn to end" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    p.send_kind(started())
+    say(mut p, 1, "?")
+    p.send_kind(stopped())
+    assert p.take_io().is_empty()
+    p.send_kind(.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {}))
+    assert io_lines(p.take_io()) == ["close 1", "connect 2 ws://echo/en"]
+}
+
+test "a message the dialect cannot take drops the connection" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    say(mut p, 1, "!broken")
+    assert io_lines(p.take_io()) == ["close 1", "connect 2 ws://echo/en"]
+}
+
+test "settings meant for another service are passed on" {
+    let p = echo(Echo {}, SttOptions {}, WsLinkOptions {})
+    begin(mut p)
+    p.send_kind(.STTUpdateSettings(pipecat.STTUpdateSettingsFrame { delta: json_object([("language", .Str("es"))]), service: .Some("Other") }))
+    assert pipecat.class_names(p.take_down()) == "STTUpdateSettingsFrame" && p.take_io().is_empty()
+}
+
+// Text transforms
+
+priv fn mask_card(text: str, kind: TranscriptionType, language: Option<str>) -> str { std.text.replace(text, "4111 1111", "[card]") }
+priv fn upper(text: str, kind: TranscriptionType, language: Option<str>) -> str { std.text.upper(text) }
+priv fn exclaim(text: str, kind: TranscriptionType, language: Option<str>) -> str { "$text!" }
+
+/// The text and result of each transcript.
+priv fn with_results(frames: Vec<pipecat.Frame>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in frames {
+        if f.kind is .Transcription(t) { out.push("${t.text} ${t.result.encode()}") }
+        if f.kind is .InterimTranscription(t) { out.push("~${t.text} ${t.result.encode()}") }
+    }
+    out
+}
+
+test "text transforms rewrite transcripts before they are pushed" {
+    let p = echo(Echo {}, SttOptions { transforms: [TextTransform { name: "mask", apply: mask_card }] }, WsLinkOptions {})
+    begin(mut p)
+    say(mut p, 1, "It's 4111 1111")
+    say(mut p, 1, "~4111 1111")
+    say(mut p, 1, "Hello")
+    // The result has the transcript as heard, so it goes.
+    assert with_results(p.take_down()) == ["It's [card] null", "~[card] null", "Hello \"raw\""]
+    p.stage.inner.session.core.remove_transform("mask", .None)
+    say(mut p, 1, "4111 1111")
+    assert with_results(p.take_down()) == ["4111 1111 \"raw\""]
+}
+
+test "text transforms apply to their type in order" {
+    let transforms: Vec<TextTransform> = [TextTransform { name: "upper", on: .Some(.Final), apply: upper }, TextTransform { name: "exclaim", apply: exclaim }]
+    let p = echo(Echo {}, SttOptions { transforms: move transforms }, WsLinkOptions {})
+    begin(mut p)
+    say(mut p, 1, "hi")
+    say(mut p, 1, "~hi")
+    assert with_results(p.take_down()) == ["HI! null", "~hi! null"]
+}
+
+// Speakers
+
+priv fn words(items: [(str, str)]) -> Option<Vec<Word>> {
+    let out: Vec<Word> = []
+    for w in items { out.push(Word { text: w.0.clone(), speaker: if w.1 == "" { .None } else { .Some(w.1.clone()) } }) }
+    .Some(move out)
+}
+
+test "speakers are numbered by first appearance and formatted" {
+    let settings = SttSettings.new([("speaker_format", .Str("{speaker_number}={speaker}: {text}"))])
+    let core = SttCore.new("S", SttOptions {}, move settings, 1.0)
+    let first = core.diarized_runs("Hi. Yes", words([("Hi.", "9"), ("Yes", "4")]))
+    assert [r.text.clone() for r in first] == ["1=9: Hi.", "2=4: Yes"]
+    let second = core.diarized_runs("Yes", words([("Yes", "4")]))
+    assert [r.text.clone() for r in second] == ["2=4: Yes"]
+    // Without speakers the whole transcript is one run, as it is.
+    for none in [words([("Yes", "")]), words([("No", "4")]), .None] {
+        let runs = core.diarized_runs("Yes", none)
+        assert runs.len() == 1 && runs[0].text == "Yes" && runs[0].speaker.is_none()
+    }
+}
+
+test "a confirmed finalization finalizes only the last speaker's transcript" {
+    let core = SttCore.new("S", SttOptions {}, SttSettings.new([("speaker_format", .Null)]), 1.0)
+    let ctx = pipecat.Ctx.new()
+    let runs = core.diarized_runs("Hi. Yes", words([("Hi.", "a"), ("Yes", "b")]))
+    core.request_finalize()
+    core.confirm_finalize()
+    core.push_runs(runs, .None, .Null, false, mut ctx)
+    core.push_runs(runs, .None, .Null, false, mut ctx)
+    let out: Vec<pipecat.Frame> = []
+    for f in move ctx.take_frames() { out.push(move f.0) }
+    assert heard_lines(out) == [
+        "final|Hi.||-|False|a#1", "final|Yes||-|True|b#2", "final|Hi.||-|False|a#1", "final|Yes||-|False|b#2",
+    ]
+}
+
+test "timestamps are ISO 8601" {
+    let ctx = pipecat.Ctx.new()
+    ctx.set_time(0, 1_769_851_800_045)
+    assert iso_time(ctx) == "2026-01-31T09:30:00.045+00:00"
+}

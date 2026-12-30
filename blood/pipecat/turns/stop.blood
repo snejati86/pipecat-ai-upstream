@@ -1,0 +1,897 @@
+/// Strategies that decide when a user turn ends.
+namespace pipecat.turns
+
+/// Decides when the user is done. Ports `BaseUserTurnStopStrategy`.
+///
+/// `StopKind` implements it for the strategies here. Implement it on a type of your own to add others.
+pub trait StopStrategy {
+    fn name(s: Self) -> str
+    /// Whether the strategy turns a `ProposedUserStoppedSpeakingFrame` into a decision, and so consumes it.
+    fn resolves_proposed_turn_stop_frames(s: Self) -> bool
+    /// Whether the strategy decides from VAD frames.
+    fn requires_vad(s: Self) -> bool
+    /// Whether the strategy decides on the turn's inference, which then runs once the others have decided.
+    fn waits_for_inference(s: Self) -> bool
+    /// Whether the strategy is sure to decide soon on its own, so the controller's stop timeout waits for it.
+    fn decision_scheduled(s: Self) -> bool
+    /// Get ready to run, the session's input sample rate being known. Stops the timers of a strategy that ran already.
+    fn setup(mut s: Self, sample_rate: u64)
+    fn process_frame(mut s: Self, frame: pipecat.Frame, clock: Clock, mut out: Vec<StopReport>)
+    /// Continue after a `StopReport.Resume`.
+    fn resume(mut s: Self, clock: Clock, mut out: Vec<StopReport>)
+    /// The answer to a `StopReport.Classify`: the chosen option, or `.None` if the classifier failed.
+    fn on_classification(mut s: Self, op: u64, choice: Option<str>, clock: Clock, mut out: Vec<StopReport>)
+    /// A user turn started, whichever strategy decided it.
+    fn turn_started(mut s: Self, clock: Clock, mut out: Vec<StopReport>)
+    /// A user turn ended, whatever ended it.
+    fn turn_stopped(mut s: Self, clock: Clock, mut out: Vec<StopReport>)
+    fn deadline(s: Self) -> Option<u64>
+    /// Called once `deadline` is due. Runs one timer, the earliest.
+    fn on_timer(mut s: Self, clock: Clock, mut out: Vec<StopReport>)
+}
+
+/// The VAD silence window that STT p99 latencies are measured with.
+const VAD_STOP_SECS: f64 = 0.2
+
+priv fn stopped() -> StopReport { .Stopped(UserTurnStoppedParams {}) }
+
+priv fn is_speech_start(f: pipecat.Frame) -> bool {
+    f.is_a(.VADUserStartedSpeaking) || f.is_a(.UserStartedSpeaking) || f.is_a(.ProposedUserStartedSpeaking)
+}
+
+/// Warn, once per STT, when VAD's silence window doesn't fit the STT's latency figure.
+priv fn check_stop_secs(name: str, stop_secs: f64, stt_timeout: f64, mut warned: bool, mut out: Vec<StopReport>) {
+    if warned { return }
+    if stop_secs != VAD_STOP_SECS {
+        warned = true
+        out.push(.Warning("$name: VAD stop_secs (${stop_secs}s) differs from the recommended default (${VAD_STOP_SECS}s). Built-in p99 latency values assume stop_secs=${VAD_STOP_SECS}. Re-run https://github.com/pipecat-ai/stt-benchmark with your settings and pass the TTFS P99 latency result as ttfs_p99_latency to your STT service."))
+    }
+    if stt_timeout > 0.0 && stop_secs >= stt_timeout {
+        warned = true
+        out.push(.Warning("$name: VAD stop_secs (${stop_secs}s) >= STT p99 latency (${stt_timeout}s). STT wait timeout collapsed to 0s, which may cause delayed turn detection specified by the user_turn_stop_timeout parameter in the LLMUserAggregatorParams."))
+    }
+}
+
+/// Ends a turn once the user has been quiet for `user_speech_timeout` and the STT is done. Ports
+/// `SpeechTimeoutUserTurnStopStrategy`.
+///
+/// After VAD reports a stop it waits both for `user_speech_timeout`, in which the user may go on, and for
+/// the STT: its p99 latency less VAD's `stop_secs`, or its finalized transcript if that comes first. A
+/// transcript without a VAD stop waits for `user_speech_timeout` since the last one instead.
+@derive(Copy) pub struct SpeechTimeoutStop {
+    pub user_speech_timeout: f64 = 0.6,
+    /// Whether the turn needs a transcript to end.
+    pub wait_for_transcript: bool = true,
+    // State. Only this package's functions change it.
+    stt_timeout: f64 = 0.0,
+    warned: bool = false,
+    has_text: bool = false,
+    speaking: bool = false,
+    finalized: bool = false,
+    vad_stopped: bool = false,
+    speech_at: Option<u64> = .None,
+    stt_at: Option<u64> = .None,
+    speech_done: bool = false,
+    stt_done: bool = false,
+}
+
+priv fn SpeechTimeoutStop.discard(mut s: SpeechTimeoutStop) {
+    s.finalized = false
+    s.vad_stopped = false
+    s.speech_done = false
+    s.stt_done = false
+    s.speech_at = .None
+    s.stt_at = .None
+}
+
+priv fn SpeechTimeoutStop.restart_speech_timer(mut s: SpeechTimeoutStop, clock: Clock) {
+    s.speech_done = false
+    s.speech_at = .Some(after(clock, s.user_speech_timeout))
+}
+
+priv fn SpeechTimeoutStop.on_finalized(mut s: SpeechTimeoutStop) {
+    s.finalized = true
+    s.stt_done = true
+    s.stt_at = .None
+}
+
+priv fn SpeechTimeoutStop.maybe_report(s: SpeechTimeoutStop, mut out: Vec<StopReport>) {
+    if s.speaking || s.wait_for_transcript && !s.has_text { return }
+    if s.speech_done && s.stt_done { out.push(stopped()) }
+}
+
+priv fn SpeechTimeoutStop.on_frame(mut s: SpeechTimeoutStop, f: pipecat.Frame, clock: Clock, mut out: Vec<StopReport>) {
+    match f.kind {
+        .STTMetadata(m) => {
+            s.stt_timeout = m.ttfs_p99_latency
+            s.warned = false
+        }
+        .VADUserStartedSpeaking(_) => {
+            s.speaking = true
+            s.discard()
+        }
+        .VADUserStoppedSpeaking(v) => {
+            s.speaking = false
+            s.vad_stopped = true
+            check_stop_secs("SpeechTimeoutUserTurnStopStrategy", v.stop_secs, s.stt_timeout, mut s.warned, mut out)
+            s.restart_speech_timer(clock)
+            let wait = s.stt_timeout - v.stop_secs
+            s.stt_done = s.finalized || wait <= 0.0
+            s.stt_at = if s.stt_done { .None } else { .Some(after(clock, wait)) }
+        }
+        .Transcription(t) => {
+            s.has_text = s.has_text || !t.text.is_empty()
+            if t.finalized { s.on_finalized() }
+            if s.speech_done && s.stt_done {
+                // The turn was only waiting for text.
+                s.maybe_report(mut out)
+            } else if !s.speaking && !s.vad_stopped {
+                s.stt_done = true
+                s.restart_speech_timer(clock)
+            }
+        }
+        .TranscriptionFinalized(_) => {
+            s.on_finalized()
+            s.maybe_report(mut out)
+        }
+        // More text is on its way, so an earlier finalized transcript doesn't cover all of the speech.
+        .InterimTranscription(_) => s.finalized = false,
+        _ => {}
+    }
+}
+
+priv fn SpeechTimeoutStop.on_time(mut s: SpeechTimeoutStop, clock: Clock, mut out: Vec<StopReport>) {
+    let due = s.deadline()
+    if !is_due(due, clock) { return }
+    if s.speech_at == due {
+        s.speech_at = .None
+        s.speech_done = true
+    } else {
+        s.stt_at = .None
+        s.stt_done = true
+    }
+    s.maybe_report(mut out)
+}
+
+priv fn SpeechTimeoutStop.deadline(s: SpeechTimeoutStop) -> Option<u64> { pipecat.earlier(s.speech_at, s.stt_at) }
+
+/// Ends a turn when another component says so. Ports `ExternalUserTurnStopStrategy`.
+///
+/// It decides on a proposal, and adopts a `UserStoppedSpeakingFrame` announced elsewhere. Unless
+/// `wait_for_transcript` is off, it also waits for the turn's text to settle: until a finalized
+/// transcript, or for `timeout` seconds after any other.
+@derive(Copy) pub struct ExternalStop {
+    pub timeout: f64 = 0.5,
+    pub wait_for_transcript: bool = true,
+    // State. Only this package's functions change it.
+    has_text: bool = false,
+    speaking: bool = false,
+    seen_interim: bool = false,
+    announced_elsewhere: bool = false,
+    turn_open: bool = false,
+    /// Decided since the user last spoke or new text arrived, so the decision isn't repeated.
+    decided: bool = false,
+    settles_at: Option<u64> = .None,
+}
+
+priv fn ExternalStop.reset(mut s: ExternalStop, turn_open: bool) {
+    s = ExternalStop { timeout: s.timeout, wait_for_transcript: s.wait_for_transcript, turn_open }
+}
+
+priv fn ExternalStop.maybe_report(mut s: ExternalStop, mut out: Vec<StopReport>) {
+    if s.speaking || s.decided { return }
+    if s.wait_for_transcript && (s.seen_interim || !s.has_text) { return }
+    s.decided = true
+    out.push(.Stopped(UserTurnStoppedParams { enable_user_speaking_frames: !s.announced_elsewhere }))
+}
+
+priv fn ExternalStop.on_speech(mut s: ExternalStop, speaking: bool, announced_elsewhere: bool, mut out: Vec<StopReport>) {
+    s.speaking = speaking
+    s.announced_elsewhere = announced_elsewhere
+    if speaking { s.decided = false } else { s.maybe_report(mut out) }
+}
+
+priv fn ExternalStop.on_frame(mut s: ExternalStop, f: pipecat.Frame, clock: Clock, mut out: Vec<StopReport>) {
+    match f.kind {
+        .ProposedUserStartedSpeaking(_) => s.on_speech(true, false, mut out),
+        .ProposedUserStoppedSpeaking(_) => s.on_speech(false, false, mut out),
+        .UserStartedSpeaking(_) => s.on_speech(true, true, mut out),
+        .UserStoppedSpeaking(_) => s.on_speech(false, true, mut out),
+        // The controller clears the decisions on any speech, even speech the service doesn't hear.
+        .VADUserStartedSpeaking(_) => s.decided = false,
+        .VADUserStoppedSpeaking(_) => s.maybe_report(mut out),
+        .InterimTranscription(_) => s.seen_interim = true,
+        .Transcription(t) => {
+            s.has_text = s.has_text || !t.text.is_empty()
+            s.seen_interim = false
+            s.decided = false
+            s.settles_at = .None
+            if t.finalized { s.maybe_report(mut out) } else { s.settles_at = .Some(after(clock, s.timeout)) }
+        }
+        .TranscriptionFinalized(_) => {
+            s.seen_interim = false
+            s.settles_at = .None
+            s.maybe_report(mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn ExternalStop.on_time(mut s: ExternalStop, clock: Clock, mut out: Vec<StopReport>) {
+    if !is_due(s.settles_at, clock) { return }
+    s.settles_at = .None
+    if s.turn_open { s.maybe_report(mut out) }
+}
+
+/// Whether `final_text` is close enough to `eager` under `p`.
+pub fn matches(p: pipecat.EagerMatchPolicy, eager: str, final_text: str) -> bool {
+    match p {
+        .ExactMatch => eager == final_text,
+        .NormalizedMatch => normalize_transcript(eager) == normalize_transcript(final_text),
+    }
+}
+
+/// Answers a predicted end of turn while the turn is still open. Ports `EagerUserTurnStopStrategy`.
+///
+/// The speculation is withdrawn if the service takes its prediction back, the committed transcript
+/// doesn't match the predicted one, or the turn isn't committed within `speculation_timeout` seconds.
+pub struct EagerStop {
+    pub external: ExternalStop = ExternalStop {},
+    pub match_policy: pipecat.EagerMatchPolicy = .NormalizedMatch,
+    pub speculation_timeout: f64 = 5.0,
+    // State. Only this package's functions change it.
+    /// The predicted text in flight.
+    speculation: Option<str> = .None,
+    expires_at: Option<u64> = .None,
+    /// The prediction this turn's end confirmed. A stop asked for again confirms it again.
+    confirmed: Option<str> = .None,
+    /// Transcripts committed since the last prediction.
+    committed: Vec<TextPart> = [],
+}
+
+priv fn EagerStop.take_speculation(mut s: EagerStop) -> Option<str> {
+    s.expires_at = .None
+    std.mem.take(mut s.speculation)
+}
+
+/// Pass on what the external strategy reported, settling the speculation with each decision.
+priv fn EagerStop.settle(mut s: EagerStop, move inner: Vec<StopReport>, mut out: Vec<StopReport>) {
+    for r in move inner {
+        let params = if r is .Stopped(p) { p } else {
+            out.push(move r)
+            continue
+        }
+        let taken = s.take_speculation()
+        let confirmed = std.mem.take(mut s.confirmed)
+        let predicted = if taken.is_some() { move taken } else { move confirmed }
+        let .Some(text) = predicted else {
+            out.push(.Stopped(params))
+            continue
+        }
+        if matches(s.match_policy, text, concatenate(s.committed)) {
+            s.confirmed = .Some(move text)
+            out.push(.Stopped(UserTurnStoppedParams { confirms_speculation: true, ..params }))
+        } else {
+            // The committed transcript needs an inference of its own.
+            out.push(.CancelSpeculation)
+            out.push(.Stopped(params))
+        }
+    }
+}
+
+priv fn EagerStop.on_frame(mut s: EagerStop, f: pipecat.Frame, clock: Clock, mut out: Vec<StopReport>) {
+    if f.kind is .EagerTranscription(t) {
+        s.speculation = .Some(t.text.clone())
+        s.confirmed = .None
+        s.committed = []
+        s.expires_at = .Some(after(clock, s.speculation_timeout))
+        out.push(.Speculate(UserTurnSpeculation { text: t.text.clone(), perception: t.perception.clone() }))
+    } else if f.is_a(.UserTurnResponseCancel) {
+        // The service withdrew its prediction, and its frame reaches everyone on its own.
+        let _ = s.take_speculation()
+        s.confirmed = .None
+    } else if is_speech_start(f) {
+        s.confirmed = .None
+    } else if f.kind is .Transcription(t) {
+        s.committed.push(TextPart { text: t.text.clone(), spaced: t.includes_inter_frame_spaces })
+    }
+    let inner: Vec<StopReport> = []
+    s.external.on_frame(f, clock, mut inner)
+    s.settle(move inner, mut out)
+}
+
+priv fn EagerStop.reset(mut s: EagerStop, turn_open: bool, mut out: Vec<StopReport>) {
+    let unresolved = s.take_speculation()
+    s.confirmed = .None
+    s.committed = []
+    s.external.reset(turn_open)
+    // Nothing else will withdraw a speculation the turn left unresolved.
+    if unresolved.is_some() { out.push(.CancelSpeculation) }
+}
+
+priv fn EagerStop.on_time(mut s: EagerStop, clock: Clock, mut out: Vec<StopReport>) {
+    let due = pipecat.earlier(s.external.settles_at, s.expires_at)
+    if !is_due(due, clock) { return }
+    if s.external.settles_at == due {
+        let inner: Vec<StopReport> = []
+        s.external.on_time(clock, mut inner)
+        s.settle(move inner, mut out)
+    } else {
+        let _ = s.take_speculation()
+        out.push(.CancelSpeculation)
+    }
+}
+
+/// The verdict of a turn analyzer. Ports `EndOfTurnState`.
+@derive(Copy, Eq, Show) pub enum EndOfTurnState { Complete, Incomplete }
+
+/// A turn detection model. Ports the interface of `BaseTurnAnalyzer`.
+pub trait TurnAnalyzer {
+    fn set_sample_rate(mut a: Self, sample_rate: u64)
+    /// The analyzer's parameters, as `SpeechControlParamsFrame.turn_params` carries them.
+    fn params(a: Self) -> std.json.Value
+    fn append_audio(mut a: Self, audio: [u8], is_speech: bool) -> EndOfTurnState
+    /// The verdict on the audio so far, with metrics for the prediction if one was made.
+    fn analyze_end_of_turn(mut a: Self) -> (EndOfTurnState, Option<pipecat.MetricsData>)
+    fn update_vad_start_secs(mut a: Self, secs: f64)
+    fn clear(mut a: Self)
+}
+
+/// Stands in where no strategy uses a turn analyzer. Never finds a turn complete.
+@derive(Copy) pub struct NoTurnAnalyzer {}
+
+impl TurnAnalyzer for NoTurnAnalyzer {
+    fn set_sample_rate(mut a: NoTurnAnalyzer, sample_rate: u64) {}
+    fn params(a: NoTurnAnalyzer) -> std.json.Value { .Null }
+    fn append_audio(mut a: NoTurnAnalyzer, audio: [u8], is_speech: bool) -> EndOfTurnState { .Incomplete }
+    fn analyze_end_of_turn(mut a: NoTurnAnalyzer) -> (EndOfTurnState, Option<pipecat.MetricsData>) { (.Incomplete, .None) }
+    fn update_vad_start_secs(mut a: NoTurnAnalyzer, secs: f64) {}
+    fn clear(mut a: NoTurnAnalyzer) {}
+}
+
+/// Ends a turn when a turn detection model finds it complete. Ports `TurnAnalyzerUserTurnStopStrategy`.
+///
+/// It then waits for the transcript: a finalized one ends the turn at once, any other once the STT's p99
+/// latency has passed since the user stopped speaking.
+pub struct TurnAnalyzerStop<A> {
+    pub analyzer: A,
+    /// Whether the turn needs a transcript to end.
+    pub wait_for_transcript: bool = true,
+    priv stt_timeout: f64 = 0.0,
+    priv stop_secs: f64 = 0.0,
+    priv warned: bool = false,
+    priv has_text: bool = false,
+    priv complete: bool = false,
+    priv speaking: bool = false,
+    priv vad_stopped: bool = false,
+    priv finalized: bool = false,
+    priv times_out_at: Option<u64> = .None,
+    priv expired: bool = false,
+}
+
+pub fn TurnAnalyzerStop.new<A: TurnAnalyzer>(move analyzer: A) -> TurnAnalyzerStop<A> { TurnAnalyzerStop { analyzer: move analyzer } }
+
+priv fn TurnAnalyzerStop.discard<A: TurnAnalyzer>(mut s: TurnAnalyzerStop<A>) {
+    s.has_text = false
+    s.complete = false
+    s.finalized = false
+    s.expired = false
+    s.vad_stopped = false
+    s.times_out_at = .None
+}
+
+priv fn TurnAnalyzerStop.maybe_report<A: TurnAnalyzer>(mut s: TurnAnalyzerStop<A>, mut out: Vec<StopReport>) {
+    if !s.complete || s.wait_for_transcript && !s.has_text { return }
+    if !s.wait_for_transcript || s.finalized { s.times_out_at = .None }
+    if s.times_out_at.is_none() { out.push(stopped()) }
+}
+
+/// A transcript that comes without a VAD stop ends the turn once no more arrive for a while.
+priv fn TurnAnalyzerStop.fall_back<A: TurnAnalyzer>(mut s: TurnAnalyzerStop<A>, clock: Clock) {
+    if s.speaking || s.vad_stopped { return }
+    s.complete = true
+    s.times_out_at = .Some(after(clock, s.stt_timeout - s.stop_secs))
+}
+
+priv fn push_metrics(move data: Option<pipecat.MetricsData>, mut out: Vec<StopReport>) {
+    if move data is .Some(m) { out.push(.Push { kind: .Metrics(pipecat.MetricsFrame { data: [move m] }), dir: .Downstream }) }
+}
+
+priv fn TurnAnalyzerStop.on_audio<A: TurnAnalyzer>(mut s: TurnAnalyzerStop<A>, audio: [u8], mut out: Vec<StopReport>) {
+    if s.analyzer.append_audio(audio, s.speaking) != .Complete { return }
+    let (_, metrics) = s.analyzer.analyze_end_of_turn()
+    push_metrics(move metrics, mut out)
+    s.complete = true
+    s.maybe_report(mut out)
+}
+
+priv fn TurnAnalyzerStop.on_frame<A: TurnAnalyzer>(mut s: TurnAnalyzerStop<A>, f: pipecat.Frame, clock: Clock, mut out: Vec<StopReport>) {
+    match f.kind {
+        .Start(_) => out.push(.Broadcast(.SpeechControlParams(pipecat.SpeechControlParamsFrame { turn_params: s.analyzer.params() }))),
+        .STTMetadata(m) => {
+            s.stt_timeout = m.ttfs_p99_latency
+            s.warned = false
+        }
+        .VADUserStartedSpeaking(v) => {
+            s.analyzer.update_vad_start_secs(v.start_secs)
+            s.speaking = true
+            s.discard()
+        }
+        .VADUserStoppedSpeaking(v) => {
+            s.speaking = false
+            s.stop_secs = v.stop_secs
+            s.vad_stopped = true
+            let (state, metrics) = s.analyzer.analyze_end_of_turn()
+            push_metrics(move metrics, mut out)
+            s.complete = state == .Complete
+            check_stop_secs("TurnAnalyzerUserTurnStopStrategy", v.stop_secs, s.stt_timeout, mut s.warned, mut out)
+            // The STT's latency counts from when the user actually stopped, which VAD reports stop_secs later.
+            s.times_out_at = .Some(after(clock, v.timestamp - v.stop_secs + s.stt_timeout - clock.wall_secs))
+            s.maybe_report(mut out)
+        }
+        .InputAudioRaw(a) => s.on_audio(a.audio, mut out),
+        // The same audio, from a transport that labels it with its user.
+        .UserAudioRaw(a) => s.on_audio(a.audio, mut out),
+        .Transcription(t) => {
+            s.has_text = !t.text.is_empty()
+            if t.finalized {
+                s.finalized = true
+                s.maybe_report(mut out)
+                // The report may end the turn, and the rest depends on that.
+                out.push(.Resume)
+            } else if s.expired && s.complete {
+                // The transcript took longer than the p99 latency.
+                out.push(stopped())
+            } else {
+                s.fall_back(clock)
+            }
+        }
+        .TranscriptionFinalized(_) => {
+            s.finalized = true
+            s.maybe_report(mut out)
+        }
+        // More text is on its way, so an earlier finalized transcript doesn't cover all of the speech.
+        .InterimTranscription(_) => s.finalized = false,
+        _ => {}
+    }
+}
+
+priv fn TurnAnalyzerStop.on_time<A: TurnAnalyzer>(mut s: TurnAnalyzerStop<A>, clock: Clock, mut out: Vec<StopReport>) {
+    if !is_due(s.times_out_at, clock) { return }
+    s.times_out_at = .None
+    s.expired = true
+    s.maybe_report(mut out)
+}
+
+/// Ends a turn when a classifier finds it conversationally complete. Ports `ClassifierUserTurnStopStrategy`.
+///
+/// It asks at each pause with new words, once the STT has finalized them or its p99 latency has passed.
+/// After the verdict `short` or `long` it waits `short_timeout` or `long_timeout` seconds for the user to
+/// go on. If the classifier fails or takes too long it reports right away.
+pub struct ClassifierStop {
+    pub short_timeout: f64 = 5.0,
+    pub long_timeout: f64 = 10.0,
+    pub classification_timeout: f64 = 1.0,
+    // State. Only this package's functions change it.
+    turn_open: bool = false,
+    speaking: bool = false,
+    text: str = "",
+    /// The text last given to the classifier, so a pause without new words doesn't ask again.
+    classified: Option<str> = .None,
+    stt_timeout: f64 = 0.0,
+    finalized: bool = false,
+    last_op: u64 = 0,
+    /// The question in flight, and when to give up on it.
+    asking: Option<(u64, u64)> = .None,
+    waits_until: Option<u64> = .None,
+    stt_at: Option<u64> = .None,
+}
+
+priv fn ClassifierStop.cancel_pending(mut s: ClassifierStop, mut out: Vec<StopReport>) {
+    if s.asking is .Some(a) { out.push(.CancelClassification(a.0)) }
+    s.asking = .None
+    s.waits_until = .None
+}
+
+priv fn ClassifierStop.reset(mut s: ClassifierStop, turn_open: bool, mut out: Vec<StopReport>) {
+    s.cancel_pending(mut out)
+    s.stt_at = .None
+    s.turn_open = turn_open
+    s.text = ""
+    s.classified = .None
+    s.finalized = false
+}
+
+priv fn ClassifierStop.maybe_classify(mut s: ClassifierStop, clock: Clock, mut out: Vec<StopReport>) {
+    if !s.turn_open || s.speaking || s.text.is_empty() { return }
+    if s.stt_at.is_some() && !s.finalized { return }
+    if s.classified is .Some(t) && t == s.text { return }
+    s.cancel_pending(mut out)
+    s.classified = .Some(s.text.clone())
+    s.last_op += 1
+    s.asking = .Some((s.last_op, after(clock, s.classification_timeout)))
+    out.push(.Classify(ClassifyRequest { op: s.last_op, text: s.text.clone() }))
+}
+
+priv fn ClassifierStop.on_stop(mut s: ClassifierStop, stt_wait: f64, clock: Clock, mut out: Vec<StopReport>) {
+    s.speaking = false
+    s.stt_at = if stt_wait > 0.0 { .Some(after(clock, stt_wait)) } else { .None }
+    s.maybe_classify(clock, mut out)
+}
+
+priv fn ClassifierStop.on_frame(mut s: ClassifierStop, f: pipecat.Frame, clock: Clock, mut out: Vec<StopReport>) {
+    if is_speech_start(f) {
+        // The turn is classified again at the next pause, even without new words.
+        s.speaking = true
+        s.classified = .None
+        s.finalized = false
+        s.cancel_pending(mut out)
+        s.stt_at = .None
+        return
+    }
+    match f.kind {
+        .STTMetadata(m) => s.stt_timeout = m.ttfs_p99_latency,
+        .VADUserStoppedSpeaking(v) => s.on_stop(v.timestamp - v.stop_secs + s.stt_timeout - clock.wall_secs, clock, mut out),
+        .UserStoppedSpeaking(_) | .ProposedUserStoppedSpeaking(_) => s.on_stop(0.0, clock, mut out),
+        .InterimTranscription(_) => s.finalized = false,
+        .Transcription(t) => {
+            if t.finalized { s.finalized = true }
+            let words = strip(t.text)
+            if !words.is_empty() {
+                if !s.text.is_empty() { s.text.push(" ") }
+                s.text.push(words)
+            }
+            s.maybe_classify(clock, mut out)
+        }
+        .TranscriptionFinalized(_) => {
+            s.finalized = true
+            s.maybe_classify(clock, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn ClassifierStop.on_answer(mut s: ClassifierStop, op: u64, choice: Option<str>, clock: Clock, mut out: Vec<StopReport>) {
+    let .Some(asked) = s.asking else { return }
+    if asked.0 != op { return }
+    s.asking = .None
+    if choice.is_none() {
+        out.push(.Warning("ClassifierUserTurnStopStrategy: no classification, leaving the turn to the others"))
+    }
+    if choice is .Some(c) && c == "short" {
+        s.waits_until = .Some(after(clock, s.short_timeout))
+    } else if choice is .Some(c) && c == "long" {
+        s.waits_until = .Some(after(clock, s.long_timeout))
+    } else {
+        out.push(stopped())
+    }
+}
+
+priv fn ClassifierStop.deadline(s: ClassifierStop) -> Option<u64> {
+    let gives_up_at: Option<u64> = if s.asking is .Some(a) { .Some(a.1) } else { .None }
+    pipecat.earlier(pipecat.earlier(gives_up_at, s.waits_until), s.stt_at)
+}
+
+priv fn ClassifierStop.on_time(mut s: ClassifierStop, clock: Clock, mut out: Vec<StopReport>) {
+    let due = s.deadline()
+    if !is_due(due, clock) { return }
+    if s.stt_at == due {
+        s.stt_at = .None
+        s.maybe_classify(clock, mut out)
+    } else if s.waits_until == due {
+        s.waits_until = .None
+        out.push(stopped())
+    } else if s.asking is .Some(a) {
+        out.push(.CancelClassification(a.0))
+        s.on_answer(a.0, .None, clock, mut out)
+    }
+}
+
+/// Ends a turn when the LLM marks it complete. Ports `LLMTurnCompletionUserTurnStopStrategy`.
+///
+/// At start it has the LLM open every response with a marker, and reads the reports of
+/// `LLMTurnCompletionExtension`. It decides on the turn's inference, so it needs other stop strategies to
+/// decide that the user stopped. After an incomplete turn, it re-prompts a user who stays quiet.
+pub struct LLMTurnCompletionStop {
+    pub config: UserTurnCompletionConfig = UserTurnCompletionConfig {},
+    // State. Only this package's functions change it.
+    /// The inference whose marker decides: its context frame, and whether it is speculative.
+    awaited: Option<(u64, bool)> = .None,
+    /// When to re-prompt, and whether the turn was incomplete long rather than short.
+    reprompt: Option<(u64, bool)> = .None,
+    /// A re-prompt whose turn end the host is still handling. It is dropped if an inference answers that.
+    prompt: Option<(u64, str)> = .None,
+}
+
+priv fn LLMTurnCompletionStop.on_frame(mut s: LLMTurnCompletionStop, f: pipecat.Frame, clock: Clock, mut out: Vec<StopReport>) {
+    if is_speech_start(f) {
+        s.awaited = .None
+        s.reprompt = .None
+        return
+    }
+    if f.is_a(.UserTurnResponseCancel) {
+        s.awaited = .None
+        return
+    }
+    match f.kind {
+        .Start(_) => {
+            // Reaches every LLM behind a switcher, not only the active one.
+            let settings = pipecat.LLMUpdateSettingsFrame { delta: s.config.settings_delta(), reach_inactive_services: true }
+            out.push(.Push { kind: .LLMUpdateSettings(move settings), dir: .Downstream })
+        }
+        .LLMContext(c) => {
+            s.awaited = .Some((f.meta.id, c.speculation))
+            s.reprompt = .None
+        }
+        .UserTurnCompletion(r) => {
+            let speculative: Option<bool> = if s.awaited is .Some(a) && r.context_frame_id == .Some(a.0) { .Some(a.1) } else { .None }
+            // Whatever comes next, this inference's report replaces a pending re-prompt.
+            let kind = r.kind ?? ""
+            let incomplete = kind == "short" || kind == "long"
+            if speculative.is_some() { s.awaited = .None }
+            if speculative == .Some(true) && incomplete {
+                out.push(.CancelSpeculation)
+                return
+            }
+            s.reprompt = .None
+            if speculative.is_none() { return }
+            if incomplete {
+                let secs = if kind == "long" { s.config.incomplete_long_timeout } else { s.config.incomplete_short_timeout }
+                s.reprompt = .Some((after(clock, secs), kind == "long"))
+            } else {
+                out.push(stopped())
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn LLMTurnCompletionStop.deadline(s: LLMTurnCompletionStop) -> Option<u64> {
+    if s.prompt is .Some(p) { return .Some(p.0) }
+    if s.reprompt is .Some(r) { .Some(r.0) } else { .None }
+}
+
+priv fn LLMTurnCompletionStop.on_time(mut s: LLMTurnCompletionStop, clock: Clock, mut out: Vec<StopReport>) {
+    if !is_due(s.deadline(), clock) { return }
+    if std.mem.take(mut s.prompt) is .Some(p) {
+        // The turn end may have run an inference for words transcribed late, which answers the user instead.
+        if s.awaited.is_none() {
+            let message = json_object([("role", .Str("developer")), ("content", .Str(p.1.clone()))])
+            let append = pipecat.LLMMessagesAppendFrame { messages: [move message], run_llm: .Some(true) }
+            out.push(.Push { kind: .LLMMessagesAppend(move append), dir: .Downstream })
+        }
+        return
+    }
+    let .Some(r) = s.reprompt else { return }
+    s.reprompt = .None
+    s.prompt = .Some((clock.now_ns, if r.1 { s.config.long_prompt() } else { s.config.short_prompt() }))
+    out.push(stopped())
+}
+
+/// The stop strategies Pipecat ships. `A` is the turn analyzer the `.TurnAnalyzer` strategy uses.
+pub enum StopKind<A> {
+    SpeechTimeout { s: SpeechTimeoutStop },
+    TurnAnalyzer { s: TurnAnalyzerStop<A> },
+    External { s: ExternalStop },
+    /// Decides on `UserTurnInferenceCompletedFrame`. Ports the deprecated `ExternalUserTurnCompletionStopStrategy`.
+    ExternalCompletion,
+    Eager { s: EagerStop },
+    Classifier { s: ClassifierStop },
+    LLMTurnCompletion { s: LLMTurnCompletionStop },
+}
+
+/// Ports the deprecated `deferred`. The controller runs the turn's inference itself, so it takes a deferred
+/// strategy as the strategy it wraps, and so does this.
+pub fn deferred<A: TurnAnalyzer>(move strategy: StopKind<A>) -> StopKind<A> { move strategy }
+
+impl<A: TurnAnalyzer> StopStrategy for StopKind<A> {
+    fn name(s: StopKind<A>) -> str {
+        match s {
+            .SpeechTimeout(_) => "SpeechTimeoutUserTurnStopStrategy",
+            .TurnAnalyzer(_) => "TurnAnalyzerUserTurnStopStrategy",
+            .External(_) => "ExternalUserTurnStopStrategy",
+            .ExternalCompletion => "ExternalUserTurnCompletionStopStrategy",
+            .Eager(_) => "EagerUserTurnStopStrategy",
+            .Classifier(_) => "ClassifierUserTurnStopStrategy",
+            .LLMTurnCompletion(_) => "LLMTurnCompletionUserTurnStopStrategy",
+        }
+    }
+    fn resolves_proposed_turn_stop_frames(s: StopKind<A>) -> bool { s is .External(_) | .Eager(_) }
+    fn requires_vad(s: StopKind<A>) -> bool { s is .SpeechTimeout(_) | .TurnAnalyzer(_) }
+    fn waits_for_inference(s: StopKind<A>) -> bool { s is .LLMTurnCompletion(_) | .ExternalCompletion }
+    fn decision_scheduled(s: StopKind<A>) -> bool {
+        match s {
+            .Classifier(v) => v.waits_until.is_some(),
+            .LLMTurnCompletion(v) => v.reprompt.is_some(),
+            _ => false,
+        }
+    }
+    fn setup(mut s: StopKind<A>, sample_rate: u64) {
+        // Strategies are set up again when a service's metadata adapts them. Upstream cleans them up first, which
+        // stops their timers and keeps the rest of their state.
+        match move s {
+            .SpeechTimeout(v) => {
+                v.speech_at = .None
+                v.stt_at = .None
+                s = .SpeechTimeout(v)
+            }
+            .TurnAnalyzer(v) => {
+                v.times_out_at = .None
+                v.analyzer.set_sample_rate(sample_rate)
+                s = .TurnAnalyzer(move v)
+            }
+            .External(v) => {
+                v.settles_at = .None
+                s = .External(v)
+            }
+            .Eager(v) => {
+                v.external.settles_at = .None
+                let _ = v.take_speculation()
+                s = .Eager(move v)
+            }
+            .Classifier(v) => {
+                v.asking = .None
+                v.waits_until = .None
+                v.stt_at = .None
+                s = .Classifier(move v)
+            }
+            other => s = move other,
+        }
+    }
+    fn process_frame(mut s: StopKind<A>, frame: pipecat.Frame, clock: Clock, mut out: Vec<StopReport>) {
+        match move s {
+            .SpeechTimeout(v) => {
+                v.on_frame(frame, clock, mut out)
+                s = .SpeechTimeout(move v)
+            }
+            .TurnAnalyzer(v) => {
+                v.on_frame(frame, clock, mut out)
+                s = .TurnAnalyzer(move v)
+            }
+            .External(v) => {
+                v.on_frame(frame, clock, mut out)
+                s = .External(move v)
+            }
+            .ExternalCompletion => {
+                if frame.is_a(.UserTurnInferenceCompleted) { out.push(stopped()) }
+                s = .ExternalCompletion
+            }
+            .Eager(v) => {
+                v.on_frame(frame, clock, mut out)
+                s = .Eager(move v)
+            }
+            .Classifier(v) => {
+                v.on_frame(frame, clock, mut out)
+                s = .Classifier(move v)
+            }
+            .LLMTurnCompletion(v) => {
+                v.on_frame(frame, clock, mut out)
+                s = .LLMTurnCompletion(move v)
+            }
+        }
+    }
+    fn resume(mut s: StopKind<A>, clock: Clock, mut out: Vec<StopReport>) {
+        match move s {
+            .TurnAnalyzer(v) => {
+                v.fall_back(clock)
+                s = .TurnAnalyzer(move v)
+            }
+            other => s = move other,
+        }
+    }
+    fn on_classification(mut s: StopKind<A>, op: u64, choice: Option<str>, clock: Clock, mut out: Vec<StopReport>) {
+        match move s {
+            .Classifier(v) => {
+                v.on_answer(op, choice, clock, mut out)
+                s = .Classifier(move v)
+            }
+            other => s = move other,
+        }
+    }
+    fn turn_started(mut s: StopKind<A>, clock: Clock, mut out: Vec<StopReport>) {
+        match move s {
+            .SpeechTimeout(v) => {
+                // Whether VAD hears the user outlives the turn: it only reports changes.
+                v.has_text = false
+                v.discard()
+                s = .SpeechTimeout(move v)
+            }
+            .TurnAnalyzer(v) => {
+                v.discard()
+                s = .TurnAnalyzer(move v)
+            }
+            .External(v) => {
+                v.reset(true)
+                s = .External(move v)
+            }
+            .Eager(v) => {
+                v.reset(true, mut out)
+                s = .Eager(move v)
+            }
+            .Classifier(v) => {
+                v.reset(true, mut out)
+                s = .Classifier(move v)
+            }
+            .LLMTurnCompletion(v) => {
+                v.awaited = .None
+                v.reprompt = .None
+                s = .LLMTurnCompletion(move v)
+            }
+            .ExternalCompletion => s = .ExternalCompletion,
+        }
+    }
+    fn turn_stopped(mut s: StopKind<A>, clock: Clock, mut out: Vec<StopReport>) {
+        match move s {
+            .SpeechTimeout(v) => {
+                v.has_text = false
+                v.speaking = false
+                v.discard()
+                s = .SpeechTimeout(move v)
+            }
+            .TurnAnalyzer(v) => {
+                v.discard()
+                // Buffered speech must not outlive a turn something else ended.
+                v.analyzer.clear()
+                s = .TurnAnalyzer(move v)
+            }
+            .External(v) => {
+                v.reset(false)
+                s = .External(move v)
+            }
+            .Eager(v) => {
+                v.reset(false, mut out)
+                s = .Eager(move v)
+            }
+            .Classifier(v) => {
+                v.reset(false, mut out)
+                s = .Classifier(move v)
+            }
+            .LLMTurnCompletion(v) => {
+                // A pending re-prompt stays.
+                v.awaited = .None
+                s = .LLMTurnCompletion(move v)
+            }
+            .ExternalCompletion => s = .ExternalCompletion,
+        }
+    }
+    fn deadline(s: StopKind<A>) -> Option<u64> {
+        match s {
+            .SpeechTimeout(v) => v.deadline(),
+            .TurnAnalyzer(v) => v.times_out_at,
+            .External(v) => v.settles_at,
+            .ExternalCompletion => .None,
+            .Eager(v) => pipecat.earlier(v.external.settles_at, v.expires_at),
+            .Classifier(v) => v.deadline(),
+            .LLMTurnCompletion(v) => v.deadline(),
+        }
+    }
+    fn on_timer(mut s: StopKind<A>, clock: Clock, mut out: Vec<StopReport>) {
+        match move s {
+            .SpeechTimeout(v) => {
+                v.on_time(clock, mut out)
+                s = .SpeechTimeout(move v)
+            }
+            .TurnAnalyzer(v) => {
+                v.on_time(clock, mut out)
+                s = .TurnAnalyzer(move v)
+            }
+            .External(v) => {
+                v.on_time(clock, mut out)
+                s = .External(move v)
+            }
+            .Eager(v) => {
+                v.on_time(clock, mut out)
+                s = .Eager(move v)
+            }
+            .Classifier(v) => {
+                v.on_time(clock, mut out)
+                s = .Classifier(move v)
+            }
+            .LLMTurnCompletion(v) => {
+                v.on_time(clock, mut out)
+                s = .LLMTurnCompletion(move v)
+            }
+            .ExternalCompletion => s = .ExternalCompletion,
+        }
+    }
+}

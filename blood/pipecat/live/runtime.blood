@@ -1,0 +1,137 @@
+/// Runs a kernel `Pipeline` against the real clock and real sockets.
+namespace pipecat.live
+
+/// Rounds of events and commands handled before looking at the sockets again, so a processor that
+/// answers every failure with another request cannot keep the loop from its other connections.
+priv const MAX_ROUNDS: u64 = 64
+
+/// A pipeline with its connections. Drive it with `Runtime.turn`, or hand both to `run`.
+pub struct Runtime<S> {
+    pub pipeline: pipecat.Pipeline<S>,
+    pub net: Net,
+    /// What happened to the driver's own requests, made with `request`.
+    priv answers: Vec<pipecat.IoEvent>,
+}
+
+/// The node number of requests made by the driver, not by a processor.
+priv const DRIVER_NODE: u64 = std.u64.MAX
+
+pub fn Runtime.new<S: pipecat.Stage>(move pipeline: pipecat.Pipeline<S>, config: NetConfig) -> Runtime<S>
+    needs { std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock } fails { NetError } {
+    let net = Net.open(config)?
+    Runtime.adopt(move pipeline, move net)
+}
+
+/// A runtime with the connections `net` already has, such as the client a `Reception` admitted.
+pub fn Runtime.adopt<S: pipecat.Stage>(move pipeline: pipecat.Pipeline<S>, move net: Net) -> Runtime<S> needs { std.sys.Clock } {
+    let rt = Runtime<S> { pipeline: move pipeline, net: move net, answers: [] }
+    rt.sync_clock()
+    rt
+}
+
+/// Drop every connection and give the pipeline back.
+pub fn Runtime.close<S: pipecat.Stage>(move rt: Runtime<S>) -> pipecat.Pipeline<S> needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, tls.Tls } {
+    let Runtime { pipeline, net, .. } = move rt
+    net.close()
+    pipeline
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+/// Bring the pipeline's clocks up to now, running the timers passed on the way.
+pub fn Runtime.sync_clock<S: pipecat.Stage>(mut rt: Runtime<S>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let was = rt.pipeline.now()
+    if was > 0 && now > was { rt.pipeline.advance(now - was) }
+    rt.pipeline.set_time(std.num.max(now, was), wall_ms())
+}
+
+/// Send a frame into the pipeline at the current time, and start the I/O it asks for.
+pub fn Runtime.send<S: pipecat.Stage>(mut rt: Runtime<S>, move frame: pipecat.Frame, dir: pipecat.Direction)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    rt.sync_clock()
+    rt.pipeline.send(move frame, dir)
+    rt.dispatch()
+}
+
+/// Set the processors up, which lets them connect early, and send the `StartFrame`. After an `EndFrame` or
+/// `CancelFrame` has come through, take turns until `rt.pipeline.draining()` is false.
+pub fn Runtime.start<S: pipecat.Stage>(mut rt: Runtime<S>, setup: pipecat.Setup)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    rt.sync_clock()
+    rt.pipeline.setup(setup)
+    rt.dispatch()
+    rt.send(pipecat.Frame.new(.Start(setup.start_frame())), .Downstream)
+}
+
+/// Perform an HTTP request for the driver itself, such as a serializer's hang-up. Its events come from
+/// `take_answers`, each with `op`.
+pub fn Runtime.request<S: pipecat.Stage>(mut rt: Runtime<S>, op: u64, move request: pipecat.HttpRequest)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    rt.net.perform(pipecat.IoRequest { node: DRIVER_NODE, command: .Http { op, request: move request } })
+}
+
+/// The events of the driver's requests since the last call, oldest first.
+pub fn Runtime.take_answers<S: pipecat.Stage>(mut rt: Runtime<S>) -> Vec<pipecat.IoEvent> { std.mem.take(mut rt.answers) }
+
+/// Perform the commands processors have issued.
+priv fn Runtime.dispatch<S: pipecat.Stage>(mut rt: Runtime<S>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    for r in move rt.pipeline.take_io() { rt.net.perform(move r) }
+}
+
+/// Wait up to `max_wait_ns` for something to happen, and handle it: sockets, timeouts, processor
+/// timers. Returns the listening side's events. Frames that left the pipeline are in
+/// `rt.pipeline.take_down()` and `take_up()`; a turn ends early when there are any.
+pub fn Runtime.turn<S: pipecat.Stage>(mut rt: Runtime<S>, dns: Resolver, max_wait_ns: u64) -> Vec<ServerEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
+    fails { NetError } {
+    let served: Vec<ServerEvent> = []
+    rt.sync_clock()
+    rt.exchange(dns, mut served)
+    let quiet = served.is_empty() && rt.answers.is_empty() && rt.pipeline.out.down.is_empty() && rt.pipeline.out.up.is_empty()
+    let wait = if quiet { max_wait_ns } else { 0 }
+    let now = std.sys.Clock.now()
+    if rt.pipeline.deadline() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 0 }) }
+    rt.net.wait(wait)?
+    rt.sync_clock()
+    rt.exchange(dns, mut served)
+    served
+}
+
+/// Take turns until an `EndFrame` or `CancelFrame` has left the pipeline, no processor has work left, and
+/// every connection has been said goodbye to. Returns early after `limit_ns`, and says whether it is over.
+pub fn Runtime.finish<S: pipecat.Stage>(mut rt: Runtime<S>, dns: Resolver, limit_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
+    fails { NetError } {
+    let give_up = std.sys.Clock.now() + limit_ns
+    let ended = false
+    while true {
+        for f in move rt.pipeline.take_down() { ended = ended || f.kind is .End(_) | .Cancel(_) }
+        if ended && !rt.pipeline.draining() && rt.net.departing() == 0 { return true }
+        let now = std.sys.Clock.now()
+        if now >= give_up { return false }
+        let _ = rt.turn(dns, std.num.min(give_up - now, SECOND_NS))?
+    }
+    false
+}
+
+/// Trade commands for events until neither side has more.
+priv fn Runtime.exchange<S: pipecat.Stage>(mut rt: Runtime<S>, dns: Resolver, mut served: Vec<ServerEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    for _ in 0..MAX_ROUNDS {
+        rt.dispatch()
+        exchange_lookups(dns, mut rt.net)
+        if !rt.net.has_events() { return }
+        while rt.net.next_event() is .Some(e) {
+            match move e {
+                .Io { node, event } => if node == DRIVER_NODE { rt.answers.push(move event) } else {
+                    rt.pipeline.deliver(node, move event)
+                    // At once, so that a `Close` takes the operation's other waiting events with it.
+                    rt.dispatch()
+                },
+                .Server { event } => served.push(move event),
+            }
+        }
+    }
+}

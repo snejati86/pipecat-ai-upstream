@@ -1,0 +1,144 @@
+/// One connection to the Live API at a time, for the language model service and the speech-to-text one.
+/// Ports what `client.aio.live.connect` does, and the failure counting both services share.
+namespace pipecat.gemini_live
+
+/// Failures in a row, without a stable connection between, before a service gives up.
+pub const MAX_CONSECUTIVE_FAILURES: u64 = 3
+/// How long a connection has to last for the failures before it to be forgotten.
+pub const CONNECTION_ESTABLISHED_THRESHOLD: f64 = 10.0
+/// How long a handshake may take: the default of the library the SDK uses.
+const HANDSHAKE_TIMEOUT: f64 = 10.0
+
+@derive(Copy, Eq, Show) enum LinkPhase {
+    Closed,
+    /// Waiting for the handshake.
+    Opening,
+    /// The setup went out. The server's next message means that the session is ready, whatever it says.
+    Starting,
+    Open,
+}
+
+/// Why a connection ended or never began.
+struct LinkFailure { message: str, category: pipecat.ErrorCategory = .Unknown }
+
+/// What an event meant.
+enum LinkEvent {
+    Nothing,
+    Ready,
+    Message { value: std.json.Value },
+    Lost { failure: LinkFailure },
+}
+
+struct LiveLink {
+    phase: LinkPhase = .Closed,
+    /// Names the current connection. Events of earlier ones are ignored.
+    op: u64 = 0,
+    setup: str = "",
+    give_up_at: Option<u64> = .None,
+    ready_at: Option<u64> = .None,
+    failures: u64 = 0,
+}
+
+fn after(now: u64, secs: f64) -> u64 { std.u64.saturating_add(now, (secs * 1_000_000_000.0).to_u64()) }
+
+fn is_due(at: Option<u64>, now: u64) -> bool { at is .Some(t) && t <= now }
+
+fn LiveLink.is_open(l: LiveLink) -> bool { l.phase == .Open }
+
+/// Connect and send `setup` once the handshake is over.
+fn LiveLink.open(mut l: LiveLink, endpoint: Endpoint, setup: std.json.Value, mut ctx: pipecat.Ctx) {
+    l.close(mut ctx)
+    l.op = ctx.next_id()
+    l.phase = .Opening
+    l.setup = setup.encode()
+    l.give_up_at = .Some(after(ctx.now(), HANDSHAKE_TIMEOUT))
+    ctx.start_io(.WsConnect { op: l.op, url: endpoint.url(), headers: endpoint.connect_headers(), protocol: .None })
+}
+
+/// Close the connection, if there is one. Nothing more comes from it.
+fn LiveLink.close(mut l: LiveLink, mut ctx: pipecat.Ctx) {
+    if l.phase != .Closed { ctx.start_io(.Close { op: l.op }) }
+    l.end()
+}
+
+fn LiveLink.end(mut l: LiveLink) {
+    l.phase = .Closed
+    l.op = 0
+    l.give_up_at = .None
+    l.ready_at = .None
+}
+
+/// Send a message. Without a session it is lost, as upstream loses it.
+fn LiveLink.send(l: LiveLink, message: std.json.Value, mut ctx: pipecat.Ctx) {
+    if l.phase == .Open { ctx.start_io(.WsSendText { op: l.op, text: message.encode() }) }
+}
+
+fn LiveLink.lose(mut l: LiveLink, move message: str, category: pipecat.ErrorCategory) -> LinkEvent {
+    l.end()
+    .Lost { failure: LinkFailure { message: move message, category } }
+}
+
+/// The WebSocket library's words for a close code nobody sent.
+fn close_text(code: u64, reason: str, started: bool) -> str {
+    // The SDK's error carries the code and reason alone, and puts "None" for a status the API did not give.
+    let words = if code == 1006 && reason.is_empty() { if started { "abnormal closure [internal]" } else { "Abnormal closure." } } else { reason.clone() }
+    "$code None. $words"
+}
+
+fn LiveLink.on_event(mut l: LiveLink, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> LinkEvent {
+    match move event {
+        .WsOpen { op, .. } if op == l.op && l.phase == .Opening => {
+            l.phase = .Starting
+            l.give_up_at = .None
+            ctx.start_io(.WsSendText { op, text: std.mem.take(mut l.setup) })
+            .Nothing
+        },
+        .WsText { op, text } if op == l.op => l.receive(text, mut ctx),
+        // The API sends its JSON as binary messages.
+        .WsBinary { op, data } if op == l.op => l.receive(std.text.from_utf8_lossy(data), mut ctx),
+        .WsClosed { op, code, reason } if op == l.op => {
+            let started = l.phase == .Open
+            l.lose(close_text(code, reason, started), .Unknown)
+        },
+        .WsRefused { op, status, .. } if op == l.op => {
+            l.lose("server rejected WebSocket connection: HTTP $status", pipecat.stt.classify_http_status(status))
+        },
+        .Failed { op, message, .. } if op == l.op => l.lose(message, .Connectivity),
+        _ => .Nothing,
+    }
+}
+
+fn LiveLink.receive(mut l: LiveLink, text: str, mut ctx: pipecat.Ctx) -> LinkEvent {
+    if l.phase == .Starting {
+        l.phase = .Open
+        l.ready_at = .Some(ctx.now())
+        return .Ready
+    }
+    if l.phase != .Open { return .Nothing }
+    let value = std.json.Value.parse(if text.is_empty() { "{}" } else { text }) catch {
+        std.json.Bad {..} => {
+            l.close(mut ctx)
+            return .Lost { failure: LinkFailure { message: "Failed to parse response: ${pipecat.context.python_repr(text)}" } }
+        },
+    }
+    if !is_server_message(value) {
+        l.close(mut ctx)
+        let code = if value.get_view("code") is .Some(c) { pipecat.context.python_str(c) } else { "None" }
+        return .Lost { failure: LinkFailure { message: "$code None. ${pipecat.context.python_str(value)}" } }
+    }
+    if l.ready_at is .Some(at) && after(at, CONNECTION_ESTABLISHED_THRESHOLD) <= ctx.now() { l.failures = 0 }
+    .Message { value }
+}
+
+/// Count a failure. True when there have been too many.
+fn LiveLink.count_failure(mut l: LiveLink) -> bool {
+    l.failures += 1
+    l.failures >= MAX_CONSECUTIVE_FAILURES
+}
+
+/// Give up on a handshake that takes too long.
+fn LiveLink.on_timer(mut l: LiveLink, mut ctx: pipecat.Ctx) -> LinkEvent {
+    if !is_due(l.give_up_at, ctx.now()) { return .Nothing }
+    l.close(mut ctx)
+    .Lost { failure: LinkFailure { message: "timed out during opening handshake", category: .Connectivity } }
+}

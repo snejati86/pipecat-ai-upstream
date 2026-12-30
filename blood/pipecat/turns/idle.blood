@@ -1,0 +1,165 @@
+/// Times the silence after the bot's turn.
+namespace pipecat.turns
+
+/// What a silence that lasted turned out to be.
+@derive(Copy, Eq, Show) pub enum Quiet {
+    /// It is the user's turn, and they have said nothing. Upstream's `on_user_turn_idle`.
+    UserIdle,
+    /// The user has been waiting on background work. Upstream's `on_user_waiting`.
+    UserWaiting,
+}
+
+/// Detects a conversation that has gone quiet. Ports `UserIdleController`.
+///
+/// Either timer starts when the bot stops speaking and is cancelled when anyone speaks. With background work
+/// in progress the user is waiting on it; otherwise they are idle. A synchronous function call is part of the
+/// bot's turn, so the idle timer doesn't run while one is pending. A timeout of 0 turns its timer off.
+pub struct UserIdleController {
+    pub user_idle_timeout: f64 = 0.0,
+    pub user_waiting_timeout: f64 = 0.0,
+    /// Whether the wait for the user also starts when a client connects.
+    pub user_idle_on_client_connected: bool = false,
+    // State. Only this package's functions change it.
+    waiting: bool = false,
+    bot_speaking: bool = false,
+    in_turn: bool = false,
+    calls: std.Set<str> = std.Set.new(),
+    work: std.Set<str> = std.Set.new(),
+    timer: Option<(u64, Quiet)> = .None,
+    /// When the conversation last went quiet, while it is.
+    quiet_since: Option<u64> = .None,
+}
+
+/// How long nothing has been said, in seconds. 0 while someone is speaking.
+pub fn UserIdleController.quiet_secs(c: UserIdleController, now_ns: u64) -> f64 {
+    if c.quiet_since is .Some(at) { (now_ns - at).to_f64() / 1000000000.0 } else { 0.0 }
+}
+
+/// Whether the bot has finished responding and it is the user's turn.
+pub fn UserIdleController.waiting_for_user(c: UserIdleController) -> bool { c.waiting }
+
+pub fn UserIdleController.function_calls_in_progress(c: UserIdleController) -> bool { !c.calls.is_empty() }
+
+/// Stop the timer at session end.
+pub fn UserIdleController.stop(mut c: UserIdleController) { c.timer = .None }
+
+pub fn UserIdleController.deadline(c: UserIdleController) -> Option<u64> { if c.timer is .Some(t) { .Some(t.0) } else { .None } }
+
+/// The timer's verdict, once `deadline` is due.
+pub fn UserIdleController.on_time(mut c: UserIdleController, now_ns: u64) -> Option<Quiet> {
+    let .Some(t) = c.timer else { return .None }
+    if t.0 > now_ns { return .None }
+    c.timer = .None
+    .Some(t.1)
+}
+
+/// Wait for the user after a turn the bot won't answer, such as one with no transcript. Does nothing while
+/// anyone is speaking.
+pub fn UserIdleController.wait_for_user(mut c: UserIdleController, now_ns: u64) { if c.is_quiet() { c.start_after_bot_turn(now_ns) } }
+
+pub fn UserIdleController.process_frame(mut c: UserIdleController, frame: pipecat.Frame, now_ns: u64) {
+    match frame.kind {
+        .UserIdleTimeoutUpdate(f) => {
+            c.user_idle_timeout = f.timeout
+            if f.timeout <= 0.0 {
+                if c.work.is_empty() { c.timer = .None }
+            } else if c.waiting && c.work.is_empty() {
+                c.start_timer(.UserIdle, now_ns)
+            }
+        }
+        .UserWaitingTimeoutUpdate(f) => {
+            c.user_waiting_timeout = f.timeout
+            if f.timeout <= 0.0 {
+                if !c.work.is_empty() { c.timer = .None }
+            } else if c.is_quiet() && !c.work.is_empty() {
+                c.start_timer(.UserWaiting, now_ns)
+            }
+        }
+        .ClientConnected(_) => {
+            if c.user_idle_on_client_connected && c.is_quiet() {
+                c.quiet_since = .Some(now_ns)
+                c.start_after_bot_turn(now_ns)
+            }
+        }
+        .BotStoppedSpeaking(_) => {
+            c.bot_speaking = false
+            // An interrupting user is still speaking when the bot stops.
+            if c.in_turn { return }
+            c.quiet_since = .Some(now_ns)
+            c.start_after_bot_turn(now_ns)
+        }
+        .BotStartedSpeaking(_) => {
+            c.bot_speaking = true
+            c.on_speech()
+        }
+        .UserStartedSpeaking(_) => {
+            c.in_turn = true
+            c.on_speech()
+        }
+        .UserStoppedSpeaking(_) => {
+            c.in_turn = false
+            if !c.bot_speaking { c.quiet_since = .Some(now_ns) }
+        }
+        // A reply the LLM chose to leave unspoken ends its turn like speech would.
+        .LLMMarkerResponse(f) => { if f.kind == .Some("silent") { c.wait_for_user(now_ns) } }
+        .FunctionCallsStarted(f) => {
+            c.waiting = false
+            for call in f.function_calls { c.calls.insert(call.tool_call_id.clone()) }
+            c.timer = .None
+        }
+        .FunctionCallResult(f) => {
+            // An async tool reports progress with results that aren't final.
+            let is_final = if f.properties is .Some(p) { p.is_final } else { true }
+            if is_final { c.settle_call(f.tool_call_id, now_ns) }
+        }
+        .FunctionCallCancel(f) => c.settle_call(f.tool_call_id, now_ns),
+        .BackgroundWorkStarted(f) => {
+            let first = c.work.is_empty()
+            c.work.insert(f.work_id.clone())
+            if first && c.is_quiet() {
+                c.timer = .None
+                c.start_timer(.UserWaiting, now_ns)
+            }
+        }
+        .BackgroundWorkFinished(f) => {
+            let _ = c.work.remove(f.work_id)
+            // With nothing left to wait on, the user is idle from here.
+            if c.work.is_empty() && c.is_quiet() { c.start_after_bot_turn(now_ns) }
+        }
+        _ => {}
+    }
+}
+
+priv fn UserIdleController.is_quiet(c: UserIdleController) -> bool { !c.bot_speaking && !c.in_turn }
+
+priv fn UserIdleController.on_speech(mut c: UserIdleController) {
+    c.waiting = false
+    c.quiet_since = .None
+    c.timer = .None
+}
+
+/// Start the timer for the silence after the bot's turn. A pending function call will run the bot again.
+priv fn UserIdleController.start_after_bot_turn(mut c: UserIdleController, now_ns: u64) {
+    let calling = c.function_calls_in_progress()
+    // Tracked even while the timer is off, so that a later timeout update can start it.
+    if !calling { c.waiting = true }
+    c.timer = .None
+    if !c.work.is_empty() {
+        c.start_timer(.UserWaiting, now_ns)
+    } else if !calling {
+        c.start_timer(.UserIdle, now_ns)
+    }
+}
+
+priv fn UserIdleController.start_timer(mut c: UserIdleController, kind: Quiet, now_ns: u64) {
+    let secs = if kind == .UserIdle { c.user_idle_timeout } else { c.user_waiting_timeout }
+    if secs > 0.0 { c.timer = .Some((std.u64.saturating_add(now_ns, secs_to_ns(secs)), kind)) }
+}
+
+/// The last call settling restarts the waiting timer that the first one cancelled. A call that wasn't seen
+/// starting settles nothing.
+priv fn UserIdleController.settle_call(mut c: UserIdleController, id: str, now_ns: u64) {
+    if !c.calls.contains(id) { return }
+    let _ = c.calls.remove(id)
+    if c.calls.is_empty() && !c.work.is_empty() && c.is_quiet() { c.start_timer(.UserWaiting, now_ns) }
+}

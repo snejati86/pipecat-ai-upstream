@@ -1,0 +1,480 @@
+/// `pipecat eval`: run scripts and simulations against bots, in text. A program of its own, which `pipecat eval` finds on the
+/// `PATH`: `blood build pipecat.cli.eval.main -o pipecat-eval`. Ports `cli/commands/eval.py`.
+///
+/// Its judge and its persona are the LLMs that a scenario names, which Ollama and OpenAI serve. A scenario in which the bot
+/// or the user speaks needs a program that has ears and a voice: see `pipecat.evals.EvalWorkerJob`.
+namespace pipecat.cli
+
+priv const EVAL_HELP: str = """
+usage: pipecat eval COMMAND [ARGS]...
+
+Run behavioral evals against a Pipecat bot
+
+Commands:
+  run     Run scenarios, or folders of them, against a bot that is running.
+  suite   Start the bots of a manifest, and run their scenarios.
+"""
+
+priv fn eval_flag(key: str, names: [str], kind: FlagKind, help: str) -> Flag { Flag { key: key.clone(), names: [n.clone() for n in names], kind, help: help.clone() } }
+
+priv fn run_flags() -> Vec<Flag> {
+    [
+        eval_flag("bot_url", ["--bot-url"], .Text, "WebSocket URL of the bot's eval transport (default: ws://localhost:7860/ws)"),
+        eval_flag("verbose", ["-v", "--verbose"], .On, "Print a line for each turn and expectation as it resolves; for a simulation, the conversation as it happens and the judge's reasons at the end."),
+        eval_flag("timeout", ["-t", "--timeout"], .Whole, "Default per-expectation timeout in seconds (default: 60)"),
+        eval_flag("logs_dir", ["--logs-dir"], .Text, "Directory for each scenario's logs (default: .)"),
+        eval_flag("bot_ready_timeout", ["--bot-ready-timeout"], .Whole, "Seconds to wait, once connected, for the bot to be ready (default: ${pipecat.evals.EvalSessionParams {}.bot_ready_timeout_s})"),
+        eval_flag("help", ["--help"], .On, "Show this message and exit."),
+    ]
+}
+
+priv fn suite_flags() -> Vec<Flag> {
+    [
+        eval_flag("pattern", ["-p", "--pattern"], .Text, "Only entries whose name or bot path contains this."),
+        eval_flag("scenario", ["-s", "--scenario"], .Text, "Only this scenario name."),
+        eval_flag("kind", ["-k", "--kind"], .Text, "Only scenarios of this kind: script or simulation."),
+        eval_flag("name", ["-n", "--name"], .Text, "Run subdir name under runs_dir (default a timestamp, in UTC)."),
+        eval_flag("runs_dir", ["--runs-dir"], .Text, "Output base, overriding the manifest's runs_dir (default: eval-runs)"),
+        eval_flag("bots_dir", ["--bots-dir"], .Text, "Override manifest bots_dir."),
+        eval_flag("scenarios_dir", ["--scenarios-dir"], .Text, "Override manifest scenarios_dir."),
+        eval_flag("concurrency", ["-c", "--concurrency"], .Whole, "Override manifest concurrency."),
+        eval_flag("repeat", ["-r", "--repeat"], .Whole, "Run each (bot, scenario) this many times, to measure a rate. Such a sweep exits with 0."),
+        eval_flag("base_port", ["--base-port"], .Whole, "Override manifest base_port."),
+        eval_flag("timeout", ["-t", "--timeout"], .Whole, "Default per-expectation timeout in seconds (default: 60)"),
+        eval_flag("spawn", ["--spawn"], .Text, "Override manifest spawn template."),
+        eval_flag("python", ["--python"], .Text, "Override manifest python interpreter."),
+        eval_flag("harness", ["--harness"], .Text, "The program that plays a scenario, for ones with audio (default: this one)"),
+        eval_flag("help", ["--help"], .On, "Show this message and exit."),
+    ]
+}
+
+priv fn Typed.whole(t: Typed, key: str, least: i64) -> Option<u64> fails { UsageError } {
+    let .Some(v) = t.get(key) else { return .None }
+    let n = v.as_i64() ?? -1
+    if n < least { fail UsageError { message: "Invalid value for '${key.replace("_", "-")}': $n is not in the range x>=$least." } }
+    .Some(n.to_u64())
+}
+
+// One run
+
+/// OpenAI's key: from the environment, or else from the nearest `.env`.
+priv fn openai_key() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("OPENAI_API_KEY") is .Some(k) { return k }
+    let folder = std.sys.Fs.resolve(".") catch { std.sys.IoError {..} => return "" }
+    while true {
+        let source: Option<str> = try std.sys.Fs.read_text("${if folder == "/" { "" } else { folder.clone() }}/.env")
+        if source is .Some(s) {
+            for (name, value) in pipecat.runner.parse_dotenv(s, std.sys.Env.snapshot()) { if name == "OPENAI_API_KEY" { return value.clone() } }
+            return ""
+        }
+        if folder == "/" || folder.is_empty() { return "" }
+        let cut = folder.rfind("/") ?? 0
+        folder = if cut == 0 { "/" } else { folder[0..cut].clone() }
+    }
+    ""
+}
+
+/// Play a scenario against the bot at `url`. `watch` is told how it goes.
+priv fn play(loaded: pipecat.evals.EvalLoadedScenario, path: str, url: str, params: pipecat.evals.EvalSessionParams, watch: pipecat.evals.EvalProgress -> ()) -> pipecat.evals.EvalRunResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Fs }
+    fails { pipecat.evals.EvalError } {
+    let key = openai_key()
+    match loaded {
+        .Script(s) => {
+            only_text(s.name, s.media)?
+            let judges: Vec<pipecat.evals.EvalJudge<pipecat.classifiers.LLMBackend<pipecat.llm.OpenAIDialect, pipecat.llm.NoTools>, pipecat.evals.LLMExplainer<pipecat.llm.OpenAIDialect, pipecat.llm.NoTools>>> = []
+            if s.needs_judge() { judges.push(pipecat.evals.llm_judge(s.media.judge, key)?) }
+            let player = pipecat.evals.EvalScriptPlayer.new(s.clone(), params, false, move judges)
+            .Script(pipecat.evals.run_script(move player, url, params, pipecat.evals.eval_silent(), pipecat.evals.eval_silent(), watch)?)
+        },
+        .Simulation { data, .. } => {
+            let s = pipecat.simulations.Scenario.from_json(data, path)?
+            only_text(s.name, s.media)?
+            let judge = pipecat.evals.llm_judge(s.media.judge, key)?
+            let persona = pipecat.simulations.persona_llm(s.simulator, key)?
+            .Simulation(pipecat.simulations.run_simulation(s, url, params, move persona, .Some(move judge), pipecat.evals.eval_silent(), pipecat.evals.eval_silent(), watch)?)
+        },
+        .Rubric { name, .. } => fail pipecat.evals.EvalError { message: "$name is a rubric, which has nothing to run" },
+    }
+}
+
+priv fn only_text(name: str, media: pipecat.evals.EvalMedia) fails { pipecat.evals.EvalError } {
+    if media.bot_audio || media.user_audio { fail pipecat.evals.EvalError { message: "'$name' has audio, and this program has neither ears nor a voice. Build a harness with `pipecat.evals` for it" } }
+}
+
+/// The run of a job that a suite left at `path`. A suite's harness.
+priv fn eval_worker(path: str) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let job = pipecat.evals.EvalWorkerJob.load(path)?
+        let result = play(job.scenario()?, job.scenario_path, job.bot_url, job.params, { _ => () })?
+        job.save(result)?
+        return 0
+    } catch {
+        pipecat.evals.EvalError { message } => std.sys.Stdio.eprintln(message),
+        std.sys.IoError { path, kind, .. } => std.sys.Stdio.eprintln("$path: $kind"),
+    }
+    1
+}
+
+// What is shown
+
+@derive(Copy, Eq) priv enum EvalOutcome { Passed, Failed, Skipped, Error }
+
+priv fn outcome_of(r: pipecat.evals.EvalRun) -> EvalOutcome {
+    if r.error.is_some() { return .Error }
+    match r.result {
+        .None => .Error,
+        .Some(.Script(s)) => if s.skipped.is_some() { .Skipped } else if s.passed { .Passed } else { .Failed },
+        .Some(.Simulation(s)) => if s.error.is_some() { .Error } else if s.passed() { .Passed } else { .Failed },
+    }
+}
+
+/// `7/10 turns` for a script that got through all its turns, and failed some; how a simulation ended.
+priv fn tally_of(r: pipecat.evals.EvalRun) -> str {
+    match r.result {
+        .Some(.Simulation(s)) => s.ended_by.id(),
+        .Some(.Script(s)) => {
+            let failed = s.turns.count { t => t.status == .Failed }
+            if failed == 0 || s.turns.any({ t => t.status == .NotRun }) { "" } else { "${s.turns.len() - failed}/${s.turns.len()} turns" }
+        },
+        .None => "",
+    }
+}
+
+/// `12.3s` or `2m 04s`.
+priv fn elapsed_text(seconds: f64) -> str {
+    let tenths = pipecat.expressive.python_fixed(seconds, 1)
+    if !(tenths == "60.0" || seconds >= 60.0) { return "${tenths}s" }
+    let whole = std.f64.round_ties_even(seconds).to_u64()
+    let secs = whole % 60
+    "${whole / 60}m ${if secs < 10 { "0" } else { "" }}${secs}s"
+}
+
+priv fn line_of(r: pipecat.evals.EvalRun, numbered: bool) -> str {
+    let glyph = match outcome_of(r) { .Passed => "✓", .Skipped => "⊘", .Failed | .Error => "✗" }
+    let extra = if r.error is .Some(e) { e.clone() } else if r.duration_ms is .Some(ms) { "(${ms}ms)" } else { "" }
+    let tally = tally_of(r)
+    if !tally.is_empty() { extra = "$tally $extra" }
+    "  $glyph ${r.label()} ${r.scenario}${if numbered { " #${r.attempt}" } else { "" }} $extra"
+}
+
+/// One line of `detail`, cut to a terminal 80 wide with `used` of it taken.
+priv fn fit(detail: str, used: u64) -> str {
+    let room = std.num.max(if used + 12 < 80 { 68 - used } else { 0 }, 20)
+    let line = std.text.join(pipecat.text.split_words(detail), " ")
+    if pipecat.text.char_count(line) <= room { return line }
+    let out = ""
+    let n: u64 = 0
+    for c in line.chars() {
+        if n + 1 >= room { break }
+        out.push_char(c)
+        n += 1
+    }
+    "${out.trim_end()}…"
+}
+
+priv fn progress_line(p: pipecat.evals.EvalProgress) -> str {
+    match p {
+        .Simulation { status: "ended", text, turn } => "\n      ended by $text after $turn persona turn(s)",
+        .Simulation { status, text, .. } => "      $status: $text",
+        .Script { status: "turn", turn_index, event_name, .. } => "      turn $turn_index → ${if event_name.is_empty() { "(observe)" } else { "\"$event_name\"" }}",
+        .Script { status, event_name, detail, .. } => {
+            let line = "        ${if status == "matched" { "✓" } else { "✗" }} $event_name"
+            if !detail.is_empty() {
+                let shown = if status == "matched" && event_name != "function_call" { "\"$detail\"" } else { detail.clone() }
+                line.push(" — ${fit(shown, 13 + pipecat.text.char_count(event_name))}")
+            }
+            line
+        },
+    }
+}
+
+/// The judge's reasons, under the conversation. Ports `_print_simulation_detail`.
+priv fn verdict_lines(r: pipecat.evals.EvalSimulationResult) -> Vec<str> {
+    if r.error.is_some() { return [] }
+    let out = ["", "    judge: ${r.reason}"].to_vec()
+    if !r.metrics.is_empty() {
+        out.push("")
+        out.push("    metrics:")
+    }
+    let replies = [m.get("content") ?? std.json.Value.Null for m in r.messages if pipecat.context.field_is(m, "role", "assistant")]
+    for m in r.metrics {
+        let passed = m.verdicts.count { v => v.passed }
+        let score = if m.score is .Some(s) { pipecat.expressive.python_fixed(s, 2) } else { "unscored" }
+        let bound = if m.min_score is .Some(s) { " (min ${pipecat.expressive.python_fixed(s, 2)})" } else { "" }
+        out.push("      ${m.name}: $score$bound | ${if m.verdicts.is_empty() { m.reason.clone() } else { "$passed/${m.verdicts.len()} turns" }}")
+        for v in m.verdicts {
+            if v.passed { continue }
+            let said = if v.turn >= 1 && v.turn <= replies.len() { replies[v.turn - 1].as_str() ?? "" } else { "" }
+            out.push("        ✗ turn ${v.turn}: ${fit(said, 24)} — ${v.reason}")
+        }
+    }
+    if r.end_call is .Some(c) {
+        out.push("")
+        out.push("    persona: ${if c.get_view("success") is .Some(v) && v.as_bool() == .Some(true) { "succeeded" } else { "gave up" }}: ${if c.get_view("reason") is .Some(v) { v.as_str() ?? "" } else { "" }}")
+    }
+    out.push("")
+    out
+}
+
+/// Each distinct scenario's configuration.
+priv fn say_configs(runs: Vec<pipecat.evals.EvalRun>) needs { std.sys.Stdio, std.sys.Fs } {
+    for (kind, heading) in [(pipecat.evals.EvalKind.Script, "Scripted scenarios:"), (pipecat.evals.EvalKind.Simulation, "Simulated scenarios:")] {
+        let seen: Vec<str> = []
+        for r in runs {
+            if r.kind != kind || seen.contains(r.scenario) { continue }
+            if seen.is_empty() { say(heading) }
+            seen.push(r.scenario.clone())
+            let told = try {
+                match r.load()? {
+                    .Script(s) => pipecat.evals.describe_config(s.media, false),
+                    .Simulation { data, .. } => pipecat.simulations.describe_simulation(pipecat.simulations.Scenario.from_json(data, r.scenario_path)?, false),
+                    .Rubric { .. } => "",
+                }
+            }
+            say("  ${r.scenario}:")
+            let text = match told { .Ok(t) => t.clone(), .Err(e) => "(failed to load: ${e.message})" }
+            for line in text.split("\n") { say("    $line") }
+        }
+        if !seen.is_empty() { say("") }
+    }
+}
+
+priv fn say_failures(runs: Vec<pipecat.evals.EvalRun>, numbered: bool) needs { std.sys.Stdio } {
+    let failed = [r.clone() for r in runs if outcome_of(r) is .Failed | .Error]
+    if failed.is_empty() { return }
+    say("\n  Failures (${failed.len()} of ${runs.len()}):\n")
+    for r in failed {
+        let tally = tally_of(r)
+        let header = "  ✗ ${r.label()} ${r.scenario}${if numbered { " #${r.attempt}" } else { "" }}"
+        if !tally.is_empty() && r.result is .Some(.Script(_)) { header.push(" $tally passed") }
+        if r.error is .Some(e) {
+            say("$header — $e")
+            continue
+        }
+        match r.result {
+            .Some(.Simulation(s)) => if s.error is .Some(e) { say("$header — $e") } else {
+                say(header)
+                say("      • ${s.failure() ?? ""} $tally")
+            },
+            .Some(.Script(s)) => {
+                say(header)
+                for f in s.failures { say("      • ${if f.turn_index >= 0 { "turn ${f.turn_index}" } else { "run" }} ${f.event_name} ${f.kind} — ${f.reason}") }
+            },
+            .None => {},
+        }
+    }
+}
+
+/// The rate of each (bot, scenario) that ran several times. Runs that did not complete are no part of it.
+priv fn say_rates(runs: Vec<pipecat.evals.EvalRun>) needs { std.sys.Stdio } {
+    say("\n  Pass rate:")
+    let keys: Vec<(str, str)> = []
+    for r in runs { if !keys.any({ k => k.0 == r.label() && k.1 == r.scenario }) { keys.push((r.label(), r.scenario.clone())) } }
+    let bot_width: u64 = 0
+    let scenario_width: u64 = 0
+    for k in keys {
+        bot_width = std.num.max(bot_width, pipecat.text.char_count(k.0))
+        scenario_width = std.num.max(scenario_width, pipecat.text.char_count(k.1))
+    }
+    for k in keys {
+        let group = [r.clone() for r in runs if r.label() == k.0 && r.scenario == k.1]
+        let passed = group.count { r => outcome_of(r) == .Passed }
+        let errored = group.count { r => outcome_of(r) == .Error }
+        let completed = group.len() - errored
+        let rate = if completed == 0 { "—" } else { "$passed/$completed (${100 * passed / completed}%)" }
+        let line = "  ${k.0}${spaces(bot_width - pipecat.text.char_count(k.0))}  ${k.1}${spaces(scenario_width - pipecat.text.char_count(k.1))}  "
+        line.push("${spaces(std.u64.saturating_sub(14, pipecat.text.char_count(rate)))}$rate")
+        if !group[0].sweep { line.push(if passed == group.len() { "  ✓" } else { "  ✗" }) }
+        if errored > 0 { line.push("  $errored errored") }
+        say(line)
+    }
+}
+
+priv fn spaces(n: u64) -> str { " ".repeat(n) }
+
+/// The failures and the tally. Returns the exit status. Ports `_finalize_evals`.
+priv fn conclude(runs: Vec<pipecat.evals.EvalRun>, folder: str, seconds: f64) -> u8 needs { std.sys.Stdio } {
+    let failed = runs.count { r => outcome_of(r) is .Failed | .Error }
+    let passed = runs.count { r => outcome_of(r) == .Passed }
+    let skipped = runs.count { r => outcome_of(r) == .Skipped }
+    let numbered = runs.any({ r => r.attempts > 1 })
+    if numbered { say_rates(runs) }
+    say_failures(runs, numbered)
+    let summary = "$passed/${runs.len()} passed"
+    if !numbered {
+        if failed > 0 { summary.push(", $failed failed") }
+        if skipped > 0 { summary.push(", $skipped skipped") }
+    }
+    say("\n  $summary  ·  ${elapsed_text(seconds)}\n  logs: $folder")
+    if numbered { say("  results: $folder/results.jsonl") }
+    say("")
+    // A sweep measures a rate, and what is good enough is not for this program to say.
+    if runs.any({ r => (outcome_of(r) is .Failed | .Error) && !r.sweep }) { 1 } else { 0 }
+}
+
+// The commands
+
+/// The scenario files that the words of a command line stand for.
+priv fn scenario_paths(words: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { UsageError } {
+    let out: Vec<str> = []
+    for w in words {
+        let listed = try std.sys.Fs.list(w)
+        let .Ok(entries) = listed else {
+            out.push(w.clone())
+            continue
+        }
+        let base = if w.ends_with("/") { w[0..w.len() - 1].clone() } else { w.clone() }
+        let found = ["$base/${e.name}" for e in entries if (e.name.ends_with(".yaml") || e.name.ends_with(".yml")) && pipecat.evals.is_scenario_file("$base/${e.name}")]
+        if found.is_empty() { fail UsageError { message: "Invalid value: No .yaml or .yml scenario files found in $w" } }
+        found.sort()
+        out.append_move(move found)
+    }
+    out
+}
+
+priv fn last_part(path: str) -> str {
+    let cut = path.rfind("/") ?? return path.clone()
+    path[cut + 1..].clone()
+}
+
+/// A run for each scenario of the files. One whose file does not load is over, with an error.
+priv fn runs_of(paths: Vec<str>, url: str) -> Vec<pipecat.evals.EvalRun> needs { std.sys.Fs } {
+    let out: Vec<pipecat.evals.EvalRun> = []
+    for path in paths {
+        match try pipecat.evals.EvalScenarioFile.load(path) {
+            .Ok(file) => for s in file.scenarios {
+                let .Some(kind) = s.kind() else { continue }
+                out.push(pipecat.evals.EvalRun { bot: url.clone(), scenario: s.name(), scenario_path: path.clone(), loaded: .Some(s.clone()), kind })
+            },
+            .Err(e) => {
+                let name = last_part(path)
+                out.push(pipecat.evals.EvalRun { bot: url.clone(), scenario: name[0..name.rfind(".") ?? name.len()].clone(), scenario_path: path.clone(), status: .Done, error: .Some("failed to load: ${e.message}") })
+            },
+        }
+    }
+    out
+}
+
+priv fn eval_run(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Fs, std.sys.Stdio }
+    fails { UsageError, std.sys.IoError } {
+    let t = read_args(run_flags(), args, std.u64.MAX)?
+    if t.flag("help", false) {
+        say("usage: pipecat eval run [OPTIONS] SCENARIOS...\n\n${flags_help(run_flags())}")
+        return 0
+    }
+    if t.words.is_empty() { fail UsageError { message: "Missing argument 'SCENARIOS...'." } }
+    let runs = runs_of(scenario_paths(t.words)?, t.text("bot_url") ?? "ws://localhost:7860/ws")
+    if runs.is_empty() {
+        say("Nothing to run: the given paths hold no scripted scenario or simulation.")
+        return 1
+    }
+    say_configs(runs)
+    let verbose = t.flag("verbose", false)
+    let logs = t.text("logs_dir") ?? "."
+    std.sys.Fs.make_dir_all(logs)?
+    let params = pipecat.evals.EvalSessionParams { default_timeout_ms: (t.whole("timeout", 0)? ?? 60) * 1000 }
+    if t.whole("bot_ready_timeout", 0)? is .Some(s) { params.bot_ready_timeout_s = s.to_f64() }
+    let began = std.sys.Clock.now()
+    for i in 0..runs.len() {
+        if runs[i].status != .Done {
+            let started = std.sys.Clock.now()
+            let loaded = runs[i].load() catch { pipecat.evals.EvalError { message } => fail UsageError { message } }
+            if verbose && loaded is .Simulation { .. } { say("    conversation:") }
+            match try play(loaded, runs[i].scenario_path, runs[i].bot, params, { p => if verbose { say(progress_line(p)) } }) {
+                .Ok(r) => {
+                    runs[i].result = .Some(r.clone())
+                    let base = "$logs/${runs[i].stem()}"
+                    let trace = match r { .Script(s) => s.debug_log.clone(), .Simulation(s) => s.debug_log.clone() }
+                    std.sys.Fs.write("$base.eval.log", std.bytes.of_str("${std.text.join(trace, "\n")}\n"))?
+                    if r is .Simulation(s) {
+                        let v = pipecat.context.list_value(s.conversation.clone())
+                        std.sys.Fs.write("$base.conversation.json", std.bytes.of_str("${std.json.encode_pretty_with(v, std.json.PrettyOptions { indent: 2, escape_non_ascii: true })}\n"))?
+                        if verbose { for line in verdict_lines(s) { say(line) } }
+                    }
+                },
+                .Err(e) => runs[i].error = .Some("error: ${e.message}"),
+            }
+            runs[i].duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
+            runs[i].status = .Done
+        }
+        say(line_of(runs[i], false))
+    }
+    conclude(runs, std.sys.Fs.resolve(logs)?, pipecat.stt.seconds(std.sys.Clock.now() - began))
+}
+
+/// A manifest's paths are not relative to the folder that the program runs in.
+priv fn absolute(path: Option<str>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(p) = path else { return .None }
+    .Some(if p.starts_with("/") { p.clone() } else { "${std.sys.Fs.resolve(".")?}/$p" })
+}
+
+priv fn eval_suite(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { UsageError, std.sys.IoError } {
+    let t = read_args(suite_flags(), args, 1)?
+    if t.flag("help", false) {
+        say("usage: pipecat eval suite [OPTIONS] MANIFEST_PATH\n\n${flags_help(suite_flags())}")
+        return 0
+    }
+    if t.words.is_empty() { fail UsageError { message: "Missing argument 'MANIFEST_PATH'." } }
+    let overrides = pipecat.evals.EvalManifestOverrides {
+        bots_dir: absolute(t.text("bots_dir"))?, scenarios_dir: absolute(t.text("scenarios_dir"))?, runs_dir: t.text("runs_dir"), spawn: t.text("spawn"), python: t.text("python"),
+        concurrency: t.whole("concurrency", 1)?, repeat: t.whole("repeat", 1)?, base_port: t.whole("base_port", 0)?,
+    }
+    let kind: Option<pipecat.evals.EvalKind> = match t.text("kind") {
+        .None => .None, .Some("script") => .Some(.Script), .Some("simulation") => .Some(.Simulation),
+        .Some(k) => fail UsageError { message: "Invalid value for '-k' / '--kind': '$k' is not one of 'script', 'simulation'." },
+    }
+    let harness = if t.text("harness") is .Some(h) {
+        pipecat.evals.split_command(h) catch { pipecat.evals.EvalError { message } => fail UsageError { message } }
+    } else { [std.sys.Process.self_path()?, "worker"].to_vec() }
+    let path = absolute(.Some(t.words[0].clone()))? ?? ""
+    let manifest = pipecat.evals.EvalManifest.load(path, overrides) catch { pipecat.evals.EvalError { message } => fail UsageError { message } }
+    let base = manifest.runs_dir.clone() ?? "eval-runs"
+    let suite = pipecat.evals.EvalSuite.new(move manifest)
+    suite.filter(pipecat.evals.EvalRunFilter { pattern: t.text("pattern"), scenario: t.text("scenario"), kind })
+    if suite.runs.is_empty() {
+        say("No runs match.")
+        return 1
+    }
+    let folder = "$base/${t.text("name") ?? std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%d_%H%M%S")}"
+    say_configs(suite.runs)
+    say("Settings:\n  runs        -> ${suite.runs.len()}\n  concurrency -> ${suite.manifest.concurrency}\n  recording   -> off\n")
+    let numbered = suite.runs.any({ r => r.attempts > 1 })
+    let began = std.sys.Clock.now()
+    let options = pipecat.evals.EvalSuiteOptions {
+        harness: move harness, logs_dir: "$folder/logs", results_path: .Some("$folder/results.jsonl"),
+        params: pipecat.evals.EvalSessionParams { default_timeout_ms: (t.whole("timeout", 0)? ?? 60) * 1000 },
+    }
+    suite.run(options, { r => if r.status == .Done { say(line_of(r, numbered)) } })?
+    conclude(suite.runs, folder, pipecat.stt.seconds(std.sys.Clock.now() - began))
+}
+
+/// Run a command line of `pipecat eval`, without the program's name. Gives the exit status.
+pub fn run_eval_cli(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Fs, std.sys.Stdio } {
+    let first = if args.is_empty() { "--help" } else { args[0].clone() }
+    let rest = if args.is_empty() { [] } else { [a.clone() for a in args[1..args.len()]] }
+    try {
+        return match first {
+            "run" => eval_run(rest)?,
+            "suite" => eval_suite(rest)?,
+            "worker" => if rest.len() == 1 { eval_worker(rest[0]) } else { fail UsageError { message: "A worker takes the path of its job." } },
+            "--help" => {
+                say(EVAL_HELP)
+                0
+            },
+            _ => fail UsageError { message: "No such command '$first'." },
+        }
+    } catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("usage: pipecat eval COMMAND [ARGS]...\nTry 'pipecat eval --help' for help.\n\nError: $message")
+            2
+        },
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        },
+    }
+}

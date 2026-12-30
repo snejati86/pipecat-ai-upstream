@@ -1,0 +1,181 @@
+/// Goes on with a new session before AWS ends one, at 8 minutes, without the user noticing.
+/// Ports `services/aws/nova_sonic/session_continuation.py`.
+///
+/// Once a session is old enough, the next one is prepared as soon as the assistant starts to speak, and from then on the
+/// user's audio is kept as well as sent. When the assistant has finished, or was interrupted, the next session gets the
+/// conversation and the kept audio, and takes over.
+namespace pipecat.aws
+
+/// Most of one message, and of all, that a new session is told, in bytes.
+const HISTORY_MESSAGE_BYTES: u64 = 51_200
+const HISTORY_TOTAL_BYTES: u64 = 204_800
+/// How long a prepared session may wait, in seconds, before it is replaced by a fresh one.
+const NEXT_SESSION_TIMEOUT: f64 = 30.0
+
+/// Ports `SessionContinuationParams`.
+@derive(Copy) pub struct SessionContinuationParams {
+    pub enabled: bool = true,
+    /// The age, in seconds, from which a session is to be replaced.
+    pub transition_threshold_seconds: f64 = 360.0,
+    /// How much of the user's audio to keep for the next session.
+    pub audio_buffer_duration_seconds: f64 = 3.0,
+    /// Replace the session without waiting any longer for the assistant to speak. 0 waits forever.
+    pub audio_start_timeout_seconds: f64 = 80.0,
+}
+
+/// The state of `SessionContinuationHelper`. The service sends and swaps the sessions.
+struct Continuation {
+    params: SessionContinuationParams,
+    next: Option<SonicSession> = .None,
+    next_since: u64 = 0,
+    buffering: bool = false,
+    buffer: Vec<Vec<u8>> = [],
+    /// When the wait for the assistant's audio began.
+    waiting_since: Option<u64> = .None,
+    waiting_for_completion: bool = false,
+    connected_at: Option<u64> = .None,
+    /// The next look at the clock, once a second.
+    look_at: Option<u64> = .None,
+    speculative: u64 = 0,
+    final_texts: u64 = 0,
+    interrupted: bool = false,
+    history: Vec<HistoryMessage> = [],
+}
+
+/// What the clock says is to be done.
+@derive(Eq, Show) enum Due { Nothing, Force, Recreate }
+
+fn Continuation.connected(mut c: Continuation, now: u64) {
+    c.connected_at = .Some(now)
+    c.speculative = 0
+    c.final_texts = 0
+    c.interrupted = false
+    if c.params.enabled && c.look_at.is_none() { c.look_at = .Some(now + SECOND) }
+}
+
+const SECOND: u64 = 1_000_000_000
+
+/// Forget all but the history.
+fn Continuation.reset(mut c: Continuation) {
+    c.connected_at = .None
+    c.look_at = .None
+    c.settled()
+    c.drop_buffer()
+}
+
+fn Continuation.drop_buffer(mut c: Continuation) {
+    c.buffering = false
+    c.buffer = []
+}
+
+/// No transition is under way.
+fn Continuation.settled(mut c: Continuation) {
+    c.waiting_since = .None
+    c.waiting_for_completion = false
+}
+
+/// Keep the user's audio for the next session.
+fn Continuation.on_audio(mut c: Continuation, pcm: Vec<u8>, audio: SonicAudio) {
+    if !c.buffering { return }
+    c.buffer.push(pcm.clone())
+    let limit = (c.params.audio_buffer_duration_seconds * audio.input_bytes_per_second()).to_u64()
+    let total: u64 = 0
+    for b in c.buffer { total += b.len() }
+    let from: u64 = 0
+    while total > limit && from < c.buffer.len() {
+        total -= c.buffer[from].len()
+        from += 1
+    }
+    if from > 0 { c.buffer = [c.buffer[i].clone() for i in from..c.buffer.len()] }
+}
+
+/// The assistant started to speak. True if the next session is to be prepared now.
+fn Continuation.on_assistant_audio(mut c: Continuation) -> bool {
+    if c.waiting_since.is_none() { return false }
+    c.waiting_since = .None
+    c.buffering = true
+    c.waiting_for_completion = true
+    c.next.is_none()
+}
+
+fn Continuation.on_text(mut c: Continuation, role: str, stage: str) {
+    if role != "ASSISTANT" { return }
+    if stage == "SPECULATIVE" { c.speculative += 1 }
+    if stage == "FINAL" { c.final_texts += 1 }
+}
+
+// The rest return whether to hand over to the next session now.
+
+fn Continuation.on_assistant_final(mut c: Continuation, words: Option<str>) -> bool {
+    c.remember("ASSISTANT", words)
+    if c.speculative == 0 || c.final_texts < c.speculative { return false }
+    c.complete()
+}
+
+fn Continuation.on_interrupted(mut c: Continuation) -> bool {
+    c.interrupted = true
+    c.complete()
+}
+
+fn Continuation.on_completion_end(mut c: Continuation) -> bool { c.complete() }
+
+fn Continuation.on_user_final(mut c: Continuation, words: Option<str>) {
+    c.remember("USER", words)
+    if c.interrupted && c.speculative > c.final_texts { c.final_texts = c.speculative }
+}
+
+fn Continuation.on_user_content(mut c: Continuation) -> bool {
+    if !c.waiting_for_completion || c.next.is_none() { return false }
+    c.interrupted = true
+    if c.final_texts != 0 { return false }
+    c.complete()
+}
+
+priv fn Continuation.complete(mut c: Continuation) -> bool { std.mem.replace(mut c.waiting_for_completion, false) }
+
+fn Continuation.remember(mut c: Continuation, role: str, words: Option<str>) {
+    if words is .Some(w) && !w.is_empty() { c.history.push(HistoryMessage { role: role.clone(), text: w.clone() }) }
+}
+
+/// The conversation for a new session: the newest messages that fit, from one of the user's on.
+fn Continuation.recent_history(c: Continuation) -> Vec<HistoryMessage> {
+    let out: Vec<HistoryMessage> = []
+    let total: u64 = 0
+    let i = c.history.len()
+    while i > 0 {
+        i -= 1
+        let words = c.history[i].text.clone()
+        if words.len() > HISTORY_MESSAGE_BYTES {
+            let end = HISTORY_MESSAGE_BYTES
+            while end > 0 && words.byte(end) & 0xc0 == 0x80 { end -= 1 }
+            words = words[0..end].clone()
+        }
+        if total + words.len() > HISTORY_TOTAL_BYTES { break }
+        total += words.len()
+        out.push(HistoryMessage { role: c.history[i].role.clone(), text: move words })
+    }
+    out.reverse()
+    let from: u64 = 0
+    while from < out.len() && out[from].role != "USER" { from += 1 }
+    [out[k].clone() for k in from..out.len()]
+}
+
+priv fn seconds(from: u64, now: u64) -> f64 { (now - from).to_f64() / 1.0e9 }
+
+/// Look at the clock. Ports `_monitor_loop`.
+fn Continuation.look(mut c: Continuation, now: u64) -> Due {
+    let .Some(at) = c.look_at else { return .Nothing }
+    if now < at { return .Nothing }
+    c.look_at = .Some(now + SECOND)
+    let .Some(since) = c.connected_at else { return .Nothing }
+    if seconds(since, now) >= c.params.transition_threshold_seconds && c.waiting_since.is_none() && c.next.is_none() && !c.waiting_for_completion {
+        c.waiting_since = .Some(now)
+    }
+    let limit = c.params.audio_start_timeout_seconds
+    if c.waiting_since is .Some(from) && limit > 0.0 && seconds(from, now) > limit {
+        c.settled()
+        return .Force
+    }
+    if c.next.is_some() && seconds(c.next_since, now) > NEXT_SESSION_TIMEOUT { return .Recreate }
+    .Nothing
+}

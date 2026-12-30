@@ -1,0 +1,195 @@
+/// A processor that manages user turns on its own.
+namespace pipecat.turns
+
+/// Answers the questions of `ClassifierStop` strategies for a `UserTurnProcessor`.
+pub trait TurnClassifier {
+    /// Start judging `request`. Issue I/O through `ctx`.
+    fn start(mut c: Self, request: ClassifyRequest, mut ctx: pipecat.Ctx)
+    /// An event for I/O issued here. Returns a question's id with its answer, or with `.None` if it failed.
+    fn on_io(mut c: Self, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<(u64, Option<str>)>
+    /// The answer to question `op` is no longer wanted.
+    fn cancel(mut c: Self, op: u64, mut ctx: pipecat.Ctx)
+    /// Connect ahead of the first question. `StartFrame` waits until the classifier is `ready`.
+    fn setup(mut c: Self, mut ctx: pipecat.Ctx) {}
+    /// Whether the work `setup` started is over, well or not.
+    fn ready(c: Self) -> bool { true }
+    /// Called once `ctx.now()` reaches `deadline(c)`. Returns the questions that decides, as `on_io` does.
+    fn on_timer(mut c: Self, mut ctx: pipecat.Ctx) -> Vec<(u64, Option<str>)> { [] }
+    fn deadline(c: Self) -> Option<u64> { .None }
+    /// The session is over: give up everything.
+    fn stop(mut c: Self, mut ctx: pipecat.Ctx) {}
+    /// Problems since the last call, for `UserTurnEvent.Warning`.
+    fn take_warnings(mut c: Self) -> Vec<str> { [] }
+}
+
+/// Stands in where no strategy asks a classifier. Never answers.
+@derive(Copy) pub struct NoTurnClassifier {}
+
+impl TurnClassifier for NoTurnClassifier {
+    fn start(mut c: NoTurnClassifier, request: ClassifyRequest, mut ctx: pipecat.Ctx) {}
+    fn on_io(mut c: NoTurnClassifier, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<(u64, Option<str>)> { .None }
+    fn cancel(mut c: NoTurnClassifier, op: u64, mut ctx: pipecat.Ctx) {}
+}
+
+/// What a `UserTurnProcessor` reports to its application. Upstream fires these as events.
+pub enum UserTurnEvent {
+    TurnStarted { strategy: str },
+    InferenceTriggered { strategy: str },
+    TurnStopped { strategy: Option<str> },
+    TurnResumed { params: UserTurnResumedParams },
+    StopTimeout,
+    UserIdle,
+    UserWaiting,
+    WakePhraseDetected { phrase: str },
+    WakePhraseTimeout,
+    Warning { message: str },
+}
+
+/// Decides when user turns start and end, and emits their frames. Ports `UserTurnProcessor`.
+///
+/// It forwards every frame except the proposals its strategies resolve. Set `record_events` to collect events
+/// for `take_events`.
+pub struct UserTurnProcessor<S, P, C> {
+    pub turns: UserTurnController<S, P>,
+    pub idle: UserIdleController,
+    pub classifier: C,
+    pub record_events: bool,
+    priv events: Vec<UserTurnEvent>,
+    priv prepared: bool,
+    /// A `StartFrame` that waits for the classifier.
+    priv waiting: Option<(pipecat.Frame, pipecat.Direction)>,
+}
+
+/// Upstream's defaults are a `user_turn_stop_timeout` of 5 seconds on the controller, and an idle controller
+/// that is off.
+pub fn UserTurnProcessor.new<S: StartStrategy, P: StopStrategy, C: TurnClassifier>(move turns: UserTurnController<S, P>, move idle: UserIdleController, move classifier: C) -> UserTurnProcessor<S, P, C> {
+    UserTurnProcessor { turns: move turns, idle: move idle, classifier: move classifier, record_events: false, events: [], prepared: false, waiting: .None }
+}
+
+/// Take the events since the last call, in order.
+pub fn UserTurnProcessor.take_events<S: StartStrategy, P: StopStrategy, C: TurnClassifier>(mut p: UserTurnProcessor<S, P, C>) -> Vec<UserTurnEvent> {
+    std.mem.take(mut p.events)
+}
+
+priv fn UserTurnProcessor.record<S: StartStrategy, P: StopStrategy, C: TurnClassifier>(mut p: UserTurnProcessor<S, P, C>, move event: UserTurnEvent) {
+    if p.record_events { p.events.push(move event) }
+}
+
+priv fn UserTurnProcessor.perform<S: StartStrategy, P: StopStrategy, C: TurnClassifier>(mut p: UserTurnProcessor<S, P, C>, move actions: Vec<TurnAction>, mut ctx: pipecat.Ctx) {
+    for a in move actions {
+        match move a {
+            .TurnStarted { strategy, params } => {
+                let kind = pipecat.FrameKind.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {})
+                p.idle.process_frame(pipecat.Frame.new(kind.clone()), ctx.now())
+                if params.enable_user_speaking_frames { ctx.broadcast(move kind) }
+                if params.enable_interruptions { ctx.broadcast_interruption() }
+                p.record(.TurnStarted(move strategy))
+            }
+            .InferenceTriggered { strategy, speculation: _ } => p.record(.InferenceTriggered(move strategy)),
+            .TurnStopped { strategy, params } => {
+                let kind = pipecat.FrameKind.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {})
+                p.idle.process_frame(pipecat.Frame.new(kind.clone()), ctx.now())
+                if params.enable_user_speaking_frames { ctx.broadcast(move kind) }
+                p.record(.TurnStopped(move strategy))
+            }
+            .TurnResumed(params) => p.record(.TurnResumed(params)),
+            .StopTimeout => p.record(.StopTimeout),
+            .SpeculationCancelled => ctx.broadcast(.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {})),
+            // This processor aggregates no text.
+            .ResetAggregation(_) => {}
+            .Push { kind, dir } => ctx.push(pipecat.Frame.new(move kind), dir),
+            .Broadcast(kind) => ctx.broadcast(move kind),
+            .WakePhraseDetected(phrase) => p.record(.WakePhraseDetected(move phrase)),
+            .WakePhraseTimeout => p.record(.WakePhraseTimeout),
+            .Classify(request) => p.classifier.start(request, mut ctx),
+            .CancelClassification(op) => p.classifier.cancel(op, mut ctx),
+            .Warning(message) => p.record(.Warning(move message)),
+        }
+    }
+}
+
+priv fn UserTurnProcessor.prepare<S: StartStrategy, P: StopStrategy, C: TurnClassifier>(mut p: UserTurnProcessor<S, P, C>, mut ctx: pipecat.Ctx) {
+    if p.prepared { return }
+    p.prepared = true
+    p.classifier.setup(mut ctx)
+    if !p.classifier.ready() { ctx.hold_frames() }
+}
+
+/// Take in what the classifier did: its answers and problems, and the end of its setup.
+priv fn UserTurnProcessor.heed<S: StartStrategy, P: StopStrategy, C: TurnClassifier>(mut p: UserTurnProcessor<S, P, C>, was_ready: bool, answers: Vec<(u64, Option<str>)>, mut ctx: pipecat.Ctx) {
+    for w in p.classifier.take_warnings() { p.record(.Warning(w.clone())) }
+    if !was_ready && p.classifier.ready() {
+        ctx.release_frames()
+        if move std.mem.take(mut p.waiting) is .Some(held) {
+            let (frame, dir) = move held
+            p.handle(move frame, dir, mut ctx)
+        }
+    }
+    for answer in answers { p.perform(p.turns.on_classification(answer.0, answer.1, Clock.of(ctx)), mut ctx) }
+}
+
+priv fn UserTurnProcessor.handle<S: StartStrategy, P: StopStrategy, C: TurnClassifier>(mut p: UserTurnProcessor<S, P, C>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    // Forwarding a proposal resolved here would let the same turn be decided a second time downstream.
+    let keep = frame.is_a(.ProposedUserStartedSpeaking) && p.turns.resolves_proposed_turn_start_frames()
+        || frame.is_a(.ProposedUserStoppedSpeaking) && p.turns.resolves_proposed_turn_stop_frames()
+    if !keep { ctx.push(frame.clone(), dir) }
+    let actions: Vec<TurnAction> = []
+    if frame.kind is .Start(s) { actions = p.turns.start_session(s.audio_in_sample_rate, Clock.of(ctx)) }
+    if frame.is_a(.End) || frame.is_a(.Cancel) {
+        p.turns.stop_session()
+        p.idle.stop()
+        let was_ready = p.classifier.ready()
+        p.classifier.stop(mut ctx)
+        p.waiting = .None
+        if !was_ready { ctx.release_frames() }
+    }
+    p.perform(move actions, mut ctx)
+    p.perform(p.turns.process_frame(frame, Clock.of(ctx)), mut ctx)
+    p.idle.process_frame(frame, ctx.now())
+}
+
+impl<S: StartStrategy, P: StopStrategy, C: TurnClassifier> pipecat.Processor for UserTurnProcessor<S, P, C> {
+    fn name(p: UserTurnProcessor<S, P, C>) -> str { "UserTurnProcessor" }
+
+    fn setup(mut p: UserTurnProcessor<S, P, C>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { p.prepare(mut ctx) }
+
+    fn process(mut p: UserTurnProcessor<S, P, C>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.is_a(.Start) {
+            p.prepare(mut ctx)
+            if !p.classifier.ready() {
+                p.waiting = .Some((move frame, dir))
+                return
+            }
+        }
+        p.handle(move frame, dir, mut ctx)
+    }
+
+    fn on_io(mut p: UserTurnProcessor<S, P, C>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let was_ready = p.classifier.ready()
+        let answers: Vec<(u64, Option<str>)> = []
+        if move p.classifier.on_io(move event, mut ctx) is .Some(answer) { answers.push(move answer) }
+        p.heed(was_ready, answers, mut ctx)
+    }
+
+    fn on_timer(mut p: UserTurnProcessor<S, P, C>, mut ctx: pipecat.Ctx) {
+        let was_ready = p.classifier.ready()
+        let answers = p.classifier.on_timer(mut ctx)
+        p.heed(was_ready, answers, mut ctx)
+        p.perform(p.turns.on_time(Clock.of(ctx)), mut ctx)
+        if p.idle.on_time(ctx.now()) is .Some(quiet) {
+            let quiet_secs = p.idle.quiet_secs(ctx.now())
+            match quiet {
+                .UserIdle => {
+                    ctx.broadcast(.UserTurnIdle(pipecat.UserTurnIdleFrame { quiet_secs }))
+                    p.record(.UserIdle)
+                }
+                .UserWaiting => {
+                    ctx.broadcast(.UserWaiting(pipecat.UserWaitingFrame { quiet_secs }))
+                    p.record(.UserWaiting)
+                }
+            }
+        }
+    }
+
+    fn deadline(p: UserTurnProcessor<S, P, C>) -> Option<u64> { pipecat.earlier(p.classifier.deadline(), pipecat.earlier(p.turns.deadline(), p.idle.deadline())) }
+}

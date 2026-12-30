@@ -1,0 +1,440 @@
+/// A conversational LLM backed by a stronger one. Ports `pipeline/llm_with_backend/llm_with_backend.py`, its
+/// `llm_extension.py`, and `predictive_delegation`.
+namespace pipecat.llm_workers
+
+/// What the frontend service does for its pairing with the backend, in the order given.
+pub enum FrontendAct {
+    /// Push a frame downstream from the service.
+    Push { kind: pipecat.FrameKind },
+    /// Push it both ways.
+    Broadcast { kind: pipecat.FrameKind },
+    /// Queue a frame at the service's input.
+    Queue { frame: pipecat.Frame },
+    /// Finish a call of the pairing's tools.
+    Settle { tool_call_id: str, outcome: pipecat.llm.ToolOutcome },
+}
+
+/// Pairs the frontend with its backend: the instruction on when and how to delegate, and the tools for it. Ports
+/// `BackendPairingLLMExtension`.
+pub struct BackendPairing {
+    instruction: Option<str>,
+    tools: Vec<pipecat.ToolSchema>,
+    /// The calls that wait to be taken to the connector.
+    calls: Vec<(pipecat.FunctionCall, pipecat.LLMContext)> = [],
+    /// Those of them that were taken there and are cancelled since.
+    cancelled: Vec<str> = [],
+    acts: Vec<FrontendAct> = [],
+}
+
+impl pipecat.extensions.LLMExtension for BackendPairing {
+    fn kind(e: BackendPairing) -> str { "BackendPairingLLMExtension" }
+    fn system_instruction(e: BackendPairing) -> Option<str> { e.instruction.clone() }
+    fn builtin_tools(e: BackendPairing, registered: Vec<str>) -> Vec<pipecat.llm.ExtensionTool> {
+        // A delegation is announced when it starts, as a call of the application's own tools is.
+        [pipecat.llm.ExtensionTool { schema: t.clone(), cancel_on_interruption: false, announce_call_start: true } for t in e.tools]
+    }
+    fn call_tool(mut e: BackendPairing, call: pipecat.FunctionCall, context: pipecat.LLMContext, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) -> pipecat.llm.ToolOutcome {
+        e.calls.push((call.clone(), context.clone()))
+        .Pending
+    }
+    fn tool_cancelled(mut e: BackendPairing, call: pipecat.FunctionCall) {
+        let n = e.calls.len()
+        e.calls.retain { c => c.0.tool_call_id != call.tool_call_id }
+        if e.calls.len() == n { e.cancelled.push(call.tool_call_id.clone()) }
+    }
+    fn deadline(e: BackendPairing) -> Option<u64> { if e.acts.is_empty() { .None } else { .Some(0) } }
+    fn on_timer(mut e: BackendPairing, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) {
+        for a in move std.mem.take(mut e.acts) {
+            match move a {
+                .Push(kind) => ctx.down(move kind),
+                .Broadcast(kind) => ctx.broadcast(move kind),
+                .Queue(frame) => ctx.queue_frame(move frame, .Downstream),
+                .Settle { tool_call_id, outcome } => host.settle_call(tool_call_id, move outcome),
+            }
+        }
+    }
+}
+
+/// Where the race for a user's turn stands. Ports `_PredictiveDelegationRaceState`.
+@derive(Copy, Eq, Show) pub enum RaceState {
+    /// The frontend has the turn and hasn't started on it. A "yes" now is held.
+    Pending,
+    /// Its inference runs and has produced nothing. A "yes" now delegates the turn early.
+    Racing,
+    /// It produced something first, or the turn was interrupted.
+    FrontendWon,
+    /// The turn is delegated early and the inference cancelled.
+    ClassifierWon,
+}
+
+/// Decides predictive delegation's race for a user's turn, between a classifier's "yes" and the frontend's first output.
+/// Ports `PredictiveDelegationRaceLLMExtension`.
+pub struct DelegationRace {
+    /// The context frame of the turn, and how the race for it stands. `.None` until the first.
+    turn: u64 = 0,
+    state: Option<RaceState> = .None,
+    /// The inference's response has begun.
+    begun: bool = false,
+    /// The classifier said "yes" for the turn: the id of the call to make.
+    early: Option<str> = .None,
+}
+
+/// Start a race for a turn that is about to be passed to the frontend.
+priv fn DelegationRace.start(mut r: DelegationRace, turn: u64) { r = DelegationRace { turn, state: .Some(.Pending) } }
+
+impl pipecat.extensions.LLMExtension for DelegationRace {
+    fn kind(r: DelegationRace) -> str { "PredictiveDelegationRaceLLMExtension" }
+    /// The race reads what the inference pushes before any other extension filters it.
+    fn order(r: DelegationRace) -> i64 { -std.i64.MAX }
+    fn process_frame(mut r: DelegationRace, frame: pipecat.Frame, dir: pipecat.Direction, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) {
+        if frame.is_a(.LLMContext) {
+            if frame.meta.id == r.turn && r.state == .Some(.Pending) { r.state = .Some(.Racing) }
+        } else if frame.is_a(.Interruption) && (r.state == .Some(.Pending) || r.state == .Some(.Racing)) {
+            r.state = .Some(.FrontendWon)
+        }
+    }
+    fn filter_push_frame(mut r: DelegationRace, move frame: pipecat.Frame, dir: pipecat.Direction, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) -> Vec<pipecat.Frame> {
+        if !host.from_response() { return [move frame] }
+        if r.state == .Some(.Racing) {
+            if frame.is_a(.LLMFullResponseStart) { r.begun = true } else if !frame.is_a(.System) { r.state = .Some(.FrontendWon) }
+        }
+        [move frame]
+    }
+    /// Only the inference's own calls come by here.
+    fn filter_function_calls(mut r: DelegationRace, move calls: Vec<pipecat.FunctionCall>) -> Vec<pipecat.FunctionCall> {
+        if r.state == .Some(.Racing) { r.state = .Some(.FrontendWon) }
+        if r.state == .Some(.ClassifierWon) { [] } else { calls }
+    }
+    fn deadline(r: DelegationRace) -> Option<u64> { if r.early.is_some() && r.state == .Some(.Racing) && r.begun { .Some(0) } else { .None } }
+    /// Make the call in place of the inference, once that has begun its response.
+    fn on_timer(mut r: DelegationRace, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) {
+        let .Some(id) = move r.early.take() else { return }
+        r.state = .Some(.ClassifierWon)
+        host.run_function_calls([pipecat.FunctionCall { function_name: DELEGATE_TOOL_NAME, tool_call_id: id, arguments: std.json.object().finish() }])
+        host.cancel_inference_in_progress(r.turn)
+    }
+}
+
+/// An extension of an `LLMWithBackend`'s frontend: one of the pairing's own, or `own` of the application's. One is set.
+pub struct FrontendExtension<E> {
+    pairing: Vec<BackendPairing>,
+    race: Vec<DelegationRace>,
+    pub own: Vec<E>,
+}
+
+/// An extension of the application's own, such as one that `LLMWithBackend.new`'s factory builds.
+pub fn frontend_extension<E: pipecat.extensions.LLMExtension + std.Storable>(move extension: E) -> FrontendExtension<E> {
+    FrontendExtension<E> { pairing: [], race: [], own: [move extension] }
+}
+
+/// Build the extensions that come with this library, as `pipecat.extensions.standard_extension` does.
+pub fn standard_frontend_extension(move entry: std.json.Value) -> Option<FrontendExtension<pipecat.extensions.StandardExtension>> {
+    let .Some(built) = move pipecat.extensions.standard_extension(move entry) else { return .None }
+    .Some(frontend_extension(move built))
+}
+
+impl<E: pipecat.extensions.LLMExtension + std.Storable> pipecat.extensions.LLMExtension for FrontendExtension<E> {
+    fn kind(e: FrontendExtension<E>) -> str { if !e.pairing.is_empty() { e.pairing[0].kind() } else if !e.race.is_empty() { e.race[0].kind() } else { e.own[0].kind() } }
+    fn order(e: FrontendExtension<E>) -> i64 { if !e.pairing.is_empty() { e.pairing[0].order() } else if !e.race.is_empty() { e.race[0].order() } else { e.own[0].order() } }
+    fn system_instruction(e: FrontendExtension<E>) -> Option<str> {
+        if !e.pairing.is_empty() { e.pairing[0].system_instruction() } else if !e.own.is_empty() { e.own[0].system_instruction() } else { .None }
+    }
+    fn builtin_tools(e: FrontendExtension<E>, registered: Vec<str>) -> Vec<pipecat.llm.ExtensionTool> {
+        if !e.pairing.is_empty() { e.pairing[0].builtin_tools(registered) } else if !e.own.is_empty() { e.own[0].builtin_tools(registered) } else { [] }
+    }
+    fn call_tool(mut e: FrontendExtension<E>, call: pipecat.FunctionCall, context: pipecat.LLMContext, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) -> pipecat.llm.ToolOutcome {
+        if !e.pairing.is_empty() { return e.pairing[0].call_tool(call, context, mut host, mut ctx) }
+        if e.own.is_empty() { .Pending } else { e.own[0].call_tool(call, context, mut host, mut ctx) }
+    }
+    fn tool_cancelled(mut e: FrontendExtension<E>, call: pipecat.FunctionCall) {
+        for x in mut e.pairing { x.tool_cancelled(call) }
+        for x in mut e.own { x.tool_cancelled(call) }
+    }
+    fn process_frame(mut e: FrontendExtension<E>, frame: pipecat.Frame, dir: pipecat.Direction, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) {
+        for x in mut e.race { x.process_frame(frame, dir, mut host, mut ctx) }
+        for x in mut e.own { x.process_frame(frame, dir, mut host, mut ctx) }
+    }
+    fn filter_push_frame(mut e: FrontendExtension<E>, move frame: pipecat.Frame, dir: pipecat.Direction, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) -> Vec<pipecat.Frame> {
+        if !e.race.is_empty() { return e.race[0].filter_push_frame(move frame, dir, mut host, mut ctx) }
+        if e.own.is_empty() { [move frame] } else { e.own[0].filter_push_frame(move frame, dir, mut host, mut ctx) }
+    }
+    fn filter_function_calls(mut e: FrontendExtension<E>, move calls: Vec<pipecat.FunctionCall>) -> Vec<pipecat.FunctionCall> {
+        if !e.race.is_empty() { return e.race[0].filter_function_calls(move calls) }
+        if e.own.is_empty() { calls } else { e.own[0].filter_function_calls(move calls) }
+    }
+    fn on_io(mut e: FrontendExtension<E>, event: pipecat.IoEvent, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) { for x in mut e.own { x.on_io(event, mut host, mut ctx) } }
+    fn on_timer(mut e: FrontendExtension<E>, mut host: pipecat.extensions.ExtensionHost, mut ctx: pipecat.Ctx) {
+        for x in mut e.pairing { x.on_timer(mut host, mut ctx) }
+        for x in mut e.race { x.on_timer(mut host, mut ctx) }
+        for x in mut e.own { x.on_timer(mut host, mut ctx) }
+    }
+    fn deadline(e: FrontendExtension<E>) -> Option<u64> {
+        if !e.pairing.is_empty() { e.pairing[0].deadline() } else if !e.race.is_empty() { e.race[0].deadline() } else { e.own[0].deadline() }
+    }
+}
+
+// Predictive delegation
+
+/// How likely a "yes" must be for a turn to be delegated early.
+priv const PREDICTION_THRESHOLD: f64 = 0.6
+
+/// How many of the conversation's latest messages the classifier sees.
+priv const PREDICTION_HISTORY_LENGTH: u64 = 12
+
+/// Asks a fast classifier after each user turn whether it needs the backend, so that one that does needn't wait for the
+/// frontend to come to that. Stands in front of the frontend. Ports `PredictiveDelegation`.
+///
+/// A speculative turn, and any while the frontend filters incomplete turns, is left to the frontend.
+pub struct PredictiveDelegation<C> {
+    pub classifier: pipecat.classifiers.Classifier<C>,
+    priv question: pipecat.classifiers.Question,
+    /// What the frontend's model is told, and whether the frontend filters incomplete turns.
+    priv instruction: str = "",
+    priv filtering: bool = false,
+    /// The user message raced last, and where it stood.
+    priv last_raced: Option<(u64, std.json.Value)> = .None,
+    /// The classifier's request, and the turn it is about.
+    priv asking: Option<(u64, u64)> = .None,
+    /// The turn a race starts for.
+    priv raced: Option<u64> = .None,
+    /// The turn to delegate early.
+    priv early: Option<(u64, str)> = .None,
+}
+
+priv fn PredictiveDelegation.new<C: pipecat.classifiers.Backend>(move backend: C, tool_description: str) -> PredictiveDelegation<C> {
+    PredictiveDelegation<C> {
+        classifier: pipecat.classifiers.Classifier.new(move backend),
+        question: .YesNo(pipecat.classifiers.YesNoQuestion {
+            instructions: .Str("Does the user's latest message need to be handed to the assistant's backend now? The handoff works like this: $tool_description"),
+            no: .Some(.Str("The assistant's instructions say not to hand this message to the backend.")),
+        }),
+    }
+}
+
+priv fn PredictiveDelegation.cancel<C: pipecat.classifiers.Backend>(mut p: PredictiveDelegation<C>, mut ctx: pipecat.Ctx) {
+    if p.asking is .Some(a) { p.classifier.cancel(a.0, mut ctx) }
+    p.asking = .None
+    p.early = .None
+}
+
+/// Whether a context asks for a reply to a user message that hasn't been raced yet.
+priv fn PredictiveDelegation.should_race<C: pipecat.classifiers.Backend>(mut p: PredictiveDelegation<C>, f: pipecat.LLMContextFrame) -> bool {
+    let n = f.context.messages.len()
+    if f.speculation || p.filtering || n == 0 { return false }
+    let last = f.context.messages[n - 1]
+    if pipecat.context.is_specific(last) || !pipecat.context.field_is(last, "role", "user") { return false }
+    if p.last_raced is .Some(r) && r.0 == n && pipecat.context.values_equal(r.1, last) { return false }
+    p.last_raced = .Some((n, last.clone()))
+    true
+}
+
+priv fn PredictiveDelegation.take_reply<C: pipecat.classifiers.Backend>(mut p: PredictiveDelegation<C>, reply: pipecat.classifiers.ClassifierReply, mut ctx: pipecat.Ctx) {
+    if !reply.metrics.is_empty() { ctx.down(.Metrics(pipecat.MetricsFrame { data: reply.metrics.clone() })) }
+    let .Some(a) = p.asking else { return }
+    if a.0 != reply.id { return }
+    p.asking = .None
+    try {
+        // A classifier that fails leaves the turn to the frontend.
+        let result = reply.answers()?.yes_no("needs_backend")?
+        if result.probability >= PREDICTION_THRESHOLD { p.early = .Some((a.1, "early_delegation_${pipecat.workers.hex_u64(ctx.next_id())}")) }
+    } catch { _ => {} }
+}
+
+/// The conversation's latest messages, as speaker and text. Ports `_render_for_classifier`.
+fn render_for_classifier(messages: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let suffix = "\n\n$BACKEND_MESSAGE_RELAY_INSTRUCTION"
+    for m in messages {
+        if pipecat.context.is_specific(m) { continue }
+        let content = pipecat.context.str_field(m, "content")
+        if pipecat.context.field_is(m, "role", "user") {
+            if content is .Some(text) { out.push(pipecat.context.object_value([("speaker", .Str("user")), ("text", .Str(text.to_owned()))])) }
+        } else if pipecat.context.field_is(m, "role", "assistant") {
+            if content is .Some(text) && !text.is_empty() { out.push(pipecat.context.object_value([("speaker", .Str("assistant")), ("text", .Str(text.to_owned()))])) }
+            let calls = m.get("tool_calls") catch { _ => .Null }
+            for i in 0..calls.len() {
+                let function = (calls.at(i) ?? .Null).get("function") catch { _ => .Null }
+                if pipecat.context.field_is(function, "name", DELEGATE_TOOL_NAME) {
+                    out.push(pipecat.context.object_value([("speaker", .Str("assistant")), ("action", .Str("handed the request to the backend"))]))
+                }
+            }
+        } else if is_backend_message(m) && content is .Some(text) {
+            let end = if text.ends_with(suffix) { text.len() - suffix.len() } else { text.len() }
+            out.push(pipecat.context.object_value([("speaker", .Str("backend")), ("text", .Str(text[0..end].clone()))]))
+        }
+    }
+    let from = if out.len() > PREDICTION_HISTORY_LENGTH { out.len() - PREDICTION_HISTORY_LENGTH } else { 0 }
+    pipecat.context.list_value([x.clone() for x in out[from..out.len()]])
+}
+
+impl<C: pipecat.classifiers.Backend> pipecat.Processor for PredictiveDelegation<C> {
+    fn name(p: PredictiveDelegation<C>) -> str { "PredictiveDelegation" }
+    fn setup(mut p: PredictiveDelegation<C>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { p.classifier.setup(mut ctx) }
+    fn process(mut p: PredictiveDelegation<C>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.is_a(.Interruption) || frame.is_a(.UserStartedSpeaking) { p.cancel(mut ctx) }
+        if frame.is_a(.End) || frame.is_a(.Cancel) {
+            p.cancel(mut ctx)
+            p.classifier.stop(mut ctx)
+        }
+        if dir == .Downstream && frame.kind is .LLMContext(f) && p.should_race(f) {
+            p.cancel(mut ctx)
+            let turn = frame.meta.id
+            p.raced = .Some(turn)
+            let state = pipecat.context.object_value([("assistant", .Str(p.instruction.clone())), ("conversation", render_for_classifier(f.context.messages))])
+            ctx.push(move frame, dir)
+            let asked: Option<u64> = .None
+            try { asked = .Some(p.classifier.ask(state, [("needs_backend", p.question.clone())], [], mut ctx)?) } catch { _ => {} }
+            if asked is .Some(id) { p.asking = .Some((id, turn)) }
+            return
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: PredictiveDelegation<C>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if p.classifier.on_io(move event, mut ctx) is .Some(reply) { p.take_reply(reply, mut ctx) }
+    }
+    fn on_timer(mut p: PredictiveDelegation<C>, mut ctx: pipecat.Ctx) { for reply in p.classifier.on_timer(mut ctx) { p.take_reply(reply, mut ctx) } }
+    fn deadline(p: PredictiveDelegation<C>) -> Option<u64> { p.classifier.deadline() }
+}
+
+/// The classifier of an `LLMWithBackend` without predictive delegation, which nobody asks.
+@derive(Copy) pub struct NoClassifier {}
+
+impl pipecat.classifiers.Backend for NoClassifier {
+    fn class_name(b: NoClassifier) -> str { "NoClassifier" }
+    fn model(b: NoClassifier) -> Option<str> { .None }
+    fn supports(b: NoClassifier) -> pipecat.classifiers.Supports { pipecat.classifiers.Supports {} }
+    fn ask(mut b: NoClassifier, name: str, id: u64, state: std.json.Value, move questions: Vec<(str, pipecat.classifiers.Question)>, inputs: Vec<pipecat.classifiers.Input>, mut ctx: pipecat.Ctx) fails { pipecat.classifiers.ClassifierError } {
+        fail pipecat.classifiers.ClassifierError { message: "there is no classifier" }
+    }
+    fn on_io(mut b: NoClassifier, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<pipecat.classifiers.Reply> { .None }
+    fn on_timer(mut b: NoClassifier, mut ctx: pipecat.Ctx) -> Vec<pipecat.classifiers.Reply> { [] }
+    fn deadline(b: NoClassifier) -> Option<u64> { .None }
+    fn cancel(mut b: NoClassifier, id: u64, mut ctx: pipecat.Ctx) {}
+    fn stop(mut b: NoClassifier, mut ctx: pipecat.Ctx) {}
+}
+
+// The service
+
+/// An LLM service with a backend: a stage that stands where an LLM does. The frontend talks with the user and calls
+/// `delegate` when a request needs the backend, whose answers join the conversation as they come. Ports
+/// `LLMWithBackend`.
+///
+/// The worker it runs in needs a `BackendLink` as its behaviour, with the connector this was built from.
+pub struct LLMWithBackend<D, H, E, C> {
+    priv stage: Inlet<pipecat.Chain<pipecat.Node<Maybe<PredictiveDelegation<C>>>, pipecat.Node<pipecat.extensions.ExtendedLLM<D, H, FrontendExtension<E>>>>>,
+}
+
+/// Pair `frontend` with the backend of `connector`. `factory` builds the extensions that settings bring at run time,
+/// such as `standard_frontend_extension`. Give a `classifier` for predictive delegation, or `NoClassifier` in `.None`.
+pub fn LLMWithBackend.new<D: pipecat.llm.Dialect + std.Storable, H: pipecat.llm.ToolHandler + std.Storable, E: pipecat.extensions.LLMExtension + std.Storable, C: pipecat.classifiers.Backend + std.Storable>(
+    move frontend: pipecat.llm.LLMService<D, H>, factory: fn(move std.json.Value) -> Option<FrontendExtension<E>>, connector: BackendConnector, move classifier: Option<C>,
+) -> LLMWithBackend<D, H, E, C> fails { ConnectorError } {
+    let llm = pipecat.extensions.ExtendedLLM.new(move frontend, factory)
+    let front: Vec<PredictiveDelegation<C>> = []
+    if move classifier is .Some(backend) {
+        if connector.frontend_kind.user_transcript_can_arrive_after_turn_end() {
+            fail ConnectorError { message: "Predictive delegation needs a frontend that takes the user's turn as text: one that hears the user's audio itself replies before the turn's transcript reaches its context, so there is no turn to classify in time." }
+        }
+        if connector.request_strategy.delegate_needs_arguments {
+            fail ConnectorError { message: "Predictive delegation makes its delegate call with no arguments, which ${connector.request_strategy.name} can't build a request from. Use a strategy that needs none, such as TranscriptBackendRequestStrategy." }
+        }
+        front.push(PredictiveDelegation.new(move backend, connector.request_strategy.tool_description))
+        let _ = llm.attach(FrontendExtension<E> { pairing: [], race: [DelegationRace {}], own: [] }) catch { e => fail ConnectorError { message: e.message() } }
+    }
+    let pairing = BackendPairing { instruction: connector.frontend_instruction(), tools: [connector.tool()] }
+    let _ = llm.attach(FrontendExtension<E> { pairing: [move pairing], race: [], own: [] }) catch { e => fail ConnectorError { message: e.message() } }
+    let maybe = Maybe<PredictiveDelegation<C>> { inner: move front, label: "LLMWithBackend" }
+    LLMWithBackend<D, H, E, C> { stage: inlet(pipecat.chain(pipecat.Node.new(move maybe), pipecat.Node.new(move llm))) }
+}
+
+/// Add an extension of the application's own before the pipeline runs.
+pub fn LLMWithBackend.attach<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: pipecat.extensions.LLMExtension + std.Storable, C: pipecat.classifiers.Backend>(
+    mut s: LLMWithBackend<D, H, E, C>, move extension: E,
+) fails { pipecat.extensions.DuplicateExtension } { let _ = s.stage.stage.second.inner.attach(frontend_extension(move extension))? }
+
+/// The frontend service.
+pub fn LLMWithBackend.frontend<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: pipecat.extensions.LLMExtension + std.Storable, C: pipecat.classifiers.Backend>(
+    s: LLMWithBackend<D, H, E, C>,
+) -> view pipecat.llm.LLMService<D, H> { s.stage.stage.second.inner.llm }
+
+/// The predictive delegation in front of the frontend, if there is one.
+pub fn LLMWithBackend.predictive_delegation<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: pipecat.extensions.LLMExtension + std.Storable, C: pipecat.classifiers.Backend>(
+    s: LLMWithBackend<D, H, E, C>,
+) -> view Vec<PredictiveDelegation<C>> { s.stage.stage.first.inner.inner }
+
+/// Tell predictive delegation how the frontend is set up.
+priv fn LLMWithBackend.look<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: pipecat.extensions.LLMExtension + std.Storable, C: pipecat.classifiers.Backend>(mut s: LLMWithBackend<D, H, E, C>) {
+    if s.stage.stage.first.inner.inner.is_empty() { return }
+    let instruction = s.stage.stage.second.inner.llm.system_instruction() ?? ""
+    let filtering = s.stage.stage.second.inner.extensions().any({ e => e.kind() == pipecat.turns.LLM_TURN_COMPLETION_EXTENSION })
+    s.stage.stage.first.inner.inner[0].instruction = move instruction
+    s.stage.stage.first.inner.inner[0].filtering = filtering
+}
+
+/// Take the news of predictive delegation to the race inside the frontend.
+priv fn LLMWithBackend.pass_race<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: pipecat.extensions.LLMExtension + std.Storable, C: pipecat.classifiers.Backend>(mut s: LLMWithBackend<D, H, E, C>) {
+    if s.stage.stage.first.inner.inner.is_empty() { return }
+    if move s.stage.stage.first.inner.inner[0].raced.take() is .Some(turn) {
+        s.stage.stage.second.inner.change_extensions({ mut list, move turn => start_race(mut list, turn) }, turn)
+    }
+    if move s.stage.stage.first.inner.inner[0].early.take() is .Some(early) {
+        s.stage.stage.second.inner.change_extensions({ mut list, move early => delegate_early(mut list, early) }, move early)
+    }
+}
+
+priv fn start_race<E>(mut list: Vec<FrontendExtension<E>>, turn: u64) { for i in 0..list.len() { for r in mut list[i].race { r.start(turn) } } }
+
+priv fn delegate_early<E>(mut list: Vec<FrontendExtension<E>>, early: (u64, str)) {
+    for i in 0..list.len() { for r in mut list[i].race { if r.turn == early.0 { r.early = .Some(early.1.clone()) } } }
+}
+
+priv fn take_delegated<E>(mut list: Vec<FrontendExtension<E>>) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for i in 0..list.len() {
+        for p in mut list[i].pairing { for (call, context) in move std.mem.take(mut p.calls) { out.push(.Delegated { call, context }) } }
+        for p in mut list[i].pairing { for tool_call_id in move std.mem.take(mut p.cancelled) { out.push(.DelegationCancelled { tool_call_id }) } }
+    }
+    out
+}
+
+priv fn ask_pairing<E>(mut list: Vec<FrontendExtension<E>>, move act: FrontendAct) { for i in 0..list.len() { for p in mut list[i].pairing { p.acts.push(act.clone()) } } }
+
+impl<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: pipecat.extensions.LLMExtension + std.Storable, C: pipecat.classifiers.Backend> HostedStage for LLMWithBackend<D, H, E, C> {
+    fn note(mut s: LLMWithBackend<D, H, E, C>, note: StageNote) {
+        if note is .Frontend(act) {
+            s.stage.stage.second.inner.change_extensions({ mut list, move act => ask_pairing(mut list, move act) }, act.clone())
+        } else { s.stage.note(note) }
+    }
+    fn take_added(mut s: LLMWithBackend<D, H, E, C>) -> Vec<std.json.Value> { s.stage.take_added() }
+    fn take_turns(mut s: LLMWithBackend<D, H, E, C>) -> Vec<Seen> {
+        s.stage.stage.second.inner.change_extensions({ mut list, move _x => take_delegated(mut list) }, true)
+    }
+}
+
+impl<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: pipecat.extensions.LLMExtension + std.Storable, C: pipecat.classifiers.Backend> pipecat.Stage for LLMWithBackend<D, H, E, C> {
+    fn assign(mut s: LLMWithBackend<D, H, E, C>, next: u64) -> u64 { s.stage.assign(next) }
+    fn entry(s: LLMWithBackend<D, H, E, C>, dir: pipecat.Direction) -> str { s.stage.entry(dir) }
+    fn feed(mut s: LLMWithBackend<D, H, E, C>, move frame: pipecat.Frame, dir: pipecat.Direction) {
+        if frame.is_a(.LLMContext) { s.look() }
+        s.stage.feed(move frame, dir)
+    }
+    fn setup(mut s: LLMWithBackend<D, H, E, C>, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) { s.stage.setup(setup, mut ctx, mut edges) }
+    fn draining(s: LLMWithBackend<D, H, E, C>) -> bool { s.stage.draining() }
+    fn take_in(mut s: LLMWithBackend<D, H, E, C>) { s.stage.take_in() }
+    fn step(mut s: LLMWithBackend<D, H, E, C>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let ran = s.stage.step(system, mut ctx, mut edges)
+        s.pass_race()
+        ran
+    }
+    fn tick(mut s: LLMWithBackend<D, H, E, C>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let ran = s.stage.tick(mut ctx, mut edges)
+        s.pass_race()
+        ran
+    }
+    fn deadline(s: LLMWithBackend<D, H, E, C>) -> Option<u64> { s.stage.deadline() }
+    fn deliver(mut s: LLMWithBackend<D, H, E, C>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        let left = s.stage.deliver(node, move event, mut ctx, mut edges)
+        s.pass_race()
+        left
+    }
+}

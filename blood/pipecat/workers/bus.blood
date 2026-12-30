@@ -1,0 +1,175 @@
+/// Port of `pipecat.bus.bus`, `bus.queue`, `bus.subscriber` and `bus.local.async_queue`.
+namespace pipecat.workers
+
+/// Upstream `BusMessageQueue`: system messages first, and arrival order within each kind.
+pub struct BusMessageQueue { priv high: std.VecDeque<BusMessage>, priv low: std.VecDeque<BusMessage> }
+
+pub fn BusMessageQueue.new() -> BusMessageQueue {
+    BusMessageQueue { high: std.VecDeque.new<BusMessage>(), low: std.VecDeque.new<BusMessage>() }
+}
+
+pub fn BusMessageQueue.put(mut q: BusMessageQueue, move message: BusMessage) {
+    if message.is_system() { q.high.push_back(move message) } else { q.low.push_back(move message) }
+}
+
+pub fn BusMessageQueue.get(mut q: BusMessageQueue) -> Option<BusMessage> {
+    if q.high.pop_front() is .Some(m) { return .Some(move m) }
+    q.low.pop_front()
+}
+
+pub fn BusMessageQueue.len(q: BusMessageQueue) -> u64 { q.high.len() + q.low.len() }
+
+/// One subscriber: messages wait in `queue` to be routed, then data messages wait their turn in `data`.
+priv struct BusSubscription { name: str, queue: BusMessageQueue, data: std.VecDeque<BusMessage> }
+
+/// Upstream `WorkerBus`. A local bus is upstream's `AsyncQueueBus`. A network bus keeps what it publishes in an
+/// outbox for `RedisBus` or `PgmqBus` to carry, and gets everyone's messages, its own included, back through
+/// `on_message_received`.
+pub struct WorkerBus {
+    priv subscriptions: Vec<BusSubscription>,
+    priv running: bool,
+    priv network: bool,
+    priv outbox: Vec<BusMessage>,
+    priv last_id: u64,
+    priv counts: Map<str, u64>,
+    priv observed: bool,
+    priv sent: Vec<BusMessage>,
+    priv errors: Vec<BusError>,
+}
+
+/// A subscriber failed to handle a message. The bus records it and keeps delivering.
+@derive(Eq, Show) pub struct BusError { pub message: str }
+
+/// Upstream `BusSubscriber`, for `WorkerBus.dispatch`.
+pub trait BusSubscriber {
+    /// Its unique name on the bus.
+    fn name(s: Self) -> str
+    /// Checked before every delivery. False drops the message for this subscriber alone.
+    fn accepts_bus_message(s: Self, message: BusMessage) -> bool { true }
+    /// True while it is still working on its last data message. System messages reach it all the same.
+    fn busy(s: Self) -> bool { false }
+    fn on_bus_message(mut s: Self, move message: BusMessage, mut bus: WorkerBus) fails { BusError }
+}
+
+/// An in-process bus.
+pub fn WorkerBus.local() -> WorkerBus {
+    WorkerBus {
+        subscriptions: [], running: false, network: false, outbox: [], last_id: 0, counts: Map.new(),
+        observed: false, sent: [], errors: [],
+    }
+}
+
+/// A bus whose messages travel through a network transport.
+pub fn WorkerBus.networked() -> WorkerBus {
+    let bus = WorkerBus.local()
+    bus.network = true
+    bus
+}
+
+pub fn WorkerBus.start(mut b: WorkerBus) { b.running = true }
+
+/// Stop delivering. Messages still queue up, for a later `start`.
+pub fn WorkerBus.stop(mut b: WorkerBus) { b.running = false }
+
+pub fn WorkerBus.is_running(b: WorkerBus) -> bool { b.running }
+
+pub fn WorkerBus.is_networked(b: WorkerBus) -> bool { b.network }
+
+/// Keep a copy of every message sent, for `take_sent`.
+pub fn WorkerBus.observe(mut b: WorkerBus, on: bool) { b.observed = on }
+
+pub fn WorkerBus.take_sent(mut b: WorkerBus) -> Vec<BusMessage> { std.mem.take(mut b.sent) }
+
+pub fn WorkerBus.take_errors(mut b: WorkerBus) -> Vec<BusError> { std.mem.take(mut b.errors) }
+
+priv fn WorkerBus.position(b: WorkerBus, name: str) -> Option<u64> {
+    for i in 0..b.subscriptions.len() {
+        if b.subscriptions[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Register a subscriber by name. Subscribing again does nothing.
+pub fn WorkerBus.subscribe(mut b: WorkerBus, name: str) {
+    if b.position(name).is_some() { return }
+    b.subscriptions.push(BusSubscription {
+        name: name.clone(), queue: BusMessageQueue.new(), data: std.VecDeque.new<BusMessage>(),
+    })
+}
+
+/// Remove a subscriber and everything queued for it.
+pub fn WorkerBus.unsubscribe(mut b: WorkerBus, name: str) {
+    if b.position(name) is .Some(i) { let _ = b.subscriptions.try_remove(i) }
+}
+
+pub fn WorkerBus.subscribers(b: WorkerBus) -> Vec<str> { [s.name.clone() for s in b.subscriptions] }
+
+/// Send a message, giving it its id and name if it has none. On a network bus it goes to the outbox, unless its
+/// class is local-only.
+pub fn WorkerBus.send(mut b: WorkerBus, move message: BusMessage) {
+    if message.id == 0 {
+        b.last_id += 1
+        message.id = b.last_id
+        let class = message.body.class_name()
+        let count = b.counts.lookup(class) ?? 0
+        message.name = "$class#$count"
+        b.counts.insert(move class, count + 1)
+    }
+    if b.observed { b.sent.push(message.clone()) }
+    if b.network && !message.is_local() { b.outbox.push(move message) } else { b.on_message_received(message) }
+}
+
+/// Messages a network bus has yet to publish.
+pub fn WorkerBus.take_outbox(mut b: WorkerBus) -> Vec<BusMessage> { std.mem.take(mut b.outbox) }
+
+/// Queue a message for every subscriber.
+pub fn WorkerBus.on_message_received(mut b: WorkerBus, message: BusMessage) {
+    for sub in mut b.subscriptions { sub.queue.put(message.clone()) }
+}
+
+/// Upstream's router task: hand over the next system message `accepts` lets through, moving the data messages it
+/// lets through to the data queue on the way. `.None` once everything is routed.
+pub fn WorkerBus.route(mut b: WorkerBus, name: str, accepts: BusMessage -> bool) -> Option<BusMessage> {
+    if !b.running { return .None }
+    let .Some(i) = b.position(name) else { return .None }
+    while b.subscriptions[i].queue.get() is .Some(m) {
+        if !accepts(m) { continue }
+        if m.is_system() { return .Some(move m) }
+        b.subscriptions[i].data.push_back(move m)
+    }
+    .None
+}
+
+/// How many routed data messages wait for a subscriber.
+pub fn WorkerBus.data_len(b: WorkerBus, name: str) -> u64 {
+    if b.position(name) is .Some(i) { b.subscriptions[i].data.len() } else { 0 }
+}
+
+/// Upstream's data task: the next routed data message `accepts` still lets through.
+pub fn WorkerBus.next_data(mut b: WorkerBus, name: str, accepts: BusMessage -> bool) -> Option<BusMessage> {
+    if !b.running { return .None }
+    let .Some(i) = b.position(name) else { return .None }
+    while b.subscriptions[i].data.pop_front() is .Some(m) {
+        if accepts(m) { return .Some(move m) }
+    }
+    .None
+}
+
+/// Deliver to one subscriber: every waiting system message, then one data message unless it is busy. False when
+/// there was nothing to deliver.
+pub fn WorkerBus.dispatch<S: BusSubscriber>(mut b: WorkerBus, mut sub: S) -> bool {
+    let name = sub.name()
+    let delivered = false
+    while b.route(name, { m => sub.accepts_bus_message(m) }) is .Some(m) {
+        b.hand_over(mut sub, move m)
+        delivered = true
+    }
+    if sub.busy() { return delivered }
+    let .Some(m) = b.next_data(name, { m => sub.accepts_bus_message(m) }) else { return delivered }
+    b.hand_over(mut sub, move m)
+    true
+}
+
+priv fn WorkerBus.hand_over<S: BusSubscriber>(mut b: WorkerBus, mut sub: S, move message: BusMessage) {
+    try { sub.on_bus_message(move message, mut b)? } catch { e => b.errors.push(move e) }
+}

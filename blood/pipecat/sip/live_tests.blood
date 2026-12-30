@@ -1,0 +1,418 @@
+/// Calls over real sockets on 127.0.0.1. The other end is `tools/oracle/sip_peer.py`: upstream's own SIP connection when
+/// `PIPECAT_SIP_PYTHON` names a Python with upstream and `baresip-python`, else a small endpoint of the script's own,
+/// which speaks no SRTP or TCP. `STATUS.md` has the details.
+namespace pipecat.sip
+
+priv const LIMIT: u64 = 15 * SEC
+
+priv fn sip_peer(mode: str, options: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Env.var("PIPECAT_SIP_PYTHON") ?? "python3")
+    for a in ["tools/oracle/sip_peer.py", mode.clone(), options.clone()] { std.sys.arg(mut cmd, a) }
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Inherit
+    std.sys.spawn_io(cmd, how)?
+}
+
+/// One line of JSON from the peer.
+priv fn report(mut c: std.sys.IoChild) -> std.json.Value {
+    let out = std.bytes.Bytes.new()
+    while !(out.to_str() ?? "").contains("\n") { if (c.read_stdout_within(mut out, LIMIT) ?? 0) == 0 { break } }
+    std.json.decode<std.json.Value>(out.to_str() ?? "") ?? .Null
+}
+
+priv fn number(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
+priv fn shown(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(n) { n.encode() } else { "" } }
+
+priv fn seed() -> Vec<u8> needs { std.sys.Random } { std.sys.Random.bytes(32) ?? [] }
+
+/// A port that is free for UDP and TCP, below those the system hands out. Upstream takes the next one as well.
+priv fn free_port() -> u64 needs { std.sys.Net, std.sys.Random } {
+    for _ in 0..50 {
+        let dice = std.sys.Random.bytes(2) ?? [0, 0]
+        let port = 22_000 + (dice[0].to_u64() << 8 | dice[1].to_u64()) % 5_000 * 2
+        let at = std.sys.SocketAddr.localhost(port.to_u16())
+        let udp = std.sys.bind_udp(at) catch { _ => continue }
+        std.sys.Net.close_quiet(move udp)
+        let tcp = std.sys.Net.listen(at, std.sys.ListenOptions {}) catch { _ => continue }
+        std.sys.Net.close_quiet(move tcp)
+        return port
+    }
+    0
+}
+
+priv fn loopback(user: str) -> SipConfig { SipConfig { user: user.clone(), domain: "127.0.0.1", reg_interval: 0, net_interface: .Some("127.0.0.1") } }
+
+/// A stack with its sockets, and what it reported.
+priv struct Desk { stack: SipStack, net: SipSockets, told: Vec<str> = [], heard: Vec<u8> = [] }
+
+priv fn Desk.open(move config: SipConfig) -> Desk needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { SipError } {
+    let (transport, port) = (config.transport, config.sip_port ?? 0)
+    let stack = SipStack.new(move config, seed())?
+    let _ = stack.connect(true)
+    Desk { stack: move stack, net: SipSockets.open(transport, port, "127.0.0.1")? }
+}
+
+priv fn Desk.close(move d: Desk) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Desk { net, .. } = move d
+    net.close()
+}
+
+priv fn Desk.turn(mut d: Desk, dns: pipecat.live.Resolver, ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { SipError } {
+    d.stack.turn(mut d.net, dns, ns)?
+    for e in move d.stack.take_events() { d.told.push(event_name(e)) }
+    d.heard.push_bytes(d.stack.read_audio(0, 1_000_000).view_of())
+}
+
+/// Until an event with this name has been reported.
+priv fn Desk.until(mut d: Desk, dns: pipecat.live.Resolver, name: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { SipError } {
+    let give_up = std.sys.Clock.now() + LIMIT
+    while std.sys.Clock.now() < give_up {
+        if d.told.any({ t => t.starts_with(name) }) { return true }
+        d.turn(dns, 20 * T_MS)?
+    }
+    false
+}
+
+priv fn Desk.pass(mut d: Desk, dns: pipecat.live.Resolver, ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { SipError } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until { d.turn(dns, 20 * T_MS)? }
+}
+
+/// 300 ms of a 1000 Hz sine, which the peer looks for.
+priv fn sine(rate: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..rate * 3 / 10 { pipecat.audio.push_sample(mut out, (std.f64.sin(6.283185307179586 * 1000.0 * i.to_f64() / rate.to_f64()) * 9000.0).round().to_i16()) }
+    out
+}
+
+test "we call upstream: audio, digits, hold and the end" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        for (codec, secure, tcp) in [("PCMU", false, false), ("PCMA", true, false), ("L16", false, true)] {
+            let port = free_port()
+            let options = r#"{"port": @P, "digits": "5#", "srtp": @S, "transport": "@T", "codecs": ["PCMU/8000/1", "PCMA/8000/1", "L16/16000/1"]}"#
+                .replace("@P", "$port").replace("@S", "$secure").replace("@T", if tcp { "tcp" } else { "udp" })
+            let peer = sip_peer("callee", options)?
+            defer peer.abort()
+            let whole = shown(report(mut peer), "stack") == "\"upstream\""
+            let dns = pipecat.live.Resolver.in_place()
+            defer dns.release()
+            let config = loopback("bot")
+            if whole {
+                config.audio_codecs = [Codec.parse(if codec == "L16" { "L16/16000/1" } else { "$codec/8000/1" })?]
+                if secure { config.media_encryption = .Srtp }
+                if tcp { config.transport = .Tcp }
+            }
+            let d = Desk.open(move config)?
+            defer d.close()
+            assert d.until(dns, "connected")?
+            let _ = d.stack.dial(0, "sip:peer@127.0.0.1:$port", [pipecat.Header { name: "X-Case", value: "42" }], .None)?
+            assert d.until(dns, "established")?
+            let info = d.stack.audio_info(0) ?? AudioInfo {}
+            assert info.sample_rate == if whole && codec == "L16" { 16_000 } else { 8_000 }
+            assert d.stack.media_encrypted(0) == (whole && secure)
+            // A digit takes the place of audio, so one after the other.
+            d.stack.send_dtmf(0, "12#")?
+            d.pass(dns, 900 * T_MS)?
+            let _ = d.stack.write_audio(0, sine(info.sample_rate).view_of())
+            assert d.until(dns, "dtmf(#)")?
+            d.pass(dns, 500 * T_MS)?
+            d.stack.set_hold(0, true)?
+            d.pass(dns, 200 * T_MS)?
+            d.stack.set_hold(0, false)?
+            d.pass(dns, 200 * T_MS)?
+            d.stack.hangup(0)?
+            assert d.until(dns, "closed")?
+            let seen = report(mut peer)
+            assert shown(seen, "digits") == "\"12#\""
+            assert shown(seen, "holds") == "[true,false]"
+            assert shown(seen, "headers") == r#"{"X-Case":"42"}"#
+            assert shown(seen, "encrypted") == "${whole && secure}"
+            assert shown(seen, "reason") == "\"Connection reset by peer [104]\""
+            // What the peer heard is our sine, all of it.
+            assert number(seen, "share") >= 95
+            assert number(seen, "loud") > 8_500 && number(seen, "loud") < 9_500
+            assert number(seen, "talked_ms") >= 280
+            let loud = loudest(d.heard)
+            assert loud > 8_500 && loud < 9_500
+            assert std.text.join([t.clone() for t in d.told if t.starts_with("dtmf")], " ") == "dtmf(5) dtmf(#)"
+        }
+    }
+}
+
+test "upstream calls us" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        for secure in [false, true] {
+            let dns = pipecat.live.Resolver.in_place()
+            defer dns.release()
+            let config = SipConfig { sip_port: .Some(free_port()), expose_headers: ["X-Case"], ..loopback("bot") }
+            let ours = config.sip_port ?? 0
+            let d = Desk.open(move config)?
+            defer d.close()
+            assert d.until(dns, "connected")?
+            let options = r#"{"port": @P, "to": @O, "digits": "90", "srtp": @S, "talk": 1200, "codecs": ["PCMU/8000/1"]}"#
+                .replace("@P", "${free_port()}").replace("@O", "$ours").replace("@S", "$secure")
+            let peer = sip_peer("caller", options)?
+            defer peer.abort()
+            let whole = shown(report(mut peer), "stack") == "\"upstream\""
+            assert d.until(dns, "incoming")?
+            let data = d.stack.call_data(0)
+            assert data.sip_headers == [("X-Case", "7")]
+            // Upstream misses an answer that comes before its `dial` has returned.
+            d.pass(dns, 50 * T_MS)?
+            d.stack.answer(0)?
+            assert d.until(dns, "established")?
+            assert d.stack.media_encrypted(0) == (whole && secure)
+            let _ = d.stack.write_audio(0, sine((d.stack.audio_info(0) ?? AudioInfo {}).sample_rate).view_of())
+            assert d.until(dns, "closed")?
+            d.pass(dns, 50 * T_MS)?
+            let seen = report(mut peer)
+            assert shown(seen, "reason") == "\"Rejected by user\""
+            assert number(seen, "share") >= 95
+            assert loudest(d.heard) > 8_500
+            assert std.text.join([t.clone() for t in d.told if t.starts_with("dtmf")], " ") == "dtmf(9) dtmf(0)"
+        }
+    }
+}
+
+test "a refusal, and nobody there" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let port = free_port()
+        let peer = sip_peer("callee", r#"{"port": @P, "reject": 486}"#.replace("@P", "$port"))?
+        defer peer.abort()
+        let _ = report(mut peer)
+        let dns = pipecat.live.Resolver.in_place()
+        defer dns.release()
+        let d = Desk.open(loopback("bot"))?
+        defer d.close()
+        assert d.until(dns, "connected")?
+        let _ = d.stack.dial(0, "sip:peer@127.0.0.1:$port", [], .None)?
+        assert d.until(dns, "closed")?
+        assert d.told.any({ t => t.starts_with("failed") })
+        // TCP says at once that nobody is there.
+        d.told.clear()
+        let _ = d.stack.dial(0, "sip:peer@127.0.0.1:${free_port()};transport=tcp", [], .None)?
+        assert d.until(dns, "closed")?
+        // And a second endpoint cannot have the port of the first.
+        let first = Desk.open(SipConfig { sip_port: .Some(free_port()), ..loopback("a") })?
+        defer first.close()
+        assert first.until(dns, "connected")?
+        let second = Desk.open(SipConfig { sip_port: first.stack.config.sip_port, ..loopback("b") })?
+        defer second.close()
+        second.turn(dns, 0)?
+        assert second.told.len() == 1 && second.told[0].starts_with("connect_failed(could not listen for SIP")
+    }
+}
+
+/// Upstream documents `sip_port` as "for inbound calls over UDP and TCP", whatever the account's transport is.
+test "calls come in over UDP and TCP on one port" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let dns = pipecat.live.Resolver.in_place()
+        defer dns.release()
+        for (ours, theirs) in [(SipTransportKind.Udp, SipTransportKind.Tcp), (.Tcp, .Udp)] {
+            for port in [0u64, free_port()] {
+                let bot = Desk.open(SipConfig { transport: ours, sip_port: if port == 0 { .None } else { .Some(port) }, ..loopback("bot") })?
+                defer bot.close()
+                let caller = Desk.open(SipConfig { transport: theirs, ..loopback("caller") })?
+                defer caller.close()
+                for _ in 0..2 {
+                    bot.turn(dns, 0)?
+                    caller.turn(dns, 0)?
+                }
+                let _ = caller.stack.dial(0, "sip:bot@127.0.0.1:${bot.stack.port}", [], .None)?
+                let give_up = std.sys.Clock.now() + 3 * SEC
+                while std.sys.Clock.now() < give_up && !bot.stack.is_established(0) {
+                    bot.turn(dns, 2 * T_MS)?
+                    caller.turn(dns, 2 * T_MS)?
+                    if bot.stack.has_call(0) && !bot.stack.is_answered(0) { bot.stack.answer(0)? }
+                }
+                assert bot.stack.is_established(0)
+            }
+        }
+    }
+}
+
+/// Every name is this host.
+priv layer Here: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> { ["127.0.0.1"] }
+}
+
+test "registration over UDP, TCP and TLS, with digests that Python checks" {
+    provide { std.sys.Host, tls.Unaudited, http.HostLookup = Here } {
+        for algorithm in ["MD5", "SHA-256"] {
+            let options = r#"{"tls": ["testdata/live/server.pem", "testdata/live/server.key"], "algorithm": "@A"}"#.replace("@A", algorithm)
+            let server = sip_peer("registrar", options)?
+            defer server.abort()
+            let ports = report(mut server)
+            let dns = pipecat.live.Resolver.in_place()
+            defer dns.release()
+            for (name, transport) in [("udp", SipTransportKind.Udp), ("tcp", .Tcp), ("tls", .Tls)] {
+                let host = if name == "tls" { "localhost" } else { "127.0.0.1" }
+                let config = SipConfig { user: "1001", password: "secret", domain: "$host:${number(ports, name)}", transport, net_interface: .Some("127.0.0.1") }
+                let d = Desk.open(move config)?
+                defer d.close()
+                if name == "tls" { d.net.set_roots(tls.TrustStore.from_pem(std.sys.Fs.read("testdata/live/ca.pem") ?? []) ?? tls.TrustStore.new()) }
+                let _ = d.until(dns, "registered")?
+                assert std.text.join(d.told, " | ") == "registered(sip:1001@$host:${number(ports, name)}) | connected"
+                d.stack.disconnect(0)
+                let give_up = std.sys.Clock.now() + LIMIT
+                while !d.stack.is_over() && std.sys.Clock.now() < give_up { d.turn(dns, 20 * T_MS)? }
+                assert d.stack.is_over()
+            }
+            // A certificate nobody we trust has signed is refused.
+            let config = SipConfig { user: "1001", password: "secret", domain: "localhost:${number(ports, "tls")}", transport: .Tls, net_interface: .Some("127.0.0.1") }
+            let d = Desk.open(move config)?
+            defer d.close()
+            d.net.set_roots(tls.TrustStore.new())
+            assert d.until(dns, "connect_failed")?
+            server.close_stdin()
+            // Each registered and then removed itself.
+            let one = r#""challenged","accepted 240","accepted 0""#
+            assert shown(report(mut server), "log") == "[$one,$one,$one]"
+        }
+    }
+}
+
+/// Counts what a pipeline hears, and says something when the caller is there.
+priv struct Talker { loudest: i64 = 0, digits: str = "", connected: u64 = 0 }
+
+impl pipecat.Processor for Talker {
+    fn name(p: Talker) -> str { "Talker" }
+    fn process(mut p: Talker, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .InputAudioRaw(a) => p.loudest = std.num.max(p.loudest, loudest(a.audio)),
+            .InputDTMF(d) => if d.button is .Some(k) { p.digits = "${p.digits}$k" },
+            .ClientConnected(_) => {
+                p.connected += 1
+                ctx.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: sine(16_000), sample_rate: 16_000, num_channels: 1 }))
+            },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: Talker, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Talker, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: Talker) -> Option<u64> { .None }
+}
+
+test "a pipeline takes a call from upstream and hangs up when it ends" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let ours = free_port()
+        let config = SipConfig { sip_port: .Some(ours), ..loopback("bot") }
+        let media = pipecat.transports.Media<pipecat.transports.NoFilter, pipecat.transports.NoFilter, RingTone> { in_filter: .None, out_filter: .None, mixers: [] }
+        let stage = SipTransport.new(move config, seed(), SipOptions { auto_answer: false }, sip_params(), move media, .None, pipecat.Node.new(Talker {}))?
+        let r = SipRuntime.new(pipecat.live.Runtime.new(pipecat.Pipeline.new(move stage), pipecat.live.NetConfig {})?)?
+        defer { let _ = r.close() }
+        let (dns, sip_dns) = (pipecat.live.Resolver.in_place(), pipecat.live.Resolver.in_place())
+        defer dns.release()
+        defer sip_dns.release()
+        r.start(pipecat.Setup { audio_in_sample_rate: 16_000, audio_out_sample_rate: 16_000 })
+        for _ in 0..5 { let _ = r.turn(dns, sip_dns, 20 * T_MS)? }
+        let options = r#"{"port": @P, "to": @O, "digits": "90", "talk": 10000}"#.replace("@P", "${free_port()}").replace("@O", "$ours")
+        let peer = sip_peer("caller", options)?
+        defer peer.abort()
+        let _ = report(mut peer)
+        let give_up = std.sys.Clock.now() + LIMIT
+        while !r.runtime.pipeline.stage.phone().stack.has_call(0) && std.sys.Clock.now() < give_up { let _ = r.turn(dns, sip_dns, 20 * T_MS)? }
+        // Upstream misses an answer that comes before its `dial` has returned.
+        let soon = std.sys.Clock.now() + 50 * T_MS
+        while std.sys.Clock.now() < soon { let _ = r.turn(dns, sip_dns, 20 * T_MS)? }
+        r.runtime.pipeline.stage.answer()?
+        while r.runtime.pipeline.stage.nodes.second.first.inner.digits != "90" && std.sys.Clock.now() < give_up { let _ = r.turn(dns, sip_dns, 20 * T_MS)? }
+        let until = std.sys.Clock.now() + 500 * T_MS
+        while std.sys.Clock.now() < until { let _ = r.turn(dns, sip_dns, 20 * T_MS)? }
+        r.send(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream)
+        assert r.finish(dns, sip_dns, 10 * SEC)?
+        let bot = r.runtime.pipeline.stage.nodes.second.first.inner
+        assert bot.connected == 1 && bot.digits == "90"
+        assert bot.loudest > 8_000
+        let seen = report(mut peer)
+        assert shown(seen, "reason") == "\"Connection reset by peer [104]\""
+        assert number(seen, "loud") > 8_000
+        assert number(seen, "share") >= 95
+        assert number(seen, "talked_ms") >= 270
+        assert std.text.join([told(e) for e in r.runtime.pipeline.stage.take_events() if !(e is .Incoming { .. })], " | ").contains("dialin_connected | first_joined")
+    }
+}
+
+test "a SIP port that cannot accept a connection waits, and goes on when it can" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let s = SipSockets.open(.Tcp, 0, "127.0.0.1")?
+        let dns = pipecat.live.Resolver.in_place()
+        let port: u16 = 0
+        for a in s.take_arrivals() { if a is .Started { port: got } { port = got.to_u16() } }
+        let client: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        let child: Option<std.sys.IoChild> = try pipecat.live.starve()
+        let (hungry, after): (u64, u64) = (0, 0)
+        let until = std.sys.Clock.now() + 400_000_000
+        while std.sys.Clock.now() < until {
+            s.wait(dns, 100_000_000) ?? {}
+            hungry += 1
+        }
+        let accepted = false
+        while !accepted && after < 100 {
+            s.wait(dns, 20_000_000) ?? {}
+            after += 1
+            for a in s.take_arrivals() { accepted = accepted || a is .StreamAccepted { .. } }
+        }
+        let helped = child.is_some()
+        if move child is .Some(c) { c.abort() }
+        if move client is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        s.close()
+        dns.release()
+        assert helped && accepted
+        std.test.assert_eq("$hungry turns, so not in haste", hungry < 30, true)
+    }
+}
+
+/// Leave this process, which is this test's own, only `n` file descriptors.
+priv fn limit_descriptors(n: u64) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    for a in ["-c", "prlimit --pid $$PPID --nofile=$n:"] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.run_batch([move cmd], 1)?
+    assert out[0].status is .Code(0)
+}
+
+/// Connect until nothing is left to connect with. One is given back, and taken by a client that waits for us, so that no
+/// more can be accepted.
+priv fn crowd(port: u16) -> Vec<std.os.Fd> needs { std.sys.Net } {
+    let out = Vec.new_linear<std.os.Fd>()
+    while true {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return out }
+        out.push_linear(move fd)
+    }
+    out
+}
+
+@timeout(secs: 60) test "a server without descriptors left waits without work, and takes clients again" {
+    provide { std.sys.Host, tls.Unaudited } {
+        limit_descriptors(24)?
+        let port = free_port()
+        let net = SipSockets.open(.Tcp, port, "127.0.0.1")?
+        let dns = pipecat.live.Resolver.in_place()
+        let clients = crowd(port.to_u16())
+        assert clients.len_linear() > 5
+        let rounds: u64 = 0
+        let until = std.sys.Clock.now() + 500 * T_MS
+        while std.sys.Clock.now() < until {
+            net.wait(dns, 100 * T_MS) ?? {}
+            rounds += 1
+            net.arrivals.clear()
+        }
+        clients.drain_with { move c => std.sys.Net.close_quiet(move c) }
+        // It would have been thousands.
+        assert rounds < 40
+        // Those that waited are met, and seen to have gone.
+        let give_up = std.sys.Clock.now() + 20_000 * T_MS
+        let met = net.next_stream
+        while net.next_stream == met && std.sys.Clock.now() < give_up {
+            net.wait(dns, 100 * T_MS) ?? {}
+            net.arrivals.clear()
+        }
+        assert net.next_stream > met
+        net.close()
+        dns.release()
+    }
+}

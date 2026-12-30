@@ -1,0 +1,794 @@
+/// Azure Voice Live: speech recognition, a generative model and Azure's voices behind one realtime session.
+/// Ports `services/azure/voice_live/llm.py`.
+///
+/// The protocol descends from an early version of OpenAI's Realtime API, with other event names, a flat session and other
+/// rules on who cancels a response, so the service has its own core on `RealtimeBase` instead of a dialect. Azure's own
+/// deployments of OpenAI's models are another product: `pipecat.openai_realtime.AzureRealtime`.
+namespace pipecat.azure
+
+pub const DEFAULT_VOICE_LIVE_MODEL: str = "gpt-4o-mini"
+pub const VOICE_LIVE_API_VERSION: str = "2026-07-15"
+pub const DEFAULT_VOICE_LIVE_VOICE: str = "en-US-Ava:DragonHDLatestNeural"
+
+/// The models with which the API puts an item where the request says. With any other it goes to the end.
+const MODELS_THAT_INSERT: [str; 3] = ["gpt-realtime", "gpt-realtime-mini", "gpt-realtime-1.5"]
+
+pub struct VoiceLiveOptions {
+    /// The resource's address as the portal shows it, "https://<resource>.services.ai.azure.com", or a whole WebSocket URL.
+    pub endpoint: str,
+    /// Upstream calls a token provider for each connection. Here the application fetches the token, and keeps it fresh
+    /// with `set_token`.
+    pub auth: pipecat.openai_realtime.AzureAuth,
+    pub api_version: str = VOICE_LIVE_API_VERSION,
+    /// An object with `model`, `system_instruction`, `temperature` and `session_properties`, which is
+    /// `VoiceLiveSession.to_json()` and replaces the default session as a whole. Fields of a session may be given directly.
+    pub settings: std.json.Value = .Null,
+    pub name: str = "AzureVoiceLiveLLMService",
+    pub start_audio_paused: bool = false,
+    pub run_in_parallel: bool = true,
+    pub group_parallel_tools: bool = true,
+    pub function_call_timeout_secs: Option<f64> = .None,
+    /// Keep what `take_events` returns.
+    pub record_events: bool = false,
+}
+
+/// The audio of the answer that is playing.
+priv struct PlayingAudio { item_id: Option<str>, content_index: u64, start_ms: u64, size: u64 = 0 }
+
+/// What the service knows of one session. A new session starts with a new one.
+priv struct Session {
+    /// The provider has taken our configuration.
+    ready: bool = false,
+    run_when_ready: bool = false,
+    /// A response was asked for, and is not done.
+    in_flight: bool = false,
+    /// A response is owed as soon as the current one is done.
+    owed: bool = false,
+    /// The event that asked for a response the provider has yet to announce.
+    request_id: Option<str> = .None,
+    response_id: Option<str> = .None,
+    /// The cancelled response, which goes on streaming what it had.
+    interrupted_id: Option<str> = .None,
+    /// Cancelled before it was announced. Its id comes with `response.created`.
+    cancel_announced: bool = false,
+    /// The assistant's item of the response, while `LLMFullResponseEndFrame` is due.
+    assistant: Option<str> = .None,
+    playing: Option<PlayingAudio> = .None,
+    speaking: bool = false,
+    interim: str = "",
+    preroll: Vec<u8> = [],
+    /// Calls whose arguments are still coming, by id: their names.
+    pending_calls: Map<str, str> = Map.new<str, str>(),
+    /// Calls the provider waits for the result of. Only these can be answered with an output.
+    open_calls: std.Set<str> = std.Set.new<str>(),
+}
+
+/// The service without its context sync, whose target it is.
+pub struct VoiceLiveCore<H> {
+    pub base: pipecat.openai_realtime.RealtimeBase<H>,
+    pub adapter: AzureVoiceLiveAdapter = AzureVoiceLiveAdapter {},
+    priv options: VoiceLiveOptions,
+    /// The connection's address selects the model, so it stays as it was at the start.
+    priv model: str,
+    /// The session's own tools, for a context that has none.
+    priv tools: pipecat.context.ToolsSchema = pipecat.context.ToolsSchema {},
+    priv session: Session = Session {},
+    priv audio_paused: bool,
+    /// The provider's conversation does not hold the context yet.
+    priv needs_setup: bool = true,
+    priv preroll_secs: f64 = pipecat.openai_realtime.DEFAULT_PREROLL_SECS,
+    /// Items of ours that the provider has yet to confirm.
+    priv added: std.Set<str> = std.Set.new<str>(),
+    priv events: Vec<pipecat.openai_realtime.RealtimeEvent> = [],
+    priv outbox: Vec<std.json.Value> = [],
+    priv reset_wanted: bool = false,
+    priv warned_no_turn_frames: bool = false,
+    /// The pipeline's input rate and the rate the provider answers at, once known.
+    priv rates: Option<(u64, u64)> = .None,
+}
+
+/// A speech-to-speech service on Voice Live. `H` holds the application's functions.
+pub struct AzureVoiceLiveLLMService<H> { pub core: VoiceLiveCore<H>, pub sync: pipecat.context.RealtimeContextSync }
+
+/// The address of a resource's Voice Live. Ports `_build_base_url`.
+pub fn voice_live_url(endpoint: str) -> str {
+    let url = pipecat.context.python_strip(endpoint)
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        if url[0..url.floor_char_boundary(std.num.min(scheme.len(), url.len()))].lower() == scheme {
+            url = url[scheme.len()..].clone()
+            break
+        }
+    }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.contains("/voice-live/realtime") { "wss://$url" } else { "wss://$url/voice-live/realtime" }
+}
+
+/// A value of a query. Ports `urllib.parse.quote_plus`.
+priv fn quote_plus(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '~'
+        if plain { if b < 128 { out.push_byte(b) } } else if b == ' ' { out.push("+") } else { out.push("%${std.text.fmt_hex_u64(b.to_u64(), 2).upper()}") }
+    }
+    out
+}
+
+/// The settings of a frame, with the fields of a session among them moved to `session_properties`. Ports `from_mapping`.
+priv fn voice_live_settings(v: std.json.Value) -> pipecat.llm.LLMSettings {
+    let top = std.json.object()
+    let session: Vec<(str, std.json.Value)> = []
+    let whole: Option<std.json.Value> = .None
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = if keys[i] == "model_name" { "model" } else { keys[i].clone() }
+            if key == "session_properties" { whole = .Some(values[i].clone()) }
+            // A temperature of its own setting is copied into the session later.
+            else if key != "model" && key != "temperature" && VOICE_LIVE_FIELDS.any({ f => f == key }) { session.push((key, values[i].clone())) }
+            else { top.push(key, values[i]) }
+        }
+    }
+    if !session.is_empty() {
+        top.push("session_properties", normalize_voice_live(pipecat.context.object_value(move session)))
+    } else if whole is .Some(w) && !w.is_null() {
+        top.push("session_properties", normalize_voice_live(w))
+    }
+    pipecat.llm.LLMSettings.from_json(top.finish())
+}
+
+/// The session of a service that is given none.
+pub fn default_voice_live_session() -> VoiceLiveSession {
+    VoiceLiveSession {
+        modalities: ["text", "audio"], voice: .Some(.AzureStandard { name: DEFAULT_VOICE_LIVE_VOICE }), turn_detection: .On { rules: VoiceLiveTurnRules {} },
+        input_audio_transcription: .On { rules: VoiceLiveTranscriptionRules { model: .Some("azure-speech") } },
+        input_audio_noise_reduction: .Some("azure_deep_noise_suppression"),
+    }
+}
+
+pub fn AzureVoiceLiveLLMService.new<H: pipecat.llm.ToolHandler>(move handler: H, move options: VoiceLiveOptions) -> AzureVoiceLiveLLMService<H> {
+    let initial = pipecat.llm.LLMSettings.from_json(pipecat.context.object_value([("model", .Str(DEFAULT_VOICE_LIVE_MODEL))]))
+    initial.set("system_instruction", .Null)
+    initial.set("temperature", .Null)
+    initial.set("session_properties", default_voice_live_session().to_json())
+    let service = pipecat.llm.ServiceOptions {
+        run_in_parallel: options.run_in_parallel, group_parallel_tools: options.group_parallel_tools,
+        function_call_timeout_secs: options.function_call_timeout_secs,
+    }
+    let name = options.name.clone()
+    let given = voice_live_settings(options.settings)
+    let core = VoiceLiveCore<H> {
+        base: pipecat.openai_realtime.RealtimeBase.new(name, move handler, move initial, service),
+        audio_paused: options.start_audio_paused, model: "", options: move options,
+    }
+    let _ = core.apply_settings(given)
+    let model = core.base.settings.model()
+    // Azure's realtime model refuses a standard voice, and picks one of its own when none is named.
+    if given.get("session_properties").is_none() && model.starts_with("azure-realtime") {
+        core.base.settings.set("session_properties", pipecat.context.without_field(core.properties(), "voice"))
+    }
+    core.model = if model.is_empty() { DEFAULT_VOICE_LIVE_MODEL.clone() } else { move model }
+    core.base.settings_changed()
+    core.warn_of_no_transcripts()
+    let inserts = MODELS_THAT_INSERT.any({ m => m == core.model })
+    let sync = pipecat.context.RealtimeContextSync.new(name, pipecat.context.SyncOptions { can_insert: inserts })
+    AzureVoiceLiveLLMService<H> { core: move core, sync: move sync }
+}
+
+/// Tools for the model when the context has none.
+pub fn AzureVoiceLiveLLMService.with_tools<H: pipecat.llm.ToolHandler>(move s: AzureVoiceLiveLLMService<H>, move tools: pipecat.context.ToolsSchema) -> AzureVoiceLiveLLMService<H> {
+    s.core.tools = move tools
+    s
+}
+
+/// Let the model call `name`. The definition the model sees comes with the tools.
+pub fn AzureVoiceLiveLLMService.register_function<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.core.base.calls.register(.Some(name.clone()), options)?
+}
+
+/// Send every call that no registered name matches to the handler.
+pub fn AzureVoiceLiveLLMService.register_catch_all<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.core.base.calls.register(.None, options)?
+}
+
+/// Report the result of a pending call, or its failure. As `LLMService.resolve_call`.
+pub fn AzureVoiceLiveLLMService.resolve_call<H: pipecat.llm.ToolHandler>(
+    mut s: AzureVoiceLiveLLMService<H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str>,
+) { s.core.base.calls.queue_report(id, value, properties, error) }
+
+/// Stop or go on sending the user's audio.
+pub fn AzureVoiceLiveLLMService.set_audio_input_paused<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>, paused: bool) { s.core.audio_paused = paused }
+
+/// Use a Microsoft Entra token from the next connection on.
+pub fn AzureVoiceLiveLLMService.set_token<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>, token: str) { s.core.options.auth = .Token { token: token.clone() } }
+
+/// Send an event of the provider's protocol, as `pipecat.openai_realtime.client_event` makes, when the pipeline next runs timers.
+pub fn AzureVoiceLiveLLMService.send_client_event<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>, event: std.json.Value) { s.core.outbox.push(event.clone()) }
+
+/// Start over with a new session, set up from the context. Nothing happens before there is one. Ports `reset_conversation`.
+pub fn AzureVoiceLiveLLMService.reset_conversation<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>) {
+    if s.sync.has_context() { s.core.reset_wanted = true }
+    else { s.core.base.warnings.push("reset_conversation called before an initial context was received; nothing to reset") }
+}
+
+/// The items made and updated since the last time, with `record_events` on: upstream's event handlers.
+pub fn AzureVoiceLiveLLMService.take_events<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>) -> Vec<pipecat.openai_realtime.RealtimeEvent> { std.mem.take(mut s.core.events) }
+
+/// What the application should know, for its log, since the last time.
+pub fn AzureVoiceLiveLLMService.take_warnings<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>) -> Vec<str> {
+    let out = std.mem.take(mut s.core.base.warnings)
+    out.append_move(std.mem.take(mut s.core.adapter.base.warnings))
+    out.append_move(std.mem.take(mut s.sync.warnings))
+    out
+}
+
+// Settings
+
+/// The session's configuration as it now is.
+pub fn VoiceLiveCore.properties<H: pipecat.llm.ToolHandler>(c: VoiceLiveCore<H>) -> std.json.Value {
+    if c.base.settings.get("session_properties") is .Some(s) { s.to_owned() } else { std.json.object().finish() }
+}
+
+/// Take a change of settings, keeping `model` and `system_instruction` the same as the session's `model` and
+/// `instructions`. Returns the names of what changed. Ports `AzureVoiceLiveLLMSettings.apply_update`.
+priv fn VoiceLiveCore.apply_settings<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, delta: pipecat.llm.LLMSettings) -> Vec<str> {
+    let base: std.json.Value = if c.base.settings.text("system_instruction") is .Some(t) { .Str(t.to_owned()) } else { .Null }
+    // Upstream compares with the prompt it composed, and a session given without instructions gets that one.
+    c.base.settings.set("system_instruction", if c.base.system_instruction() is .Some(t) { .Str(t) } else { .Null })
+    let changed = c.base.settings.apply_update(delta)
+    let session = c.properties()
+    if changed.contains("session_properties") {
+        c.tools = pipecat.context.ToolsSchema {}
+        for (top, inner) in [("model", "model"), ("system_instruction", "instructions")] {
+            if changed.contains(top) { continue }
+            let .Some(v) = pipecat.context.str_field(session, inner) else { continue }
+            if c.base.settings.text(top) is .Some(old) && old == v { continue }
+            c.base.settings.set(top, .Str(v.to_owned()))
+            changed.push(top.clone())
+        }
+    }
+    if c.base.settings.text("model") is .Some(m) { session = pipecat.context.with_field(session, "model", .Str(m.to_owned())) }
+    session = if c.base.settings.text("system_instruction") is .Some(i) {
+        pipecat.context.with_field(session, "instructions", .Str(i.to_owned()))
+    } else { pipecat.context.without_field(session, "instructions") }
+    if c.base.settings.get("temperature") is .Some(t) && !t.is_null() { session = pipecat.context.with_field(session, "temperature", t) }
+    c.base.settings.set("session_properties", session)
+    if !changed.contains("system_instruction") { c.base.settings.set("system_instruction", base) }
+    changed
+}
+
+priv fn VoiceLiveCore.warn_of_no_transcripts<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>) {
+    if c.properties().get_view("input_audio_transcription").is_some() { return }
+    c.base.warnings.push("${c.base.name}: session_properties has no input_audio_transcription, so the caller's turns won't be added to the context. Set it (e.g. model \"azure-speech\"), or set it to null to disable transcription without this warning.")
+}
+
+/// Set the session's audio formats by the pipeline's rates. What comes in is taken at any rate, but the rate of what goes
+/// out is part of its format's name. Ports `_ensure_audio_config`.
+priv fn VoiceLiveCore.set_audio_formats<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, input_rate: u64, output_rate: u64) {
+    let session = c.properties()
+    for (key, how) in [("input_audio_format", "sent as PCM at the transport's input"), ("output_audio_format", "returned as PCM at the transport's output")] {
+        if pipecat.context.str_field(session, key) is .Some(f) && (f == "g711_ulaw" || f == "g711_alaw") {
+            c.base.warnings.push("${c.base.name}: $key '$f' is not supported; audio is $how sample rate.")
+        }
+    }
+    let format = match output_rate { 8000 => "pcm16_8000hz", 16000 => "pcm16_16000hz", 24000 => "pcm16", _ => "" }
+    let rate = output_rate
+    if format.is_empty() {
+        c.base.warnings.push("${c.base.name}: Voice Live has no output format for ${output_rate}Hz; using 24000Hz instead.")
+        format = "pcm16"
+        rate = 24000
+    }
+    session = pipecat.context.with_field(session, "input_audio_format", .Str("pcm16"))
+    session = pipecat.context.with_field(session, "input_audio_sampling_rate", std.json.Value.from_u64(input_rate))
+    c.base.settings.set("session_properties", pipecat.context.with_field(session, "output_audio_format", .Str(move format)))
+    c.rates = .Some((input_rate, rate))
+}
+
+priv fn VoiceLiveCore.output_rate<H: pipecat.llm.ToolHandler>(c: VoiceLiveCore<H>) -> u64 { if c.rates is .Some((_, rate)) { rate } else { 24000 } }
+
+priv fn VoiceLiveCore.update_settings<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, delta: std.json.Value, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let changed = c.apply_settings(voice_live_settings(delta))
+    if !changed.is_empty() { c.base.settings_changed() }
+    if changed.contains("session_properties") {
+        c.warn_of_no_transcripts()
+        if c.rates is .Some((input, output)) { c.set_audio_formats(input, output) }
+    }
+    let handled = ["session_properties", "system_instruction", "temperature"]
+    if changed.any({ n => handled.any({ h => h == n }) }) { c.send_session_update(sync, mut ctx) }
+    c.base.warn_unhandled([n.clone() for n in changed if !handled.any({ h => h == n })])
+}
+
+priv fn VoiceLiveCore.manual_turns<H: pipecat.llm.ToolHandler>(c: VoiceLiveCore<H>) -> bool { turns_are_manual(c.properties()) }
+
+// Sending
+
+/// Send an event and return its id. Without a connection it is dropped: that the connection is gone was reported once.
+priv fn VoiceLiveCore.send<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, kind: str, move fields: Vec<(str, std.json.Value)>, mut ctx: pipecat.Ctx) -> str {
+    let event = pipecat.openai_realtime.client_event(kind, move fields, mut ctx)
+    let _ = c.base.link.send(event, mut ctx)
+    pipecat.openai_realtime.text_of(event, "event_id")
+}
+
+/// Tell the provider the session's configuration, as it now is.
+priv fn VoiceLiveCore.send_session_update<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    // The address has the model, and the provider refuses it here.
+    let session = pipecat.context.without_field(c.properties(), "model")
+    // A voice in a session that does not speak is refused.
+    if session.get_view("modalities") is .Some(.List { items }) && items.len() > 0 && !items.view_of().any({ m => m == .Str("audio") }) {
+        session = pipecat.context.without_field(session, "voice")
+    }
+    c.adapter.base.builtin_tools = c.base.calls.cancel_tools()
+    let own: pipecat.openai_realtime.ServiceTools = if session.get_view("tools") is .Some(.List { items }) { .Native { tools: [t.clone() for t in items.view_of()] } }
+        else { .Schema { tools: c.tools.clone() } }
+    let context = sync.current_context()
+    let tools = pipecat.openai_realtime.session_tools(c.adapter, context, own)
+    if context is .Some(k) {
+        if c.adapter.instructions(k, c.base.system_instruction()) is .Some(i) && !i.is_empty() { session = pipecat.context.with_field(session, "instructions", .Str(i)) }
+        if tools.is_none() { tools = .Some([]) }
+    }
+    if tools is .Some(list) { session = pipecat.context.with_field(session, "tools", pipecat.context.list_value(list)) }
+    // A null turns the provider's own turn detection off. Nothing else is sent as null.
+    session = if turns_are_manual(session) { pipecat.context.with_field(session, "turn_detection", .Null) } else { session }
+    if session.get_view("input_audio_transcription") is .Some(t) && t.is_null() { session = pipecat.context.without_field(session, "input_audio_transcription") }
+    let _ = c.send("session.update", [("session", session)], mut ctx)
+}
+
+/// Add an item to the conversation, after another or at the end.
+priv fn VoiceLiveCore.create_item<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, item: std.json.Value, previous: Option<str>, mut ctx: pipecat.Ctx) {
+    let fields: Vec<(str, std.json.Value)> = [("item", item.clone())]
+    if previous is .Some(p) { fields.push(("previous_item_id", .Str(p.clone()))) }
+    let _ = c.send("conversation.item.create", move fields, mut ctx)
+}
+
+/// Add the items that say what a message says. Ports `_send_message`.
+priv fn VoiceLiveCore.send_message<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, message: pipecat.context.SyncMessage, previous: Option<str>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let after = previous.clone()
+    for item in voice_live_items(message.value, mut ctx) {
+        let id = pipecat.openai_realtime.text_of(item, "id")
+        let _ = c.added.insert(id.clone())
+        c.create_item(item, after, mut ctx)
+        let call = pipecat.openai_realtime.text_of(item, "call_id")
+        if call.is_empty() { sync.record_item(id, message) } else { sync.record_call_item(id, call) }
+        if after.is_some() { after = .Some(move id) }
+    }
+}
+
+/// Answer a call the provider waits on. Ports `_send_tool_result`.
+priv fn VoiceLiveCore.send_output<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, tool_call_id: str, output: str, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let _ = c.session.open_calls.remove(tool_call_id)
+    let item = pipecat.openai_realtime.function_output_item(tool_call_id, output, mut ctx)
+    c.create_item(item, .None, mut ctx)
+    sync.record_call_item(pipecat.openai_realtime.text_of(item, "id"), tool_call_id)
+}
+
+/// Ask for a response, as soon as there can be one. Ports `_create_response`.
+priv fn VoiceLiveCore.create_response<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    if !c.session.ready {
+        c.session.run_when_ready = true
+        return
+    }
+    if c.session.in_flight {
+        // The provider makes one response at a time.
+        c.session.owed = true
+        return
+    }
+    if c.needs_setup {
+        let .Some(context) = sync.current_context() else { return }
+        let (_, first) = c.adapter.opening_system(context)
+        let messages = sync.current_messages().to_owned()
+        for i in first..messages.len() { c.send_message(messages[i], .None, mut sync, mut ctx) }
+        sync.conversation_set_up()
+        // The context may have brought instructions and tools.
+        c.send_session_update(sync, mut ctx)
+        c.needs_setup = false
+    }
+    c.base.out.start_clocks(ctx.now())
+    // The user may interrupt before the provider announces the response, and until then it refuses another request too.
+    c.session.in_flight = true
+    // The response takes the session's modalities: native voices refuse to have them named.
+    c.session.request_id = .Some(c.send("response.create", [], mut ctx))
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.context.SyncTarget for VoiceLiveCore<H> {
+    fn seed_session(mut c: VoiceLiveCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) { c.create_response(mut sync, mut ctx) }
+    fn request_response(mut c: VoiceLiveCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) { c.create_response(mut sync, mut ctx) }
+    fn append_messages(mut c: VoiceLiveCore<H>, messages: Vec<pipecat.context.SyncMessage>, run_llm: Option<bool>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        // The session is seeded with the messages later.
+        if !sync.conversation_is_set_up() { return }
+        for m in messages { c.send_message(m, .None, mut sync, mut ctx) }
+    }
+    fn insert_message(mut c: VoiceLiveCore<H>, message: pipecat.context.SyncMessage, previous_item_id: Option<str>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        c.send_message(message, .Some((previous_item_id ?? "root").clone()), mut sync, mut ctx)
+    }
+    fn delete_item(mut c: VoiceLiveCore<H>, item_id: str, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        let _ = c.send("conversation.item.delete", [("item_id", .Str(item_id.clone()))], mut ctx)
+    }
+    fn send_result(mut c: VoiceLiveCore<H>, result: pipecat.context.SyncResult, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        let id = result.tool_call_id.clone()
+        if c.session.open_calls.contains(id) { return c.send_output(id, result.result, mut sync, mut ctx) }
+        // A call of an earlier session has its output already, so what came of it goes in as a message.
+        let message = pipecat.context.async_final_message(id, result.result)
+        let item = pipecat.openai_realtime.message_item(pipecat.openai_realtime.text_of(message, "content"), "system", mut ctx)
+        let item_id = pipecat.openai_realtime.text_of(item, "id")
+        let _ = c.added.insert(item_id.clone())
+        c.create_item(item, .None, mut ctx)
+        sync.record_call_item(item_id, id)
+    }
+    fn cancel_call(mut c: VoiceLiveCore<H>, tool_call_id: str, run_llm: bool, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        c.send_output(tool_call_id, "CANCELLED", mut sync, mut ctx)
+    }
+}
+
+// The connection
+
+priv fn VoiceLiveCore.connect<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, mut ctx: pipecat.Ctx) {
+    if !c.base.link.is_down() { return }
+    let url = voice_live_url(c.options.endpoint)
+    let header = match c.options.auth {
+        .ApiKey { key } => pipecat.Header { name: "api-key", value: key.clone() },
+        .Token { token } => pipecat.Header { name: "Authorization", value: "Bearer $token" },
+    }
+    c.base.link.dial(pipecat.openai_realtime.RealtimeEndpoint {
+        url: "$url${if url.contains("?") { "&" } else { "?" }}api-version=${quote_plus(c.options.api_version)}&model=${quote_plus(c.model)}", headers: [move header],
+    }, mut ctx)
+}
+
+priv fn VoiceLiveCore.disconnect<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    c.base.out.stop_clocks(mut ctx)
+    c.base.link.close(mut ctx)
+    sync.session_ended()
+    c.session = Session {}
+}
+
+// What the pipeline does
+
+/// The provider itself cancels a response only when its own turn detection hears the user. What it had of a cancelled
+/// response still comes, and is dropped. Ports `_handle_interruption`.
+priv fn VoiceLiveCore.interrupt<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, mut ctx: pipecat.Ctx) {
+    if c.manual_turns() {
+        let _ = c.send("input_audio_buffer.clear", [], mut ctx)
+        // The user began to talk before the interruption, and those words were just cleared.
+        if !c.session.preroll.is_empty() { let _ = c.send("input_audio_buffer.append", [("audio", pipecat.openai_realtime.encode_audio(c.session.preroll))], mut ctx) }
+    }
+    if c.session.in_flight {
+        let _ = c.send("response.cancel", [], mut ctx)
+        if (c.session.response_id ?? "").is_empty() { c.session.cancel_announced = true } else { c.session.interrupted_id = c.session.response_id.clone() }
+    }
+    c.truncate(mut ctx)
+    c.base.out.stop_clocks(mut ctx)
+    c.end_answer(false, mut ctx)
+    c.session.owed = false
+}
+
+/// Close what is open of the answer, in either order. The provider's `response.done` for it closes nothing again.
+priv fn VoiceLiveCore.end_answer<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, speech_first: bool, mut ctx: pipecat.Ctx) {
+    let speaking = std.mem.replace(mut c.session.speaking, false)
+    if speaking && speech_first { c.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx) }
+    if c.session.assistant.take().is_some() { c.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx) }
+    if speaking && !speech_first { c.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx) }
+}
+
+/// Tell the provider how much of the answer the user heard, so that its conversation has no more than that. It refuses more
+/// than the audio it sent. Audio of no item can't be truncated. Ports `_truncate_current_audio_response`.
+priv fn VoiceLiveCore.truncate<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, mut ctx: pipecat.Ctx) {
+    let .Some(current) = c.session.playing.take() else { return }
+    let .Some(item) = current.item_id else { return }
+    // Upstream's arithmetic, which for some sizes comes out a millisecond short of the whole number.
+    let duration = (current.size.to_f64() / 2.0 / c.output_rate().to_f64() * 1000.0).to_u64()
+    let elapsed = std.u64.saturating_sub(ctx.wall_time_ms(), current.start_ms)
+    let _ = c.send("conversation.item.truncate", [
+        ("item_id", .Str(item.clone())), ("content_index", std.json.Value.from_u64(current.content_index)),
+        ("audio_end_ms", std.json.Value.from_u64(std.num.min(elapsed, duration))),
+    ], mut ctx)
+}
+
+/// Send the user's audio as it comes: the session was told its rate. Ports `_send_user_audio`.
+priv fn VoiceLiveCore.hear<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, f: pipecat.InputAudioRawFrame, mut ctx: pipecat.Ctx) {
+    let _ = c.send("input_audio_buffer.append", [("audio", pipecat.openai_realtime.encode_audio(f.audio))], mut ctx)
+    if !c.manual_turns() { return }
+    c.session.preroll.append_cloned(f.audio)
+    let keep = (f.sample_rate.to_f64() * f.num_channels.to_f64() * 2.0 * c.preroll_secs).to_u64()
+    if c.session.preroll.len() > keep { c.session.preroll = c.session.preroll[c.session.preroll.len() - keep..].to_vec() }
+}
+
+priv fn VoiceLiveCore.metadata<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>) -> pipecat.LLMServiceMetadataFrame {
+    let decides = !c.manual_turns()
+    if !decides && !c.warned_no_turn_frames {
+        c.warned_no_turn_frames = true
+        c.base.warn("is not emitting turn frames (UserStartedSpeakingFrame/UserStoppedSpeakingFrame): it isn't configured to emit them. Other processors may expect turn frames, which local VAD or turn detection in the user aggregator gives them.")
+    }
+    pipecat.LLMServiceMetadataFrame {
+        service_name: c.base.name.clone(), kind: .Some("realtime"),
+        user_turn_strategies: if decides { .Some(.External { enable_interruptions: true }) } else { .None },
+    }
+}
+
+// What the provider says
+
+priv fn VoiceLiveCore.note<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, move event: pipecat.openai_realtime.RealtimeEvent) {
+    if c.options.record_events { c.events.push(move event) }
+}
+
+/// Whether an event is of the response that an interruption cancelled.
+priv fn VoiceLiveCore.is_stale<H: pipecat.llm.ToolHandler>(c: VoiceLiveCore<H>, event: std.json.Value) -> bool {
+    c.session.interrupted_id is .Some(id) && pipecat.context.field_is(event, "response_id", id)
+}
+
+priv fn VoiceLiveCore.on_event<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, text: str, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let (name, event) = match parse_voice_live_event(text) {
+        .Known { name, event } => (name, event),
+        .Unknown => return,
+        .Fault { why } => return c.base.warn("failed to parse server event: $why"),
+    }
+    match name {
+        "session.created" => c.send_session_update(sync, mut ctx),
+        "session.updated" => {
+            c.session.ready = true
+            if std.mem.replace(mut c.session.run_when_ready, false) { c.create_response(mut sync, mut ctx) }
+        },
+        "response.created" => {
+            c.session.in_flight = true
+            c.session.request_id = .None
+            c.session.response_id = response_id(event)
+            // The response takes in everything delivered before it.
+            sync.response_started()
+            if std.mem.replace(mut c.session.cancel_announced, false) { c.session.interrupted_id = c.session.response_id.clone() }
+        },
+        "response.audio.delta" => if !c.is_stale(event) { c.on_audio(event, mut ctx) },
+        // The first word of a response's item. The conversation tells of it again.
+        "response.output_item.added" => c.track_item(event.get("item") ?? .Null, mut sync, mut ctx),
+        "conversation.item.created" => {
+            let item = event.get("item") ?? .Null
+            let id = pipecat.openai_realtime.text_of(item, "id")
+            if !c.added.remove(id) { c.track_item(item, mut sync, mut ctx) }
+            c.note(.ItemCreated { id: move id, item: move item })
+        },
+        "conversation.item.input_audio_transcription.delta" => {
+            let delta = pipecat.openai_realtime.text_of(event, "delta")
+            if !delta.is_empty() {
+                c.session.interim.push(delta)
+                c.base.out.push(pipecat.Frame.new(.InterimTranscription(pipecat.InterimTranscriptionFrame {
+                    text: c.session.interim.clone(), timestamp: pipecat.stt.iso_time(ctx),
+                })), .Upstream, mut ctx)
+            }
+        },
+        "conversation.item.input_audio_transcription.completed" => c.on_transcript(event, mut ctx),
+        "conversation.item.input_audio_transcription.failed" => {
+            c.session.interim = ""
+            let message = pipecat.openai_realtime.text_of(event.get("error") ?? .Null, "message")
+            c.base.fail("Voice Live transcription failed: ${if message.is_empty() { "no detail given" } else { message }}", .Unknown, false, mut ctx)
+        },
+        "response.done" => c.on_response_done(event.get("response") ?? .Null, mut sync, mut ctx),
+        "input_audio_buffer.speech_started" => if !c.manual_turns() {
+            c.truncate(mut ctx)
+            c.base.out.broadcast(.ProposedUserStartedSpeaking(pipecat.ProposedUserStartedSpeakingFrame {}), mut ctx)
+        },
+        "input_audio_buffer.speech_stopped" => if !c.manual_turns() {
+            c.base.out.start_clocks(ctx.now())
+            c.base.out.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {}), mut ctx)
+        },
+        // How a session without audio answers.
+        "response.text.delta" => if !c.is_stale(event) {
+            c.base.out.stop_ttfb(mut ctx)
+            let delta = pipecat.openai_realtime.text_of(event, "delta")
+            if !delta.is_empty() { c.base.out.down(.LLMText(pipecat.LLMTextFrame { text: move delta, llm_provider_item_id: item_id(event) }), mut ctx) }
+        },
+        "response.audio_transcript.delta" => if !c.is_stale(event) { c.base.push_spoken(pipecat.openai_realtime.text_of(event, "delta"), item_id(event), mut ctx) },
+        "response.function_call_arguments.done" => c.on_call(event, sync, mut ctx),
+        _ => c.on_error(event.get("error") ?? .Null, mut sync, mut ctx),
+    }
+}
+
+priv fn item_id(event: std.json.Value) -> Option<str> { if pipecat.context.str_field(event, "item_id") is .Some(id) { .Some(id.to_owned()) } else { .None } }
+
+priv fn response_id(event: std.json.Value) -> Option<str> {
+    let response = event.get("response") ?? .Null
+    if pipecat.context.str_field(response, "id") is .Some(id) { .Some(id.to_owned()) } else { .None }
+}
+
+priv fn VoiceLiveCore.on_audio<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, event: std.json.Value, mut ctx: pipecat.Ctx) {
+    c.base.out.stop_ttfb(mut ctx)
+    let id = item_id(event)
+    let audio: Vec<u8> = []
+    if pipecat.context.base64_decode_loose(pipecat.openai_realtime.text_of(event, "delta")) is .Some(pcm) { audio = move pcm } else { c.base.warn("ignoring audio that is not base64") }
+    // An item may start before the one before it has played. Truncation is about the newest.
+    let playing = c.session.playing.take()
+    if !(playing is .Some(p) && p.item_id == id) {
+        let index: u64 = if event.get_view("content_index") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+        playing = .Some(PlayingAudio { item_id: move id, content_index: index, start_ms: ctx.wall_time_ms() })
+    }
+    if move playing is .Some(p) { c.session.playing = .Some(PlayingAudio { size: p.size + audio.len(), ..move p }) }
+    if !std.mem.replace(mut c.session.speaking, true) { c.base.out.down(.TTSStarted(pipecat.TTSStartedFrame {}), mut ctx) }
+    c.base.out.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate: c.output_rate(), num_channels: 1 }), mut ctx)
+}
+
+/// A new item: a function call, the assistant's answer or what the user said. Ports `_track_item`.
+priv fn VoiceLiveCore.track_item<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, item: std.json.Value, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let id = pipecat.openai_realtime.text_of(item, "id")
+    if pipecat.context.field_is(item, "type", "function_call") {
+        let call = pipecat.openai_realtime.text_of(item, "call_id")
+        sync.record_call_item(id, call)
+        // The arguments come later, and not always with the name.
+        if !c.session.pending_calls.contains(call) { c.session.pending_calls.insert(move call, pipecat.openai_realtime.text_of(item, "name")) }
+    }
+    if pipecat.context.field_is(item, "role", "assistant") {
+        let open = c.session.assistant is .Some(own) && own == id
+        c.session.assistant = .Some(move id)
+        if !open { c.base.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx) }
+    } else if pipecat.context.field_is(item, "role", "user") {
+        sync.record_speech_item(id)
+    }
+}
+
+priv fn VoiceLiveCore.on_transcript<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, event: std.json.Value, mut ctx: pipecat.Ctx) {
+    c.session.interim = ""
+    let id = pipecat.openai_realtime.text_of(event, "item_id")
+    c.note(.ItemUpdated { id: id.clone(), item: .Null })
+    // Once the next audio is committed, an empty transcript may come for an item that had one.
+    let text = pipecat.context.python_strip(pipecat.openai_realtime.text_of(event, "transcript"))
+    if text.is_empty() { return }
+    c.base.out.push(pipecat.Frame.new(.Transcription(pipecat.TranscriptionFrame {
+        text: move text, timestamp: pipecat.stt.iso_time(ctx), result: event.clone(), llm_provider_item_id: .Some(move id),
+    })), .Upstream, mut ctx)
+}
+
+priv fn VoiceLiveCore.on_response_done<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, response: std.json.Value, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    if voice_live_usage(response) is .Some(u) { c.base.out.report_usage(.Some(u), mut ctx) }
+    c.base.out.stop_processing(mut ctx)
+    c.session.in_flight = false
+    c.session.response_id = .None
+    c.session.cancel_announced = false
+    if c.session.interrupted_id is .Some(id) && pipecat.context.field_is(response, "id", id) { c.session.interrupted_id = .None }
+    c.end_answer(true, mut ctx)
+    if pipecat.context.field_is(response, "status", "failed") {
+        let details = response.get("status_details") ?? .Null
+        c.base.fail(if pipecat.context.python_truth(details) { pipecat.context.python_str(details) } else { "Response failed" }, .Unknown, false, mut ctx)
+    } else if response.get_view("output") is .Some(.List { items }) {
+        for i in items.view_of() { c.note(.ItemUpdated { id: pipecat.openai_realtime.text_of(i, "id"), item: i.clone() }) }
+    }
+    if std.mem.replace(mut c.session.owed, false) { c.create_response(mut sync, mut ctx) }
+}
+
+priv fn VoiceLiveCore.on_call<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, event: std.json.Value, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let call = event.get("call_id") ?? .Null
+    let arguments = std.json.Value.parse(pipecat.openai_realtime.text_of(event, "arguments")) catch {
+        std.json.Bad { .. } => return c.base.warnings.push("Failed to process function call arguments: they are not JSON"),
+    }
+    let .Str(id) = call else { return c.base.warnings.push("No tracked function call found for call_id: None") }
+    let .Some(announced) = c.session.pending_calls.remove(id) else { return c.base.warnings.push("No tracked function call found for call_id: $id") }
+    let name = pipecat.openai_realtime.text_of(event, "name")
+    if name.is_empty() { name = move announced }
+    if name.is_empty() { return c.base.warnings.push("No function name for call_id: $id") }
+    let _ = c.session.open_calls.insert(id.clone())
+    if sync.current_context() is .Some(k) { c.base.context = k }
+    c.base.calls.request([pipecat.FunctionCall { function_name: move name, tool_call_id: move id, arguments: move arguments }], mut c.base.out, mut ctx)
+}
+
+/// An error refuses one request, and the session goes on. One that ends it closes the connection too.
+/// Ports `_handle_evt_error`.
+priv fn VoiceLiveCore.on_error<H: pipecat.llm.ToolHandler>(mut c: VoiceLiveCore<H>, error: std.json.Value, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let code = pipecat.openai_realtime.text_of(error, "code")
+    let ours = c.session.request_id is .Some(id) && pipecat.context.field_is(error, "event_id", id)
+    if ours && code != "conversation_already_has_active_response" {
+        // No `response.done` will come for the request, so whatever waits behind it goes now.
+        c.session.request_id = .None
+        c.session.in_flight = false
+        c.session.cancel_announced = false
+        c.base.out.stop_clocks(mut ctx)
+        if std.mem.replace(mut c.session.owed, false) { c.create_response(mut sync, mut ctx) }
+    }
+    let message = if pipecat.context.str_field(error, "message") is .Some(m) { m.to_owned() } else { "None" }
+    match code {
+        // They happen in a healthy session. The provider may truncate by itself what the user interrupts.
+        "response_cancel_not_active" | "conversation_already_has_active_response" | "item_already_truncated" => {},
+        "item_delete_invalid_item_id" | "item_create_invalid_previous_item_id" => c.base.warn(message),
+        _ => c.base.fail("Azure Voice Live Error: $message", .Unknown, false, mut ctx),
+    }
+}
+
+// The processor
+
+/// Tell the provider about the function calls that were announced since `from`, and start those that may run.
+priv fn AzureVoiceLiveLLMService.settle_calls<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>, from: u64, mut ctx: pipecat.Ctx) {
+    s.core.base.start_calls(mut ctx)
+    for kind in pipecat.openai_realtime.call_frames_since(from, ctx) { s.hear_call(kind, mut ctx) }
+}
+
+/// Ports `_keeps_from_context_sync`.
+priv fn AzureVoiceLiveLLMService.hear_call<H: pipecat.llm.ToolHandler>(mut s: AzureVoiceLiveLLMService<H>, kind: pipecat.FrameKind, mut ctx: pipecat.Ctx) {
+    let wanted = true
+    if kind is .FunctionCallResult(f) && f.properties is .Some(p) && !p.is_final {
+        // The API takes one output for a call.
+        s.core.base.warnings.push("${s.core.base.name}: Voice Live does not support streamed async tool results; dropping intermediate result for tool_call_id=${f.tool_call_id}. Consider another LLM service if your tool needs to stream intermediate results.")
+        s.core.base.fail("Voice Live does not support streamed async tool results.", .Unknown, false, mut ctx)
+        wanted = false
+    }
+    // Only a call the provider waits on needs an answer when it is cancelled.
+    if kind is .FunctionCallCancel(f) && !s.core.session.open_calls.contains(f.tool_call_id) { wanted = false }
+    s.sync.on_pushed(kind, wanted, mut s.core, mut ctx)
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for AzureVoiceLiveLLMService<H> {
+    fn name(s: AzureVoiceLiveLLMService<H>) -> str { s.core.base.name.clone() }
+
+    fn setup(mut s: AzureVoiceLiveLLMService<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        let start = setup.start_frame()
+        s.core.set_audio_formats(start.audio_in_sample_rate, start.audio_out_sample_rate)
+        s.core.base.set_up(setup, mut ctx)
+        s.core.connect(mut ctx)
+    }
+
+    fn process(mut s: AzureVoiceLiveLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        if s.core.base.begin(frame, mut ctx) == .Consumed { return s.settle_calls(from, mut ctx) }
+        for kind in pipecat.openai_realtime.call_frames_since(from, ctx) { s.hear_call(kind, mut ctx) }
+        match frame.kind {
+            .Start(f) => if s.core.rates.is_none() { s.core.set_audio_formats(f.audio_in_sample_rate, f.audio_out_sample_rate) },
+            .LLMUpdateSettings(f) => if s.core.base.delta_of(f) is .Some(delta) { s.core.update_settings(delta, s.sync, mut ctx) },
+            .LLMSetTools(f) => s.sync.set_tools(f),
+            .End(_) | .Cancel(_) => s.core.disconnect(mut s.sync, mut ctx),
+            _ => {},
+        }
+        let whole = s.sync.on_frame(move frame, dir, mut s.core, mut ctx)
+        match whole.kind {
+            .InputAudioRaw(f) => if !s.core.audio_paused { s.core.hear(f, mut ctx) },
+            .UserAudioRaw(f) => if !s.core.audio_paused {
+                s.core.hear(pipecat.InputAudioRawFrame { audio: f.audio.clone(), sample_rate: f.sample_rate, num_channels: f.num_channels }, mut ctx)
+            },
+            .Interruption(_) => s.core.interrupt(mut ctx),
+            // Before the first context there is no conversation to answer in.
+            .UserStoppedSpeaking(_) => if s.core.manual_turns() && s.sync.has_context() {
+                let _ = s.core.send("input_audio_buffer.commit", [], mut ctx)
+                s.core.create_response(mut s.sync, mut ctx)
+            },
+            .BotStoppedSpeaking(_) => { s.core.session.playing = .None },
+            .SpeechControlParams(f) => if f.vad_params is .Some(p) { s.core.preroll_secs = p.start_secs + pipecat.openai_realtime.PREROLL_MARGIN_SECS },
+            .LLMSetTools(_) => s.core.send_session_update(s.sync, mut ctx),
+            _ => {},
+        }
+        // The frame itself may be about a call: another service's result passes through here, and the provider hears of it.
+        let after = pipecat.openai_realtime.pushed_count(ctx)
+        let asks = whole.kind is .Start(_) || whole.kind is .ServiceSwitcherRequestMetadata(_)
+        let metadata = if asks { s.core.metadata() } else { pipecat.LLMServiceMetadataFrame {} }
+        if s.core.base.finish(move whole, dir, metadata, mut ctx) == .Connect { s.core.connect(mut ctx) }
+        s.settle_calls(after, mut ctx)
+    }
+
+    fn on_io(mut s: AzureVoiceLiveLLMService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let .Some(what) = s.core.base.link.on_io(move event) else { return }
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        match move what {
+            .Opened => s.core.base.connected(mut ctx),
+            // Without a connection the service can do nothing, so both this and losing it later are permanent.
+            .Refused { message, category } => {
+                s.core.base.fail("Error connecting to Voice Live: $message", category, true, mut ctx)
+                s.core.base.connected(mut ctx)
+            },
+            .Text { text } => s.core.on_event(text, mut s.sync, mut ctx),
+            // JSON may come in either kind of message. What is not text is no JSON either.
+            .Binary { data } => s.core.on_event(std.text.from_utf8(data) catch { std.Malformed { .. } => "" }, mut s.sync, mut ctx),
+            .Lost { message, clean } => {
+                s.core.session.ready = false
+                s.core.base.fail("Voice Live connection closed${if clean { "" } else { ": $message" }}", .Unknown, true, mut ctx)
+            },
+        }
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn on_timer(mut s: AzureVoiceLiveLLMService<H>, mut ctx: pipecat.Ctx) {
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        if std.mem.replace(mut s.core.reset_wanted, false) && !s.core.base.stopped {
+            s.core.disconnect(mut s.sync, mut ctx)
+            s.core.needs_setup = true
+            s.core.connect(mut ctx)
+            // The response sets the new session up from the context on its way.
+            s.core.create_response(mut s.sync, mut ctx)
+        }
+        for e in move std.mem.take(mut s.core.outbox) { let _ = s.core.base.link.send(e, mut ctx) }
+        s.core.base.tick(mut ctx)
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn deadline(s: AzureVoiceLiveLLMService<H>) -> Option<u64> {
+        if s.core.reset_wanted || !s.core.outbox.is_empty() { return .Some(0) }
+        s.core.base.calls.deadline()
+    }
+}

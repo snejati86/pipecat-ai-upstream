@@ -1,0 +1,616 @@
+/// Runs a pipeline from start to finish, in the pipeline's own virtual time.
+namespace pipecat.flow_control
+
+/// What a worker does when a processor can no longer do its job. Ports `ProcessorUnusablePolicy`.
+@derive(Copy, Eq, Show) pub enum UnusablePolicy {
+    /// Report the error and keep running.
+    Continue,
+    /// End the pipeline once queued frames have drained.
+    End,
+    /// Cancel the pipeline at once.
+    Cancel,
+}
+
+priv fn no_metadata() -> std.json.Value { std.json.object().finish() }
+
+/// Settings of a `PipelineWorker`: `PipelineParams` and the constructor arguments of upstream's worker.
+pub struct WorkerConfig {
+    pub name: str = "PipelineWorker",
+    pub audio_in_sample_rate: u64 = 16000,
+    pub audio_out_sample_rate: u64 = 24000,
+    pub enable_heartbeats: bool = false,
+    pub enable_metrics: bool = true,
+    pub enable_usage_metrics: bool = true,
+    pub enable_tracing: bool = false,
+    pub heartbeats_period_secs: f64 = 1.0,
+    /// How long without a heartbeat before `WorkerEvent.HeartbeatTimeout`.
+    pub heartbeats_monitor_secs: f64 = 10.0,
+    pub report_only_initial_ttfb: bool = false,
+    pub send_initial_empty_metrics: bool = true,
+    /// Processors named in the initial empty metrics: the ones that can generate metrics.
+    pub metrics_processors: Vec<str> = [],
+    pub enable_expressive_conversation: bool = false,
+    pub expression_policy: Option<pipecat.ExpressionPolicy> = .None,
+    pub tracing_context: Option<str> = .None,
+    pub start_metadata: std.json.Value = no_metadata(),
+    pub cancel_on_idle_timeout: bool = true,
+    /// Whether an idle timeout that cancels this worker also asks for the runner to be cancelled.
+    pub cancel_runner_on_idle_timeout: bool = true,
+    pub cancel_timeout_secs: f64 = 20.0,
+    pub start_timeout_secs: f64 = 20.0,
+    /// `.None` never times out.
+    pub idle_timeout_secs: Option<f64> = .Some(300.0),
+    /// Frames that show the pipeline is not idle.
+    pub idle_timeout_frames: Vec<pipecat.FrameClass> = [.BotSpeaking, .InterimTranscription, .Transcription, .UserSpeaking, .UserStartedSpeaking],
+    /// Whether this worker answers flush probes. Not for one whose pipeline is bridged into another's.
+    pub handle_flush_frame: bool = true,
+    pub unusable_policy: UnusablePolicy = .Continue,
+}
+
+/// What upstream reports through a worker's event handlers, in order.
+pub enum WorkerEvent {
+    /// `on_pipeline_started`
+    Started { frame: pipecat.Frame },
+    /// `on_pipeline_finished`, with the EndFrame, StopFrame or CancelFrame.
+    Finished { frame: pipecat.Frame },
+    /// `on_pipeline_timeout`: a StartFrame or CancelFrame never reached the end.
+    Timeout { frame: pipecat.Frame },
+    /// `on_pipeline_error`
+    Error { frame: pipecat.Frame },
+    /// `on_frame_reached_upstream`
+    ReachedUpstream { frame: pipecat.Frame },
+    /// `on_frame_reached_downstream`
+    ReachedDownstream { frame: pipecat.Frame },
+    HeartbeatTimeout,
+    IdleTimeout,
+    /// `on_pipeline_flushed`: everything queued ahead of this flush, of worker `origin`'s, has been processed.
+    Flushed { origin: Option<str>, flush_id: u64 },
+    /// A flush of this worker's saw no progress for its timeout: `flush_pipeline` returned false.
+    FlushGaveUp { flush_id: u64 },
+    /// Tell worker `origin` that its flush is still in progress here: `BusFlushProgressMessage`.
+    FlushProgress { origin: str, flush_id: u64 },
+    /// The runner should cancel its other workers: `BusCancelMessage`.
+    CancelRunner { reason: str },
+}
+
+priv enum Phase {
+    Created,
+    /// The StartFrame, which has until the deadline to reach the end.
+    Starting { frame: pipecat.Frame, until: u64 },
+    Running,
+    /// The EndFrame, StopFrame or CancelFrame that is to reach the end. Only a cancel has a deadline:
+    /// ending plays out what is queued, however long that takes.
+    Closing { frame: pipecat.Frame, until: Option<u64> },
+    Finished,
+}
+
+priv struct Flush { id: u64, timeout_ns: u64, until: u64, frames: u64, reports: u64, reports_seen: u64 }
+
+priv struct Probe { id: u64, origin: str }
+
+/// Runs a pipeline: starts it, feeds it, watches it and ends it. Ports `PipelineWorker`.
+///
+/// Call `run`, then `advance`, `deliver` and `queue_frame` as time passes and things happen, and
+/// `take_events` for what upstream reports through event handlers.
+pub struct PipelineWorker<S, O> {
+    pub config: WorkerConfig,
+    priv pipeline: pipecat.Pipeline<S>,
+    priv observer: WorkerObserver<O>,
+    priv phase: Phase,
+    /// `run` was called at this time, which the pipeline clock counts from.
+    priv started_at: u64,
+    priv push_queue: std.VecDeque<pipecat.Frame>,
+    priv cancelled: bool,
+    /// A finalizing frame reached the end since the last one was waited for.
+    priv end_seen: bool,
+    priv idle_at: Option<u64>,
+    priv heartbeat_at: Option<u64>,
+    priv heartbeat_missed_at: Option<u64>,
+    priv last_heartbeat_ns: Option<u64>,
+    priv up_filter: Vec<pipecat.FrameClass>,
+    priv down_filter: Vec<pipecat.FrameClass>,
+    priv unusable: Set<str>,
+    priv last_flush_id: u64,
+    priv flushes: Vec<Flush>,
+    /// Frames that have reached the end: a flush tells a working pipeline from a stuck one by it.
+    priv frames_reaching_sink: u64,
+    priv foreign_probes: Vec<Probe>,
+    priv progress_sent_at: Option<u64>,
+    priv events: Vec<WorkerEvent>,
+}
+
+pub fn PipelineWorker.new<S: pipecat.Stage, O: Observer>(move stage: S, move observer: O, move config: WorkerConfig) -> PipelineWorker<S, O> {
+    let pipeline = pipecat.Pipeline.new(move stage)
+    pipeline.name_ends("${config.name}::Source", "${config.name}::Sink")
+    pipeline.observe(true)
+    PipelineWorker<S, O> {
+        config: move config, pipeline: move pipeline, observer: WorkerObserver.new(move observer), phase: .Created,
+        started_at: 0, push_queue: std.VecDeque.new<pipecat.Frame>(), cancelled: false, end_seen: false,
+        idle_at: .None, heartbeat_at: .None, heartbeat_missed_at: .None, last_heartbeat_ns: .None,
+        up_filter: [], down_filter: [], unusable: Set.new<str>(), last_flush_id: 0, flushes: [], frames_reaching_sink: 0,
+        foreign_probes: [], progress_sent_at: .None, events: [],
+    }
+}
+
+priv fn to_ns(secs: f64) -> u64 { (secs * 1_000_000_000.0).to_u64() }
+
+/// `ns` after `now`, or never: a timeout may be as good as endless.
+priv fn later(now: u64, ns: u64) -> u64 { now.saturating_add(ns) }
+
+/// A repeating timer's period. At least 1 ms, so that time can move past it.
+priv fn period_ns(secs: f64) -> u64 { std.num.max(to_ns(secs), 1_000_000) }
+
+pub fn PipelineWorker.stage<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> view S { w.pipeline.stage }
+pub fn PipelineWorker.observer<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> view O { w.observer.inner }
+
+/// Take something out of the observer, such as what it noted. `take` captures nothing.
+pub fn PipelineWorker.take_from_observer<S: pipecat.Stage, O: Observer, R>(mut w: PipelineWorker<S, O>, take: fn(mut O) -> R) -> R { take(mut w.observer.inner) }
+
+/// Reach the observer to change it, such as to fill or empty a `Slot`.
+pub fn PipelineWorker.with_observer<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, change: (mut O) -> ()) { change(mut w.observer.inner) }
+
+/// Reach the stages to change them from outside the pipeline.
+pub fn PipelineWorker.with_stage<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, change: (mut S) -> ()) { change(mut w.pipeline.stage) }
+
+/// Take something from the stages, such as the events one has collected.
+pub fn PipelineWorker.from_stage<S: pipecat.Stage, O: Observer, R: std.Storable>(mut w: PipelineWorker<S, O>, take: fn(mut S) -> R) -> R { take(mut w.pipeline.stage) }
+
+/// Take something from the observer, such as the lines it has written.
+pub fn PipelineWorker.from_observer<S: pipecat.Stage, O: Observer, R: std.Storable>(mut w: PipelineWorker<S, O>, take: fn(mut O) -> R) -> R { take(mut w.observer.inner) }
+
+/// The same with a function that was kept in a value, and what it is to work with: a closure that captures
+/// them cannot be given the stages to change.
+pub fn PipelineWorker.apply_to_stage<S: pipecat.Stage, O: Observer, A>(mut w: PipelineWorker<S, O>, change: fn(mut S, move A) -> (), move with: A) { change(mut w.pipeline.stage, move with) }
+
+/// As `apply_to_stage`, and get what `ask` returns: a stage's way to give something to the application.
+pub fn PipelineWorker.ask_stage<S: pipecat.Stage, O: Observer, A, R>(mut w: PipelineWorker<S, O>, ask: fn(mut S, move A) -> R, move with: A) -> R { ask(mut w.pipeline.stage, move with) }
+
+/// Take something out of the stages, such as a transport's events. `take` captures nothing.
+pub fn PipelineWorker.take_from_stage<S: pipecat.Stage, O: Observer, R>(mut w: PipelineWorker<S, O>, take: fn(mut S) -> R) -> R { take(mut w.pipeline.stage) }
+
+pub fn PipelineWorker.has_finished<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> bool { w.phase is .Finished }
+pub fn PipelineWorker.now<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> u64 { w.pipeline.now() }
+pub fn PipelineWorker.take_events<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) -> Vec<WorkerEvent> { std.mem.take(mut w.events) }
+pub fn PipelineWorker.take_io<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) -> Vec<pipecat.IoRequest> { w.pipeline.take_io() }
+
+/// How long the last heartbeat took through the pipeline.
+pub fn PipelineWorker.last_heartbeat_ns<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> Option<u64> { w.last_heartbeat_ns }
+
+/// Set both clocks before `run`.
+pub fn PipelineWorker.set_time<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, now_ns: u64, wall_ms: u64) { w.pipeline.set_time(now_ns, wall_ms) }
+
+/// Report frames of these classes that come out of the upstream end. None by default.
+pub fn PipelineWorker.set_reached_upstream_filter<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move classes: Vec<pipecat.FrameClass>) { w.up_filter = move classes }
+
+/// Report frames of these classes that come out of the downstream end. None by default.
+pub fn PipelineWorker.set_reached_downstream_filter<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move classes: Vec<pipecat.FrameClass>) { w.down_filter = move classes }
+
+pub fn PipelineWorker.add_reached_upstream_filter<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move classes: Vec<pipecat.FrameClass>) { w.up_filter.append_move(move classes) }
+
+pub fn PipelineWorker.add_reached_downstream_filter<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move classes: Vec<pipecat.FrameClass>) { w.down_filter.append_move(move classes) }
+
+/// Set the processors up and send the StartFrame. Frames queued before now follow once it has reached the end.
+pub fn PipelineWorker.run<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    if !(w.phase is .Created) { return }
+    w.started_at = w.now()
+    let setup = pipecat.Setup {
+        audio_in_sample_rate: w.config.audio_in_sample_rate,
+        audio_out_sample_rate: w.config.audio_out_sample_rate,
+        enable_metrics: w.config.enable_metrics,
+        enable_tracing: w.config.enable_tracing,
+        enable_usage_metrics: w.config.enable_usage_metrics,
+        report_only_initial_ttfb: w.config.report_only_initial_ttfb,
+        tracing_context: w.config.tracing_context.clone(),
+        enable_expressive_conversation: w.config.enable_expressive_conversation,
+        expression_policy: w.config.expression_policy.clone(),
+    }
+    w.observer.inner.on_setup(w.started_at)
+    w.pipeline.setup(setup)
+    let start = pipecat.Frame.new(.Start(setup.start_frame()))
+    start.meta.metadata = w.config.start_metadata.clone()
+    w.pipeline.identify(mut start)
+    w.phase = .Starting { frame: start.clone(), until: later(w.now(), to_ns(w.config.start_timeout_secs)) }
+    w.pipeline.enqueue(move start, .Downstream)
+    w.settle()
+}
+
+/// Queue a frame: downstream from the beginning of the pipeline, behind what is queued already, or
+/// upstream from its end, at once.
+pub fn PipelineWorker.queue_frame<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move frame: pipecat.Frame, dir: pipecat.Direction) {
+    if w.has_finished() { return }
+    w.put(move frame, dir)
+    w.settle()
+}
+
+pub fn PipelineWorker.queue_frames<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move frames: Vec<pipecat.Frame>, dir: pipecat.Direction) {
+    if w.has_finished() { return }
+    for f in move frames { w.put(move f, dir) }
+    w.settle()
+}
+
+/// Queue a new downstream frame.
+pub fn PipelineWorker.queue_kind<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move kind: pipecat.FrameKind) { w.queue_frame(pipecat.Frame.new(move kind), .Downstream) }
+
+/// End the pipeline once everything queued has been processed.
+pub fn PipelineWorker.stop_when_done<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) { w.queue_kind(.End(pipecat.EndFrame {})) }
+
+/// Cancel the pipeline. One that hasn't started is only torn down. As upstream, a pipeline that is
+/// already ending goes on ending.
+pub fn PipelineWorker.cancel<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, reason: Option<str>) {
+    if w.has_finished() { return }
+    w.request_cancel(reason)
+    w.settle()
+}
+
+/// Start waiting for every frame queued so far to be processed. Returns the flush's id: a `Flushed`
+/// or `FlushGaveUp` event with it follows. A pipeline still working keeps the flush alive; it is
+/// given up after `timeout_secs` without a frame reaching the end. Upstream's default is 5 seconds.
+pub fn PipelineWorker.flush<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, timeout_secs: f64) -> u64 {
+    w.last_flush_id += 1
+    let id = w.last_flush_id
+    if w.has_finished() {
+        w.events.push(.FlushGaveUp(id))
+        return id
+    }
+    let timeout_ns = to_ns(timeout_secs)
+    w.flushes.push(Flush { id, timeout_ns, until: later(w.now(), timeout_ns), frames: w.frames_reaching_sink, reports: 0, reports_seen: 0 })
+    let probe = pipecat.PipelineFlushFrame { origin: .Some(w.config.name.clone()), flush_id: id }
+    w.put(pipecat.Frame.new(.PipelineFlush(move probe)), .Downstream)
+    w.settle()
+    id
+}
+
+/// Another worker reports that it is still working on one of this worker's flushes.
+pub fn PipelineWorker.flush_progressed<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, flush_id: u64) {
+    for f in mut w.flushes {
+        if f.id == flush_id { f.reports += 1 }
+    }
+}
+
+/// This worker's flush has been through the pipeline of another, whose `Flushed` event said so: it is done.
+pub fn PipelineWorker.flush_settled<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, flush_id: u64) {
+    if w.flushes.find_index({ f => f.id == flush_id }).is_none() { return }
+    w.flushes.retain { f => f.id != flush_id }
+    w.events.push(.Flushed { origin: .Some(w.config.name.clone()), flush_id })
+}
+
+/// Report progress on another worker's probe that is about to enter this pipeline.
+pub fn PipelineWorker.track_flush_probe<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, probe: pipecat.PipelineFlushFrame) {
+    let .Some(origin) = probe.origin else { return }
+    if !w.config.handle_flush_frame || origin.is_empty() || origin == w.config.name { return }
+    w.foreign_probes.retain { p => p.id != probe.flush_id || p.origin != origin }
+    w.foreign_probes.push(Probe { id: probe.flush_id, origin: origin.clone() })
+}
+
+/// Whether the worker has finished and a processor still has work to do, such as an upload. Until this is false,
+/// keep performing what `take_io` returns, and calling `deliver` and `advance`.
+pub fn PipelineWorker.is_draining<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> bool { w.has_finished() && w.pipeline.draining() }
+
+/// Let the processors finish what they were at. The worker is over, so of what they push only errors count.
+priv fn PipelineWorker.drain<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    w.pipeline.settle()
+    let _ = w.pipeline.take_events()
+    let _ = w.pipeline.take_down()
+    for f in move w.pipeline.take_up() {
+        if f.kind is .Error(_) | .FatalError(_) { w.events.push(.Error(move f)) }
+    }
+}
+
+/// Hand an I/O event to the node that issued the command.
+pub fn PipelineWorker.deliver<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, node: u64, move event: pipecat.IoEvent) {
+    if w.has_finished() && !w.is_draining() { return }
+    w.pipeline.accept(node, move event)
+    if w.has_finished() { w.drain() } else { w.settle() }
+}
+
+/// When time next matters to the worker or a processor.
+pub fn PipelineWorker.deadline<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> Option<u64> {
+    if w.is_draining() { return w.pipeline.deadline() }
+    if w.phase is .Created | .Finished { return .None }
+    pipecat.earlier(w.pipeline.deadline(), w.own_deadline())
+}
+
+/// Move virtual time forward by `ns`, stopping at each timer on the way.
+pub fn PipelineWorker.advance<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, ns: u64) {
+    let end = w.now() + ns
+    while w.deadline() is .Some(at) {
+        if at > end { break }
+        w.pipeline.run_timers(at)
+        if w.has_finished() {
+            w.drain()
+            continue
+        }
+        w.settle()
+        w.run_own_timers()
+        w.settle()
+    }
+    // Not the stage's timers: none is due, and once the worker is over none may run.
+    if w.now() < end { w.pipeline.jump(end) }
+}
+
+priv fn PipelineWorker.own_deadline<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> Option<u64> {
+    let phase: Option<u64> = match w.phase {
+        .Starting { until, .. } => .Some(until),
+        .Closing { until, .. } => until,
+        .Created | .Running | .Finished => .None,
+    }
+    let at = pipecat.earlier(phase, pipecat.earlier(w.idle_at, pipecat.earlier(w.heartbeat_at, w.heartbeat_missed_at)))
+    for f in w.flushes { at = pipecat.earlier(at, .Some(f.until)) }
+    pipecat.earlier(at, w.observer.inner.deadline())
+}
+
+priv fn due(at: Option<u64>, now: u64) -> bool { if at is .Some(t) { t <= now } else { false } }
+
+priv fn PipelineWorker.run_own_timers<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    let now = w.now()
+    let start_late = if w.phase is .Starting { until, .. } { until <= now } else { false }
+    if start_late {
+        if std.mem.replace(mut w.phase, .Running) is .Starting { frame, .. } { w.events.push(.Timeout(frame.clone())) }
+        // Nothing pushed into it now would be processed.
+        w.finish()
+        return
+    }
+    let cancel_late = if w.phase is .Closing { until, .. } { due(until, now) } else { false }
+    if cancel_late {
+        if std.mem.replace(mut w.phase, .Running) is .Closing { frame, .. } {
+            w.events.push(.Timeout(frame.clone()))
+            w.events.push(.Finished(frame.clone()))
+        }
+        w.finish()
+        return
+    }
+    if due(w.heartbeat_at, now) {
+        // Straight into the pipeline: the push queue stands still while an EndFrame drains.
+        w.pipeline.enqueue(pipecat.Frame.new(.Heartbeat(pipecat.HeartbeatFrame { timestamp: (now - w.started_at).to_i64() })), .Downstream)
+        w.heartbeat_at = .Some(later(now, period_ns(w.config.heartbeats_period_secs)))
+        w.settle()
+    }
+    if due(w.heartbeat_missed_at, now) {
+        w.events.push(.HeartbeatTimeout)
+        w.heartbeat_missed_at = .Some(later(now, period_ns(w.config.heartbeats_monitor_secs)))
+    }
+    if due(w.observer.inner.deadline(), now) { w.observer.inner.tick(now) }
+    if due(w.idle_at, now) { w.idle_timed_out() }
+    w.check_flushes()
+}
+
+priv fn PipelineWorker.idle_timed_out<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    w.idle_at = .None
+    if w.cancelled { return }
+    w.events.push(.IdleTimeout)
+    if !w.config.cancel_on_idle_timeout {
+        w.restart_idle_timer()
+        return
+    }
+    w.request_cancel(.Some("idle timeout"))
+    if w.config.cancel_runner_on_idle_timeout { w.events.push(.CancelRunner("idle timeout")) }
+}
+
+priv fn PipelineWorker.restart_idle_timer<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    let now = w.now()
+    if w.config.idle_timeout_secs is .Some(secs) && secs > 0.0 { w.idle_at = .Some(later(now, period_ns(secs))) }
+}
+
+/// Give up on flushes that saw no progress for a whole timeout.
+priv fn PipelineWorker.check_flushes<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    let now = w.now()
+    let frames = w.frames_reaching_sink
+    let given_up: Vec<u64> = []
+    for f in mut w.flushes {
+        if f.until > now { continue }
+        if f.frames == frames && f.reports == f.reports_seen {
+            given_up.push(f.id)
+        } else {
+            f.until = later(now, f.timeout_ns)
+            f.frames = frames
+            f.reports_seen = f.reports
+        }
+    }
+    for id in given_up {
+        w.flushes.retain { f => f.id != id }
+        w.events.push(.FlushGaveUp(id))
+    }
+}
+
+priv fn PipelineWorker.put<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move frame: pipecat.Frame, dir: pipecat.Direction) {
+    match dir {
+        .Downstream => w.push_queue.push_back(move frame),
+        .Upstream => {
+            // Nothing observes the pipeline until it runs, so such a frame is first seen where it is first processed.
+            let unseen = w.phase is .Created
+            if unseen { w.pipeline.observe(false) }
+            w.pipeline.enqueue(move frame, .Upstream)
+            if unseen { w.pipeline.observe(true) }
+        }
+    }
+}
+
+priv fn PipelineWorker.request_cancel<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, reason: Option<str>) {
+    if w.cancelled { return }
+    w.cancelled = true
+    if w.phase is .Starting { .. } {
+        // It never started, so there is nothing to tell: only tear it down.
+        w.finish()
+    } else {
+        w.put(pipecat.Frame.new(.Cancel(pipecat.CancelFrame { reason: reason.clone() })), .Downstream)
+    }
+}
+
+/// The worker is over: nothing runs, nothing is waited for.
+priv fn PipelineWorker.finish<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    w.phase = .Finished
+    w.push_queue.clear()
+    w.idle_at = .None
+    w.heartbeat_at = .None
+    w.heartbeat_missed_at = .None
+    w.foreign_probes.clear()
+    for f in move std.mem.take(mut w.flushes) { w.events.push(.FlushGaveUp(f.id)) }
+}
+
+/// Feed the pipeline and run it, one frame at a time, until nothing is ready.
+priv fn PipelineWorker.settle<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    let ran = true
+    while true {
+        // First, so that what a timer or an I/O event set off counts before the next frame.
+        w.watch()
+        for f in move w.pipeline.take_up() { w.at_source(move f) }
+        for f in move w.pipeline.take_down() { w.at_sink(move f) }
+        w.feed()
+        if w.has_finished() || !ran { return }
+        ran = w.pipeline.step()
+    }
+}
+
+/// Push what is queued into a running pipeline, up to a frame that ends it.
+priv fn PipelineWorker.feed<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    while w.phase is .Running && w.push_queue.pop_front() is .Some(frame) {
+        let is_cancel = frame.kind is .Cancel(_)
+        w.pipeline.identify(mut frame)
+        if is_cancel || frame.kind is .End(_) | .Stop(_) {
+            let until: Option<u64> = if is_cancel { .Some(later(w.now(), to_ns(w.config.cancel_timeout_secs))) } else { .None }
+            w.phase = .Closing { frame: frame.clone(), until }
+        }
+        w.pipeline.enqueue(move frame, .Downstream)
+    }
+    if w.end_seen { w.closed() }
+}
+
+/// A finalizing frame has reached the end: if one was being waited for, the worker is over.
+priv fn PipelineWorker.closed<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    if !(w.phase is .Closing { .. }) { return }
+    w.end_seen = false
+    if w.phase is .Closing { frame, .. } && frame.kind is .Cancel(_) { w.events.push(.Finished(frame.clone())) }
+    w.finish()
+}
+
+/// Tell the observers what happened, and notice activity.
+priv fn PipelineWorker.watch<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    let active = false
+    for e in move w.pipeline.take_events() {
+        if w.observer.notify(e) && w.idle_at.is_some() {
+            active = active || e.frame.kind is .Start(_)
+            for c in w.config.idle_timeout_frames { active = active || e.frame.is_a(c) }
+        }
+    }
+    if active { w.restart_idle_timer() }
+    // Not through the push queue: it may be waiting for the pipeline to start or to end.
+    for f in move w.observer.inner.take_frames() { w.pipeline.enqueue(move f, .Downstream) }
+}
+
+priv fn reaches(frame: pipecat.Frame, filter: Vec<pipecat.FrameClass>) -> bool { filter.any { c => frame.is_a(c) } }
+
+/// A frame came out of the upstream end. Ports `_source_push_frame`.
+priv fn PipelineWorker.at_source<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move frame: pipecat.Frame) {
+    if reaches(frame, w.up_filter) { w.events.push(.ReachedUpstream(frame.clone())) }
+    match frame.kind {
+        .EndWorker(v) => w.put(pipecat.Frame.new(.End(pipecat.EndFrame { reason: v.reason.clone() })), .Downstream),
+        .EndTask(v) => w.put(pipecat.Frame.new(.End(pipecat.EndFrame { reason: v.reason.clone() })), .Downstream),
+        .CancelWorker(v) => w.put(pipecat.Frame.new(.Cancel(pipecat.CancelFrame { reason: v.reason.clone() })), .Downstream),
+        .CancelTask(v) => w.put(pipecat.Frame.new(.Cancel(pipecat.CancelFrame { reason: v.reason.clone() })), .Downstream),
+        .StopWorker(_) | .StopTask(_) => w.put(pipecat.Frame.new(.Stop(pipecat.StopFrame {})), .Downstream),
+        // Straight into the pipeline: the push queue may be waiting for the pipeline to end.
+        .InterruptionWorker(_) | .InterruptionTask(_) => w.pipeline.enqueue(pipecat.Frame.new(.Interruption(pipecat.InterruptionFrame {})), .Downstream),
+        .Error(e) => w.failed(frame, e.processor, e.error, e.fatal),
+        .FatalError(e) => w.failed(frame, e.processor, e.error, e.fatal),
+        .PipelineFlush(v) if w.config.handle_flush_frame => {
+            // Down once more: work a processor started by pushing upstream comes back ahead of it.
+            let again = pipecat.PipelineFlushFrame { returning: true, origin: v.origin.clone(), flush_id: v.flush_id }
+            w.pipeline.enqueue(pipecat.Frame.new(.PipelineFlush(move again)), .Downstream)
+        }
+        _ => {}
+    }
+}
+
+priv fn PipelineWorker.failed<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, frame: pipecat.Frame, processor: Option<str>, error: str, fatal: bool) {
+    w.events.push(.Error(frame.clone()))
+    if fatal {
+        w.request_cancel(.Some("fatal error: $error"))
+        return
+    }
+    let .Some(name) = processor else { return }
+    // Once for each processor: it keeps failing for as long as the pipeline keeps using it.
+    if !frame.leaves_unusable() || !w.unusable.insert(name.clone()) { return }
+    match w.config.unusable_policy {
+        .Continue => {}
+        .End => w.put(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream),
+        .Cancel => w.request_cancel(.Some("$name can no longer do its job")),
+    }
+}
+
+/// A frame came out of the downstream end. Ports `_sink_push_frame`.
+priv fn PipelineWorker.at_sink<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move frame: pipecat.Frame) {
+    if reaches(frame, w.down_filter) { w.events.push(.ReachedDownstream(frame.clone())) }
+    // Heartbeats arrive whether or not the pipeline is doing anything.
+    if !(frame.kind is .Heartbeat(_)) {
+        w.frames_reaching_sink += 1
+        w.report_flush_progress()
+    }
+    match frame.kind {
+        .Start(_) => w.started(frame),
+        .End(_) | .Stop(_) => {
+            w.events.push(.Finished(frame.clone()))
+            w.end_seen = true
+            w.closed()
+        }
+        .Cancel(_) => {
+            w.end_seen = true
+            w.closed()
+        }
+        .Heartbeat(v) => {
+            // Anyone can queue one, with any timestamp.
+            let running = w.now() - w.started_at
+            let sent = v.timestamp.to_u64()
+            if v.timestamp >= 0 && sent <= running { w.last_heartbeat_ns = .Some(running - sent) }
+            if w.heartbeat_missed_at.is_some() { w.heartbeat_missed_at = .Some(later(w.now(), period_ns(w.config.heartbeats_monitor_secs))) }
+        }
+        .EndWorker(v) => w.put(pipecat.Frame.new(.EndWorker(pipecat.EndWorkerFrame { reason: v.reason.clone() })), .Upstream),
+        .EndTask(v) => w.put(pipecat.Frame.new(.EndWorker(pipecat.EndWorkerFrame { reason: v.reason.clone() })), .Upstream),
+        .StopWorker(_) | .StopTask(_) => w.put(pipecat.Frame.new(.StopWorker(pipecat.StopWorkerFrame {})), .Upstream),
+        .CancelWorker(v) => w.put(pipecat.Frame.new(.CancelWorker(pipecat.CancelWorkerFrame { reason: v.reason.clone() })), .Upstream),
+        .CancelTask(v) => w.put(pipecat.Frame.new(.CancelWorker(pipecat.CancelWorkerFrame { reason: v.reason.clone() })), .Upstream),
+        .InterruptionWorker(_) | .InterruptionTask(_) => w.put(pipecat.Frame.new(.InterruptionWorker(pipecat.InterruptionWorkerFrame {})), .Upstream),
+        .PipelineFlush(v) if w.config.handle_flush_frame => {
+            if v.returning {
+                w.foreign_probes.retain { p => p.id != v.flush_id || v.origin != .Some(p.origin.clone()) }
+                w.flushes.retain { f => f.id != v.flush_id || v.origin != .Some(w.config.name.clone()) }
+                w.events.push(.Flushed { origin: v.origin.clone(), flush_id: v.flush_id })
+            } else {
+                let back = pipecat.PipelineFlushFrame { origin: v.origin.clone(), flush_id: v.flush_id }
+                w.pipeline.enqueue(pipecat.Frame.new(.PipelineFlush(move back)), .Upstream)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The StartFrame has been through the whole pipeline.
+priv fn PipelineWorker.started<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, frame: pipecat.Frame) {
+    w.events.push(.Started(frame.clone()))
+    w.observer.inner.on_pipeline_started(w.now())
+    if !(w.phase is .Starting { .. }) { return }
+    w.phase = .Running
+    let now = w.now()
+    if w.config.enable_heartbeats {
+        w.pipeline.enqueue(pipecat.Frame.new(.Heartbeat(pipecat.HeartbeatFrame { timestamp: (now - w.started_at).to_i64() })), .Downstream)
+        w.heartbeat_at = .Some(later(now, period_ns(w.config.heartbeats_period_secs)))
+        w.heartbeat_missed_at = .Some(later(now, period_ns(w.config.heartbeats_monitor_secs)))
+    }
+    w.restart_idle_timer()
+    if w.config.enable_metrics && w.config.send_initial_empty_metrics {
+        let data: Vec<pipecat.MetricsData> = []
+        for name in w.config.metrics_processors {
+            data.push(pipecat.MetricsData { processor: name.clone(), value: .Ttfb(0.0) })
+            data.push(pipecat.MetricsData { processor: name.clone(), value: .Processing(0.0) })
+        }
+        w.pipeline.enqueue(pipecat.Frame.new(.Metrics(pipecat.MetricsFrame { data: move data })), .Downstream)
+    }
+}
+
+/// Tell whoever waits on a probe held here that this pipeline is still working, at most once a second.
+priv fn PipelineWorker.report_flush_progress<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    if w.foreign_probes.is_empty() { return }
+    let now = w.now()
+    if w.progress_sent_at is .Some(at) && now - at < 1_000_000_000 { return }
+    w.progress_sent_at = .Some(now)
+    for p in w.foreign_probes { w.events.push(.FlushProgress { origin: p.origin.clone(), flush_id: p.id }) }
+}

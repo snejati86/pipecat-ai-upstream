@@ -1,0 +1,187 @@
+/// A classifier: something that answers questions, with the checks and measurements every kind shares.
+namespace pipecat.classifiers
+
+/// The audio a classifier hears.
+@derive(Copy) pub struct AudioSupport {
+    pub min_secs: f64 = 0.0,
+    pub max_secs: Option<f64> = .None,
+    /// How much audio serves it best. `.None` for `min_secs`.
+    pub preferred_secs: Option<f64> = .None,
+    /// The rate clips are resampled to. `.None` for a classifier that takes any.
+    pub sample_rate: Option<u64> = .None,
+}
+
+/// What a classifier takes besides the state.
+pub struct Supports {
+    pub images: bool = false,
+    pub audio: Option<AudioSupport> = .None,
+    /// MIME types.
+    pub file_types: Vec<str> = [],
+}
+
+pub enum Outcome {
+    Answered { answers: Answers, usage: Option<pipecat.TokenUsage> },
+    Failed { error: ClassifierError },
+}
+
+/// What became of a request.
+pub struct Reply { pub id: u64, pub outcome: Outcome }
+
+/// What answers a classifier's questions: a provider's API, an LLM or a model on this machine.
+///
+/// It issues its own I/O through `Ctx`, and ignores events for operations it didn't start.
+pub trait Backend {
+    /// Upstream's class name, by which errors and metrics call the classifier.
+    fn class_name(b: Self) -> str
+    fn model(b: Self) -> Option<str>
+    fn supports(b: Self) -> Supports
+    /// Connect, or load a model, ahead of the first question.
+    fn setup(mut b: Self, mut ctx: pipecat.Ctx) {}
+    /// Whether the work `setup` started is over, well or not.
+    fn ready(b: Self) -> bool { true }
+    /// Start answering. `name` is how errors call the classifier, and `inputs` have been checked against `supports`.
+    fn ask(mut b: Self, name: str, id: u64, state: std.json.Value, move questions: Vec<(str, Question)>, inputs: Vec<Input>, mut ctx: pipecat.Ctx) fails { ClassifierError }
+    fn on_io(mut b: Self, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<Reply>
+    fn on_timer(mut b: Self, mut ctx: pipecat.Ctx) -> Vec<Reply>
+    fn deadline(b: Self) -> Option<u64>
+    /// Give up a request. No reply comes for it.
+    fn cancel(mut b: Self, id: u64, mut ctx: pipecat.Ctx)
+    /// Give up everything.
+    fn stop(mut b: Self, mut ctx: pipecat.Ctx)
+    /// What upstream logs as warnings, since the last call.
+    fn take_warnings(mut b: Self) -> Vec<str> { [] }
+}
+
+/// A reply with the metrics of its request. A request that failed has none.
+pub struct ClassifierReply { pub id: u64, pub outcome: Outcome, pub metrics: Vec<pipecat.MetricsData> }
+
+/// The answers, or why there are none.
+pub fn ClassifierReply.answers(r: ClassifierReply) -> view Answers fails { ClassifierError } {
+    if r.outcome is .Answered { answers, .. } { return answers }
+    let message = if r.outcome is .Failed { error } { error.message.clone() } else { "" }
+    fail ClassifierError { message: move message }
+}
+
+@derive(Copy) priv struct Running { id: u64, since: u64 }
+
+/// Answers questions about some input. Ports `BaseClassifier`.
+///
+/// Drive it from a processor: `setup` early, `ask` with the processor's `Ctx`, and pass on every I/O event and timer.
+/// Each reply carries the id `ask` returned. Several requests can run at once.
+pub struct Classifier<B> {
+    pub backend: B,
+    /// How errors and metrics call it.
+    pub name: str,
+    priv resampler: pipecat.audio.SincAudioResampler,
+    priv running: Vec<Running>,
+}
+
+pub fn Classifier.new<B: Backend>(move backend: B) -> Classifier<B> {
+    let name = backend.class_name()
+    Classifier { backend: move backend, name: move name, resampler: pipecat.audio.SincAudioResampler.new(), running: [] }
+}
+
+pub fn Classifier.model<B: Backend>(c: Classifier<B>) -> Option<str> { c.backend.model() }
+pub fn Classifier.supports<B: Backend>(c: Classifier<B>) -> Supports { c.backend.supports() }
+
+/// Connect, or load a model, ahead of the first question. It is `ready` when that is over. A failure to connect is
+/// only a warning, since each request connects if it must.
+pub fn Classifier.setup<B: Backend>(mut c: Classifier<B>, mut ctx: pipecat.Ctx) { c.backend.setup(mut ctx) }
+
+pub fn Classifier.ready<B: Backend>(c: Classifier<B>) -> bool { c.backend.ready() }
+
+/// What upstream logs as warnings, since the last call.
+pub fn Classifier.take_warnings<B: Backend>(mut c: Classifier<B>) -> Vec<str> {
+    ["${c.name}: $w" for w in c.backend.take_warnings()]
+}
+
+/// Ask `questions`, each under its name, about `state` and `inputs`. Returns the id of the reply. Of questions under
+/// the same name the last counts.
+pub fn Classifier.ask<B: Backend>(mut c: Classifier<B>, state: std.json.Value, questions: Vec<(str, Question)>, move inputs: Vec<Input>, mut ctx: pipecat.Ctx) -> u64 fails { ClassifierError } {
+    let checked: Vec<Input> = []
+    for item in move inputs { checked.push(c.check(move item)?) }
+    let asked: Vec<(str, Question)> = []
+    for q in questions {
+        if q.1 is .Score(s) && s.levels.len() < 2 { fail ClassifierError { message: "a score question needs at least 2 levels, got ${s.levels.len()}" } }
+        if asked.find_index({ a => a.0 == q.0 }) is .Some(i) { asked[i] = (q.0.clone(), q.1.clone()) } else { asked.push((q.0.clone(), q.1.clone())) }
+    }
+    let id = ctx.next_id()
+    c.backend.ask(c.name, id, state, move asked, checked, mut ctx)?
+    c.running.push(Running { id, since: ctx.now() })
+    id
+}
+
+/// Refuse what the backend doesn't take, and give it audio at the rate it hears.
+priv fn Classifier.check<B: Backend>(mut c: Classifier<B>, move item: Input) -> Input fails { ClassifierError } {
+    let supports = c.backend.supports()
+    match move item {
+        .Audio { clip } => .Audio(c.clip(move clip, supports)?),
+        .Image { image } => {
+            if !supports.images { fail ClassifierError { message: "${c.name} cannot see images" } }
+            .Image(move image)
+        }
+        .File { file } => {
+            if !supports.file_types.contains(file.content_type) { fail ClassifierError { message: "${c.name} doesn't take ${file.content_type} files" } }
+            .File(move file)
+        }
+    }
+}
+
+priv fn Classifier.clip<B: Backend>(mut c: Classifier<B>, move clip: ClassifierAudio, supports: Supports) -> ClassifierAudio fails { ClassifierError } {
+    let .Some(audio) = supports.audio else { fail ClassifierError { message: "${c.name} cannot hear audio" } }
+    if clip.sample_rate == 0 { fail ClassifierError { message: "a clip needs a sample rate" } }
+    let duration = clip.duration_secs()
+    let got = std.text.fmt_f64_fixed_ties_even(duration, 2)
+    if duration < audio.min_secs { fail ClassifierError { message: "${c.name} needs at least ${pipecat.expressive.python_g(audio.min_secs)}s of audio, got ${got}s" } }
+    if audio.max_secs is .Some(most) && duration > most {
+        fail ClassifierError { message: "${c.name} takes at most ${pipecat.expressive.python_g(most)}s of audio, got ${got}s" }
+    }
+    let .Some(rate) = audio.sample_rate else { return move clip }
+    if rate == clip.sample_rate { return move clip }
+    let resampled = c.resampler.resample(clip.audio, clip.sample_rate, rate) catch {
+        _ => fail ClassifierError { message: "the clip cannot be resampled to $rate Hz" }
+    }
+    ClassifierAudio { audio: move resampled, sample_rate: rate }
+}
+
+/// Take an I/O event. Returns the reply it completes, if any.
+pub fn Classifier.on_io<B: Backend>(mut c: Classifier<B>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<ClassifierReply> {
+    let .Some(reply) = move c.backend.on_io(move event, mut ctx) else { return .None }
+    .Some(c.finish(move reply, ctx.now()))
+}
+
+/// Do what is due. Returns the replies that completes.
+pub fn Classifier.on_timer<B: Backend>(mut c: Classifier<B>, mut ctx: pipecat.Ctx) -> Vec<ClassifierReply> {
+    let out: Vec<ClassifierReply> = []
+    for reply in move c.backend.on_timer(mut ctx) { out.push(c.finish(move reply, ctx.now())) }
+    out
+}
+
+pub fn Classifier.deadline<B: Backend>(c: Classifier<B>) -> Option<u64> { c.backend.deadline() }
+
+/// Give up a request. No reply comes for it.
+pub fn Classifier.cancel<B: Backend>(mut c: Classifier<B>, id: u64, mut ctx: pipecat.Ctx) {
+    c.running.retain { r => r.id != id }
+    c.backend.cancel(id, mut ctx)
+}
+
+/// Give up every request, and the connection being made. Ports `cleanup`.
+pub fn Classifier.stop<B: Backend>(mut c: Classifier<B>, mut ctx: pipecat.Ctx) {
+    c.running = []
+    c.backend.stop(mut ctx)
+}
+
+priv fn Classifier.finish<B: Backend>(mut c: Classifier<B>, move reply: Reply, now: u64) -> ClassifierReply {
+    let since = now
+    if c.running.find_index({ r => r.id == reply.id }) is .Some(i) {
+        since = c.running[i].since
+        c.running.retain { r => r.id != reply.id }
+    }
+    let metrics: Vec<pipecat.MetricsData> = []
+    if reply.outcome is .Answered { usage, .. } {
+        metrics.push(pipecat.MetricsData { processor: c.name.clone(), model: c.backend.model(), value: .Processing(pipecat.stt.seconds(now - since)) })
+        if usage is .Some(u) { metrics.push(pipecat.MetricsData { processor: c.name.clone(), model: c.backend.model(), value: .LlmUsage(u) }) }
+    }
+    let Reply { id, outcome } = move reply
+    ClassifierReply { id, outcome: move outcome, metrics: move metrics }
+}

@@ -1,0 +1,275 @@
+/// Polyphase windowed-sinc resampling of mono 16-bit PCM.
+///
+/// Upstream's resamplers wrap the `pipecat-resampler` extension (0.4.0, BSD-2-Clause). This is the same
+/// filter with the arithmetic of the extension's `generic` kernel, sample for sample. The SIMD kernels it
+/// picks on most machines round about one sample in 2000 differently, by one unit.
+namespace pipecat.audio
+
+/// Stop-band attenuation in dB.
+priv const ATTENUATION: f64 = 90.0
+/// Flat up to this share of the lower rate's Nyquist frequency.
+priv const PASSBAND: f64 = 0.9
+/// The largest filter upstream's extension builds, counting its taps and phases.
+priv const MAX_FILTER: f64 = 4194304.0
+/// Most samples to make at once of audio at a rate that no audio has, which is one stretched more than `MAX_STRETCH`
+/// times. Upstream has no limit: one message of a peer that says it sends a sample a second takes up gigabytes there.
+const MAX_STRETCHED: u64 = 1_000_000
+const MAX_STRETCH: u64 = 64
+/// Zeros after the samples, which the padding of the phases reads.
+priv const PADDING: u64 = 8
+
+priv fn limit_stretch(samples: u64, in_rate: u64, out_rate: u64) fails { AudioError } {
+    // A rate of zero is refused with the filter.
+    let stretch = if in_rate == 0 { 0 } else { out_rate / in_rate }
+    if stretch > MAX_STRETCH && samples > MAX_STRETCHED / stretch { fail .BadRate { in_rate, out_rate } }
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    loop (x = a, y = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+/// Modified Bessel function of the first kind, order zero.
+priv fn bessel_i0(x: f64) -> f64 {
+    let sum = 1.0f64
+    let term = 1.0f64
+    let q = x * x / 4.0
+    for k in 1u64..500 {
+        term = term * (q / (k.to_f64() * k.to_f64()))
+        sum += term
+        if term < sum * 1.0e-17 { break }
+    }
+    sum
+}
+
+/// Taps of one phase, padded with zeros to a multiple of 8. `fold` phases are symmetric and hold
+/// only the first half.
+priv struct FilterPhase { fold: bool, taps: Vec<f32> }
+
+/// The filter for one pair of rates. Output `n` sits at input position `n * step / phases`.
+priv struct SincFilter {
+    in_rate: u64,
+    out_rate: u64,
+    step: u64,
+    phases: u64,
+    /// Half the filter's length, in units of `1 / phases` input samples.
+    half: u64,
+    /// Input samples each output takes.
+    taps: u64,
+    /// One per phase, each ordered from the oldest input sample to the newest.
+    rows: Vec<FilterPhase>,
+}
+
+priv fn SincFilter.new(in_rate: u64, out_rate: u64) -> SincFilter fails { AudioError } {
+    // The extension takes signed 32-bit rates.
+    if in_rate == 0 || out_rate == 0 || std.num.max(in_rate, out_rate) > 0x7fff_ffff { fail .BadRate { in_rate, out_rate } }
+    let g = gcd(in_rate, out_rate)
+    let up = out_rate / g
+    let step = in_rate / g
+    let up_rate = in_rate.to_f64() * up.to_f64()
+    let nyquist = std.num.min(in_rate, out_rate).to_f64() / 2.0
+    let transition = nyquist * (1.0 - PASSBAND)
+    // Kaiser's length formula.
+    let whole = std.f64.ceil((ATTENUATION - 7.95) / (2.285 * 2.0 * std.f64.PI * transition / up_rate) + 1.0)
+    if whole + up.to_f64() > MAX_FILTER { fail .BadRate { in_rate, out_rate } }
+    let count = whole.to_u64() | 1
+    let taps = (count + up - 1) / up
+    let all = design(count, taps * up, 2.0 * (nyquist - transition / 2.0) / up_rate, up.to_f64())
+    let rows = Vec.with_capacity<FilterPhase>(up)
+    for p in 0..up { rows.push(phase_of([all[(taps - 1 - j) * up + p].to_f32() for j in 0..taps])) }
+    SincFilter { in_rate, out_rate, step, phases: up, half: count / 2, taps, rows: move rows }
+}
+
+/// A Kaiser-windowed sinc low-pass of `count` taps, padded with zeros to `length`.
+priv fn design(count: u64, length: u64, bandwidth: f64, gain: f64) -> Vec<f64> {
+    let beta = 0.1102 * (ATTENUATION - 8.7)
+    let peak = bessel_i0(beta)
+    let alpha = (count - 1).to_f64() / 2.0
+    let taps = Vec.filled(length, 0.0f64)
+    let sum = 0.0f64
+    for k in 0..count {
+        let x = bandwidth * (k.to_f64() - alpha)
+        let sinc = if x == 0.0 { 1.0f64 } else { std.f64.sin(std.f64.PI * x) / (std.f64.PI * x) }
+        let ratio = if alpha > 0.0 { (k.to_f64() - alpha) / alpha } else { 0.0f64 }
+        let tap = sinc * (bessel_i0(beta * std.f64.sqrt(std.f64.max(1.0 - ratio * ratio, 0.0))) / peak)
+        taps[k] = tap
+        sum += tap
+    }
+    let scale = gain / sum
+    for k in 0..count { taps[k] = taps[k] * scale }
+    taps
+}
+
+priv fn phase_of(move row: Vec<f32>) -> FilterPhase {
+    let width = row.len()
+    let peak = 0.0f32
+    for t in row { peak = std.f32.max(peak, t.abs()) }
+    let fold = width >= 16
+    for j in 0..width / 2 {
+        if (row[j] - row[width - 1 - j]).abs() > 1e-6 * peak { fold = false }
+    }
+    if fold {
+        let half = (width + 1) / 2
+        row.truncate(half)
+        // The middle tap of an odd filter pairs with itself.
+        if width % 2 == 1 { row[half - 1] = row[half - 1] * 0.5 }
+    }
+    while row.len() % 8 != 0 { row.push(0.0) }
+    FilterPhase { fold, taps: move row }
+}
+
+priv fn dot(samples: [f32], taps: [f32]) -> f32 {
+    let s0 = 0.0f32
+    let s1 = 0.0f32
+    let s2 = 0.0f32
+    let s3 = 0.0f32
+    let j: u64 = 0
+    while j < taps.len {
+        s0 += samples[j] * taps[j]
+        s1 += samples[j + 1] * taps[j + 1]
+        s2 += samples[j + 2] * taps[j + 2]
+        s3 += samples[j + 3] * taps[j + 3]
+        j += 4
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+/// The dot product of a symmetric phase with a window, on mirrored pairs.
+priv fn folded_dot(window: [f32], taps: [f32]) -> f32 {
+    let s0 = 0.0f32
+    let s1 = 0.0f32
+    let last = window.len - 1
+    let j: u64 = 0
+    while j < taps.len {
+        s0 += taps[j] * (window[j] + window[last - j])
+        s1 += taps[j + 1] * (window[j + 1] + window[last - j - 1])
+        j += 2
+    }
+    s0 + s1
+}
+
+/// The output of phase `row` for the `taps` samples from `xs[from]`. `PADDING` more must follow them.
+priv fn SincFilter.dot(f: SincFilter, row: u64, xs: [f32], from: u64) -> f32 {
+    let phase = f.rows[row]
+    if phase.fold { folded_dot(xs[from..from + f.taps], phase.taps) } else { dot(xs[from..from + phase.taps.len()], phase.taps) }
+}
+
+/// Round to nearest and clip to 16 bits.
+priv fn round_i16(x: f32) -> i16 { std.f32.clamp(std.f32.round_ties_even(x), -32768.0, 32767.0).to_i16() }
+
+/// Converts mono 16-bit PCM between sample rates. Ports `BaseAudioResampler`.
+pub trait AudioResampler {
+    fn resample(mut r: Self, audio: [u8], in_rate: u64, out_rate: u64) -> Vec<u8> fails { AudioError }
+    /// Emit audio still held in the filter, and start over.
+    fn flush(mut r: Self) -> Vec<u8>
+    /// Discard audio still held in the filter, and start over.
+    fn reset(mut r: Self)
+}
+
+/// Resamples whole clips: the output lines up with the input and keeps its length, to the nearest
+/// sample. Ports `SincAudioResampler`.
+pub struct SincAudioResampler { priv filter: Option<SincFilter> = .None }
+
+pub fn SincAudioResampler.new() -> SincAudioResampler { SincAudioResampler {} }
+
+impl AudioResampler for SincAudioResampler {
+    fn resample(mut r: SincAudioResampler, audio: [u8], in_rate: u64, out_rate: u64) -> Vec<u8> fails { AudioError } {
+        if in_rate == out_rate { return audio.to_vec() }
+        limit_stretch(sample_count(audio), in_rate, out_rate)?
+        let ready = if r.filter is .Some(f) { f.in_rate == in_rate && f.out_rate == out_rate } else { false }
+        if !ready { r.filter = .Some(SincFilter.new(in_rate, out_rate)?) }
+        if audio.len() % 2 != 0 { fail .PartialFrame(audio.len()) }
+        let .Some(f) = r.filter else { return [] }
+        let n = sample_count(audio)
+        let count = (2 * n * f.phases + f.step) / (2 * f.step)
+        // Silence before and after the clip.
+        let lead = f.taps - 1
+        let xs = Vec.with_capacity<f32>(lead + n + f.half / f.phases + 2 + PADDING)
+        for _ in 0..lead { xs.push(0.0) }
+        for i in 0..n { xs.push(sample_at(audio, i).to_f32()) }
+        for _ in 0..f.half / f.phases + 2 + PADDING { xs.push(0.0) }
+        let out = Vec.with_capacity<u8>(count * 2)
+        for k in 0..count {
+            let at = k * f.step + f.half
+            push_sample(mut out, round_i16(f.dot(at % f.phases, xs, at / f.phases)))
+        }
+        out
+    }
+    fn flush(mut r: SincAudioResampler) -> Vec<u8> { [] }
+    fn reset(mut r: SincAudioResampler) {}
+}
+
+/// Resamples a stream chunk by chunk. Ports `SincStreamAudioResampler`.
+///
+/// Every call returns exactly the audio its input amounts to at the output rate, carrying any
+/// fraction of a sample over, so equal chunks in give equal chunks out. The filter delays the
+/// audio by a few milliseconds, which `flush` emits. One resampler converts one pair of rates.
+pub struct SincStreamAudioResampler {
+    priv filter: Option<SincFilter> = .None,
+    /// The last `taps - 1` input samples, then the chunk being processed.
+    priv xs: Vec<f32> = [],
+    /// Position of the next output from the end of the history, in units of `1 / phases`.
+    priv next: u64 = 0,
+    /// Whether audio went in since the last flush or reset.
+    priv fed: bool = false,
+}
+
+pub fn SincStreamAudioResampler.new() -> SincStreamAudioResampler { SincStreamAudioResampler {} }
+
+/// Input frames the filter takes to pass the last input through, or 0 before any audio.
+pub fn SincStreamAudioResampler.delay(r: SincStreamAudioResampler) -> u64 {
+    if r.filter is .Some(f) { (f.half + f.phases - 1) / f.phases } else { 0 }
+}
+
+/// Produce every output the samples appended to `xs` allow, and drop what no later one needs.
+priv fn advance(f: SincFilter, mut xs: Vec<f32>, mut next: u64) -> Vec<u8> {
+    let fresh = xs.len() - (f.taps - 1)
+    let end = fresh * f.phases
+    for _ in 0..PADDING { xs.push(0.0) }
+    let out = Vec.with_capacity<u8>((end / f.step + 1) * 2)
+    while next < end {
+        push_sample(mut out, round_i16(f.dot(next % f.phases, xs, next / f.phases)))
+        next += f.step
+    }
+    next -= end
+    xs.truncate(xs.len() - PADDING)
+    xs.drop_front(fresh)
+    out
+}
+
+impl AudioResampler for SincStreamAudioResampler {
+    fn resample(mut r: SincStreamAudioResampler, audio: [u8], in_rate: u64, out_rate: u64) -> Vec<u8> fails { AudioError } {
+        if in_rate == out_rate { return audio.to_vec() }
+        if r.filter is .Some(f) && (f.in_rate != in_rate || f.out_rate != out_rate) {
+            fail .RatesChanged { from: (f.in_rate, f.out_rate), to: (in_rate, out_rate) }
+        }
+        limit_stretch(sample_count(audio), in_rate, out_rate)?
+        if r.filter.is_none() {
+            r.filter = .Some(SincFilter.new(in_rate, out_rate)?)
+            r.reset()
+        }
+        if audio.len() % 2 != 0 { fail .PartialFrame(audio.len()) }
+        let .Some(f) = r.filter else { return [] }
+        let n = sample_count(audio)
+        if n > 0 { r.fed = true }
+        r.xs.reserve(n)
+        for i in 0..n { r.xs.push(sample_at(audio, i).to_f32()) }
+        advance(f, mut r.xs, mut r.next)
+    }
+    fn flush(mut r: SincStreamAudioResampler) -> Vec<u8> {
+        if !r.fed { return [] }
+        let delay = r.delay()
+        let .Some(f) = r.filter else { return [] }
+        for _ in 0..delay { r.xs.push(0.0) }
+        let tail = advance(f, mut r.xs, mut r.next)
+        r.reset()
+        tail
+    }
+    fn reset(mut r: SincStreamAudioResampler) {
+        r.next = 0
+        r.fed = false
+        if r.filter is .Some(f) { r.xs = Vec.filled(f.taps - 1, 0.0f32) }
+    }
+}

@@ -1,0 +1,338 @@
+/// Ports the behaviour in upstream's test_websocket_service.py, test_websocket_service_usable.py,
+/// test_websocket_connect_backoff.py and test_utils_network.py.
+namespace pipecat.stt
+
+/// A link with the owner's part done: it dials when told, and logs what it is told.
+priv struct Rig { link: WsLink, ctx: pipecat.Ctx, usable: bool, log: Vec<str>, dials: Vec<f64>, dropped: u64 }
+
+priv fn rig(move options: WsLinkOptions) -> Rig {
+    Rig { link: WsLink.new("Svc", move options), ctx: pipecat.Ctx.new(), usable: true, log: [], dials: [], dropped: 0 }
+}
+
+priv fn Rig.take(mut r: Rig, events: Vec<LinkEvent>) {
+    for e in events {
+        match e {
+            .Dial => {
+                r.dials.push(seconds(r.ctx.now()))
+                r.link.dial(WsEndpoint { url: "ws://x" }, mut r.ctx)
+            }
+            .Opened { .. } => r.log.push("opened"),
+            .Text(t) => r.log.push("text $t"),
+            .Binary(_) => r.log.push("binary"),
+            .ConnectFailed(e) => r.log.push("failed${if e.deferred { " deferred" } else { "" }} ${e.message}"),
+            .Dropped(_) => r.dropped += 1,
+            .Error { message, category, permanent } => {
+                if permanent { r.usable = false }
+                r.log.push("${if permanent { "permanent" } else { "error" }} $message")
+            }
+            .Stopped => r.log.push("stopped"),
+            .Greeting => r.log.push("greeting"),
+        }
+    }
+}
+
+priv fn Rig.connect(mut r: Rig) { r.take(r.link.connect(r.usable, mut r.ctx)) }
+priv fn Rig.event(mut r: Rig, move e: pipecat.IoEvent) { r.take(r.link.on_io(move e, r.usable, mut r.ctx)) }
+priv fn Rig.open(mut r: Rig) { r.event(.WsOpen { op: r.link.op() }) }
+priv fn Rig.close(mut r: Rig, code: u64) { r.event(.WsClosed { op: r.link.op(), code, reason: "" }) }
+priv fn Rig.wait(mut r: Rig, secs: f64) { r.ctx.set_time(r.ctx.now() + nanos(secs), 0) }
+
+/// The server answers with an HTTP error instead.
+priv fn Rig.refuse(mut r: Rig, status: u64, move headers: Vec<pipecat.Header>) {
+    r.event(.WsRefused { op: r.link.op(), status, headers: move headers })
+}
+
+/// Go to the next deadline, and act on it.
+priv fn Rig.tick(mut r: Rig) {
+    if r.link.deadline() is .Some(due) { r.ctx.set_time(due, 0) }
+    r.take(r.link.on_timer(r.usable, mut r.ctx))
+}
+
+/// Refuse every handshake until the link stops.
+priv fn Rig.refuse_all(mut r: Rig, status: u64) {
+    for _ in 0..20 {
+        if r.link.is_down() { return }
+        r.refuse(status, [])
+        if !r.link.is_down() && !r.is_dialing() { r.tick() }
+    }
+}
+
+priv fn Rig.is_dialing(r: Rig) -> bool { r.link.phase is .Dialing { .. } }
+
+/// An open connection that has been stable for 10 seconds.
+priv fn stable(move options: WsLinkOptions) -> Rig {
+    let r = rig(move options)
+    r.connect()
+    r.open()
+    r.wait(10.0)
+    r.log = []
+    r
+}
+
+priv fn on_demand() -> WsLinkOptions { WsLinkOptions { retry_first: false, backoff_min: 1.0, jitter: .Some(0.0) } }
+
+test "a connection opens once and carries messages both ways" {
+    let r = rig(WsLinkOptions { farewell: ["bye"] })
+    assert !r.link.send_text("early", mut r.ctx)
+    r.connect()
+    r.connect()
+    r.open()
+    assert r.link.send_text("hi", mut r.ctx) && r.link.send_binary([1, 2], mut r.ctx)
+    r.event(.WsText { op: 1, text: "yo" })
+    r.event(.WsText { op: 9, text: "of another connection" })
+    r.event(.WsBinary { op: 1, data: [1] })
+    r.link.disconnect(mut r.ctx)
+    r.event(.WsText { op: 1, text: "late" })
+    assert r.log == ["opened", "text yo", "binary"]
+    assert r.dropped == 0 && r.link.is_down()
+    let sent = io_lines(r.ctx.take_io())
+    assert sent == ["connect 1 ws://x", "text 1 hi", "binary 1 2", "text 1 bye", "close 1"]
+}
+
+test "a connection that ends is reconnected at once" {
+    for code in [1000u64, 1001, 1006, 1011] {
+        let r = stable(WsLinkOptions {})
+        r.close(code)
+        r.open()
+        assert r.dials == [0.0, 10.0]
+        assert r.log == ["opened"]
+        assert r.dropped == 1
+    }
+}
+
+test "a normal close ends a link that says so" {
+    let r = stable(WsLinkOptions { normal_close_ends: true })
+    r.close(1000)
+    assert r.dials == [0.0] && r.link.is_down()
+}
+
+test "reconnects back off from half a second by default" {
+    for (jitter, waits) in [(0.0f64, [0.5f64, 1.0, 2.0, 4.0]), (1.0, [0.75, 1.5, 3.0, 6.0])] {
+        let r = stable(WsLinkOptions { jitter: .Some(jitter), max_connect_failures: 99 })
+        r.close(1006)
+        r.refuse_all(503)
+        assert r.dials.len() == 6
+        for i in 0..4 { assert r.dials[i + 2] - r.dials[i + 1] == waits[i] }
+    }
+}
+
+test "jitter keeps a wait within the maximum" {
+    let r = stable(WsLinkOptions { backoff_min: 1.0, backoff_max: 2.5, jitter: .Some(1.0), max_connect_failures: 99 })
+    r.close(1006)
+    r.refuse_all(503)
+    assert r.dials == [0.0, 10.0, 11.5, 14.0, 16.5, 19.0]
+}
+
+test "transient failures use every attempt before giving up" {
+    let r = stable(WsLinkOptions { jitter: .Some(0.0), max_connect_failures: 99 })
+    r.close(1006)
+    r.refuse_all(503)
+    let failed = "Svc websocket reconnection failed verification"
+    assert [l.clone() for l in r.log if !std.text.starts_with(l, "failed")] == [
+        "error Svc reconnection attempt 1 failed: $failed", "error Svc reconnection attempt 2 failed: $failed",
+        "error Svc reconnection attempt 3 failed: $failed", "error Svc reconnection attempt 4 failed: $failed",
+        "error Svc reconnection attempt 5 failed: $failed",
+        "permanent Svc failed to reconnect after 5 attempts: $failed", "stopped",
+    ]
+    assert !r.usable
+}
+
+test "a link that tells the reason reports it for a reconnection that failed" {
+    let r = stable(WsLinkOptions { jitter: .Some(0.0), tells_reason: true })
+    r.close(1006)
+    r.event(.Failed { op: r.link.op(), message: "no route" })
+    assert r.log.any({ l => l == "error Svc reconnection attempt 1 failed: no route" })
+    assert !r.log.any({ l => l.contains("failed verification") })
+    r.tick()
+    r.open()
+    assert r.usable && r.link.is_open()
+}
+
+test "reconnecting succeeds on a later attempt" {
+    let r = stable(WsLinkOptions { jitter: .Some(0.0) })
+    r.close(1006)
+    r.refuse(503, [])
+    r.tick()
+    r.open()
+    assert r.usable && r.link.is_open()
+    // The success starts the attempts over.
+    r.wait(10.0)
+    r.close(1006)
+    assert r.dials == [0.0, 10.0, 10.5, 20.5]
+}
+
+test "rejected credentials stop further attempts" {
+    let r = stable(WsLinkOptions {})
+    r.close(1006)
+    r.refuse(401, [])
+    assert r.link.is_down() && r.dials.len() == 2
+    assert r.log[0] == "failed server rejected WebSocket connection: HTTP 401"
+    assert r.log[2] == "stopped"
+}
+
+test "an unusable service does not reconnect" {
+    let r = stable(WsLinkOptions {})
+    r.usable = false
+    r.close(1006)
+    assert r.log == ["stopped"] && r.dials.len() == 1
+}
+
+test "without reconnect_on_error a drop is reported and the service connects on demand" {
+    let r = stable(WsLinkOptions { reconnect_on_error: false })
+    r.close(1006)
+    assert r.log.len() == 2 && std.text.starts_with(r.log[0], "error Svc ") && r.log[1] == "stopped"
+    assert r.usable
+    r.connect()
+    r.open()
+    assert r.link.is_open()
+}
+
+test "connections that fail at once give up after three" {
+    let r = rig(WsLinkOptions {})
+    r.connect()
+    for _ in 0..3 {
+        r.open()
+        r.close(1000)
+    }
+    assert r.dials == [0.0, 0.0, 0.0]
+    assert r.log[3..5] == ["permanent Svc connection failed 3 times immediately after connecting", "stopped"]
+    assert !r.usable
+}
+
+test "a stable connection starts the quick failure count over" {
+    let r = rig(WsLinkOptions {})
+    r.connect()
+    for lasts in [0.0f64, 0.0, 10.0, 0.0, 0.0] {
+        r.open()
+        r.wait(lasts)
+        r.close(1006)
+    }
+    assert r.usable && r.dials.len() == 6
+    r.open()
+    r.close(1006)
+    assert !r.usable
+}
+
+test "a connection must be confirmed in time" {
+    let r = rig(WsLinkOptions { confirm_timeout: .Some(10.0), min_stable: 60.0 })
+    r.connect()
+    r.open()
+    assert r.link.is_unconfirmed()
+    r.event(.WsText { op: 1, text: "early" })
+    r.tick()
+    // Late confirmations count as quick failures however long they took: three of them give up.
+    assert r.dials == [0.0, 10.0] && r.dropped == 1
+    r.open()
+    r.link.confirm()
+    assert !r.link.is_unconfirmed() && r.link.deadline().is_none()
+    r.wait(60.0)
+    r.close(1006)
+    assert r.dials == [0.0, 10.0, 70.0]
+}
+
+test "a handler can drop the connection" {
+    let r = stable(WsLinkOptions {})
+    r.take(r.link.fail("broken", r.usable, mut r.ctx))
+    assert r.dials == [0.0, 10.0] && r.dropped == 1
+}
+
+test "a handshake without an answer fails" {
+    let r = rig(WsLinkOptions { jitter: .Some(0.0) })
+    r.connect()
+    r.tick()
+    // The first may take 10 seconds, and a reconnect 5.
+    assert r.dials == [0.0, 10.0]
+    r.tick()
+    r.tick()
+    assert r.dials == [0.0, 10.0, 15.5]
+}
+
+test "disconnecting stops a reconnect that waits" {
+    let r = stable(WsLinkOptions {})
+    r.close(1006)
+    r.refuse(503, [])
+    r.link.disconnect(mut r.ctx)
+    assert r.link.deadline().is_none()
+    r.wait(60.0)
+    r.take(r.link.on_timer(r.usable, mut r.ctx))
+    assert r.dials.len() == 2
+}
+
+test "a failed first connect is retried like a drop, unless the service connects on demand" {
+    let r = rig(WsLinkOptions {})
+    r.connect()
+    r.refuse(503, [])
+    r.open()
+    assert r.dials == [0.0, 0.0] && r.link.is_open()
+    let d = rig(on_demand())
+    d.connect()
+    d.refuse(503, [])
+    assert d.dials == [0.0] && d.log[1] == "stopped" && d.usable
+}
+
+test "handshakes on demand are held back after a second failure, and stop after six" {
+    let r = rig(on_demand())
+    for at in [0.0f64, 0.0, 0.5, 1.0, 3.0, 7.0, 15.0] {
+        r.ctx.set_time(nanos(at), 0)
+        r.connect()
+        if r.is_dialing() { r.refuse(429, []) }
+    }
+    r.connect()
+    assert r.dials == [0.0, 0.0, 1.0, 3.0, 7.0, 15.0]
+    assert with_prefix(r.log, "failed deferred") == [
+        "failed deferred Svc not connecting for another 0.5s after 2 failed attempts",
+        "failed deferred Svc not connecting: gave up after 6 failed attempts",
+    ]
+    assert with_prefix(r.log, "permanent") == [
+        "permanent Svc failed to connect 6 times in a row: server rejected WebSocket connection: HTTP 429",
+    ]
+    assert r.link.held_back(r.ctx.now(), false) && !r.link.held_back(r.ctx.now(), true)
+    // Making the service usable again starts the count over.
+    r.usable = true
+    r.connect()
+    r.open()
+    assert r.link.is_open()
+}
+
+test "a retry after holds back even the retry of a first failure, up to 30 seconds" {
+    for (value, wait) in [("10", 10.0f64), ("3600", 30.0), ("Wed, 21 Oct 2026 07:28:00 GMT", 0.0)] {
+        let r = rig(on_demand())
+        r.connect()
+        r.refuse(429, [pipecat.Header { name: "Retry-After", value: value.clone() }])
+        assert r.link.held_back(0, true) == (wait > 0.0)
+        if wait > 0.0 { assert r.link.held_back(nanos(wait - 0.5), true) }
+        assert !r.link.held_back(nanos(wait), true)
+    }
+}
+
+test "a reconnect waits out a retry after instead of being refused" {
+    let r = stable(WsLinkOptions { backoff_min: 1.0, jitter: .Some(0.0) })
+    r.close(1006)
+    r.refuse(429, [pipecat.Header { name: "retry-after", value: "10" }])
+    r.tick()
+    assert r.dials == [0.0, 10.0, 20.0] && with_prefix(r.log, "failed deferred").is_empty()
+}
+
+test "background reconnects count toward the limit" {
+    let r = rig(WsLinkOptions { backoff_min: 1.0, jitter: .Some(0.0) })
+    r.connect()
+    r.refuse_all(503)
+    assert r.dials == [0.0, 0.0, 1.0, 3.0, 7.0, 15.0]
+    assert !r.usable && with_prefix(r.log, "permanent").len() == 1
+}
+
+test "an owner can ask for a new connection" {
+    let r = stable(WsLinkOptions { ops_after: 100, jitter: .Some(0.0) })
+    assert r.link.op() == 101
+    r.take(r.link.reconnect(true, mut r.ctx))
+    // The first reconnection attempt, so it does not wait, and a failure is worded as one.
+    assert r.link.op() == 102 && r.is_dialing()
+    let lines = io_lines(r.ctx.take_io())
+    assert lines == ["connect 101 ws://x", "close 101", "connect 102 ws://x"]
+    r.refuse(500, [])
+    assert r.log.len() == 2 && r.log[1].starts_with("error Svc reconnection attempt 1 failed")
+    // An unusable service keeps the connection it has.
+    let kept = stable(WsLinkOptions {})
+    kept.take(kept.link.reconnect(false, mut kept.ctx))
+    assert kept.log == ["stopped"] && kept.link.send_text("hi", mut kept.ctx)
+}

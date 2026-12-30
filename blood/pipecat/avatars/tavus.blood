@@ -1,0 +1,316 @@
+/// A Tavus conversation: its REST API, and the app messages that make a replica speak. Ports the client in
+/// `transports/tavus/transport.py`.
+namespace pipecat.avatars
+
+priv const TAVUS_URL: str = "https://tavusapi.com/v2"
+priv const TAVUS_DEV_CONVERSATION: str = "dev-conversation"
+priv const TAVUS_DEV_PERSONA: str = "TestTavusTransport"
+
+/// The persona upstream uses, which echoes a bot's audio.
+pub const TAVUS_PERSONA: str = "pipecat0"
+
+/// An utterance ends when nothing has come for this long. Ports `BOT_VAD_STOP_FALLBACK_SECS`.
+priv const TAVUS_QUIET_NS: u64 = 3_000_000_000
+
+/// Tavus's REST API. Ports `TavusApi`.
+pub struct TavusApi {
+    pub api_key: str,
+    /// A Daily room to use instead of a conversation, for development.
+    pub dev_room_url: Option<str> = .None,
+}
+
+/// As upstream makes one, with the room in the environment variable `TAVUS_SAMPLE_ROOM_URL` if there is one.
+pub fn TavusApi.from_env(api_key: str) -> TavusApi needs { std.sys.Env } {
+    TavusApi { api_key: api_key.clone(), dev_room_url: std.sys.Env.var("TAVUS_SAMPLE_ROOM_URL") }
+}
+
+priv fn TavusApi.headers(a: TavusApi) -> Vec<pipecat.Header> { [header("Content-Type", "application/json"), header("x-api-key", a.api_key)] }
+
+pub fn TavusApi.create_conversation(a: TavusApi, replica_id: str, persona_id: str) -> pipecat.HttpRequest {
+    json_request("POST", "$TAVUS_URL/conversations", a.headers(), pipecat.context.object_value([("replica_id", .Str(replica_id.clone())), ("persona_id", .Str(persona_id.clone()))]))
+}
+
+/// `.None` for the development room, which nobody has to end.
+pub fn TavusApi.end_conversation(a: TavusApi, conversation_id: str) -> Option<pipecat.HttpRequest> {
+    if conversation_id == TAVUS_DEV_CONVERSATION { return .None }
+    .Some(bare_request("POST", "$TAVUS_URL/conversations/${path_part(conversation_id)}/end", a.headers()))
+}
+
+pub fn TavusApi.get_persona(a: TavusApi, persona_id: str) -> pipecat.HttpRequest { bare_request("GET", "$TAVUS_URL/personas/${path_part(persona_id)}", a.headers()) }
+
+/// The emotion a replica shows for the delivery of a word: that of its mood, and neutral without one. Ports `_delivery_emotion`.
+pub fn tavus_emotion(delivery: Vec<str>) -> str {
+    for name in delivery {
+        if name == pipecat.expressive.EMPHASIS_DELIVERY || name == pipecat.expressive.SLOW_DELIVERY || name == pipecat.expressive.FAST_DELIVERY { continue }
+        return mapped_emotion(name) ?? "neutral"
+    }
+    "neutral"
+}
+
+/// Ports `TAVUS_DELIVERY_EMOTIONS`.
+priv fn mapped_emotion(delivery: str) -> Option<str> {
+    match delivery {
+        "calm" | "curious" | "confident" => .Some("neutral"),
+        "warm" | "excited" | "grateful" | "happy" => .Some("happiness"),
+        "sympathetic" | "apologetic" | "sad" => .Some("sadness"),
+        "surprised" => .Some("surprise"),
+        "angry" => .Some("anger"),
+        "fearful" | "scared" => .Some("fear"),
+        "disgusted" => .Some("disgust"),
+        "contemptuous" => .Some("contempt"),
+        _ => .None,
+    }
+}
+
+/// What to warn of when a policy asks for deliveries that a replica has no emotion for. Ports `tavus_policy_warning`.
+pub fn tavus_policy_warning(policy: Option<pipecat.ExpressionPolicy>) -> Option<str> {
+    let .Some(p) = policy else { return .None }
+    let .Some(names) = p.delivery else { return .None }
+    let unmapped = ""
+    for name in names {
+        if name == pipecat.expressive.SLOW_DELIVERY || name == pipecat.expressive.FAST_DELIVERY || mapped_emotion(name).is_some() { continue }
+        if !unmapped.is_empty() { unmapped.push(", ") }
+        unmapped.push(name)
+    }
+    if unmapped.is_empty() { return .None }
+    .Some("the Tavus replica has no emotion for $unmapped from the expression policy, so it shows neutral when the bot speaks in them")
+}
+
+/// Drives one replica. The owner hands it every I/O event and every timer, and collects its news. Ports `TavusTransportClient`.
+///
+/// Audio goes one of two ways. `queue_audio` sends it on as it comes, in pieces of 100 ms, for the replica to
+/// play at its own pace; `send_realtime` sends every frame as it is, for a caller that keeps the pace itself.
+pub struct TavusClient<R> {
+    priv session: RoomSession<R>,
+    priv api: TavusApi,
+    priv replica_id: str,
+    priv persona_id: str,
+    priv conversation_id: Option<str>,
+    priv resampler: pipecat.audio.SincStreamAudioResampler,
+    /// Audio is taken by `queue_audio`.
+    priv sending: bool,
+    priv buffer: Vec<u8>,
+    /// The utterance under way, named after its first frame, and when it ends for want of audio.
+    priv inference_id: Option<str>,
+    priv quiet_at: Option<u64>,
+    priv realtime_id: Option<str>,
+    /// The emotion last sent.
+    priv emotion: str,
+    /// Asks for the persona's name.
+    priv asking: Option<RestCall>,
+    priv persona_name: Option<str>,
+    /// Who came and went while we do not know which of them is the replica.
+    priv waiting: Vec<AvatarNews>,
+    priv news: Vec<AvatarNews>,
+}
+
+pub fn TavusClient.new<R: MediaRoom>(move api: TavusApi, move room: R, bot_name: str, replica_id: str, persona_id: str) -> TavusClient<R> {
+    TavusClient<R> {
+        session: RoomSession.new(move room, bot_name), api: move api, replica_id: replica_id.clone(), persona_id: persona_id.clone(), conversation_id: .None,
+        resampler: pipecat.audio.SincStreamAudioResampler.new(), sending: false, buffer: [], inference_id: .None, quiet_at: .None, realtime_id: .None,
+        emotion: "", asking: .None, persona_name: .None, waiting: [], news: [],
+    }
+}
+
+/// The conversation, while there is one.
+pub fn TavusClient.conversation_id<R>(c: TavusClient<R>) -> Option<str> { c.conversation_id.clone() }
+
+/// The room, to capture and publish media.
+pub fn TavusClient.room<R>(c: TavusClient<R>) -> view R from { c } { c.session.room }
+
+/// What upstream logs as warnings and errors.
+pub fn TavusClient.warnings<R>(c: TavusClient<R>) -> view Vec<str> from { c } { c.session.warnings }
+
+pub fn TavusClient.take_news<R>(mut c: TavusClient<R>) -> Vec<AvatarNews> {
+    c.news.append_move(std.mem.take(mut c.session.news))
+    std.mem.take(mut c.news)
+}
+
+/// Start a conversation and join its room. `AvatarNews.Settled` tells when that is over. Upstream goes on without a
+/// replica if it fails. Ports `setup` and `join`.
+pub fn TavusClient.connect<R: MediaRoom>(mut c: TavusClient<R>, format: RoomFormat, mut ctx: pipecat.Ctx) {
+    c.session.format = format
+    if c.api.dev_room_url is .Some(url) && !url.is_empty() {
+        c.conversation_id = .Some(TAVUS_DEV_CONVERSATION)
+        c.session.enter(url, mut ctx)
+        return
+    }
+    c.session.open(c.api.create_conversation(c.replica_id, c.persona_id), mut ctx)
+}
+
+priv fn TavusClient.created<R: MediaRoom>(mut c: TavusClient<R>, end: RestEnd, mut ctx: pipecat.Ctx) {
+    let url = c.read_conversation(end) catch {
+        ApiError { message } => {
+            c.session.warnings.push("Failed to setup TavusTransportClient: $message")
+            c.session.leave(c.take_end_request(), false, mut ctx)
+            c.news.push(.Settled { failure: .None })
+            return
+        },
+    }
+    c.session.enter(url, mut ctx)
+}
+
+priv fn TavusClient.read_conversation<R>(mut c: TavusClient<R>, end: RestEnd) -> str fails { ApiError } {
+    let answer = checked_json(end)?
+    c.conversation_id = .Some(member(answer, "conversation_id")?)
+    member(answer, "conversation_url")?
+}
+
+priv fn TavusClient.take_end_request<R>(mut c: TavusClient<R>) -> Option<pipecat.HttpRequest> {
+    if std.mem.replace(mut c.conversation_id, .None) is .Some(id) { c.api.end_conversation(id) } else { .None }
+}
+
+pub fn TavusClient.on_io<R: MediaRoom>(mut c: TavusClient<R>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    if is_for(c.asking, event.op()) {
+        if follow(mut c.asking, move event) is .Some(end) { c.named(end, mut ctx) }
+        return
+    }
+    if c.session.on_io(move event, mut ctx) is .Some(end) { c.created(end, mut ctx) }
+}
+
+pub fn TavusClient.on_timer<R: MediaRoom>(mut c: TavusClient<R>, mut ctx: pipecat.Ctx) {
+    if c.session.on_timer(mut ctx) is .Some(end) { c.created(end, mut ctx) }
+    if overdue(mut c.asking, mut ctx) is .Some(end) { c.named(end, mut ctx) }
+    if c.quiet_at is .Some(at) && at <= ctx.now() { c.end_utterance(mut ctx) }
+}
+
+pub fn TavusClient.deadline<R: MediaRoom>(c: TavusClient<R>) -> Option<u64> {
+    pipecat.earlier(pipecat.earlier(c.session.deadline(), call_deadline(c.asking)), c.quiet_at)
+}
+
+pub fn TavusClient.draining<R: MediaRoom>(c: TavusClient<R>) -> bool { c.session.draining() }
+
+/// Leave the room and end the conversation. Harmless when there is none. Ports `stop` and `cleanup`.
+pub fn TavusClient.stop<R: MediaRoom>(mut c: TavusClient<R>, mut ctx: pipecat.Ctx) {
+    abandon(mut c.asking, mut ctx)
+    c.waiting.clear()
+    c.session.leave(c.take_end_request(), false, mut ctx)
+}
+
+/// Ask for a participant's news to be told apart: `sort_news` returns it once we know the persona's name.
+/// Ports the calls to `get_persona_name`, except that a name once known is not asked for again.
+fn TavusClient.sort<R>(mut c: TavusClient<R>, move n: AvatarNews, mut ctx: pipecat.Ctx) {
+    c.waiting.push(move n)
+    c.ask_name(mut ctx)
+}
+
+priv fn TavusClient.ask_name<R>(mut c: TavusClient<R>, mut ctx: pipecat.Ctx) {
+    if c.waiting.is_empty() || c.persona_name.is_some() || c.asking.is_some() { return }
+    if c.api.dev_room_url.is_some() {
+        c.persona_name = .Some(TAVUS_DEV_PERSONA)
+        return
+    }
+    c.asking = .Some(RestCall.start(c.api.get_persona(c.persona_id), mut ctx))
+}
+
+/// The news that can be told apart by now, and the persona's name.
+fn TavusClient.sorted<R>(mut c: TavusClient<R>) -> (Vec<AvatarNews>, str) {
+    if c.persona_name is .Some(name) { return (std.mem.take(mut c.waiting), name.clone()) }
+    ([], "")
+}
+
+priv fn TavusClient.named<R>(mut c: TavusClient<R>, end: RestEnd, mut ctx: pipecat.Ctx) {
+    let answer = checked_json(end) catch { ApiError { message } => return c.nameless(message, mut ctx) }
+    let name = member(answer, "persona_name") catch { ApiError { message } => return c.nameless(message, mut ctx) }
+    c.persona_name = .Some(move name)
+}
+
+/// Upstream's handler raises, so whoever came or went is forgotten, and the next one asks again.
+priv fn TavusClient.nameless<R>(mut c: TavusClient<R>, message: str, mut ctx: pipecat.Ctx) {
+    c.session.warnings.push("Cannot tell the replica from others: $message")
+    let _ = c.waiting.remove(0) catch { NotFound { .. } => return }
+    c.ask_name(mut ctx)
+}
+
+/// Send a message to the replica and everyone else in the room.
+pub fn TavusClient.send_message<R: MediaRoom>(mut c: TavusClient<R>, message: std.json.Value, mut ctx: pipecat.Ctx) { c.session.send(message, mut ctx) }
+
+priv fn TavusClient.conversation_message<R: MediaRoom>(mut c: TavusClient<R>, kind: str, move properties: Option<std.json.Value>, mut ctx: pipecat.Ctx) {
+    let o: Vec<(str, std.json.Value)> = [("message_type", .Str("conversation")), ("event_type", .Str("conversation.$kind")), ("conversation_id", or_null(c.conversation_id))]
+    if move properties is .Some(p) { o.push(("properties", move p)) }
+    c.session.send(pipecat.context.object_value(move o), mut ctx)
+}
+
+/// Break off what the replica says. Ports `send_interrupt_message`.
+pub fn TavusClient.interrupt<R: MediaRoom>(mut c: TavusClient<R>, mut ctx: pipecat.Ctx) { c.conversation_message("interrupt", .None, mut ctx) }
+
+/// Show the emotion of a word's delivery, unless it shows already. Ports `update_emotion`.
+pub fn TavusClient.update_emotion<R: MediaRoom>(mut c: TavusClient<R>, delivery: Vec<str>, mut ctx: pipecat.Ctx) {
+    let emotion = tavus_emotion(delivery)
+    if emotion == c.emotion { return }
+    c.emotion = emotion.clone()
+    c.conversation_message("set_emotion", .Some(pipecat.context.object_value([("emotion", .Str(move emotion))])), mut ctx)
+}
+
+/// Ports `encode_audio_and_send`.
+priv fn TavusClient.echo<R: MediaRoom>(mut c: TavusClient<R>, audio: [u8], done: bool, inference_id: str, mut ctx: pipecat.Ctx) {
+    c.conversation_message("echo", .Some(pipecat.context.object_value([
+        ("modality", .Str("audio")), ("inference_id", .Str(inference_id.clone())), ("audio", .Str(std.enc.base64_str(audio, .Standard))),
+        ("done", .Bool(done)), ("sample_rate", std.json.Value.from_u64(c.session.format.out_sample_rate)),
+    ])), mut ctx)
+}
+
+/// The utterance is complete. Tavus wants some audio with that, so it gets 40 ms of silence.
+priv fn TavusClient.echo_done<R: MediaRoom>(mut c: TavusClient<R>, inference_id: str, mut ctx: pipecat.Ctx) {
+    let silence = Vec.filled(c.session.format.out_sample_rate * 2 / 25, 0u8)
+    c.echo(silence, true, inference_id, mut ctx)
+}
+
+/// Take audio with `queue_audio` from now on. Ports `start_send_task`.
+pub fn TavusClient.start_sending<R>(mut c: TavusClient<R>) { c.sending = true }
+
+/// Take no more, and forget what has not been sent. Ports `cancel_send_task`.
+pub fn TavusClient.stop_sending<R>(mut c: TavusClient<R>) {
+    c.sending = false
+    c.buffer.clear()
+    c.inference_id = .None
+    c.quiet_at = .None
+    c.resampler.reset()
+}
+
+/// Send audio in pieces of 100 ms, as fast as it comes. False if none is taken. Ports `queue_tts_frame`.
+pub fn TavusClient.queue_audio<R: MediaRoom>(mut c: TavusClient<R>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> bool {
+    if !c.sending { return false }
+    let .Some(audio) = frame.audio_of() else { return true }
+    let id = c.inference_id.clone() ?? "${frame.meta.id}"
+    c.inference_id = .Some(id.clone())
+    c.quiet_at = .Some(ctx.now() + TAVUS_QUIET_NS)
+    let to = c.session.format.out_sample_rate
+    let (rate, _) = frame.audio_format() ?? (to, 1)
+    c.buffer.append_move(restream(mut c.resampler, audio.view_of(), rate, to))
+    let piece = to / 5
+    if piece == 0 { return true }
+    let from: u64 = 0
+    while c.buffer.len() - from >= piece {
+        let chunk = c.buffer[from..from + piece].to_vec()
+        c.echo(chunk, false, id, mut ctx)
+        from += piece
+    }
+    c.buffer = c.buffer[from..].to_vec()
+    true
+}
+
+/// Send the rest of the queued audio and say that the utterance is complete. Ports `_flush_and_end_utterance`.
+pub fn TavusClient.end_utterance<R: MediaRoom>(mut c: TavusClient<R>, mut ctx: pipecat.Ctx) {
+    c.quiet_at = .None
+    let .Some(id) = std.mem.replace(mut c.inference_id, .None) else { return }
+    c.buffer.append_move(c.resampler.flush())
+    let rest = std.mem.take(mut c.buffer)
+    if !rest.is_empty() { c.echo(rest, false, id, mut ctx) }
+    c.echo_done(id, mut ctx)
+}
+
+/// Send a frame of audio as it is. Ports `send_realtime_audio_frame`.
+pub fn TavusClient.send_realtime<R: MediaRoom>(mut c: TavusClient<R>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+    let id = c.realtime_id.clone() ?? "${frame.meta.id}"
+    c.realtime_id = .Some(id.clone())
+    if frame.audio_of() is .Some(audio) { c.echo(audio.view_of(), false, id, mut ctx) }
+}
+
+/// Ports `end_realtime_utterance`.
+pub fn TavusClient.end_realtime<R: MediaRoom>(mut c: TavusClient<R>, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut c.realtime_id, .None) is .Some(id) { c.echo_done(id, mut ctx) }
+}
+
+/// Ports `reset_realtime_utterance`.
+pub fn TavusClient.reset_realtime<R>(mut c: TavusClient<R>) { c.realtime_id = .None }

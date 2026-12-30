@@ -1,0 +1,843 @@
+/// Markdown within a block: a port of Python-Markdown 3.11.5's inline patterns.
+///
+/// Each pattern in turn replaces what it matches with a placeholder for an element or a string in the
+/// stash. The placeholders are then resolved into the document. Link targets, titles and image texts
+/// are left out: they only become attributes, and the filter that uses this drops every tag.
+namespace pipecat.text
+
+/// A placeholder is this, a number of at least four digits, and `ETX`.
+priv const PLACEHOLDER: str = "\u{2}klzzwxh:"
+
+/// Stands for `&` until the end.
+priv const AMP: str = "\u{2}amp\u{3}"
+
+/// Characters a backslash escapes. With tables, `|` is another.
+priv const ESCAPED: str = "\\`*_{}[]()>#+-.!"
+
+@derive(Copy, Eq) priv enum InlinePattern {
+    Code, Escape, Reference, Link, Image, ImageReference, ShortReference, ShortImageReference, Autolink, Automail,
+    LineBreak, Html, Entity, Emphasis,
+}
+
+/// The patterns in the order they apply, and what each one's matches start with. Later patterns see
+/// the placeholders of earlier ones.
+priv const PATTERNS: [(InlinePattern, str); 14] = [
+    (.Code, ""), (.Escape, "\\"), (.Reference, "["), (.Link, "["), (.Image, "!["), (.ImageReference, "!["),
+    (.ShortReference, "["), (.ShortImageReference, "!["), (.Autolink, "<"), (.Automail, "<"), (.LineBreak, "  \n"),
+    (.Html, "<"), (.Entity, "&"), (.Emphasis, ""),
+]
+
+/// What a pattern made of the bytes `start..end`. No node leaves them as they are.
+priv struct Match { node: Option<Stashed>, start: u64, end: u64 }
+
+/// The number in the placeholder that starts with `prefix` at `at`, and the offset past it.
+priv fn placeholder_at(s: str, at: u64, prefix: str) -> Option<(u64, u64)> {
+    if !s.matches_at(at, prefix) { return .None }
+    let from = at + prefix.len()
+    let end = skip_while(s, from) { c => c >= '0' && c <= '9' }
+    if end == from || !s.matches_at(end, ETX) { return .None }
+    let id = std.text.parse_u64(s[from..end]) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+    .Some((id, end + 1))
+}
+
+/// Restore escaped characters, which are held as `STX code ETX`.
+priv fn unescape(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while find(s, STX, at) is .Some(start) {
+        out.push(s[at..start])
+        at = start + 1
+        if placeholder_at(s, start, STX) is .Some(found) && std.text.Char.check(found.0.to_u32()) is .Some(c) {
+            out.push_char(c)
+            at = found.1
+        } else {
+            out.push(STX)
+        }
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+/// Run the patterns from number `first` on over `data`, leaving placeholders.
+priv fn apply_patterns(mut m: Markdown, data: str, first: u64) -> str {
+    let text = data.clone()
+    for pattern in first..PATTERNS.len() {
+        let from: u64 = 0
+        while next_match(mut m, pattern, text, from) is .Some(found) {
+            let Some(node) = found.node else {
+                from = found.end
+                continue
+            }
+            if node is .Element(id) && !m.nodes[id].text_atomic { apply_within(mut m, id, pattern) }
+            let number = "${m.stash.len()}"
+            m.stash.push(node.clone())
+            let next = text[0..found.start].clone()
+            next.push(PLACEHOLDER)
+            if number.len() < 4 { next.push("0000"[number.len()..4]) }
+            next.push(number)
+            next.push(ETX)
+            from = next.len()
+            next.push(text[found.end..text.len()])
+            text = move next
+        }
+    }
+    text
+}
+
+/// Apply later patterns to the text of a new element and its children.
+priv fn apply_within(mut m: Markdown, id: u64, pattern: u64) {
+    let ids: Vec<u64> = [id]
+    for child in m.nodes[id].children { ids.push(child) }
+    for x in ids {
+        let text = m.nodes[x].text.clone() ?? ""
+        if !text.is_empty() && !m.nodes[x].text_atomic {
+            let done = apply_patterns(mut m, text, pattern + 1)
+            set_text(mut m, x, move done)
+        }
+        let tail = m.nodes[x].tail.clone() ?? ""
+        if !tail.is_empty() {
+            let done = apply_patterns(mut m, tail, pattern)
+            m.nodes[x].tail = .Some(move done)
+        }
+    }
+}
+
+/// The next match of pattern number `index` in `s`, at or after `from`.
+priv fn next_match(mut m: Markdown, index: u64, s: str, from: u64) -> Option<Match> {
+    let (pattern, mark) = PATTERNS[index]
+    if pattern == .Code { return next_code(mut m, s, from) }
+    if pattern == .Emphasis { return next_emphasis(mut m, s, from) }
+    let at = from
+    while true {
+        let start = find(s, mark, at)?
+        if match_at(mut m, pattern, s, start, start + mark.len()) is .Some(found) { return .Some(found) }
+        at = start + 1
+    }
+    .None
+}
+
+/// Match a pattern whose mark is `s[start..from]`.
+priv fn match_at(mut m: Markdown, pattern: InlinePattern, s: str, start: u64, from: u64) -> Option<Match> {
+    match pattern {
+        .Escape => {
+            let (c, n) = char_at(s, from)
+            if n == 0 { return .None }
+            let escapes = cut_contains(ESCAPED, c) || (c == '|' && m.tables)
+            .Some(Match { node: if escapes { .Some(.Text("$STX$c$ETX")) } else { .None }, start, end: from + n })
+        },
+        .Reference => match_reference(mut m, s, start, from, "a", false),
+        .ShortReference => match_reference(mut m, s, start, from, "a", true),
+        .ImageReference => match_reference(mut m, s, start, from, "img", false),
+        .ShortImageReference => match_reference(mut m, s, start, from, "img", true),
+        .Link => {
+            if start > 0 && s.byte(start - 1) == '!' { return .None }
+            let close = bracket_end(s, from)?
+            let end = link_target_end(s, close)?
+            .Some(Match { node: .Some(.Element(add_element(mut m, "a", s[from..close - 1], false))), start, end })
+        },
+        .Image => {
+            let end = link_target_end(s, bracket_end(s, from)?)?
+            .Some(Match { node: .Some(.Element(add_element(mut m, "img", "", false))), start, end })
+        },
+        .Autolink => {
+            let end = autolink_end(s, from)?
+            .Some(Match { node: .Some(.Element(add_element(mut m, "a", s[from..end - 1], true))), start, end })
+        },
+        .Automail => {
+            let end = automail_end(s, from)?
+            let text = mail_text(m, s[from..end - 1])
+            .Some(Match { node: .Some(.Element(add_element(mut m, "a", text, true))), start, end })
+        },
+        .LineBreak => .Some(Match { node: .Some(.Element(add_element(mut m, "br", "", false))), start, end: from }),
+        .Html => {
+            let end = html_end(s, start)?
+            .Some(Match { node: .Some(stash_html(mut m, s[start..end])), start, end })
+        },
+        .Entity => {
+            let end = html_entity_end(s, start)?
+            .Some(Match { node: .Some(stash_html(mut m, s[start..end])), start, end })
+        },
+        .Code | .Emphasis => .None,
+    }
+}
+
+priv fn add_element(mut m: Markdown, tag: str, text: str, atomic: bool) -> u64 {
+    let id = add_node(mut m, tag)
+    set_text(mut m, id, text.clone())
+    m.nodes[id].text_atomic = atomic
+    id
+}
+
+/// Inline code: backticks closed by a run of as many, or backslashes that escape each other before some.
+priv fn next_code(mut m: Markdown, s: str, from: u64) -> Option<Match> {
+    let at = from
+    while true {
+        at = skip_while(s, at) { x => x != '\\' && x != '`' }
+        if at == s.len() { break }
+        let c = s.byte(at)
+        let end = skip_while(s, at) { x => x == c.to_u32() }
+        if char_before(s, at) == '\\' {
+            at = if c == '\\' { end } else { at + 1 }
+            continue
+        }
+        if c == '\\' {
+            if (end - at) % 2 == 0 && byte_at(s, end) == '`' {
+                let escapes = std.text.repeat("${STX}92$ETX", (end - at) / 2)
+                return .Some(Match { node: .Some(.Text(escapes)), start: at, end })
+            }
+            at = end
+            continue
+        }
+        // Use as many of the opening backticks as a later run can close.
+        let ticks = end - at
+        while ticks > 0 {
+            if find_ticks(s, end, ticks) is .Some(close) {
+                let text = escape_code(strip(s[at + ticks..close]).to_owned())
+                return .Some(Match { node: .Some(.Element(add_element(mut m, "code", text, true))), start: at, end: close + ticks })
+            }
+            ticks -= 1
+        }
+        return .Some(Match { node: .None, start: at, end })
+    }
+    .None
+}
+
+/// The start of the first run of exactly `ticks` backticks at or after `from`.
+priv fn find_ticks(s: str, from: u64, ticks: u64) -> Option<u64> {
+    let at = from
+    while true {
+        at = find(s, "`", at)?
+        let end = skip_while(s, at) { c => c == '`' }
+        if end - at == ticks { return .Some(at) }
+        at = end
+    }
+    .None
+}
+
+/// The offset past the `]` that closes the bracket opened before `from`.
+priv fn bracket_end(s: str, from: u64) -> Option<u64> {
+    let depth: u64 = 1
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if c == '[' { depth += 1 }
+        if c == ']' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+    }
+    .None
+}
+
+/// Match `[text][name]`, or `[name]` when `short`. An unknown name is left as text.
+priv fn match_reference(mut m: Markdown, s: str, start: u64, from: u64, tag: str, short: bool) -> Option<Match> {
+    if tag == "a" && start > 0 && s.byte(start - 1) == '!' { return .None }
+    let end = bracket_end(s, from)?
+    let text = s[from..end - 1].clone()
+    let name = text.clone()
+    if !short {
+        let (space, n) = char_at(s, end)
+        let open = if is_space(space) { end + n } else { end }
+        if byte_at(s, open) != '[' { return .None }
+        let close = find(s, "]", open + 1)?
+        if close > open + 1 { name = s[open + 1..close].clone() }
+        end = close + 1
+    }
+    if !m.references.contains(collapse_spaces(lower(name))) { return .Some(Match { node: .None, start, end }) }
+    .Some(Match { node: .Some(.Element(add_element(mut m, tag, if tag == "a" { text } else { "" }, false))), start, end })
+}
+
+/// `s` with each run of whitespace as one space.
+priv fn collapse_spaces(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let word = skip_while(s, at) { c => !is_space(c) }
+        out.push(s[at..word])
+        at = skip_while(s, word) { c => is_space(c) }
+        if at > word { out.push(" ") }
+    }
+    out
+}
+
+/// The offset past a link's `(target "title")` at `at`, whose target may hold balanced parentheses.
+priv fn link_target_end(s: str, at: u64) -> Option<u64> {
+    if byte_at(s, at) != '(' { return .None }
+    let from = skip_while(s, at + 1) { c => is_space(c) }
+    if bracketed_target_end(s, from) is .Some(end) { return .Some(end) }
+    let brackets: u64 = 1
+    let backtrack: u64 = 1
+    let last_bracket: Option<u64> = .None
+    // Once a quote opens, parentheses may be in a title. A second kind of quote may be the real one.
+    let quote: u8 = 0
+    let other: u8 = 0
+    let quote_closed = false
+    let other_closed = false
+    let in_title = false
+    let last: u8 = 0
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if c == '(' {
+            if !in_title { brackets += 1 } else if backtrack > 0 { backtrack -= 1 }
+        } else if c == ')' {
+            if (quote_closed && quote == last) || (other_closed && other == last) {
+                brackets = 0
+            } else if !in_title {
+                brackets -= 1
+            } else if backtrack > 0 {
+                backtrack -= 1
+                if backtrack == 0 { last_bracket = .Some(i + 1) }
+            }
+        } else if c == '\'' || c == '"' {
+            if quote == 0 {
+                in_title = true
+                backtrack = brackets
+                brackets = 1
+                quote = c
+            } else if c != quote && other == 0 {
+                other = c
+            } else if c == quote {
+                quote_closed = true
+            } else {
+                other_closed = true
+            }
+        }
+        if brackets == 0 { return .Some(i + 1) }
+        if c != ' ' { last = c }
+    }
+    if backtrack > 0 { return .None }
+    // When opening parentheses alone used up the count, Python-Markdown takes the link to end at
+    // index -1: everything up to the last character is lost.
+    .Some(last_bracket ?? std.text.char_start_before(s, s.len()))
+}
+
+/// The rest of `(<target> "title")` after its opening parenthesis.
+priv fn bracketed_target_end(s: str, from: u64) -> Option<u64> {
+    if byte_at(s, from) != '<' { return .None }
+    let close = skip_while(s, from + 1) { c => c != '<' && c != '>' }
+    if byte_at(s, close) != '>' { return .None }
+    let at = skip_while(s, close + 1) { c => is_space(c) }
+    let quote = byte_at(s, at)
+    if quote == '"' || quote == '\'' {
+        at = skip_while(s, attribute_value_end(s, at)?) { c => is_space(c) }
+    }
+    if byte_at(s, at) == ')' { .Some(at + 1) } else { .None }
+}
+
+/// The offset past `scheme://...>`.
+priv fn autolink_end(s: str, from: u64) -> Option<u64> {
+    let (first, _) = char_at(s, from)
+    if !is_letter(first) { return .None }
+    let colon = skip_while(s, from) { c => is_letter(c) || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-' }
+    if !s.matches_at(colon, "://") { return .None }
+    let end = skip_while(s, colon) { c => c != '<' && c != '>' }
+    if byte_at(s, end) == '>' { .Some(end + 1) } else { .None }
+}
+
+/// The offset past `user@host>`.
+priv fn automail_end(s: str, from: u64) -> Option<u64> {
+    let end = skip_while(s, from) { c => c != '<' && c != '>' && c != ' ' }
+    if byte_at(s, end) != '>' { return .None }
+    let mail = s[from..end]
+    let at = rfind(mail, "@")?
+    if at == 0 || at + 1 == mail.len() || mail[0..at].contains("!") { return .None }
+    .Some(end + 1)
+}
+
+/// The text of a mail link, which hides the address as character references.
+priv fn mail_text(m: Markdown, address: str) -> str {
+    let mail = ""
+    let at: u64 = 0
+    while at < address.len() {
+        if placeholder_at(address, at, PLACEHOLDER) is .Some(found) && found.0 < m.stash.len() {
+            match m.stash[found.0] {
+                .Text(s) => mail.push(s),
+                .Element(id) => push_inner_text(mut mail, m, id),
+            }
+            at = found.1
+        } else {
+            let (_, n) = char_at(address, at)
+            mail.push(address[at..at + n])
+            at += n
+        }
+    }
+    if lower(mail).starts_with("mailto:") { mail = mail["mailto:".len()..mail.len()].clone() }
+    let out = ""
+    for c in mail.chars() {
+        out.push(AMP)
+        out.push(entity_name(c) ?? "#${char_at(std.text.from_scalar(c), 0).0}")
+        out.push(";")
+    }
+    out
+}
+
+/// Append an element's text and that of its children.
+priv fn push_inner_text(mut out: str, m: Markdown, id: u64) {
+    out.push(m.nodes[id].text ?? "")
+    for child in m.nodes[id].children {
+        push_inner_text(mut out, m, child)
+        out.push(m.nodes[child].tail ?? "")
+    }
+}
+
+/// The name of the HTML 4 entity for a character.
+priv fn entity_name(c: u32) -> Option<str> {
+    for (code, name) in HTML_ENTITIES {
+        if code == c { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// Keep raw HTML aside, with its placeholders resolved. Returns the string to stash for it.
+priv fn stash_html(mut m: Markdown, html: str) -> Stashed {
+    let resolved = resolve_html(m, html)
+    m.html.push(unescape(resolved))
+    .Text(html_placeholder(m.html.len() - 1))
+}
+
+priv fn resolve_html(m: Markdown, html: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while find(html, STX, at) is .Some(start) {
+        out.push(html[at..start])
+        at = start + 1
+        if placeholder_at(html, start, PLACEHOLDER) is .Some(found) && found.0 < m.stash.len() {
+            match m.stash[found.0] {
+                .Text(s) => {
+                    out.push("\\")
+                    out.push(s)
+                },
+                .Element(id) => {
+                    let inner = ""
+                    serialize(mut inner, m, id)
+                    out.push(resolve_html(m, inner))
+                },
+            }
+            at = found.1
+        } else {
+            out.push(STX)
+        }
+    }
+    out.push(html[at..html.len()])
+    out
+}
+
+/// The offset past a tag, comment, processing instruction or CDATA section that starts at `at`.
+priv fn html_end(s: str, at: u64) -> Option<u64> {
+    if s.matches_at(at, "<!--") { return section_end(s, at + 4, "<!--", "-->") }
+    if s.matches_at(at, "<?") { return section_end(s, at + 2, "<?", "?>") }
+    if s.matches_at(at, "<![CDATA[") { return section_end(s, at + 9, "<![CDATA[", "]]>") }
+    let from = if byte_at(s, at + 1) == '/' { at + 2 } else { at + 1 }
+    let (first, _) = char_at(s, from)
+    if !is_letter(first) { return .None }
+    let i = skip_while(s, from + 1) { c => is_tag_text(c) && c != '@' }
+    while true {
+        let space = skip_while(s, i) { c => is_space(c) }
+        let name = skip_while(s, space) { c => is_tag_text(c) && c != '=' }
+        if space == i || name == space { break }
+        i = name
+        let equals = skip_while(s, i) { c => is_space(c) }
+        if byte_at(s, equals) == '=' {
+            let value = skip_while(s, equals + 1) { c => is_space(c) }
+            let quote = byte_at(s, value)
+            if quote == '"' || quote == '\'' {
+                if attribute_value_end(s, value) is .Some(x) { i = x }
+            } else {
+                let x = skip_while(s, value) { c => is_tag_text(c) && c != '=' }
+                if x > value { i = x }
+            }
+        }
+    }
+    i = skip_while(s, i) { c => is_space(c) }
+    if byte_at(s, i) == '/' { i += 1 }
+    if byte_at(s, i) == '>' { .Some(i + 1) } else { .None }
+}
+
+/// Characters of a tag or attribute name in inline HTML.
+priv fn is_tag_text(c: u32) -> bool { c != '"' && c != '\'' && c != '<' && c != '>' && !is_space(c) }
+
+/// The offset past `close`, unless `open` comes again first.
+priv fn section_end(s: str, from: u64, open: str, close: str) -> Option<u64> {
+    let end = find(s, close, from)?
+    if find(s, open, from) is .Some(again) && again < end { .None } else { .Some(end + close.len()) }
+}
+
+/// The offset past an entity: `&name;`, `&#1;` or `&#x1;`.
+priv fn html_entity_end(s: str, at: u64) -> Option<u64> {
+    let from = at + 1
+    let end = from
+    if s.matches_at(from, "#x") {
+        from += 2
+        end = skip_while(s, from) { c => is_hex(c) }
+    } else if byte_at(s, from) == '#' {
+        from += 1
+        end = skip_while(s, from) { c => c >= '0' && c <= '9' }
+    } else {
+        end = skip_while(s, from) { c => is_letter(c) || (c >= '0' && c <= '9') }
+    }
+    if end > from && byte_at(s, end) == ';' { .Some(end + 1) } else { .None }
+}
+
+/// An unclosed run of `*` or `_`. `left` of its `original` length are still unpaired.
+@derive(Copy) priv struct Opener { start: u64, end: u64, ambiguous: bool, original: u64, left: u64 }
+
+/// A pair of runs: the opening one is `a..b`, the closing one `c..d`.
+@derive(Copy) priv struct Pair { a: u64, b: u64, c: u64, d: u64, strong: bool }
+
+/// An element found ahead of time, and the next run to look at after it. Without an element, a
+/// stretch in which no run pairs.
+@derive(Copy) priv struct Ready { node: Option<u64>, start: u64, end: u64, next: u64 }
+
+/// Pairing `*` and `_`, as Python-Markdown's `DelimiterProcessor` does.
+priv struct Emphasis {
+    stars: Vec<Opener> = [],
+    underscores: Vec<Opener> = [],
+    ready: Vec<Ready> = [],
+    ready_index: u64 = 0,
+    /// Where the next run was when `ready` was made. Placeholders move it.
+    ready_at: u64 = 0,
+    /// The mark left over from a run that closed the last element, and the character before that run.
+    remainder: Option<(u8, u32)> = .None,
+}
+
+@derive(Copy, Eq) priv enum RunKind { Opens, Closes, Either }
+
+priv fn is_mark(c: u32) -> bool { c == '*' || c == '_' }
+
+/// What the run of `mark` between `before` and `after` can do. `NO_CHAR` stands for an end of the text.
+priv fn run_kind(mark: u8, before: u32, after: u32) -> Option<RunKind> {
+    let closes = before != NO_CHAR && !is_space(before) && before != mark.to_u32()
+    let opens = after != NO_CHAR && !is_space(after) && after != mark.to_u32()
+    if mark == '_' {
+        // An underscore inside a word is text.
+        closes = closes && !is_word(after)
+        opens = opens && !is_word(before)
+    }
+    if opens && closes { return .Some(.Either) }
+    if closes { return .Some(.Closes) }
+    if opens { .Some(.Opens) } else { .None }
+}
+
+/// Whether `s[start..end]` is the placeholder of a line break.
+priv fn is_break(m: Markdown, s: str, start: u64, end: u64) -> bool {
+    let Some(found) = placeholder_at(s, start, PLACEHOLDER) else { return false }
+    if found.1 != end || found.0 >= m.stash.len() { return false }
+    match m.stash[found.0] { .Element(id) => m.nodes[id].tag == "br", .Text(_) => false }
+}
+
+/// The kind of the run at `at`, and its end. `known` is the character before it, if a placeholder hides it.
+priv fn run_at(m: Markdown, s: str, at: u64, known: Option<u32>) -> (Option<RunKind>, u64) {
+    let mark = s.byte(at)
+    let before = char_before(s, at)
+    if before == 3 && known.is_none() {
+        if rfind(s[0..at - 1], STX) is .Some(open) && is_break(m, s, open, at) { before = ' ' }
+    } else if before != mark.to_u32() && known is .Some(c) && at > 0 {
+        before = c
+    }
+    let end = skip_while(s, at) { c => c == mark.to_u32() }
+    let (after, _) = char_at(s, end)
+    if after == 2 && find(s, ETX, end) is .Some(close) && is_break(m, s, end, close + 1) { after = ' ' }
+    (run_kind(mark, before, after), end)
+}
+
+/// The "rule of 3", which keeps some runs that both open and close from pairing.
+priv fn is_blocked(opener: Opener, closer: u64, ambiguous: bool) -> bool {
+    (opener.ambiguous || ambiguous) && (opener.original + closer) % 3 == 0 && (opener.original % 3 != 0 || closer % 3 != 0)
+}
+
+/// Drop the openers that lie in `a..d`.
+priv fn drop_within(mut stack: Vec<Opener>, a: u64, d: u64) {
+    while stack.len() > 0 && stack[stack.len() - 1].start >= a && stack[stack.len() - 1].start < d { stack.truncate(stack.len() - 1) }
+}
+
+/// Take the nearest opener that a closing run can pair with, dropping those after it.
+priv fn take_opener(mut stack: Vec<Opener>, original: u64, ambiguous: bool) -> Option<Opener> {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if !is_blocked(stack[i], original, ambiguous) {
+            let opener = stack[i]
+            stack.truncate(i)
+            return .Some(opener)
+        }
+    }
+    .None
+}
+
+priv fn next_emphasis(mut m: Markdown, s: str, from: u64) -> Option<Match> {
+    let at = skip_while(s, from) { c => !is_mark(c) }
+    if at == s.len() { return .None }
+    let remainder = m.emphasis.remainder
+    m.emphasis.remainder = .None
+    let found = match_emphasis(mut m, s, at, remainder)
+    // What is left of a closing run follows the placeholder, which hides the character before the run.
+    if found.node.is_some() && found.end < s.len() && s.byte(found.end) == s.byte(found.end - 1) {
+        let mark = s.byte(found.end)
+        let run = skip_back_while(s, 0, found.end) { c => c == mark.to_u32() }
+        if run > 0 { m.emphasis.remainder = .Some((mark, char_before(s, run))) }
+    }
+    .Some(found)
+}
+
+/// The next element found ahead of time. `at` is where the run it was looked up for is now.
+priv fn take_ready(mut m: Markdown, at: Option<u64>) -> Match {
+    let ready = m.emphasis.ready[m.emphasis.ready_index]
+    let base = m.emphasis.ready_at
+    let now = at ?? base
+    m.emphasis.ready_index += 1
+    if m.emphasis.ready_index < m.emphasis.ready.len() {
+        m.emphasis.ready_at = ready.next
+    } else {
+        reset_emphasis(mut m)
+    }
+    let node: Option<Stashed> = if ready.node is .Some(id) { .Some(.Element(id)) } else { .None }
+    Match { node, start: ready.start + now - base, end: ready.end + now - base }
+}
+
+priv fn reset_emphasis(mut m: Markdown) {
+    m.emphasis.stars = []
+    m.emphasis.underscores = []
+    m.emphasis.ready = []
+    m.emphasis.ready_index = 0
+    m.emphasis.ready_at = 0
+}
+
+priv fn match_emphasis(mut m: Markdown, s: str, at: u64, remainder: Option<(u8, u32)>) -> Match {
+    if m.emphasis.ready.len() > 0 { return take_ready(mut m, .Some(at)) }
+    let known: Option<u32> = .None
+    if remainder is .Some(left) && char_before(s, at) == 3 && s.byte(at) == left.0 { known = .Some(left.1) }
+    let (first, first_end) = run_at(m, s, at, known)
+    if first.is_none() || first == .Some(.Closes) { return Match { node: .None, start: at, end: first_end } }
+
+    let stars: Vec<Opener> = []
+    let underscores: Vec<Opener> = []
+    let opener = Opener { start: at, end: first_end, ambiguous: first == .Some(.Either), original: first_end - at, left: first_end - at }
+    if s.byte(at) == '*' { stars.push(opener) } else { underscores.push(opener) }
+    let pairs: Vec<Pair> = []
+    // Every mark looked at.
+    let marks: Vec<u64> = []
+    let complete = false
+    let from = first_end
+    while stars.len() + underscores.len() > 0 {
+        // Find the next run that can pair or open.
+        let i = from
+        let kind: Option<RunKind> = .None
+        let run_end = i
+        while i < s.len() {
+            i = skip_while(s, i) { c => !is_mark(c) }
+            if i == s.len() { break }
+            marks.push(i)
+            let (k, end) = run_at(m, s, i, .None)
+            let open = if s.byte(i) == '*' { stars.len() } else { underscores.len() }
+            if k.is_some() && (open > 0 || k != .Some(.Closes)) {
+                kind = k
+                run_end = end
+                break
+            }
+            i += 1
+        }
+        let Some(run) = kind else {
+            complete = true
+            break
+        }
+        let is_star = s.byte(i) == '*'
+        let start = i
+        from = run_end
+        let original = run_end - i
+        let current = original
+        let opens = run != .Closes
+        let ambiguous = run == .Either
+        // Pair the closing run with the nearest openers, innermost first. When three of both are left,
+        // `em` goes inside `strong`.
+        while run != .Opens && current > 0 {
+            let taken = if is_star { take_opener(mut stars, original, ambiguous) } else { take_opener(mut underscores, original, ambiguous) }
+            let Some(opener) = taken else { break }
+            opens = false
+            let most = std.num.min(opener.left, current)
+            let size: u64 = if most == 3 { 1 } else { std.num.min(most, 2) }
+            pairs.push(Pair { a: opener.end - size, b: opener.end, c: start, d: start + size, strong: size == 2 })
+            drop_within(mut stars, opener.end - size, start + size)
+            drop_within(mut underscores, opener.end - size, start + size)
+            start += size
+            current -= size
+            if opener.left > size {
+                let rest = Opener { end: opener.end - size, left: opener.left - size, ..opener }
+                if is_star { stars.push(rest) } else { underscores.push(rest) }
+            }
+        }
+        // What is left of a closing run opens, if it can.
+        if current > 0 && (opens || ambiguous) {
+            let rest = Opener { start, end: run_end, ambiguous, original, left: current }
+            if is_star { stars.push(rest) } else { underscores.push(rest) }
+        }
+    }
+    if pairs.len() == 0 { return Match { node: .None, start: at, end: s.len() } }
+    pairs.sort_by_key { r => r.a }
+    prepare(mut m, s, pairs, marks, complete)
+    take_ready(mut m, .None)
+}
+
+/// Build an element for each outermost pair.
+priv fn prepare(mut m: Markdown, s: str, pairs: [Pair], marks: [u64], complete: bool) {
+    let index: u64 = 0
+    while index < pairs.len() {
+        let pair = pairs[index]
+        let (node, next) = build_emphasis(mut m, s, pairs, index)
+        let mark = pair.d
+        if pair.d == s.len() || !is_mark(s.byte(pair.d).to_u32()) {
+            for x in marks {
+                if x >= pair.d {
+                    mark = x
+                    break
+                }
+            }
+        }
+        m.emphasis.ready.push(Ready { node: .Some(node), start: pair.a, end: pair.d, next: mark })
+        index = next
+    }
+    // No run after the last element pairs, and looking at one alone would lose what came before it.
+    if complete {
+        let mark = m.emphasis.ready[m.emphasis.ready.len() - 1].next
+        if mark < s.len() && is_mark(s.byte(mark).to_u32()) {
+            m.emphasis.ready.push(Ready { node: .None, start: mark, end: s.len(), next: s.len() })
+        }
+    }
+    m.emphasis.ready_index = 0
+}
+
+/// Build the element for pair `index` and those inside it. Returns the index past them.
+priv fn build_emphasis(mut m: Markdown, s: str, pairs: [Pair], index: u64) -> (u64, u64) {
+    let pair = pairs[index]
+    let id = add_node(mut m, if pair.strong { "strong" } else { "em" })
+    let next = index + 1
+    let from = pair.b
+    while next < pairs.len() && pairs[next].a < pair.d {
+        let inner = pairs[next]
+        let (child, after) = build_emphasis(mut m, s, pairs, next)
+        put_literal(mut m, id, s[from..inner.a].clone())
+        m.nodes[id].children.push(child)
+        from = inner.d
+        next = after
+    }
+    put_literal(mut m, id, s[from..pair.c].clone())
+    (id, next)
+}
+
+/// Add text at the end of an element. Its marks did not pair, so they are escaped.
+priv fn put_literal(mut m: Markdown, id: u64, text: str) {
+    let literal = text.replace("*", "${STX}42$ETX").replace("_", "${STX}95$ETX")
+    if last_child(m, id) is .Some(child) {
+        m.nodes[child].tail = .Some(move literal)
+    } else {
+        set_text(mut m, id, move literal)
+    }
+}
+
+/// Add text after the last of `result`, or else to `parent`'s text or tail.
+priv fn link_text(mut m: Markdown, result: [u64], parent: u64, in_text: bool, text: str, atomic: bool) {
+    if text.is_empty() { return }
+    let after = result.len() > 0
+    let id = if after { result[result.len() - 1] } else { parent }
+    if in_text && !after {
+        let first = is_empty_text(m.nodes[id].text)
+        append_text(mut m, id, text)
+        m.nodes[id].text_atomic = first && atomic
+    } else {
+        let tail = m.nodes[id].tail.clone() ?? ""
+        m.nodes[id].tail_atomic = tail.is_empty() && atomic
+        tail.push(text)
+        m.nodes[id].tail = .Some(move tail)
+    }
+}
+
+/// Resolve the placeholders in `data`, the text or tail of `parent`. Returns the elements to put there.
+priv fn resolve_placeholders(mut m: Markdown, data: str, atomic: bool, parent: u64, in_text: bool) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let from: u64 = 0
+    while find(data, PLACEHOLDER, from) is .Some(at) {
+        let Some((number, end)) = placeholder_at(data, at, PLACEHOLDER) else {
+            link_text(mut m, result, parent, in_text, data[from..at + PLACEHOLDER.len()], false)
+            from = at + PLACEHOLDER.len()
+            continue
+        }
+        link_text(mut m, result, parent, in_text, data[from..at], false)
+        from = end
+        let node = m.stash[number].clone()
+        match node {
+            .Text(s) => link_text(mut m, result, parent, in_text, s, false),
+            .Element(id) => {
+                let ids: Vec<u64> = [id]
+                for child in m.nodes[id].children { ids.push(child) }
+                for x in ids {
+                    if !is_blank_text(m.nodes[x].tail) { resolve_element(mut m, id, x, false) }
+                    if !is_blank_text(m.nodes[x].text) { resolve_element(mut m, x, x, true) }
+                }
+                result.push(id)
+            },
+        }
+    }
+    link_text(mut m, result, parent, in_text, data[from..data.len()], atomic)
+    result
+}
+
+/// Resolve the placeholders in the text or tail of `child`, putting the elements into `parent`.
+priv fn resolve_element(mut m: Markdown, parent: u64, child: u64, in_text: bool) {
+    let data = ""
+    let atomic = false
+    let at: u64 = 0
+    if in_text {
+        data = m.nodes[child].text.clone() ?? ""
+        atomic = m.nodes[child].text_atomic
+        m.nodes[child].text = .None
+    } else {
+        data = m.nodes[child].tail.clone() ?? ""
+        atomic = m.nodes[child].tail_atomic
+        m.nodes[child].tail = .None
+        for i in 0..m.nodes[parent].children.len() {
+            if m.nodes[parent].children[i] == child { at = i + 1 }
+        }
+    }
+    for id in resolve_placeholders(mut m, data, atomic, child, in_text) {
+        insert_child(mut m, parent, at, id)
+        at += 1
+    }
+}
+
+/// Apply the inline patterns to every element of the document.
+priv fn process_inline(mut m: Markdown) {
+    let queue: Vec<u64> = [0]
+    let next: u64 = 0
+    while next < queue.len() {
+        let parent = queue[next]
+        next += 1
+        let inserts: Vec<(u64, Vec<u64>)> = []
+        let i: u64 = 0
+        // Elements found in a tail are inserted after the child, and so visited next.
+        while i < m.nodes[parent].children.len() {
+            let child = m.nodes[parent].children[i]
+            let text = m.nodes[child].text.clone() ?? ""
+            if !text.is_empty() && !m.nodes[child].text_atomic {
+                m.nodes[child].text = .None
+                let marked = apply_patterns(mut m, text, 0)
+                let found = resolve_placeholders(mut m, marked, false, child, true)
+                for id in found { queue.push(id) }
+                inserts.push((child, move found))
+            }
+            let tail = m.nodes[child].tail.clone() ?? ""
+            if !tail.is_empty() {
+                let atomic = m.nodes[child].tail_atomic
+                let marked = if atomic { tail } else { apply_patterns(mut m, tail, 0) }
+                m.nodes[child].tail = .None
+                let holder = add_node(mut m, "d")
+                let found = resolve_placeholders(mut m, marked, atomic, holder, false)
+                m.nodes[child].tail = m.nodes[holder].tail.clone()
+                m.nodes[child].tail_atomic = m.nodes[holder].tail_atomic
+                for j in 0..found.len() { insert_child(mut m, parent, i + 1 + j, found[j]) }
+            }
+            if m.nodes[child].children.len() > 0 { queue.push(child) }
+            i += 1
+        }
+        for (child, found) in inserts {
+            for j in 0..found.len() { insert_child(mut m, child, j, found[j]) }
+        }
+    }
+}

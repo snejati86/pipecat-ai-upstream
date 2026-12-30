@@ -1,0 +1,284 @@
+/// Replays the scenarios that tools/oracle/turns_controller.py ran through upstream.
+namespace pipecat.turns
+
+/// Audio's first byte scripts the verdicts: 1 ends the turn, 2 and 3 set the next analysis.
+@derive(Copy) struct ScriptedAnalyzer { complete: bool = false }
+
+impl TurnAnalyzer for ScriptedAnalyzer {
+    fn set_sample_rate(mut a: ScriptedAnalyzer, sample_rate: u64) {}
+    fn params(a: ScriptedAnalyzer) -> std.json.Value { .Null }
+    fn append_audio(mut a: ScriptedAnalyzer, audio: [u8], is_speech: bool) -> EndOfTurnState {
+        if audio[0] == 2 || audio[0] == 3 { a.complete = audio[0] == 2 }
+        if audio[0] == 1 { .Complete } else { .Incomplete }
+    }
+    fn analyze_end_of_turn(mut a: ScriptedAnalyzer) -> (EndOfTurnState, Option<pipecat.MetricsData>) {
+        (if a.complete { .Complete } else { .Incomplete }, .None)
+    }
+    fn update_vad_start_secs(mut a: ScriptedAnalyzer, secs: f64) {}
+    fn clear(mut a: ScriptedAnalyzer) { a.complete = false }
+}
+
+fn num(s: str) -> f64 { if s == "inf" { std.f64.INFINITY } else { std.num.parse_f64(s) ?? 0.0 } }
+
+priv fn make_start(spec: str) -> StartKind {
+    let a = std.text.split(spec, ":")
+    match a[0] {
+        "vad" => .VAD(VADStart { enable_interruptions: a.len() == 1 }),
+        "trans" => .Transcription(TranscriptionStart { use_interim: a.len() == 1 }),
+        "ext" => .External(ExternalStart {}),
+        "min" => .MinWords(MinWordsStart { min_words: num(a[1]).to_u64(), use_interim: a[2] == "i" }),
+        _ => .WakePhrase(WakePhraseStart.new(["hey pipecat", "ok, bot!"], num(a[1]), a[2] == "1")),
+    }
+}
+
+priv fn make_stop(spec: str) -> StopKind<ScriptedAnalyzer> {
+    let a = std.text.split(spec, ":")
+    match a[0] {
+        "speech" => .SpeechTimeout(SpeechTimeoutStop { user_speech_timeout: num(a[1]), wait_for_transcript: a[2] == "w" }),
+        "turn" => .TurnAnalyzer(TurnAnalyzerStop { analyzer: ScriptedAnalyzer {}, wait_for_transcript: a[1] == "w" }),
+        "ext" => .External(ExternalStop { timeout: num(a[1]), wait_for_transcript: a[2] == "w" }),
+        "eager" => .Eager(EagerStop {
+            speculation_timeout: num(a[1]), match_policy: if a[2] == "x" { .ExactMatch } else { .NormalizedMatch },
+        }),
+        "cls" => .Classifier(ClassifierStop {
+            short_timeout: num(a[1]), long_timeout: num(a[2]), classification_timeout: num(a[3]),
+        }),
+        "llm" => .LLMTurnCompletion(LLMTurnCompletionStop {
+            config: UserTurnCompletionConfig { incomplete_short_timeout: num(a[1]), incomplete_long_timeout: num(a[2]) },
+        }),
+        _ => .ExternalCompletion,
+    }
+}
+
+fn make_starts(specs: str) -> Vec<StartKind> { [make_start(s) for s in std.text.split(specs, ",")] }
+
+fn make_stops(specs: str) -> Vec<StopKind<ScriptedAnalyzer>> { [make_stop(s) for s in std.text.split(specs, ",")] }
+
+/// Plays the user aggregator: it answers inferences with context frames.
+priv struct Host {
+    c: UserTurnController<StartKind, StopKind<ScriptedAnalyzer>>,
+    now_ns: u64 = 0,
+    unanswered: bool = false,
+    last_id: u64 = 100,
+    asked: u64 = 0,
+    /// When that was, and where the log says so.
+    asked_at: u64 = 0,
+    asked_line: u64 = 0,
+    log: Vec<str> = [],
+}
+
+priv fn mode(s: str) -> StrategyMode { if s == "all" { .All } else { .First } }
+
+priv fn Host.new(config: Vec<str>) -> Host {
+    let params = UserTurnStrategiesParams { start_mode: mode(config[3]), stop_mode: mode(config[4]) }
+    let h = Host { c: UserTurnController.new(make_starts(config[1]), make_stops(config[2]), params, num(config[5])) }
+    let _ = h.c.start_session(16000, h.clock())
+    move h
+}
+
+priv fn Host.clock(h: Host) -> Clock { Clock { now_ns: h.now_ns, wall_secs: 1000.0 + h.now_ns.to_f64() / 1000000000.0 } }
+
+priv fn flag(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn Host.put(mut h: Host, text: str) {
+    let ms = (h.now_ns + 500_000) / 1_000_000
+    h.log.push("<$ms|$text")
+}
+
+priv fn Host.context(mut h: Host, speculation: bool) {
+    h.last_id += 1
+    let f = pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { speculation }))
+    f.meta.id = h.last_id
+    h.feed(f)
+}
+
+priv fn Host.feed(mut h: Host, f: pipecat.Frame) {
+    let clock = h.clock()
+    h.perform(h.c.process_frame(f, clock))
+}
+
+priv fn Host.perform(mut h: Host, move actions: Vec<TurnAction>) {
+    let speculate = false
+    let answer = false
+    for a in move actions {
+        match move a {
+            .TurnStarted { strategy, params } => h.put("started $strategy ${flag(params.enable_interruptions)}${flag(params.enable_user_speaking_frames)}"),
+            .InferenceTriggered { strategy, speculation } => {
+                if speculation is .Some(s) {
+                    h.put("inference $strategy [${s.text}]")
+                    speculate = true
+                } else {
+                    h.put("inference $strategy")
+                    if h.unanswered { answer = true }
+                    h.unanswered = false
+                }
+            }
+            .TurnStopped { strategy, params } => {
+                h.put("stopped ${strategy ?? "-"} ${flag(params.enable_user_speaking_frames)}${flag(params.confirms_speculation)}")
+                if h.unanswered && !params.confirms_speculation { answer = true }
+                h.unanswered = false
+            }
+            .TurnResumed(p) => h.put("resumed ${flag(p.enable_interruptions)}${flag(p.inference_triggered)}"),
+            .StopTimeout => h.put("timeout"),
+            .SpeculationCancelled => h.put("cancelled"),
+            .ResetAggregation(s) => h.put("reset $s"),
+            .Push { kind, dir: _ } => {
+                let detail = ""
+                if kind is .LLMMessagesAppend(m) && json_str(m.messages[0], "content") is .Some(text) { detail = " ${text[0..21]}" }
+                h.put("push ${kind.class_name()}$detail")
+            }
+            .Broadcast(kind) => h.put("broadcast ${kind.class_name()}"),
+            .WakePhraseDetected(p) => h.put("wake $p"),
+            .WakePhraseTimeout => h.put("sleep"),
+            .Classify(q) => {
+                h.asked = q.op
+                h.asked_at = h.now_ns
+                h.asked_line = h.log.len()
+                h.put("classify ${q.text}")
+            }
+            .CancelClassification(op) => {
+                // Upstream may not get to ask what it cancels at once, so neither recording has such a question.
+                if h.asked == op && h.asked_at == h.now_ns {
+                    h.log = [h.log[i].clone() for i in 0..h.log.len() if i != h.asked_line]
+                }
+                if h.asked == op { h.asked = 0 }
+            }
+            .Warning(_) => {}
+        }
+    }
+    if speculate { h.context(true) }
+    if answer { h.context(false) }
+}
+
+/// Run the timers due by `until_ns`, each at its own time.
+priv fn Host.run_until(mut h: Host, until_ns: u64) {
+    while h.c.deadline() is .Some(at) && at <= until_ns {
+        h.now_ns = std.num.max(h.now_ns, at)
+        let clock = h.clock()
+        h.perform(h.c.on_time(clock))
+    }
+    h.now_ns = until_ns
+}
+
+priv fn transcript(text: str, finalized: bool, spaced: bool) -> pipecat.FrameKind {
+    .Transcription(pipecat.TranscriptionFrame { text: text.clone(), finalized, includes_inter_frame_spaces: spaced })
+}
+
+priv fn step_kinds(op: str, arg: str, wall: f64, context_id: u64) -> Vec<pipecat.FrameKind> {
+    match op {
+        "vad+" => [.VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame { start_secs: 0.2, timestamp: wall })],
+        "vad-" => [.VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: num(arg), timestamp: wall })],
+        "tr" => [transcript(arg, false, false)],
+        "trf" => [transcript(arg, true, false)],
+        "trs" => [transcript(arg, false, true)],
+        "tri" => [.InterimTranscription(pipecat.InterimTranscriptionFrame { text: arg.clone() })],
+        "fin" => [.TranscriptionFinalized(pipecat.TranscriptionFinalizedFrame {})],
+        "eager" => [.EagerTranscription(pipecat.EagerTranscriptionFrame { text: arg.clone() })],
+        "cancel" => [.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {})],
+        "prop+" => [.ProposedUserStartedSpeaking(pipecat.ProposedUserStartedSpeakingFrame {})],
+        "prop-" => [.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {})],
+        "user+" => [.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {})],
+        "user-" => [.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {})],
+        "userspk" => [.UserSpeaking(pipecat.UserSpeakingFrame {})],
+        "bot+" => [.BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {})],
+        "bot-" => [.BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {})],
+        "botspk" => [.BotSpeaking(pipecat.BotSpeakingFrame {})],
+        "audio" => [.InputAudioRaw(pipecat.InputAudioRawFrame { audio: [arg.byte(0) - '0', 0] })],
+        "uaudio" => [.UserAudioRaw(pipecat.UserAudioRawFrame { audio: [arg.byte(0) - '0', 0], user_id: "u" })],
+        "vadlate" => {
+            let a = std.text.split(arg, ",")
+            [.VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: num(a[0]), timestamp: wall - num(a[1]) })]
+        }
+        "eagercancel" => [.EagerEndOfTurnCancel(pipecat.EagerEndOfTurnCancelFrame {})],
+        "stt" => [.STTMetadata(pipecat.STTMetadataFrame { ttfs_p99_latency: num(arg) })],
+        "mark" => {
+            let a = std.text.split(arg, ",")
+            let kind: Option<str> = if a[0] == "none" { .None } else { .Some(a[0].clone()) }
+            let context_frame_id: Option<u64> = .Some(if a[1] == "1" { context_id } else { 1 })
+            let out: Vec<pipecat.FrameKind> = [.UserTurnCompletion(pipecat.UserTurnCompletionFrame { kind: move kind, context_frame_id })]
+            if a[0] == "complete" { out.push(.UserTurnInferenceCompleted(pipecat.UserTurnInferenceCompletedFrame {})) }
+            move out
+        }
+        _ => [.Start(pipecat.StartFrame {})],
+    }
+}
+
+priv fn Host.step(mut h: Host, op: str, arg: str) {
+    if op == "answer" {
+        if h.asked > 0 {
+            let asked = h.asked
+            h.asked = 0
+            let clock = h.clock()
+            h.perform(h.c.on_classification(asked, if arg == "fail" { .None } else { .Some(arg.clone()) }, clock))
+        }
+        return
+    }
+    if op == "update" {
+        let lists = std.text.split(arg, ";")
+        h.perform(h.c.update_strategies(make_starts(lists[0]), make_stops(lists[1])))
+        return
+    }
+    if op == "end" {
+        h.c.stop_session()
+        return
+    }
+    if (op == "tr" || op == "trf" || op == "trs") && !strip(arg).is_empty() { h.unanswered = true }
+    for kind in move step_kinds(op, arg, h.clock().wall_secs, h.last_id) { h.feed(pipecat.Frame.new(move kind)) }
+}
+
+/// Replay a recording, and describe the first difference of each case that has one.
+priv fn replay_scenarios(text: str) -> Vec<str> {
+    let cases = std.text.split(text, "case|")
+    let failed: Vec<str> = []
+    for i in 1..cases.len() {
+        let lines = std.text.split(cases[i], "\n")
+        let h = Host.new(std.text.split("case|${lines[0]}", "|"))
+        let want: Vec<str> = []
+        for line in lines {
+            if line.starts_with("<") { want.push(line.clone()) }
+            if !line.starts_with(">") { continue }
+            let p = std.text.split(line, "|")
+            let at = num(p[0][1..p[0].len()].clone()).to_u64() * 1_000_000
+            h.run_until(at)
+            h.step(p[1], p[2])
+            h.run_until(at)
+        }
+        let end = h.now_ns + 40_000_000_000
+        h.run_until(end)
+        if h.log != want {
+            let k: u64 = 0
+            while k < h.log.len() && k < want.len() && h.log[k] == want[k] { k += 1 }
+            let got = if k < h.log.len() { h.log[k].clone() } else { "nothing" }
+            let wanted = if k < want.len() { want[k].clone() } else { "nothing" }
+            failed.push("case $i (${lines[0]}): got $got, want $wanted")
+        }
+    }
+    failed
+}
+
+test "the controller behaves as upstream's in every recorded scenario" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("testdata/turns/controller.txt")? }
+    assert std.text.split(text, "case|").len() == 256
+    assert std.text.join(replay_scenarios(text), "\n") == ""
+}
+
+test "the controller behaves as upstream's with odd waits, labelled audio, late stops and replaced strategies" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("testdata/turns/edge.txt")? }
+    assert std.text.split(text, "case|").len() == 129
+    assert std.text.join(replay_scenarios(text), "\n") == ""
+}
+
+test "a stop timeout of no time waits for a scheduled decision without spinning" {
+    let c = UserTurnController.new(make_starts("vad"), make_stops("cls:5:10:1"), UserTurnStrategiesParams {}, 0.0)
+    let _ = c.start_session(16000, Clock {})
+    let wall = 1000.0
+    let _ = c.process_frame(pipecat.Frame.new(.VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame { timestamp: wall })), Clock { wall_secs: wall })
+    let _ = c.process_frame(pipecat.Frame.new(transcript("so", true, false)), Clock { wall_secs: wall })
+    let asked = c.process_frame(pipecat.Frame.new(.VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: 0.2, timestamp: wall })), Clock { wall_secs: wall })
+    assert asked[0] is .Classify(q) && q.op == 1
+    let _ = c.on_classification(1, .Some("short"), Clock { wall_secs: wall })
+    // The turn can only end when the short wait does.
+    assert c.deadline() == .Some(5_000_000_000)
+    let ended = c.on_time(Clock { now_ns: 5_000_000_000, wall_secs: wall + 5.0 })
+    assert ended[ended.len() - 1] is .TurnStopped { strategy, params: _ } && strategy == .Some("ClassifierUserTurnStopStrategy")
+}

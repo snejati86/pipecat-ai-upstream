@@ -1,0 +1,373 @@
+/// Ports upstream's test_audio_buffer_processor and test_audio_buffer_processor_storage. Random calls
+/// are compared with upstream in `oracle_tests.blood`.
+namespace pipecat.processors
+
+/// Logs each operation, and fails the one `fail_on` names. With `waits` they end on an I/O event.
+priv struct FakeBackend {
+    log: Vec<str> = [],
+    waits: bool = false,
+    fail_on: str = "",
+    due: StorageStep = .Done,
+}
+
+priv fn FakeBackend.step(mut b: FakeBackend, name: str, move done: StorageStep) -> StorageStep {
+    b.log.push(name.clone())
+    let end: StorageStep = if b.fail_on == name { .Failed("no $name") } else { move done }
+    if !b.waits { return end }
+    b.due = end
+    .Pending
+}
+
+impl StorageBackend for FakeBackend {
+    fn start(mut b: FakeBackend, sample_rate: u64, num_channels: u64, mut ctx: pipecat.Ctx) -> StorageStep {
+        b.step("start $sample_rate/$num_channels", .Done)
+    }
+    fn write(mut b: FakeBackend, audio: [u8], mut ctx: pipecat.Ctx) -> StorageStep { b.step("write ${audio.len()}", .Done) }
+    fn finish(mut b: FakeBackend, mut ctx: pipecat.Ctx) -> StorageStep { b.step("finish", .Stored("fake://1")) }
+    fn abort(mut b: FakeBackend, mut ctx: pipecat.Ctx) { b.log.push("abort") }
+    fn on_io(mut b: FakeBackend, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> StorageStep { std.mem.replace(mut b.due, .Done) }
+}
+
+/// Holds back what it is given until the next call, as a streaming filter does with the last of it.
+priv struct Holding { held: Vec<u8> = [], rates: Vec<(u64, u64)> = [] }
+
+impl pipecat.audio.AudioResampler for Holding {
+    fn resample(mut r: Holding, audio: [u8], in_rate: u64, out_rate: u64) -> Vec<u8> fails { pipecat.audio.AudioError } {
+        r.rates.push((in_rate, out_rate))
+        let out = std.mem.replace(mut r.held, audio.to_vec())
+        out
+    }
+    fn flush(mut r: Holding) -> Vec<u8> { std.mem.take(mut r.held) }
+    fn reset(mut r: Holding) { r.held = [] }
+}
+
+priv fn recorder(opt: AudioBufferOptions) -> AudioBufferProcessor<pipecat.audio.SincStreamAudioResampler, CollectAudio, NoStorage> {
+    AudioBufferProcessor.new(pipecat.audio.SincStreamAudioResampler.new(), pipecat.audio.SincStreamAudioResampler.new(), CollectAudio {}, NoStorage {}, opt)
+}
+
+priv fn storing(backend: FakeBackend, buffer_size: u64) -> AudioBufferProcessor<pipecat.audio.SincStreamAudioResampler, CollectAudio, QueuedStorage<FakeBackend>> {
+    let storage = QueuedStorage.new(FakeBackend { waits: backend.waits, fail_on: backend.fail_on.clone() }, 60.0)
+    AudioBufferProcessor.new(pipecat.audio.SincStreamAudioResampler.new(), pipecat.audio.SincStreamAudioResampler.new(), CollectAudio {}, move storage, AudioBufferOptions { buffer_size, auto_start_recording: true })
+}
+
+/// `ms` milliseconds of 16 kHz audio with every sample `v`.
+priv fn tone(v: u64, ms: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..ms * 16 { pipecat.audio.push_sample(mut out, v.to_i16()) }
+    out
+}
+
+priv fn user(move audio: Vec<u8>) -> pipecat.FrameKind {
+    .InputAudioRaw(pipecat.InputAudioRawFrame { audio: move audio, sample_rate: 16000, num_channels: 1 })
+}
+
+priv fn bot(move audio: Vec<u8>) -> pipecat.FrameKind {
+    .OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: move audio, sample_rate: 16000, num_channels: 1 })
+}
+
+priv fn give<P: pipecat.Processor>(mut p: P, move kind: pipecat.FrameKind, mut ctx: pipecat.Ctx) {
+    p.process(pipecat.Frame.new(move kind), .Downstream, mut ctx)
+}
+
+priv fn start() -> pipecat.FrameKind { .Start(pipecat.StartFrame { audio_out_sample_rate: 16000 }) }
+
+/// The kinds of the events so far, which are then forgotten.
+priv fn kinds(mut c: CollectAudio) -> str {
+    let names = [match e {
+        .RecordingStarted => "started",
+        .RecordingStopped => "stopped",
+        .Audio { .. } => "audio",
+        .Tracks { .. } => "tracks",
+        .UserTurn(t) => "user${t.turn_number}:${t.audio.len()}",
+        .BotTurn(t) => "bot${t.turn_number}:${t.audio.len()}",
+        .UserRun { audio, .. } => "user_run:${audio.len()}",
+        .BotRun { audio, .. } => "bot_run:${audio.len()}",
+        .RecordingStored(l) => "stored $l",
+    } for e in c.events]
+    c.events = []
+    std.text.join(names, " ")
+}
+
+/// The two tracks, each in one piece.
+priv fn tracks(c: CollectAudio) -> (Vec<u8>, Vec<u8>) {
+    let u: Vec<u8> = []
+    let b: Vec<u8> = []
+    for e in c.events {
+        match e {
+            .Tracks { user, bot, .. } => {
+                u.append_copy(user)
+                b.append_copy(bot)
+            }
+            _ => {}
+        }
+    }
+    (move u, move b)
+}
+
+test "recording is off until asked for, and frames are forwarded" {
+    let p = recorder(AudioBufferOptions {})
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    assert p.sample_rate() == 16000
+    give(mut p, user(tone(5, 20)), mut ctx)
+    assert !p.has_audio()
+    give(mut p, .AudioBufferStartRecording(pipecat.AudioBufferStartRecordingFrame {}), mut ctx)
+    give(mut p, user(tone(5, 20)), mut ctx)
+    // Starting again keeps the audio.
+    give(mut p, .AudioBufferStartRecording(pipecat.AudioBufferStartRecordingFrame {}), mut ctx)
+    assert p.has_audio() && p.merge_audio_buffers() == tone(5, 20)
+    give(mut p, .AudioBufferStopRecording(pipecat.AudioBufferStopRecordingFrame {}), mut ctx)
+    assert tracks(p.handler) == (tone(5, 20), tone(0, 20))
+    assert kinds(mut p.handler) == "started audio tracks stopped"
+    give(mut p, .AudioBufferStopRecording(pipecat.AudioBufferStopRecordingFrame {}), mut ctx)
+    assert kinds(mut p.handler) == "" && ctx.take_frames().len() == 7
+}
+
+test "stereo input is mixed down and other channel counts merge to nothing" {
+    let p = recorder(AudioBufferOptions { num_channels: 3, sample_rate: .Some(8), auto_start_recording: true })
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    assert p.sample_rate() == 8
+    let audio: Vec<u8> = []
+    for v in [1000i64, 3000, -3, 0, 7] { pipecat.audio.push_sample(mut audio, v.to_i16()) }
+    give(mut p, .OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: move audio, sample_rate: 8, num_channels: 2 }), mut ctx)
+    let want: Vec<u8> = []
+    for v in [2000i64, -1] { pipecat.audio.push_sample(mut want, v.to_i16()) }
+    assert p.bot.audio == want && p.merge_audio_buffers().is_empty()
+}
+
+test "audio is not resampled across a pause" {
+    let p = AudioBufferProcessor.new(Holding {}, Holding {}, CollectAudio {}, NoStorage {}, AudioBufferOptions { auto_start_recording: true })
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    give(mut p, .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}), mut ctx)
+    give(mut p, .OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: tone(1, 1), sample_rate: 24000, num_channels: 1 }), mut ctx)
+    give(mut p, user(tone(2, 1)), mut ctx)
+    assert p.output_resampler.held == tone(1, 1) && p.output_resampler.rates == [(24000u64, 16000u64)].to_vec()
+    give(mut p, .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}), mut ctx)
+    assert p.output_resampler.held.is_empty() && p.input_resampler.held == tone(2, 1)
+    give(mut p, .UserMuteStopped(pipecat.UserMuteStoppedFrame {}), mut ctx)
+    assert p.input_resampler.held.is_empty()
+}
+
+test "audio that cannot be resampled is reported and goes no further" {
+    let p = recorder(AudioBufferOptions { auto_start_recording: true })
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    give(mut p, .InputAudioRaw(pipecat.InputAudioRawFrame { audio: tone(1, 1), sample_rate: 8000, num_channels: 1 }), mut ctx)
+    assert pipecat.class_names([f.0.clone() for f in ctx.take_frames()]) == "StartFrame InputAudioRawFrame"
+    // A stream resampler converts one pair of rates.
+    give(mut p, .InputAudioRaw(pipecat.InputAudioRawFrame { audio: tone(1, 1), sample_rate: 24000, num_channels: 1 }), mut ctx)
+    let out = ctx.take_frames()
+    assert out.len() == 1 && out[0].1 == .Upstream
+    match out[0].0.kind {
+        .Error(e) => { assert e.error == "Error processing frame: SincStreamAudioResampler cannot be reused with different sample rates: expected 8000->16000, got 24000->16000" }
+        _ => { assert false }
+    }
+}
+
+/// A mic sending 20 ms frames and a bot sending 40 ms frames, as upstream's TestBufferSize.
+priv fn call(buffer_size: u64, bot_chunks: u64, bot_stops_at: u64) -> CollectAudio {
+    let p = recorder(AudioBufferOptions { buffer_size, auto_start_recording: true })
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    give(mut p, .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}), mut ctx)
+    for i in 0..100 {
+        ctx.set_time(i * 20 * 1_000_000, 0)
+        if i == bot_stops_at { give(mut p, .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}), mut ctx) }
+        if i % 2 == 0 && i / 2 < bot_chunks {
+            let audio = tone(i + 1, 20)
+            audio.append_copy(tone(i + 2, 20))
+            give(mut p, bot(move audio), mut ctx)
+        }
+        give(mut p, user(tone(i + 1, 20)), mut ctx)
+    }
+    p.stop_recording(mut ctx)
+    let events = std.mem.take(mut p.handler.events)
+    CollectAudio { events: move events }
+}
+
+test "audio in parts is the audio of the whole" {
+    let whole = tracks(call(0, 50, 1000))
+    assert whole.0.len() == 64000 && whole.0 == whole.1
+    for ms in [100u64, 330, 500] {
+        let parts = call(ms * 32, 50, 1000)
+        assert tracks(parts) == whole
+        assert parts.events.len() > 8
+    }
+}
+
+test "a quiet speaker holds the other back only until reported to stop" {
+    let quiet = tracks(call(16000, 10, 20))
+    assert quiet.1.len() == 64000 && quiet.1[12798] == 20 && quiet.1[12800] == 0
+    let stalled = call(16000, 10, 60)
+    match stalled.events[1] {
+        .Audio { audio, .. } => { assert audio.len() >= 38400 }
+        _ => { assert false }
+    }
+    assert tracks(stalled) == tracks(call(0, 10, 60))
+}
+
+priv fn turn_recorder(mut ctx: pipecat.Ctx) -> AudioBufferProcessor<pipecat.audio.SincStreamAudioResampler, CollectAudio, NoStorage> {
+    let p = recorder(AudioBufferOptions { enable_turn_audio: true, auto_start_recording: true })
+    give(mut p, start(), mut ctx)
+    p.handler.events = []
+    p
+}
+
+priv fn user_run(mut p: AudioBufferProcessor<pipecat.audio.SincStreamAudioResampler, CollectAudio, NoStorage>, mut ctx: pipecat.Ctx) {
+    give(mut p, .UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {}), mut ctx)
+    give(mut p, user(tone(1, 100)), mut ctx)
+    give(mut p, .UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {}), mut ctx)
+}
+
+priv fn bot_run(mut p: AudioBufferProcessor<pipecat.audio.SincStreamAudioResampler, CollectAudio, NoStorage>, mut ctx: pipecat.Ctx) {
+    give(mut p, .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}), mut ctx)
+    give(mut p, bot(tone(1, 100)), mut ctx)
+    give(mut p, .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}), mut ctx)
+}
+
+test "each speaker is reported once a turn" {
+    let ctx = pipecat.Ctx.new()
+    let p = turn_recorder(mut ctx)
+    user_run(mut p, mut ctx)
+    user_run(mut p, mut ctx)
+    bot_run(mut p, mut ctx)
+    bot_run(mut p, mut ctx)
+    assert kinds(mut p.handler) == "user_run:3200 user_run:3200 bot_run:3200 bot_run:3200"
+    user_run(mut p, mut ctx)
+    assert kinds(mut p.handler) == "user1:6400 bot1:6400 user_run:3200"
+    p.stop_recording(mut ctx)
+    give(mut p, .End(pipecat.EndFrame {}), mut ctx)
+    assert kinds(mut p.handler) == "audio tracks stopped user2:3200"
+}
+
+test "a barge-in reports the bot's cut-off audio, and not the mic's, with the turn it ends" {
+    let ctx = pipecat.Ctx.new()
+    let p = turn_recorder(mut ctx)
+    user_run(mut p, mut ctx)
+    give(mut p, .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}), mut ctx)
+    give(mut p, bot(tone(1, 100)), mut ctx)
+    give(mut p, user(tone(1, 100)), mut ctx)
+    let _ = kinds(mut p.handler)
+    give(mut p, .UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {}), mut ctx)
+    assert kinds(mut p.handler) == "user1:3200 bot1:3200"
+    give(mut p, .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}), mut ctx)
+    give(mut p, .UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {}), mut ctx)
+    give(mut p, .End(pipecat.EndFrame {}), mut ctx)
+    assert kinds(mut p.handler) == "bot_run:0 user_run:3200 user2:3200 audio tracks stopped"
+}
+
+test "a turn ends once the bot has been silent for 2.5 seconds" {
+    let ctx = pipecat.Ctx.new()
+    let p = turn_recorder(mut ctx)
+    bot_run(mut p, mut ctx)
+    assert p.deadline() == .Some(2_500_000_000)
+    ctx.set_time(2_499_999_999, 0)
+    p.on_timer(mut ctx)
+    assert kinds(mut p.handler) == "bot_run:3200"
+    ctx.set_time(2_500_000_000, 0)
+    p.on_timer(mut ctx)
+    assert kinds(mut p.handler) == "bot1:3200" && p.deadline().is_none()
+}
+
+test "a recording is stored in 30 second chunks" {
+    let p = storing(FakeBackend {}, 0)
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    for i in 0..61 {
+        ctx.set_time(i * 1_000_000_000, 0)
+        give(mut p, user(tone(1, 1000)), mut ctx)
+    }
+    // The bot's track ends where the last user audio begins, so a chunk goes out a second later.
+    assert std.text.join(p.storage.backend.log, " ") == "start 16000/1 write 960000 write 960000"
+    give(mut p, .End(pipecat.EndFrame {}), mut ctx)
+    assert std.text.join(p.storage.backend.log, " ") == "start 16000/1 write 960000 write 960000 write 32000 finish"
+    assert kinds(mut p.handler) == "started audio tracks audio tracks audio tracks stopped stored fake://1"
+}
+
+priv fn done() -> pipecat.IoEvent { .HttpDone { op: 1 } }
+
+test "slow storage keeps its order and holds nothing up" {
+    let p = storing(FakeBackend { waits: true }, 640)
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    for _ in 0..3 { give(mut p, user(tone(1, 20)), mut ctx) }
+    p.stop_recording(mut ctx)
+    assert std.text.join(p.storage.backend.log, " ") == "start 16000/1"
+    let _ = kinds(mut p.handler)
+    for _ in 0..4 { p.on_io(done(), mut ctx) }
+    assert std.text.join(p.storage.backend.log, " ") == "start 16000/1 write 640 write 640 write 640 finish"
+    assert kinds(mut p.handler) == ""
+    p.on_io(done(), mut ctx)
+    assert kinds(mut p.handler) == "stored fake://1"
+}
+
+test "storage that fails drops its recording and reports it, and the next is stored" {
+    for waits in [false, true] {
+        let p = storing(FakeBackend { fail_on: "write 640", waits }, 640)
+        let ctx = pipecat.Ctx.new()
+        give(mut p, start(), mut ctx)
+        for _ in 0..4 { give(mut p, user(tone(1, 20)), mut ctx) }
+        let _ = ctx.take_frames()
+        p.stop_recording(mut ctx)
+        if waits { for _ in 0..2 { p.on_io(done(), mut ctx) } }
+        assert std.text.join(p.storage.backend.log, " ") == "start 16000/1 write 640 abort"
+        if waits {
+            let out = ctx.take_frames()
+            assert out.len() == 1 && out[0].1 == .Upstream
+            match out[0].0.kind {
+                .Error(e) => { assert e.error == "Recording storage failed: no write 640" && e.category == .Some(.Unknown) && !e.fatal }
+                _ => { assert false }
+            }
+        }
+        p.start_recording(mut ctx)
+        give(mut p, user(tone(1, 10)), mut ctx)
+        p.stop_recording(mut ctx)
+        if waits { for _ in 0..3 { p.on_io(done(), mut ctx) } }
+        assert std.text.join(p.storage.backend.log, " ").ends_with("abort start 16000/1 write 320 finish")
+    }
+}
+
+test "a recording without audio stores nothing" {
+    let p = storing(FakeBackend {}, 0)
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    give(mut p, .End(pipecat.EndFrame {}), mut ctx)
+    assert p.storage.backend.log.is_empty() && kinds(mut p.handler) == "started stopped"
+    assert p.deadline().is_none()
+}
+
+test "storage not done a minute after the end is aborted" {
+    let p = storing(FakeBackend { waits: true }, 640)
+    let ctx = pipecat.Ctx.new()
+    give(mut p, start(), mut ctx)
+    give(mut p, user(tone(1, 20)), mut ctx)
+    give(mut p, .End(pipecat.EndFrame {}), mut ctx)
+    assert p.deadline() == .Some(60_000_000_000)
+    ctx.set_time(60_000_000_000, 0)
+    p.on_timer(mut ctx)
+    p.on_io(done(), mut ctx)
+    assert std.text.join(p.storage.backend.log, " ") == "start 16000/1 abort"
+    assert kinds(mut p.handler) == "started audio tracks stopped"
+}
+
+test "a recording is stored after the pipeline ends or is cancelled" {
+    for cancel in [true, false] {
+        let p = pipecat.Pipeline.new(pipecat.Node.new(storing(FakeBackend { waits: true }, 0)))
+        p.send_kind(start())
+        p.send_kind(user(tone(5, 20)))
+        p.send_kind(if cancel { .Cancel(pipecat.CancelFrame {}) } else { .End(pipecat.EndFrame {}) })
+        assert p.draining()
+        for _ in 0..3 { p.deliver(1, .HttpDone(1)) }
+        assert !p.draining() && p.deadline().is_none()
+        assert kinds(mut p.stage.inner.handler).ends_with("stored fake://1")
+        // A storage that never answers is abandoned after its minute.
+        let q = pipecat.Pipeline.new(pipecat.Node.new(storing(FakeBackend { waits: true }, 0)))
+        q.send_kind(start())
+        q.send_kind(user(tone(5, 20)))
+        q.send_kind(if cancel { .Cancel(pipecat.CancelFrame {}) } else { .End(pipecat.EndFrame {}) })
+        q.advance(60_000_000_000)
+        assert !q.draining() && q.stage.inner.storage.backend.log == ["start 16000/1", "abort"]
+    }
+}

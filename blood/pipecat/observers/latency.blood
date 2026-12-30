@@ -1,0 +1,484 @@
+/// How long the bot takes to answer, and where the time went. Ports `UserBotLatencyObserver`.
+namespace pipecat.observers
+
+/// Ports `TTFBBreakdownMetrics`.
+@derive(Show, std.Json) pub struct TTFBBreakdown {
+    pub processor: str,
+    pub model: Option<str> = .None,
+    pub start_time: f64,
+    pub duration_secs: f64,
+}
+
+/// Ports `TextAggregationBreakdownMetrics`.
+@derive(Show, std.Json) pub struct TextAggregationBreakdown {
+    pub processor: str,
+    pub start_time: f64,
+    pub duration_secs: f64,
+}
+
+/// One function call, from execution to its result or cancellation. Ports `FunctionCallMetrics`.
+@derive(Show, std.Json) pub struct FunctionCallLatency {
+    pub function_name: str,
+    pub start_time: f64,
+    pub duration_secs: f64,
+}
+
+/// Anything shorter is a frame hop, rolled into the single pipeline contribution.
+pub const MIN_CONTRIBUTION_SECS: f64 = 0.005
+
+/// Half the last digit `turn_contribution_lines` prints. A shorter span would show as zero.
+pub const PRINTS_AS_ZERO_SECS: f64 = 0.0005
+
+/// A point in a cycle that a contribution can start or end at.
+@derive(Copy, Eq, Show) priv enum MomentKind {
+    Silence, Ready, VadStop, Transcript, LlmRequest, LlmChunk, MarkerComplete, MarkerIncomplete,
+    HandlersStart, HandlersEnd, FirstText, Sentence, FirstAudio, BotSpeaking,
+}
+
+/// `derived` moments are worked back from a metric rather than observed as a frame.
+priv struct Moment { at: f64, kind: MomentKind, source: str = "", derived: bool = false }
+
+/// Who a span's time belongs to: the processor at one of its ends, a setting, or the bot's code.
+priv enum SpanOwner { Opener, Closer, Setting { name: str }, Bot }
+
+/// The name of the stretch between two adjacent moments. A `core` stage is listed however brief.
+priv struct Span { key: str, label: str, owner: SpanOwner, core: bool }
+
+priv fn span(key: str, label: str, move owner: SpanOwner, core: bool) -> Option<Span> {
+    .Some(Span { key: key.clone(), label: label.clone(), owner: move owner, core })
+}
+
+/// Name the stretch from `start` to `end`. An unnamed one is reported as pipeline time.
+priv fn span_between(start: MomentKind, end: MomentKind, markers_seen: bool) -> Option<Span> {
+    let completion: SpanOwner = .Setting("config: filter_incomplete_user_turns")
+    match (start, end) {
+        (.Silence, .VadStop) => span("endpointing_wait", "endpointing wait", .Setting("config: VAD stop_secs"), true),
+        (.Ready, .LlmRequest) => span("first_request", "first request", .Bot, true),
+        (.VadStop, .Transcript) => span("transcription", "transcription", .Closer, true),
+        (.Transcript, .LlmRequest) => span("turn_detection", "turn detection", .Setting("config: user turn strategies"), true),
+        (.LlmRequest, .LlmChunk) => span("llm_inference", "LLM inference", .Opener, true),
+        (.LlmChunk, .MarkerComplete) => span("turn_completion", "turn completion", move completion, false),
+        (.LlmChunk, .MarkerIncomplete) => span("turn_completion", "turn completion", move completion, false),
+        (.MarkerComplete, .FirstText) => span("turn_completion", "turn completion", move completion, false),
+        (.MarkerIncomplete, .LlmRequest) => span("waiting_for_user", "waiting for user", move completion, false),
+        (.LlmChunk, .HandlersStart) => span("llm_tool_call", "LLM tool call", .Opener, false),
+        (.HandlersStart, .HandlersEnd) => span("function_handler", "function handler", .Closer, false),
+        // Where turn completion is in use, a response without a marker is buffered whole before it
+        // can be spoken. Otherwise the same wait is the LLM still streaming.
+        (.LlmChunk, .FirstText) => if markers_seen {
+            span("awaiting_speakable_text", "awaiting speakable text", .Closer, false)
+        } else {
+            span("llm_inference", "LLM inference", .Opener, true)
+        },
+        (.FirstText, .Sentence) => span(
+            "sentence_aggregation", "sentence aggregation", .Setting("config: text_aggregation_mode"), false),
+        (.Sentence, .FirstAudio) => span("speech_synthesis", "speech synthesis", .Closer, true),
+        (.FirstText, .FirstAudio) => span("speech_synthesis", "speech synthesis", .Closer, true),
+        (.FirstAudio, .BotSpeaking) => span("output_transport", "output transport", .Closer, false),
+        _ => .None,
+    }
+}
+
+/// Where a measured interval was anchored: a turn at the user's silence, a greeting at the client's
+/// connection.
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, std.Json) pub enum MeasuredFrom { UserSilence, ClientConnected }
+
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, Show, std.Json) pub enum LatencyOwnerKind { Service, Setting, Bot, Pipeline }
+
+/// One named part of the user-to-bot interval. Ports `LatencyContribution`.
+@derive(Show, std.Json) pub struct LatencyContribution {
+    /// Stable, unlike `label`, so it is what to group on.
+    pub key: str,
+    pub label: str,
+    /// A processor name, or a `config:` tag naming the setting that governs the time.
+    pub owner: str,
+    pub owner_kind: LatencyOwnerKind,
+    pub start_time: f64,
+    pub duration_secs: f64,
+}
+
+/// Where one user-to-bot cycle's time went. Ports `LatencyBreakdown`.
+@derive(Show, std.Json) pub struct LatencyBreakdown {
+    pub ttfb: Vec<TTFBBreakdown> = [],
+    /// Named parts of the interval in order, summing to `total_secs`.
+    pub contributions: Vec<LatencyContribution> = [],
+    pub measured_from: Option<MeasuredFrom> = .None,
+    pub total_secs: f64 = 0.0,
+    /// The first text aggregation, the one that delays speech.
+    pub text_aggregation: Option<TextAggregationBreakdown> = .None,
+    /// When the user actually fell silent.
+    pub user_turn_start_time: Option<f64> = .None,
+    /// From that silence to the release of the turn.
+    pub user_turn_secs: Option<f64> = .None,
+    pub function_calls: Vec<FunctionCallLatency> = [],
+}
+
+priv fn fixed3(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 3) }
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    for _ in s.char_count()..std.num.max(width, s.char_count()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    for _ in s.char_count()..std.num.max(width, s.char_count()) { out.push(" ") }
+    out
+}
+
+priv struct Labelled { at: f64, text: str }
+
+/// Each sub-metric as a line, by start time. Deprecated upstream in favour of
+/// `turn_contribution_lines`.
+pub fn LatencyBreakdown.chronological_events(b: LatencyBreakdown) -> Vec<str> {
+    let events: Vec<Labelled> = []
+    if b.user_turn_start_time is .Some(at) && b.user_turn_secs is .Some(secs) {
+        events.push(Labelled { at, text: "User turn: ${fixed3(secs)}s" })
+    }
+    for t in b.ttfb { events.push(Labelled { at: t.start_time, text: "${t.processor}: TTFB ${fixed3(t.duration_secs)}s" }) }
+    for c in b.function_calls {
+        events.push(Labelled { at: c.start_time, text: "${c.function_name}: ${fixed3(c.duration_secs)}s" })
+    }
+    if b.text_aggregation is .Some(a) {
+        events.push(Labelled { at: a.start_time, text: "${a.processor}: text aggregation ${fixed3(a.duration_secs)}s" })
+    }
+    events.sort_by { x, y => by_f64(x.at, y.at) }
+    [e.text.clone() for e in events]
+}
+
+priv fn by_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// One line for each contribution and a total, or nothing without contributions. With `by_cost`,
+/// largest first.
+pub fn LatencyBreakdown.turn_contribution_lines(b: LatencyBreakdown, by_cost: bool) -> Vec<str> {
+    if b.contributions.is_empty() { return [] }
+    let order: Vec<u64> = [i for i in 0..b.contributions.len()]
+    if by_cost { order.sort_by { x, y => by_f64(b.contributions[y].duration_secs, b.contributions[x].duration_secs) } }
+    let lines: Vec<str> = []
+    for i in order {
+        let c = b.contributions[i]
+        lines.push("${pad_left(fixed3(c.duration_secs), 6)}s  ${pad_right(c.label, 20)} [${c.owner}]")
+    }
+    let anchor = if b.measured_from is .Some(m) && m == .ClientConnected { " (from client connected)" } else { "" }
+    lines.push("${pad_left(fixed3(sum_secs(b.contributions)), 6)}s  TOTAL$anchor")
+    lines
+}
+
+priv fn sum_secs(cs: [LatencyContribution]) -> f64 {
+    let total: f64 = 0.0
+    for c in cs { total += c.duration_secs }
+    total
+}
+
+pub enum LatencyEvent {
+    /// `on_latency_measured`: from the user falling silent to the bot speaking.
+    Measured { secs: f64 },
+    /// `on_first_bot_speech_latency`: from the first client's connection to the first bot speech.
+    FirstBotSpeech { secs: f64 },
+    /// `on_latency_breakdown`.
+    Breakdown { breakdown: LatencyBreakdown },
+}
+
+priv struct OpenCall { function_name: str, start_time: f64 }
+
+/// Measures from the user falling silent to `BotStartedSpeakingFrame`, naming every part between.
+///
+/// `clock` must agree with the Unix timestamps VAD frames carry.
+pub struct UserBotLatencyObserver {
+    pub clock: WallClock = WallClock {},
+    /// Shorter contributions are rolled into the pipeline entry. 0 lists every one.
+    pub min_contribution_secs: f64 = MIN_CONTRIBUTION_SECS,
+    priv seen: FirstPush = FirstPush.new(),
+    priv user_stopped_time: Option<f64> = .None,
+    priv user_turn_start_time: Option<f64> = .None,
+    priv user_turn: Option<f64> = .None,
+    priv client_connected_time: Option<f64> = .None,
+    priv pipeline_started_time: Option<f64> = .None,
+    priv first_bot_speech_measured: bool = false,
+    /// The moments of the cycle, as observed.
+    priv moments: Vec<Moment> = [],
+    /// When the LLM was last asked, and which processor it is.
+    priv llm_request: Option<(f64, str)> = .None,
+    /// Whether this bot uses turn completion at all. Not reset between cycles.
+    priv markers_seen: bool = false,
+    priv ttfb: Vec<TTFBBreakdown> = [],
+    priv text_aggregation: Option<TextAggregationBreakdown> = .None,
+    priv open_calls: Map<str, OpenCall> = Map.new(),
+    priv calls: Vec<FunctionCallLatency> = [],
+    priv events: Vec<LatencyEvent> = [],
+}
+
+pub fn UserBotLatencyObserver.new(clock: WallClock) -> UserBotLatencyObserver { UserBotLatencyObserver { clock } }
+
+pub fn UserBotLatencyObserver.take_events(mut o: UserBotLatencyObserver) -> Vec<LatencyEvent> { std.mem.take(mut o.events) }
+
+/// `StartFrame` has reached every processor. A greeting is timed from here, where
+/// `StartupTimingObserver` stops.
+pub fn UserBotLatencyObserver.pipeline_started(mut o: UserBotLatencyObserver, at_ns: u64) {
+    if o.pipeline_started_time.is_none() { o.pipeline_started_time = .Some(o.clock.at(at_ns)) }
+}
+
+priv fn UserBotLatencyObserver.awaiting_greeting(o: UserBotLatencyObserver) -> bool {
+    o.client_connected_time.is_some() && !o.first_bot_speech_measured
+}
+
+priv fn UserBotLatencyObserver.measuring(o: UserBotLatencyObserver) -> bool {
+    o.user_stopped_time.is_some() || o.awaiting_greeting()
+}
+
+priv fn UserBotLatencyObserver.has(o: UserBotLatencyObserver, kind: MomentKind) -> bool {
+    for m in o.moments { if m.kind == kind { return true } }
+    false
+}
+
+/// Record a moment if a cycle is being measured.
+priv fn UserBotLatencyObserver.mark(mut o: UserBotLatencyObserver, move m: Moment) {
+    if o.measuring() { o.moments.push(move m) }
+}
+
+/// Record a moment unless this cycle has one of its kind.
+priv fn UserBotLatencyObserver.mark_once(mut o: UserBotLatencyObserver, move m: Moment) {
+    if !o.has(m.kind) { o.mark(move m) }
+}
+
+priv fn UserBotLatencyObserver.reset(mut o: UserBotLatencyObserver) {
+    o.moments.clear()
+    o.llm_request = .None
+    o.ttfb.clear()
+    o.text_aggregation = .None
+    o.user_turn_start_time = .None
+    o.user_turn = .None
+    o.open_calls.clear()
+    o.calls.clear()
+}
+
+/// Moments that come from metrics. Handlers that overlap become one pair, named for the slowest,
+/// so that their wall clock counts once.
+priv fn UserBotLatencyObserver.derived_moments(o: UserBotLatencyObserver) -> Vec<Moment> {
+    let out: Vec<Moment> = []
+    if o.text_aggregation is .Some(a) && a.duration_secs > 0.0 {
+        for m in o.moments {
+            if m.kind == .FirstText {
+                out.push(Moment { at: m.at + a.duration_secs, kind: .Sentence, derived: true })
+                break
+            }
+        }
+    }
+    let order: Vec<u64> = [i for i in 0..o.calls.len()]
+    order.sort_by { x, y => by_f64(o.calls[x].start_time, o.calls[y].start_time) }
+    let i: u64 = 0
+    while i < order.len() {
+        // Sorted by start, so the group starts with its first call.
+        let start = o.calls[order[i]].start_time
+        let slowest = order[i]
+        let end = start + o.calls[slowest].duration_secs
+        let n: u64 = 1
+        while i + n < order.len() {
+            let c = o.calls[order[i + n]]
+            if c.start_time > end { break }
+            end = std.num.max(end, c.start_time + c.duration_secs)
+            if c.duration_secs > o.calls[slowest].duration_secs { slowest = order[i + n] }
+            n += 1
+        }
+        let owner = o.calls[slowest].function_name.clone()
+        if n > 1 { owner.push(" +${n - 1}") }
+        out.push(Moment { at: start, kind: .HandlersStart, derived: true })
+        out.push(Moment { at: end, kind: .HandlersEnd, source: move owner, derived: true })
+        i += n
+    }
+    out
+}
+
+/// Name each stretch between one moment and the next. Spans tile the cycle, and what no span names
+/// is listed last as pipeline time, so contributions always sum to the interval.
+priv fn UserBotLatencyObserver.contributions(o: UserBotLatencyObserver) -> Vec<LatencyContribution> {
+    // A greeting begins once the pipeline is ready and a client is there, whichever came second.
+    let anchor: Option<f64> = match (o.user_turn_start_time, o.client_connected_time, o.pipeline_started_time) {
+        (.Some(at), _, _) => .Some(at),
+        (_, .Some(a), .Some(b)) => .Some(std.num.max(a, b)),
+        (_, a, .None) => a,
+        (_, .None, b) => b,
+    }
+    let .Some(start) = anchor else { return [] }
+    if !o.has(.BotSpeaking) { return [] }
+
+    let moments: Vec<Moment> = [Moment { at: start, kind: if o.user_turn_start_time.is_some() { .Silence } else { .Ready } }]
+    for m in o.moments { if m.at >= start { moments.push(m.clone()) } }
+    for m in move o.derived_moments() { moments.push(move m) }
+    moments.sort_by { a, b =>
+        if a.at < b.at || (a.at == b.at && a.derived && !b.derived) { .Less }
+        else if a.at > b.at || (a.at == b.at && b.derived && !a.derived) { .Greater }
+        else { .Equal }
+    }
+
+    let spans: Vec<LatencyContribution> = []
+    let core: Set<str> = Set.new()
+    for i in 1..moments.len() {
+        let opener = moments[i - 1]
+        let closer = moments[i]
+        if closer.at <= opener.at { continue }
+        let .Some(named) = span_between(opener.kind, closer.kind, o.markers_seen) else { continue }
+        let Span { key, label, owner, core: is_core } = move named
+        if is_core { let _ = core.insert(label.clone()) }
+        let (owner_name, owner_kind): (str, LatencyOwnerKind) = match owner {
+            .Opener => (opener.source.clone(), .Service),
+            .Closer => (closer.source.clone(), .Service),
+            .Setting(s) => (s.clone(), .Setting),
+            .Bot => ("bot", .Bot),
+        }
+        push_merged(mut spans, LatencyContribution {
+            key: move key, label: move label, owner: move owner_name, owner_kind,
+            start_time: opener.at, duration_secs: closer.at - opener.at,
+        })
+    }
+
+    let listed: Vec<LatencyContribution> = []
+    for c in move spans {
+        if c.duration_secs >= o.min_contribution_secs || (core.contains(c.label) && c.duration_secs >= PRINTS_AS_ZERO_SECS) {
+            listed.push(move c)
+        }
+    }
+    let rest = (moments[moments.len() - 1].at - start) - sum_secs(listed)
+    if rest >= PRINTS_AS_ZERO_SECS {
+        listed.push(LatencyContribution {
+            key: "pipeline", label: "pipeline", owner: "pipecat", owner_kind: .Pipeline, start_time: start, duration_secs: rest,
+        })
+    }
+    listed
+}
+
+/// Append a span, joining it to the last if they touch and say the same thing.
+priv fn push_merged(mut spans: Vec<LatencyContribution>, move next: LatencyContribution) {
+    if !spans.is_empty() {
+        let last = spans.len() - 1
+        let touching = next.start_time - (spans[last].start_time + spans[last].duration_secs) < PRINTS_AS_ZERO_SECS
+        if touching && spans[last].label == next.label && spans[last].owner == next.owner {
+            spans[last].duration_secs = (next.start_time + next.duration_secs) - spans[last].start_time
+            return
+        }
+    }
+    spans.push(move next)
+}
+
+priv fn UserBotLatencyObserver.bot_started(mut o: UserBotLatencyObserver, now: f64) {
+    let measured = false
+    if o.client_connected_time is .Some(at) && !o.first_bot_speech_measured {
+        o.first_bot_speech_measured = true
+        o.events.push(.FirstBotSpeech(now - at))
+        measured = true
+    }
+    if o.user_stopped_time is .Some(at) {
+        o.user_stopped_time = .None
+        o.events.push(.Measured(now - at))
+        measured = true
+    }
+    if !measured { return }
+    let contributions = o.contributions()
+    let measured_from: Option<MeasuredFrom> = if contributions.is_empty() { .None }
+        else if o.user_turn_start_time.is_some() { .Some(.UserSilence) }
+        else { .Some(.ClientConnected) }
+    let total_secs = sum_secs(contributions)
+    o.events.push(.Breakdown(LatencyBreakdown {
+        ttfb: std.mem.take(mut o.ttfb), contributions: move contributions, measured_from, total_secs,
+        text_aggregation: std.mem.replace(mut o.text_aggregation, .None), user_turn_start_time: o.user_turn_start_time,
+        user_turn_secs: o.user_turn, function_calls: std.mem.take(mut o.calls),
+    }))
+    o.reset()
+}
+
+priv fn UserBotLatencyObserver.metric(mut o: UserBotLatencyObserver, data: pipecat.MetricsData, now: f64) {
+    match data.value {
+        .Ttfb(secs) => if secs > 0.0 {
+            o.ttfb.push(TTFBBreakdown {
+                processor: data.processor.clone(), model: data.model.clone(), start_time: now - secs, duration_secs: secs,
+            })
+            if o.llm_request is .Some(r) && r.1 == data.processor {
+                // The first chunk landed before its metric was pushed, so it is no later than now.
+                o.mark(Moment { at: std.num.min(r.0 + secs, now), kind: .LlmChunk, source: data.processor.clone(), derived: true })
+            }
+        },
+        .TextAggregation(secs) => if o.text_aggregation.is_none() {
+            o.text_aggregation = .Some(TextAggregationBreakdown {
+                processor: data.processor.clone(), start_time: now - secs, duration_secs: secs,
+            })
+        },
+        _ => {},
+    }
+}
+
+priv fn UserBotLatencyObserver.close_call(mut o: UserBotLatencyObserver, id: str, now: f64) {
+    let .Some(call) = o.open_calls.remove(id) else { return }
+    let OpenCall { function_name, start_time } = move call
+    o.calls.push(FunctionCallLatency { function_name: move function_name, start_time, duration_secs: now - start_time })
+}
+
+impl Observer for UserBotLatencyObserver {
+    fn on_pipeline_started(mut o: UserBotLatencyObserver, at_ns: u64) { o.pipeline_started(at_ns) }
+    fn on_event(mut o: UserBotLatencyObserver, event: pipecat.FrameEvent) {
+        if !is_push(event) { return }
+        let watched = match event.frame.kind {
+            .ClientConnected(_) | .VADUserStartedSpeaking(_) | .VADUserStoppedSpeaking(_) | .UserStoppedSpeaking(_)
+            | .LLMFullResponseStart(_) | .LLMMarker(_) | .Interruption(_) | .FunctionCallInProgress(_) | .FunctionCallResult(_)
+            | .FunctionCallCancel(_) | .Metrics(_) | .BotStartedSpeaking(_) | .Transcription(_) | .LLMText(_)
+            | .VisionText(_) | .VisionFullResponseStart(_) | .TTSAudioRaw(_) => true,
+            _ => false,
+        }
+        // A first push upstream still counts as the first.
+        if !watched || !o.seen.mark(event.frame.meta.id) || event.direction != .Downstream { return }
+        let now = o.clock.at(event.at_ns)
+        let source = event.source.clone()
+        match event.frame.kind {
+            .ClientConnected(_) => if o.client_connected_time.is_none() { o.client_connected_time = .Some(now) },
+            .VADUserStartedSpeaking(_) => {
+                o.user_stopped_time = .None
+                o.reset()
+                // A user who speaks before the bot leaves no greeting to measure.
+                o.first_bot_speech_measured = true
+            },
+            .VADUserStoppedSpeaking(v) => {
+                // When speech really ended: the VAD waited `stop_secs` to be sure.
+                o.user_stopped_time = .Some(v.timestamp - v.stop_secs)
+                o.user_turn_start_time = o.user_stopped_time
+                o.mark(Moment { at: v.timestamp, kind: .VadStop })
+            },
+            .UserStoppedSpeaking(_) => if o.user_stopped_time is .Some(at) { o.user_turn = .Some(now - at) },
+            .Transcription(_) => if !o.has(.LlmRequest) {
+                // An utterance can be finalized in pieces; the last before the LLM is asked counts.
+                o.moments.retain { m => m.kind != .Transcript }
+                o.mark(Moment { at: now, kind: .Transcript, source: move source })
+            },
+            .LLMFullResponseStart(_) | .VisionFullResponseStart(_) => {
+                o.llm_request = if o.measuring() { .Some((now, source.clone())) } else { .None }
+                o.mark(Moment { at: now, kind: .LlmRequest, source: move source })
+            },
+            .LLMMarker(f) => {
+                // A stand-alone marker holds the turn open; one that prefixes a response completes it.
+                o.markers_seen = true
+                if f.append_to_context_immediately {
+                    o.mark(Moment { at: now, kind: .MarkerIncomplete })
+                } else {
+                    o.mark_once(Moment { at: now, kind: .MarkerComplete })
+                }
+            },
+            .LLMText(_) | .VisionText(_) => o.mark_once(Moment { at: now, kind: .FirstText, source: move source }),
+            .TTSAudioRaw(_) => o.mark_once(Moment { at: now, kind: .FirstAudio, source: move source }),
+            .Interruption(_) => o.reset(),
+            .FunctionCallInProgress(f) => o.open_calls.insert(
+                f.tool_call_id.clone(), OpenCall { function_name: f.function_name.clone(), start_time: now }),
+            .FunctionCallResult(f) => o.close_call(f.tool_call_id, now),
+            .FunctionCallCancel(f) => o.close_call(f.tool_call_id, now),
+            .Metrics(f) => if o.measuring() { for d in f.data { o.metric(d, now) } },
+            .BotStartedSpeaking(_) => {
+                o.mark_once(Moment { at: now, kind: .BotSpeaking, source: move source })
+                o.bot_started(now)
+            },
+            _ => {},
+        }
+    }
+}

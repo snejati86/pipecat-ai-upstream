@@ -1,0 +1,561 @@
+/// A worker that sees the client's screen, answers questions about it and acts on it. Ports `workers/ui/ui_worker.py`,
+/// with `llm_extension.py` and `ui_event_decorator.py`.
+namespace pipecat.llm_workers
+
+/// How sure the classifier must be of an element, or of a yes.
+pub const ELEMENT_THRESHOLD: f64 = 0.5
+
+/// An element that matched, and how likely.
+@derive(Eq, Show) pub struct ScreenMatch { pub ref: str, pub label: str, pub probability: f64 }
+
+/// The answer to a question put with one of `Screen`'s methods.
+pub enum ScreenAnswer {
+    /// To `should_respond` and `check_screen`.
+    Judged { yes: bool, probability: f64 },
+    /// To `which_element` and `act`: the element that was meant, and acted on.
+    Element { ref: Option<str> },
+    /// To `select_elements`, most likely first.
+    Matches { matches: Vec<ScreenMatch> },
+    /// The classifier failed.
+    Failed { error: str },
+}
+
+/// What to make of the classifier's answer.
+priv enum Want {
+    Judge { key: str },
+    Find { threshold: f64 },
+    Act { command: str, value: Option<str> },
+    Select { elements: Vec<ScreenElement> },
+    /// The `screen` job asked: answer it as `action` does.
+    Job { job_id: str, action: str, value: Option<str>, elements: Vec<ScreenElement> },
+}
+
+priv struct Inquiry { id: u64, want: Want, state: std.json.Value, questions: Vec<(str, pipecat.classifiers.Question)> }
+
+/// The screen, for a UI worker's behaviour: what is on it, commands to the client, and the job in hand. The parts of
+/// `UIWorker` that a subclass uses.
+///
+/// Questions go to the classifier. Each returns an id, under which `UIWorkerApp.on_answer` gets the answer.
+pub struct Screen {
+    priv snapshot: std.json.Value = .Null,
+    /// The screen as the model reads it.
+    priv rendered: str = "",
+    priv stale: bool = false,
+    priv current: Option<pipecat.workers.JobRequest> = .None,
+    priv asked: Vec<Inquiry> = [],
+    /// Answers that needed no classifier.
+    priv answered: Vec<(u64, ScreenAnswer)> = [],
+    priv last_id: u64 = 0,
+}
+
+/// The last snapshot the client sent, or `.Null`.
+pub fn Screen.snapshot(s: Screen) -> view std.json.Value { s.snapshot }
+
+/// The text the user has selected.
+pub fn Screen.selection(s: Screen) -> Option<UISelection> { selection_of(s.snapshot) }
+
+/// The screen as a model reads it, or "" before the first snapshot: the last `UIWorkerApp.render_ui_state`.
+pub fn Screen.render(s: Screen) -> str { s.rendered.clone() }
+
+/// Have `UIWorkerApp.render_ui_state` called again once the running hook returns. Needed only if what it adds depends on
+/// more than the snapshot: every snapshot has it called.
+pub fn Screen.refresh(mut s: Screen) { s.stale = true }
+
+/// Empty the conversation. Ports `_reset_context`.
+pub fn Screen.reset_context(s: Screen, mut desk: Desk) { desk.queue(.LLMMessagesUpdate(pipecat.LLMMessagesUpdateFrame { messages: [], run_llm: .Some(false) })) }
+
+/// The named elements, or those of one role.
+pub fn Screen.elements(s: Screen, role: Option<str>) -> Vec<ScreenElement> { [e.clone() for e in named_elements(s.snapshot) if role.is_none() || role == .Some(e.role.clone())] }
+
+/// Put what is on the screen into the conversation now, whatever the options say. Ports `inject_ui_state`.
+pub fn Screen.inject(s: Screen, mut desk: Desk) {
+    let content = s.render()
+    if !content.is_empty() { desk.queue(developer_note(content)) }
+}
+
+priv fn developer_note(content: str) -> pipecat.FrameKind {
+    .LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [pipecat.context.text_message("developer", content)], run_llm: .Some(false) })
+}
+
+/// Send the client a command of the application's own. Ports `send_command`.
+pub fn Screen.send_command(s: Screen, name: str, payload: std.json.Value, mut core: pipecat.workers.WorkerCore) {
+    let given = if payload.is_null() { std.json.object().finish() } else { payload.clone() }
+    core.send_bus_message(pipecat.workers.BusMessage.broadcast(core.name, .UICommand { command_name: name.clone(), payload: given }))
+}
+
+/// Send the client one of the standard commands, such as `pipecat.rtvi.UICommand.ScrollTo`. Ports `scroll_to`,
+/// `highlight`, `select_text`, `click` and `set_input_value`.
+pub fn Screen.command(s: Screen, command: pipecat.rtvi.UICommand, mut core: pipecat.workers.WorkerCore) { s.send_command(command.name(), command.payload(), mut core) }
+
+priv fn Screen.ask(mut s: Screen, move want: Want, move state: Vec<(str, std.json.Value)>, move questions: Vec<(str, pipecat.classifiers.Question)>) -> u64 {
+    s.last_id += 1
+    s.asked.push(Inquiry { id: s.last_id, want: move want, state: pipecat.context.object_value(move state), questions: move questions })
+    s.last_id
+}
+
+priv fn Screen.answer_now(mut s: Screen, move answer: ScreenAnswer) -> u64 {
+    s.last_id += 1
+    s.answered.push((s.last_id, move answer))
+    s.last_id
+}
+
+/// The criteria of `should_respond` unless given.
+pub const RESPOND_CRITERIA: str = "the assistant should say something about what the user just did"
+
+/// Ask whether the assistant should speak up about an event of the client's, by `criteria` such as
+/// `RESPOND_CRITERIA`. Answered with `ScreenAnswer.Judged`. Ports `should_respond`.
+pub fn Screen.should_respond(mut s: Screen, event_name: str, payload: std.json.Value, criteria: str) -> u64 {
+    let event = pipecat.context.object_value([("name", .Str(event_name.clone())), ("payload", payload.clone())])
+    let state: Vec<(str, std.json.Value)> = [("event", move event)]
+    let screen = s.render()
+    if !screen.is_empty() { state.push(("screen", .Str(screen))) }
+    let question = pipecat.classifiers.YesNoQuestion {
+        instructions: .Str(criteria.clone()), yes: .Some(.Str("the event changes what the user is doing or asks for the assistant's attention")),
+        no: .Some(.Str("a routine click, scroll, hover or edit that needs no comment")),
+    }
+    s.ask(.Judge("respond"), move state, [("respond", .YesNo(question))])
+}
+
+/// Ask whether something is true of the screen. Answered with `ScreenAnswer.Judged`. Ports `check_screen`.
+pub fn Screen.check_screen(mut s: Screen, criteria: str) -> u64 { s.ask(.Judge("check"), s.screen_state(), [("check", pipecat.classifiers.Question.yes_no(criteria))]) }
+
+priv fn Screen.screen_state(s: Screen) -> Vec<(str, std.json.Value)> { [("screen", .Str(s.render()))] }
+
+/// Ask which element a description refers to. Answered with `ScreenAnswer.Element`, with a ref if the classifier is at
+/// least as confident as `threshold`, by default `ELEMENT_THRESHOLD`. Ports `which_element`.
+pub fn Screen.which_element(mut s: Screen, description: str, threshold: f64) -> u64 {
+    if named_elements(s.snapshot).is_empty() { return s.answer_now(.Element(.None)) }
+    s.find(description, .Find(threshold))
+}
+
+priv fn Screen.find(mut s: Screen, description: str, move want: Want) -> u64 {
+    let options = keyed([(e.ref.clone(), "${e.role} \"${e.name}\"") for e in named_elements(s.snapshot)])
+    let state: Vec<(str, std.json.Value)> = [("utterance", .Str(description.clone())), ("screen", .Str(s.render()))]
+    s.ask(move want, move state, [("element", pipecat.classifiers.Question.choice("the element on screen the user is referring to", options))])
+}
+
+/// One entry for each key: elements that share a ref count once, as the last of them.
+priv fn keyed<T>(move entries: Vec<(str, T)>) -> Vec<(str, T)> {
+    let out: Vec<(str, T)> = []
+    for e in move entries {
+        if out.find_index({ x => x.0 == e.0 }) is .Some(i) { out[i] = move e } else { out.push(move e) }
+    }
+    out
+}
+
+/// Ask which elements match. Answered with `ScreenAnswer.Matches`. Ports `select_elements`.
+pub fn Screen.select_elements(mut s: Screen, criteria: str) -> u64 {
+    let elements = named_elements(s.snapshot)
+    if elements.is_empty() { return s.answer_now(.Matches([])) }
+    let (state, questions) = s.selecting(criteria, elements)
+    s.ask(.Select(move elements), move state, move questions)
+}
+
+priv fn Screen.selecting(s: Screen, criteria: str, elements: Vec<ScreenElement>) -> (Vec<(str, std.json.Value)>, Vec<(str, pipecat.classifiers.Question)>) {
+    let questions = keyed([(e.ref.clone(), pipecat.classifiers.Question.yes_no("$criteria: does ${e.role} \"${e.name}\" match?")) for e in elements])
+    ([("criteria", .Str(criteria.clone())), ("screen", .Str(s.render()))], questions)
+}
+
+/// Not one of the commands that `act` gives.
+@derive(Eq, Show) pub struct UnknownAction { pub message: str }
+
+priv fn check_action(action: str) fails { UnknownAction } {
+    if action == "click" || action == "highlight" || action == "scroll_to" || action == "select_text" || action == "set_input_value" { return }
+    fail UnknownAction { message: "unknown screen action ${pipecat.context.python_repr(action)}, not one of ['click', 'highlight', 'scroll_to', 'select_text', 'set_input_value']" }
+}
+
+/// Find the element a description refers to and act on it: `click`, `highlight`, `scroll_to`, `select_text`, or
+/// `set_input_value` with `value`. Answered with `ScreenAnswer.Element`. Ports `act`.
+pub fn Screen.act(mut s: Screen, action: str, description: str, value: Option<str>) -> u64 fails { UnknownAction } {
+    check_action(action)?
+    if named_elements(s.snapshot).is_empty() { return s.answer_now(.Element(.None)) }
+    s.find(description, .Act { command: action.clone(), value: value.clone() })
+}
+
+priv fn Screen.do_action(s: Screen, action: str, ref: str, value: Option<str>, mut core: pipecat.workers.WorkerCore) {
+    let at: Option<str> = .Some(ref.clone())
+    s.command(match action {
+        "click" => .Click { ref: at },
+        "highlight" => .Highlight { ref: at },
+        "scroll_to" => .ScrollTo { ref: at },
+        "select_text" => .SelectText { ref: at },
+        _ => .SetInputValue { value: (value ?? "").clone(), ref: at },
+    }, mut core)
+}
+
+/// The `respond` job being answered.
+pub fn Screen.current_job(s: Screen) -> Option<pipecat.workers.JobRequest> { s.current.clone() }
+
+/// Answer the `respond` job, if one is waiting: with `answer`, or by having the requester speak it if `tts_speak`, which
+/// upstream has deprecated. Ports `respond_to_job`.
+pub fn Screen.respond_to_job(mut s: Screen, answer: Option<str>, tts_speak: bool, status: pipecat.workers.JobStatus, mut core: pipecat.workers.WorkerCore) {
+    let .Some(job) = move s.current.take() else { return }
+    let text = (answer ?? "").clone()
+    let response: std.json.Value = .Null
+    if tts_speak {
+        if !text.is_empty() { core.send_bus_message(pipecat.workers.BusMessage.to(core.name, job.source, .TTSSpeak { text, append_to_context: true })) }
+    } else if !text.is_empty() {
+        response = pipecat.context.object_value([("answer", .Str(text))])
+    }
+    core.send_job_response(job.job_id, response, status, false) catch { _ => {} }
+    core.finish_job(job.job_id)
+}
+
+/// The behaviour of a UI worker: upstream's subclass of `UIWorker`.
+pub trait UIWorkerApp {
+    fn tools(a: Self) -> Vec<WorkerTool> { [] }
+    fn on_tool(mut a: Self, call: pipecat.FunctionCall, mut screen: Screen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.llm.ToolOutcome { .Failed("no handler for ${call.function_name}") }
+    fn on_tool_cancelled(mut a: Self, tool_call_id: str, mut screen: Screen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// An event of the client's. Ports the methods marked with `@ui_event`.
+    fn on_ui_event(mut a: Self, event_name: str, payload: std.json.Value, mut screen: Screen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// The answer to a question put to the classifier.
+    fn on_answer(mut a: Self, id: u64, answer: ScreenAnswer, mut screen: Screen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// What the LLM is asked for a `respond` job.
+    fn render_query(a: Self, request: pipecat.workers.JobRequest) -> str { text_of(request.payload, "query") }
+    /// What the conversation gets for an event of the client's, or "" for nothing.
+    fn render_ui_event(a: Self, event_name: str, payload: std.json.Value) -> str { "<ui_event name=\"$event_name\">${pipecat.context.json_dumps(payload, true)}</ui_event>" }
+    /// What a model gets to see of the screen, or "" for nothing.
+    fn render_ui_state(a: Self, snapshot: std.json.Value) -> str { pipecat.llm_workers.render_ui_state(snapshot) }
+    /// Jobs besides `respond` and `screen`.
+    fn job_routes(a: Self) -> Vec<pipecat.workers.JobRoute> { [] }
+    fn watched_workers(a: Self) -> Vec<str> { [] }
+    fn on_job(mut a: Self, request: pipecat.workers.JobRequest, mut screen: Screen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } { .Done }
+    fn on_event(mut a: Self, event: pipecat.workers.WorkerEvent, mut screen: Screen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    fn on_seen(mut a: Self, seen: Seen, mut screen: Screen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+}
+
+/// A UI worker that only answers `respond` and `screen` jobs.
+@derive(Copy) pub struct PlainUI {}
+impl UIWorkerApp for PlainUI {}
+
+/// What `ui_worker` takes besides the LLM and its context.
+pub struct UIWorkerOptions {
+    pub name: str,
+    /// Put the client's events into the conversation.
+    pub inject_events: bool = true,
+    /// Put what is on the screen before each inference that answers a user turn.
+    pub auto_inject_ui_state: bool = true,
+    /// Keep the conversation from one `respond` job to the next.
+    pub keep_history: bool = false,
+    /// Appended to the LLM's system instruction, to explain the `<ui_state>` block.
+    pub prompt_guide: Option<str> = .Some(UI_STATE_PROMPT_GUIDE),
+    pub assistant_params: pipecat.aggregators.LLMAssistantAggregatorParams = pipecat.aggregators.LLMAssistantAggregatorParams {},
+}
+
+/// Runs a UI worker around its behaviour `app`. Ports `UIWorker`.
+pub struct UIApp<A, C> {
+    pub app: A,
+    pub screen: Screen,
+    /// Answers the questions about the screen.
+    pub classifier: pipecat.classifiers.Classifier<C>,
+    priv inject_events: bool,
+    priv auto_inject: bool,
+    priv keep_history: bool,
+    /// The classifier's surroundings.
+    priv ctx: pipecat.Ctx,
+    /// What waits for the classifier, by its request.
+    priv inquiries: Vec<(u64, u64, Want)> = [],
+    priv reports: JobReporter = JobReporter {},
+    /// Function calls in the conversation that have no result yet.
+    priv calls: Vec<str> = [],
+}
+
+pub fn UIApp.new<A: UIWorkerApp, C: pipecat.classifiers.Backend>(move app: A, move classifier: C, options: UIWorkerOptions) -> UIApp<A, C> {
+    UIApp<A, C> {
+        app: move app, screen: Screen {}, classifier: pipecat.classifiers.Classifier.new(move classifier), inject_events: options.inject_events,
+        auto_inject: options.auto_inject_ui_state, keep_history: options.keep_history, ctx: pipecat.Ctx.new(),
+    }
+}
+
+priv fn element_json(e: ScreenElement) -> std.json.Value {
+    pipecat.context.object_value([
+        ("role", .Str(e.role.clone())), ("name", .Str(e.name.clone())), ("state", pipecat.context.list_value([.Str(s.clone()) for s in e.state])),
+        ("value", optional(e.value)),
+    ])
+}
+
+priv fn optional(text: Option<str>) -> std.json.Value { if text is .Some(t) { .Str(t.clone()) } else { .Null } }
+
+priv fn done(ref: Option<str>, elements: Vec<ScreenElement>) -> std.json.Value {
+    let label: Option<str> = .None
+    if ref is .Some(r) && elements.find_index({ e => e.ref == r }) is .Some(i) { label = .Some(elements[i].name.clone()) }
+    pipecat.context.object_value([("done", .Bool(ref.is_some())), ("label", optional(label))])
+}
+
+/// Do what a `screen` job asks, or put its question to the classifier. Ports `_screen`.
+priv fn UIApp.on_screen_job<A: UIWorkerApp, C: pipecat.classifiers.Backend>(mut u: UIApp<A, C>, request: pipecat.workers.JobRequest, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow {
+    let action = text_field(request.payload, "action") ?? ""
+    let target = text_field(request.payload, "target") ?? ""
+    let given = request.payload.get("value") catch { _ => .Null }
+    let value: Option<str> = if pipecat.context.python_truth(given) { .Some(pipecat.context.python_str(given)) } else { .None }
+    let elements = named_elements(u.screen.snapshot)
+    let want: Want = .Job { job_id: request.job_id.clone(), action: action.clone(), value, elements: elements.clone() }
+    let answer: std.json.Value = .Null
+    match action {
+        "find" => if elements.is_empty() {
+            answer = pipecat.context.object_value([("label", .Null), ("confidence", std.json.Value.from_f64(0.0))])
+        } else { let _ = u.screen.find(target, move want) },
+        "check" => { let _ = u.screen.ask(move want, u.screen.screen_state(), [("check", pipecat.classifiers.Question.yes_no(target))]) }
+        "select" => if elements.is_empty() {
+            answer = pipecat.context.object_value([("matches", pipecat.context.list_value([]))])
+        } else {
+            let (state, questions) = u.screen.selecting(target, elements)
+            let _ = u.screen.ask(move want, move state, move questions)
+        },
+        "list" => {
+            let listed = u.screen.elements(if target.is_empty() { .None } else { .Some(target) })
+            answer = pipecat.context.object_value([("elements", pipecat.context.list_value([element_json(e) for e in listed]))])
+        }
+        "selection" => {
+            let text: Option<str> = if u.screen.selection() is .Some(s) { .Some(s.text) } else { .None }
+            answer = pipecat.context.object_value([("text", optional(text))])
+        }
+        _ => {
+            check_action(if action == "fill" { "set_input_value" } else { action }) catch { e => {
+                respond_error(request.job_id, e.message, mut core)
+                return .Done
+            } }
+            if elements.is_empty() { answer = done(.None, elements) } else { let _ = u.screen.find(target, move want) }
+        }
+    }
+    if answer.is_null() { return .Running }
+    core.send_job_response(request.job_id, answer, .Completed, false) catch { _ => {} }
+    .Done
+}
+
+priv fn respond_error(job_id: str, error: str, mut core: pipecat.workers.WorkerCore) {
+    core.send_job_response(job_id, pipecat.context.object_value([("error", .Str(error.clone()))]), .Error, false) catch { _ => {} }
+}
+
+/// The matches among `elements`, most likely first.
+priv fn matches_in(elements: Vec<ScreenElement>, answers: pipecat.classifiers.Answers) -> Vec<ScreenMatch> fails { pipecat.classifiers.ClassifierError } {
+    let out: Vec<ScreenMatch> = []
+    for e in elements {
+        let result = answers.yes_no(e.ref)?
+        if !result.is_yes() { continue }
+        let at = out.len()
+        while at > 0 && out[at - 1].probability < result.probability { at -= 1 }
+        out.insert(at, ScreenMatch { ref: e.ref.clone(), label: e.name.clone(), probability: result.probability }) catch { std.NotFound { .. } => {} }
+    }
+    out
+}
+
+/// What the classifier's answers mean for whoever asked. `.None` once a job has been answered with it.
+priv fn UIApp.conclude<A: UIWorkerApp, C: pipecat.classifiers.Backend>(
+    mut u: UIApp<A, C>, want: Want, answers: pipecat.classifiers.Answers, mut core: pipecat.workers.WorkerCore,
+) -> Option<ScreenAnswer> fails { pipecat.classifiers.ClassifierError } {
+    match want {
+        .Judge(key) => {
+            let r = answers.yes_no(key)?
+            .Some(.Judged { yes: r.is_yes(), probability: r.probability })
+        }
+        .Find(threshold) => {
+            let r = answers.choice("element")?
+            .Some(.Element(if r.confidence < threshold { .None } else { .Some(r.choice.clone()) }))
+        }
+        .Act { command, value } => {
+            let r = answers.choice("element")?
+            if r.confidence < ELEMENT_THRESHOLD { return .Some(.Element(.None)) }
+            u.screen.do_action(command, r.choice, value, mut core)
+            .Some(.Element(.Some(r.choice.clone())))
+        }
+        .Select(elements) => .Some(.Matches(matches_in(elements, answers)?)),
+        .Job { job_id, action, value, elements } => {
+            let answer = match action {
+                "check" => {
+                    let r = answers.yes_no("check")?
+                    pipecat.context.object_value([("yes", .Bool(r.is_yes())), ("probability", std.json.Value.from_f64(r.probability))])
+                }
+                "select" => {
+                    let found = [pipecat.context.object_value([("label", .Str(m.label.clone())), ("probability", std.json.Value.from_f64(m.probability))]) for m in matches_in(elements, answers)?]
+                    pipecat.context.object_value([("matches", pipecat.context.list_value(found))])
+                }
+                "find" => {
+                    let r = answers.choice("element")?
+                    let label: Option<str> = .None
+                    if r.confidence >= ELEMENT_THRESHOLD && elements.find_index({ e => e.ref == r.choice }) is .Some(i) { label = .Some(elements[i].name.clone()) }
+                    pipecat.context.object_value([("label", optional(label)), ("confidence", std.json.Value.from_f64(r.confidence))])
+                }
+                _ => {
+                    let r = answers.choice("element")?
+                    let ref: Option<str> = if r.confidence < ELEMENT_THRESHOLD { .None } else { .Some(r.choice.clone()) }
+                    if ref is .Some(at) { u.screen.do_action(if action == "fill" { "set_input_value" } else { action }, at, value, mut core) }
+                    done(ref, elements)
+                }
+            }
+            core.send_job_response(job_id, answer, .Completed, false) catch { _ => {} }
+            core.finish_job(job_id)
+            .None
+        }
+    }
+}
+
+/// Report a failure to whoever asked.
+priv fn give_up(want: Want, error: str, mut core: pipecat.workers.WorkerCore) -> Option<ScreenAnswer> {
+    if want is .Job { job_id, .. } {
+        respond_error(job_id, error, mut core)
+        core.finish_job(job_id)
+        return .None
+    }
+    .Some(.Failed(error.clone()))
+}
+
+priv fn UIApp.render<A: UIWorkerApp, C: pipecat.classifiers.Backend>(mut u: UIApp<A, C>, mut desk: Desk) {
+    u.screen.stale = false
+    u.screen.rendered = u.app.render_ui_state(u.screen.snapshot)
+    if u.auto_inject { desk.note(.UIState(u.screen.rendered.clone())) }
+}
+
+/// Put the questions asked meanwhile to the classifier, and give the behaviour the answers there are. Needed after
+/// asking `screen` something from outside the behaviour's hooks, such as in `PipelineHost.act`.
+pub fn UIApp.settle<A: UIWorkerApp, C: pipecat.classifiers.Backend>(mut u: UIApp<A, C>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+    if u.screen.stale { u.render(mut desk) }
+    while !u.screen.asked.is_empty() || !u.screen.answered.is_empty() {
+        for x in move std.mem.take(mut u.screen.asked) {
+            let Inquiry { id, want, state, questions } = move x
+            let error = ""
+            let asked: Option<u64> = .None
+            try { asked = .Some(u.classifier.ask(state, questions, [], mut u.ctx)?) } catch { e => error = e.message }
+            if asked is .Some(request) {
+                u.inquiries.push((request, id, move want))
+            } else if give_up(want, error, mut core) is .Some(answer) { u.screen.answered.push((id, answer)) }
+        }
+        for (id, answer) in std.mem.take(mut u.screen.answered) { u.app.on_answer(id, answer, mut u.screen, mut desk, mut core) }
+    }
+}
+
+priv fn UIApp.on_reply<A: UIWorkerApp, C: pipecat.classifiers.Backend>(mut u: UIApp<A, C>, reply: pipecat.classifiers.ClassifierReply, mut core: pipecat.workers.WorkerCore) {
+    let .Some(i) = u.inquiries.find_index({ x => x.0 == reply.id }) else { return }
+    let .Some(entry) = move u.inquiries.try_remove(i) else { return }
+    let (_request, id, want) = move entry
+    let answer: Option<ScreenAnswer> = .None
+    try { answer = u.conclude(want, reply.answers()?, mut core)? } catch { e => answer = give_up(want, e.message, mut core) }
+    if answer is .Some(a) { u.screen.answered.push((id, a)) }
+}
+
+/// Bring the classifier's clock to the worker's.
+priv fn UIApp.sync<A: UIWorkerApp, C: pipecat.classifiers.Backend>(mut u: UIApp<A, C>, core: pipecat.workers.WorkerCore) { u.ctx.set_time(core.now(), core.wall_time_ms()) }
+
+/// Take a message of the client's. Ports `UIWorker.on_bus_message`.
+priv fn UIApp.on_client_message<A: UIWorkerApp, C: pipecat.classifiers.Backend>(mut u: UIApp<A, C>, event_name: str, payload: std.json.Value, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+    if event_name == pipecat.workers.UI_SNAPSHOT_EVENT_NAME {
+        if !(payload is .Object { .. }) { return }
+        u.screen.snapshot = payload.clone()
+        return u.render(mut desk)
+    }
+    if event_name == pipecat.workers.UI_CANCEL_JOB_GROUP_EVENT_NAME { return cancel_job_group_from_client(payload, mut core) }
+    if u.inject_events {
+        let content = u.app.render_ui_event(event_name, payload)
+        if !content.is_empty() { desk.queue(developer_note(content)) }
+    }
+    u.app.on_ui_event(event_name, payload, mut u.screen, mut desk, mut core)
+}
+
+/// Drop what a job that is over was waiting for.
+priv fn UIApp.job_over<A: UIWorkerApp, C: pipecat.classifiers.Backend>(mut u: UIApp<A, C>, job_id: str) {
+    if u.screen.current is .Some(job) && job.job_id == job_id { u.screen.current = .None }
+    for x in u.inquiries { if x.2 is .Job { job_id: id, .. } && id == job_id { u.classifier.cancel(x.0, mut u.ctx) } }
+    u.inquiries.retain { x => !(x.2 is .Job { job_id: id, .. } && id == job_id) }
+}
+
+impl<A: UIWorkerApp, C: pipecat.classifiers.Backend> WorkerApp for UIApp<A, C> {
+    fn tools(u: UIApp<A, C>) -> Vec<WorkerTool> { u.app.tools() }
+    fn on_tool(mut u: UIApp<A, C>, call: pipecat.FunctionCall, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.llm.ToolOutcome {
+        u.sync(core)
+        let out = u.app.on_tool(call, mut u.screen, mut desk, mut core)
+        u.settle(mut desk, mut core)
+        out
+    }
+    fn on_tool_cancelled(mut u: UIApp<A, C>, tool_call_id: str, mut desk: Desk, mut core: pipecat.workers.WorkerCore) { u.app.on_tool_cancelled(tool_call_id, mut u.screen, mut desk, mut core) }
+    fn job_routes(u: UIApp<A, C>) -> Vec<pipecat.workers.JobRoute> {
+        let out = u.app.job_routes()
+        out.push(pipecat.workers.JobRoute { name: "respond", sequential: true })
+        out.push(pipecat.workers.JobRoute { name: "screen" })
+        out
+    }
+    fn watched_workers(u: UIApp<A, C>) -> Vec<str> { u.app.watched_workers() }
+    fn on_job(mut u: UIApp<A, C>, request: pipecat.workers.JobRequest, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        u.sync(core)
+        if request.job_name == .Some("respond") {
+            u.screen.current = .Some(request.clone())
+            if !u.keep_history { u.screen.reset_context(mut desk) }
+            let query = u.app.render_query(request)
+            desk.queue(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [pipecat.context.text_message("user", query)], run_llm: .Some(true) }))
+            return .Running
+        }
+        if request.job_name == .Some("screen") {
+            let flow = u.on_screen_job(request, mut core)
+            u.settle(mut desk, mut core)
+            return flow
+        }
+        let flow = u.app.on_job(request, mut u.screen, mut desk, mut core)?
+        u.settle(mut desk, mut core)
+        flow
+    }
+    fn on_event(mut u: UIApp<A, C>, event: pipecat.workers.WorkerEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        u.sync(core)
+        u.reports.on_event(event, mut core)
+        match event {
+            .Activated(_) => u.classifier.setup(mut u.ctx),
+            .Stopped => u.classifier.stop(mut u.ctx),
+            .JobCancelled { job_id, .. } => u.job_over(job_id),
+            .JobInterrupted(job_id) => u.job_over(job_id),
+            .Message(m) => if m.body is .UIEvent { event_name, payload } { u.on_client_message(event_name, payload, mut desk, mut core) },
+            _ => {}
+        }
+        u.app.on_event(event, mut u.screen, mut desk, mut core)
+        u.settle(mut desk, mut core)
+    }
+    fn on_job_group_cancelled(mut u: UIApp<A, C>, group: pipecat.workers.JobGroup, reason: Option<str>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) { u.reports.on_cancelled(group, mut core) }
+    fn on_seen(mut u: UIApp<A, C>, seen: Seen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        u.sync(core)
+        match seen {
+            .Frame { event, .. } => match event.frame.kind {
+                .FunctionCallsStarted(f) => for c in f.function_calls { if !u.calls.contains(c.tool_call_id) { u.calls.push(c.tool_call_id.clone()) } },
+                .FunctionCallResult(f) => {
+                    let is_final = if f.properties is .Some(p) { p.is_final } else { true }
+                    if is_final { u.calls.retain { c => c != f.tool_call_id } }
+                }
+                .FunctionCallCancel(f) => u.calls.retain { c => c != f.tool_call_id },
+                _ => {}
+            },
+            // The LLM's reply is the answer, unless it goes on after its tools.
+            .Assistant(.TurnStopped { content, interrupted: false, .. }) => if !content.is_empty() && u.calls.is_empty() {
+                u.screen.respond_to_job(.Some(content.clone()), false, .Completed, mut core)
+            },
+            _ => {}
+        }
+        u.app.on_seen(seen, mut u.screen, mut desk, mut core)
+        u.settle(mut desk, mut core)
+    }
+    fn take_io(mut u: UIApp<A, C>) -> Vec<pipecat.IoCommand> {
+        // The classifier's metrics go nowhere, as upstream.
+        let _ = u.ctx.take_frames()
+        let out: Vec<pipecat.IoCommand> = []
+        for r in move u.ctx.take_io() { out.push(move r.command) }
+        out
+    }
+    fn on_io(mut u: UIApp<A, C>, move event: pipecat.IoEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        u.sync(core)
+        if u.classifier.on_io(move event, mut u.ctx) is .Some(reply) { u.on_reply(reply, mut core) }
+        u.settle(mut desk, mut core)
+    }
+    fn deadline(u: UIApp<A, C>) -> Option<u64> { u.classifier.deadline() }
+    fn on_timer(mut u: UIApp<A, C>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        u.sync(core)
+        for reply in u.classifier.on_timer(mut u.ctx) { u.on_reply(reply, mut core) }
+        u.settle(mut desk, mut core)
+    }
+}
+
+/// A UI worker: `llm` with a conversation of its own, which answers `respond` jobs about the screen, and a classifier
+/// that answers `screen` jobs. Upstream asks the worker's own LLM when no classifier is given: do that with a
+/// `pipecat.classifiers.LLMBackend` around a second service.
+pub fn ui_worker<D: pipecat.llm.Dialect + std.Storable, O: pipecat.flow_control.Observer, A: UIWorkerApp, C: pipecat.classifiers.Backend>(
+    move llm: pipecat.llm.LLMService<D, WorkerTools>, move classifier: C, move context: pipecat.LLMContext, move observer: O, move app: A, move options: UIWorkerOptions,
+) -> PipelineHost<pipecat.aggregators.Pair<pipecat.audio.VADAnalyzer<pipecat.audio.EnergyConfidence>, pipecat.turns.NoTurnAnalyzer, pipecat.turns.NoTurnClassifier, Inlet<pipecat.Node<pipecat.llm.LLMService<D, WorkerTools>>>>, O, UIApp<A, C>> fails { BuildError } {
+    if options.prompt_guide is .Some(guide) { llm.append_system_instruction(guide) }
+    let host = llm_options(options.name)
+    host.active = true
+    llm_context_worker(move llm, move context, options.assistant_params.clone(), move observer, UIApp.new(move app, move classifier, options), move host)?
+}

@@ -1,0 +1,347 @@
+/// Statically typed pipelines. A `Stage` is a processor with its queues, or a composition of stages.
+namespace pipecat
+
+/// Frames leaving a stage by either edge.
+pub struct Edges { pub up: Vec<Frame> = [], pub down: Vec<Frame> = [] }
+
+pub trait Stage {
+    /// Give every node its number, starting at `next`, and return the first unused one.
+    fn assign(mut s: Self, next: u64) -> u64
+    /// Name of the node a frame travelling in `dir` enters first.
+    fn entry(s: Self, dir: Direction) -> str
+    fn feed(mut s: Self, move frame: Frame, dir: Direction)
+    /// Set every processor up, before `StartFrame`.
+    fn setup(mut s: Self, setup: Setup, mut ctx: Ctx, mut edges: Edges)
+    /// Whether a processor that saw the end still has work to finish, within its limit.
+    fn draining(s: Self) -> bool
+    /// Have every node take in the frames that have arrived, behind what it has taken in before. The pipeline calls this
+    /// when no system frame is ready. An interruption drops what was taken in, and spares what is still arriving.
+    fn take_in(mut s: Self)
+    /// Process at most one queued frame, a system frame if `system`. False when none was ready.
+    fn step(mut s: Self, system: bool, mut ctx: Ctx, mut edges: Edges) -> bool
+    /// Run due timers. False when none was due.
+    fn tick(mut s: Self, mut ctx: Ctx, mut edges: Edges) -> bool
+    fn deadline(s: Self) -> Option<u64>
+    /// Hand an I/O event to `node`. Gives the event back if the node is not in this stage.
+    fn deliver(mut s: Self, node: u64, move event: IoEvent, mut ctx: Ctx, mut edges: Edges) -> Option<IoEvent>
+}
+
+priv struct Queued { frame: Frame, dir: Direction }
+
+/// One processor with upstream's queueing rules: nothing runs before `StartFrame`, system frames go first, other
+/// frames wait while one is in progress or the node is paused, and an interruption drops queued interruptible frames.
+/// It spares those that arrive along with it, before or behind it: upstream has a queue for what arrives, from which
+/// system frames go first, and one for what waits its turn.
+pub struct Node<P> {
+    pub inner: P,
+    priv id: u64,
+    priv started: bool,
+    priv cancelled: bool,
+    /// `setup` is still under way.
+    priv setting_up: bool,
+    /// A frame is in progress, and whether it survives an interruption.
+    priv busy: Option<bool>,
+    priv paused: bool,
+    /// A pause was lifted just now, with a frame waiting it out. That frame goes on even if another pause comes at once.
+    priv lifted: bool,
+    /// Set when the end or a cancellation comes through: how long unfinished work may take.
+    priv drain_until: Option<u64>,
+    priv system: std.VecDeque<Queued>,
+    /// Other frames that have just arrived.
+    priv arrivals: std.VecDeque<Queued>,
+    /// Those taken in.
+    priv data: std.VecDeque<Queued>,
+}
+
+pub fn Node.new<P: Processor>(move inner: P) -> Node<P> {
+    Node<P> {
+        inner: move inner, id: 0, started: false, cancelled: false, setting_up: false,
+        busy: .None, paused: false, lifted: false, drain_until: .None,
+        system: std.VecDeque.new<Queued>(), arrivals: std.VecDeque.new<Queued>(), data: std.VecDeque.new<Queued>(),
+    }
+}
+
+/// Drop queued interruptible frames, keeping the rest in order.
+priv fn Node.reset_queue<P: Processor>(mut n: Node<P>) {
+    let kept = std.VecDeque.new<Queued>()
+    while n.data.pop_front() is .Some(q) {
+        if !q.frame.meta.interruptible { kept.push_back(move q) }
+    }
+    n.data = move kept
+}
+
+/// What an interruption does to the queue and to the frame in progress. Ports `_start_interruption`.
+priv fn Node.interrupt<P: Processor>(mut n: Node<P>) {
+    // Upstream takes the next frame off the queue before it waits out a pause, so an uninterruptible one waits on.
+    let waiting = n.paused && n.busy.is_none() && n.data.front() is .Some(q) && !q.frame.meta.interruptible
+    n.reset_queue()
+    if n.busy == .Some(true) || waiting { return }
+    n.busy = .None
+    n.paused = false
+}
+
+priv fn Node.pause<P: Processor>(mut n: Node<P>, on: bool) {
+    if n.lifted { return }
+    n.lifted = n.paused && !on && n.busy.is_none() && !n.data.is_empty()
+    n.paused = on
+}
+
+/// Whether work goes on after a cancellation.
+priv fn Node.is_draining<P: Processor>(n: Node<P>) -> bool { n.drain_until.is_some() && n.inner.draining() }
+
+/// Point the context at this node before calling into the processor.
+priv fn Node.enter<P: Processor>(n: Node<P>, mut ctx: Ctx) {
+    ctx.node = n.id
+    ctx.node_name = n.inner.name()
+    ctx.kept = false
+    clear_requests(mut ctx)
+}
+
+priv fn clear_requests(mut ctx: Ctx) {
+    ctx.hold = .None
+    ctx.pause = .None
+    ctx.drop = false
+    ctx.reset = false
+}
+
+/// Apply what the processor asked for and move its frames to the edges. `keep` is whether a hold taken now outlasts
+/// interruptions.
+priv fn Node.leave<P: Processor>(mut n: Node<P>, keep: bool, mut ctx: Ctx, mut edges: Edges) {
+    if ctx.drop { n.reset_queue() }
+    if ctx.reset { n.paused = false }
+    if ctx.pause is .Some(on) { n.pause(on) }
+    match ctx.hold {
+        .Some(true) => if n.busy.is_none() { n.busy = .Some(keep) },
+        .Some(false) => {
+            n.busy = .None
+            n.setting_up = false
+        }
+        .None => {}
+    }
+    clear_requests(mut ctx)
+    for e in move std.mem.take(mut ctx.queued) {
+        let Emitted { frame, dir } = move e
+        n.enqueue(move frame, dir)
+    }
+    for e in move std.mem.take(mut ctx.emitted) {
+        let Emitted { frame, dir } = move e
+        // Upstream sets `_cancelling` before anything else, but still forwards the CancelFrame.
+        match dir {
+            .Downstream => edges.down.push(move frame),
+            .Upstream => edges.up.push(move frame),
+        }
+    }
+}
+
+priv fn Node.run<P: Processor>(mut n: Node<P>, move q: Queued, mut ctx: Ctx, mut edges: Edges) {
+    let Queued { frame, dir } = move q
+    n.enter(mut ctx)
+    note_process(mut ctx, n.inner.name(), frame, dir)
+    let target: Option<bool> = match frame.kind {
+        .FrameProcessorPause(v) => if v.processor == .Some(ctx.node_name.clone()) { .Some(true) } else { .None },
+        .FrameProcessorPauseUrgent(v) => if v.processor == .Some(ctx.node_name.clone()) { .Some(true) } else { .None },
+        .FrameProcessorResume(v) => if v.processor == .Some(ctx.node_name.clone()) { .Some(false) } else { .None },
+        .FrameProcessorResumeUrgent(v) => if v.processor == .Some(ctx.node_name.clone()) { .Some(false) } else { .None },
+        _ => .None,
+    }
+    if target is .Some(on) { n.pause(on) }
+    if frame.kind is .Interruption(_) {
+        n.interrupt()
+        ctx.kept = n.busy == .Some(true)
+    }
+    if frame.kind is .Cancel(_) {
+        n.cancelled = true
+        n.data.clear()
+        n.arrivals.clear()
+        n.system.clear()
+    }
+    if frame.kind is .End(_) | .Cancel(_) { n.drain_until = .Some(ctx.now_ns + DRAIN_LIMIT_NS) }
+    let keep = frame.is_system() || !frame.meta.interruptible
+    n.inner.process(move frame, dir, mut ctx)
+    n.leave(keep, mut ctx, mut edges)
+}
+
+priv fn Node.enqueue<P: Processor>(mut n: Node<P>, move frame: Frame, dir: Direction) {
+    if n.cancelled { return }
+    if frame.kind is .Start(_) {
+        n.started = true
+        n.system.push_front(Queued { frame: move frame, dir })
+    } else if frame.is_system() {
+        n.system.push_back(Queued { frame: move frame, dir })
+    } else {
+        n.arrivals.push_back(Queued { frame: move frame, dir })
+    }
+}
+
+impl<P: Processor> Stage for Node<P> {
+    fn assign(mut s: Node<P>, next: u64) -> u64 {
+        s.id = next
+        next + 1
+    }
+    fn entry(s: Node<P>, dir: Direction) -> str { s.inner.name() }
+    fn feed(mut s: Node<P>, move frame: Frame, dir: Direction) { s.enqueue(move frame, dir) }
+    fn setup(mut s: Node<P>, setup: Setup, mut ctx: Ctx, mut edges: Edges) {
+        s.enter(mut ctx)
+        s.inner.setup(setup, mut ctx)
+        if ctx.hold is .Some(on) { s.setting_up = on }
+        ctx.hold = .None
+        s.leave(true, mut ctx, mut edges)
+    }
+    fn draining(s: Node<P>) -> bool { s.is_draining() }
+    fn take_in(mut s: Node<P>) {
+        if !s.started || s.setting_up || !s.system.is_empty() { return }
+        s.lifted = false
+        while s.arrivals.pop_front() is .Some(q) { s.data.push_back(move q) }
+    }
+    fn step(mut s: Node<P>, system: bool, mut ctx: Ctx, mut edges: Edges) -> bool {
+        if !s.started || s.setting_up { return false }
+        if s.system.pop_front() is .Some(q) {
+            s.run(move q, mut ctx, mut edges)
+            return true
+        }
+        if system || s.busy.is_some() || s.paused { return false }
+        if s.data.pop_front() is .Some(q) {
+            s.run(move q, mut ctx, mut edges)
+            return true
+        }
+        false
+    }
+    fn tick(mut s: Node<P>, mut ctx: Ctx, mut edges: Edges) -> bool {
+        let live = !s.cancelled || s.is_draining()
+        // A timer due at the very limit still runs, so that a processor can clean up on its own.
+        if s.is_draining() && s.drain_until is .Some(at) && at <= ctx.now_ns { s.drain_until = .None }
+        if !live { return false }
+        let .Some(at) = s.inner.deadline() else { return false }
+        if at > ctx.now_ns { return false }
+        s.enter(mut ctx)
+        s.inner.on_timer(mut ctx)
+        s.leave(true, mut ctx, mut edges)
+        true
+    }
+    fn deadline(s: Node<P>) -> Option<u64> {
+        if s.is_draining() { return earlier(s.inner.deadline(), s.drain_until) }
+        if s.cancelled { .None } else { s.inner.deadline() }
+    }
+    fn deliver(mut s: Node<P>, node: u64, move event: IoEvent, mut ctx: Ctx, mut edges: Edges) -> Option<IoEvent> {
+        if node != s.id { return .Some(move event) }
+        if s.cancelled && !s.is_draining() { return .None }
+        s.enter(mut ctx)
+        s.inner.on_io(move event, mut ctx)
+        s.leave(true, mut ctx, mut edges)
+        .None
+    }
+}
+
+/// `first` feeding `second`.
+pub struct Chain<A, B> { pub first: A, pub second: B }
+
+/// Link two stages. Nest calls to build longer pipelines.
+pub fn chain<A: Stage, B: Stage>(move first: A, move second: B) -> Chain<A, B> {
+    Chain<A, B> { first: move first, second: move second }
+}
+
+/// Record that `source` is processing `frame`, if the pipeline is observed. For compound stages.
+pub fn note_process(mut ctx: Ctx, move source: str, frame: Frame, direction: Direction) {
+    if ctx.observe {
+        let at_ns = ctx.now_ns
+        ctx.events.push(FrameEvent { source: move source, destination: .None, frame: frame.clone(), direction, at_ns })
+    }
+}
+
+/// Record a hop from `source` to `destination`, if the pipeline is observed. For compound stages.
+pub fn note_push(mut ctx: Ctx, move source: str, move destination: str, frame: Frame, direction: Direction) {
+    if ctx.observe {
+        let at_ns = ctx.now_ns
+        ctx.events.push(FrameEvent { source: move source, destination: .Some(move destination), frame: frame.clone(), direction, at_ns })
+    }
+}
+
+/// Move what `first` emitted onward: up frames leave, down frames enter `second`.
+priv fn Chain.route_first<A: Stage, B: Stage>(mut c: Chain<A, B>, move e: Edges, mut ctx: Ctx, mut edges: Edges) {
+    let Edges { up, down } = move e
+    for f in move up { edges.up.push(move f) }
+    for f in move down {
+        note_push(mut ctx, c.first.entry(.Upstream), c.second.entry(.Downstream), f, .Downstream)
+        c.second.feed(move f, .Downstream)
+    }
+}
+
+priv fn Chain.route_second<A: Stage, B: Stage>(mut c: Chain<A, B>, move e: Edges, mut ctx: Ctx, mut edges: Edges) {
+    let Edges { up, down } = move e
+    for f in move down { edges.down.push(move f) }
+    for f in move up {
+        note_push(mut ctx, c.second.entry(.Downstream), c.first.entry(.Upstream), f, .Upstream)
+        c.first.feed(move f, .Upstream)
+    }
+}
+
+/// The earlier of two deadlines, where there may be none.
+pub fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+impl<A: Stage, B: Stage> Stage for Chain<A, B> {
+    fn assign(mut s: Chain<A, B>, next: u64) -> u64 {
+        let mid = s.first.assign(next)
+        s.second.assign(mid)
+    }
+    fn entry(s: Chain<A, B>, dir: Direction) -> str {
+        match dir { .Downstream => s.first.entry(dir), .Upstream => s.second.entry(dir) }
+    }
+    fn feed(mut s: Chain<A, B>, move frame: Frame, dir: Direction) {
+        match dir {
+            .Downstream => s.first.feed(move frame, dir),
+            .Upstream => s.second.feed(move frame, dir),
+        }
+    }
+    fn setup(mut s: Chain<A, B>, setup: Setup, mut ctx: Ctx, mut edges: Edges) {
+        let e = Edges {}
+        s.first.setup(setup, mut ctx, mut e)
+        s.route_first(move e, mut ctx, mut edges)
+        let e2 = Edges {}
+        s.second.setup(setup, mut ctx, mut e2)
+        s.route_second(move e2, mut ctx, mut edges)
+    }
+    fn draining(s: Chain<A, B>) -> bool { s.first.draining() || s.second.draining() }
+    fn take_in(mut s: Chain<A, B>) {
+        s.first.take_in()
+        s.second.take_in()
+    }
+    fn step(mut s: Chain<A, B>, system: bool, mut ctx: Ctx, mut edges: Edges) -> bool {
+        let e = Edges {}
+        // The far end first, so frames drain out instead of piling up in the middle.
+        if s.second.step(system, mut ctx, mut e) {
+            s.route_second(move e, mut ctx, mut edges)
+            return true
+        }
+        if s.first.step(system, mut ctx, mut e) {
+            s.route_first(move e, mut ctx, mut edges)
+            return true
+        }
+        false
+    }
+    fn tick(mut s: Chain<A, B>, mut ctx: Ctx, mut edges: Edges) -> bool {
+        let e = Edges {}
+        let ran = s.first.tick(mut ctx, mut e)
+        s.route_first(move e, mut ctx, mut edges)
+        let e2 = Edges {}
+        let ran2 = s.second.tick(mut ctx, mut e2)
+        s.route_second(move e2, mut ctx, mut edges)
+        ran || ran2
+    }
+    fn deadline(s: Chain<A, B>) -> Option<u64> { earlier(s.first.deadline(), s.second.deadline()) }
+    fn deliver(mut s: Chain<A, B>, node: u64, move event: IoEvent, mut ctx: Ctx, mut edges: Edges) -> Option<IoEvent> {
+        let e = Edges {}
+        let left = s.first.deliver(node, move event, mut ctx, mut e)
+        s.route_first(move e, mut ctx, mut edges)
+        let .Some(ev) = left else { return .None }
+        let e2 = Edges {}
+        let rest = s.second.deliver(node, move ev, mut ctx, mut e2)
+        s.route_second(move e2, mut ctx, mut edges)
+        rest
+    }
+}

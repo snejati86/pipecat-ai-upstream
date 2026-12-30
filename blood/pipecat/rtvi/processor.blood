@@ -1,0 +1,400 @@
+/// The client's end of the protocol. Ports `processors/frameworks/rtvi/processor.py`.
+namespace pipecat.rtvi
+
+/// How long upstream's `flush_pipeline` waits.
+priv const FLUSH_TIMEOUT_SECS: f64 = 5.0
+
+/// What upstream reports through the processor's event handlers.
+pub enum RtviEvent {
+    /// `on_bot_started`
+    BotStarted,
+    /// `on_client_ready`
+    ClientReady,
+    /// `on_client_message`
+    ClientMessage { msg_id: str, type: str, data: std.json.Value },
+    /// `on_ui_message`, with a `UIEventMessage`, a `UISnapshotMessage` or a `UICancelJobGroupMessage`.
+    UIEvent { msg_id: str, event: str, payload: std.json.Value },
+    UISnapshot { msg_id: str, tree: std.json.Value },
+    UICancelJobGroup { msg_id: str, job_id: str, reason: Option<str> },
+}
+
+pub struct RtviConfig {
+    pub name: str = "RTVIProcessor",
+    /// Send `bot-ready` as soon as the client is ready, as upstream's `PipelineWorker` does. Otherwise call
+    /// `set_bot_ready`, or push an `RTVIBotReadyFrame`.
+    pub auto_bot_ready: bool = true,
+    /// What the bot does, for `bot-ready`: media as the transport is set up. `metrics` follows `StartFrame` unless
+    /// it is given here.
+    pub capabilities: BotCapabilities = BotCapabilities {},
+    /// The version `bot-ready` gives for this library.
+    pub library_version: str = "0.1.0",
+    /// Flush the pipeline before text that runs at once is added to the context, so that what the interrupted
+    /// response said comes first. Needs a driver that turns `PipelineFlushFrame`s around at the pipeline's ends,
+    /// as `pipecat.flow_control.PipelineWorker` does. Turn it off elsewhere, or such text waits for
+    /// `flush_timeout_secs`.
+    pub flush: bool = true,
+    pub flush_timeout_secs: f64 = FLUSH_TIMEOUT_SECS,
+}
+
+/// What waits to be handled, in order.
+priv enum Incoming { Message { message: Message, user_id: Option<str> }, Disconnected { client_id: Option<str> } }
+
+/// Text to push once probe `id` has been through the pipeline and is back, or at `until`.
+priv struct Flushing { id: u64, until: u64, text: SendText, msg_id: str, user_id: Option<str> }
+
+/// Handles the client's RTVI messages. It belongs at the very beginning of the pipeline, so that what it pushes
+/// reaches the input transport and everything after it. Ports `RTVIProcessor`.
+pub struct RTVIProcessor {
+    pub config: RtviConfig,
+    priv running: bool,
+    priv client_ready: bool,
+    priv client_ready_id: str,
+    /// Who sent `client-ready`, if the transport says.
+    priv client_id: Option<str>,
+    priv client_version: [i64; 3],
+    /// The LLM's current setting.
+    priv llm_skip_tts: bool,
+    priv metrics: bool,
+    priv waiting: std.VecDeque<Incoming>,
+    priv flushing: Option<Flushing>,
+    priv last_flush_id: u64,
+    priv events: Vec<RtviEvent>,
+}
+
+pub fn RTVIProcessor.new(move config: RtviConfig) -> RTVIProcessor {
+    RTVIProcessor {
+        config: move config, running: false, client_ready: false, client_ready_id: "", client_id: .None,
+        client_version: [0, 0, 0], llm_skip_tts: false, metrics: false, waiting: std.VecDeque.new<Incoming>(),
+        flushing: .None, last_flush_id: 0, events: [],
+    }
+}
+
+/// The client's protocol version, `[0, 0, 0]` when no client has said.
+pub fn RTVIProcessor.client_version(p: RTVIProcessor) -> [i64; 3] { p.client_version }
+
+/// Whether a client has sent `client-ready`, and hasn't left since.
+pub fn RTVIProcessor.is_client_ready(p: RTVIProcessor) -> bool { p.client_ready }
+
+/// What happened since the last call, in order. Call it now and then even if it doesn't matter: events are kept, with
+/// what the client sent in them.
+pub fn RTVIProcessor.take_events(mut p: RTVIProcessor) -> Vec<RtviEvent> { std.mem.take(mut p.events) }
+
+/// Send a message to the client. Ports `push_transport_message`.
+pub fn RTVIProcessor.send(p: RTVIProcessor, m: ServerMessage, mut ctx: pipecat.Ctx) { ctx.push(m.frame(), .Downstream) }
+
+/// Ports `send_server_message`.
+pub fn RTVIProcessor.send_server_message(p: RTVIProcessor, data: std.json.Value, mut ctx: pipecat.Ctx) { p.send(.App(data.clone()), mut ctx) }
+
+/// Answer the client's message `msg_id`, of type `type`. Ports `send_server_response`.
+pub fn RTVIProcessor.send_server_response(p: RTVIProcessor, msg_id: str, type: str, data: std.json.Value, mut ctx: pipecat.Ctx) {
+    p.send(.ServerResponse { id: msg_id.clone(), type: type.clone(), data: data.clone() }, mut ctx)
+}
+
+/// Tell the client that its message `msg_id` failed. Ports `send_error_response`.
+pub fn RTVIProcessor.send_error_response(p: RTVIProcessor, msg_id: str, error: str, mut ctx: pipecat.Ctx) {
+    p.send(.ErrorResponse { id: msg_id.clone(), error: error.clone() }, mut ctx)
+}
+
+/// Ports `send_error`.
+pub fn RTVIProcessor.send_error(p: RTVIProcessor, error: str, mut ctx: pipecat.Ctx) { p.send(.Error { error: error.clone() }, mut ctx) }
+
+/// Ports `set_client_ready`.
+pub fn RTVIProcessor.set_client_ready(mut p: RTVIProcessor, mut ctx: pipecat.Ctx) {
+    p.client_ready = true
+    p.tell_observer(mut ctx)
+    p.events.push(.ClientReady)
+    if p.config.auto_bot_ready { p.set_bot_ready(.Null, mut ctx) }
+}
+
+/// Send `bot-ready`. `about` describes the bot; `.Null` or an empty object, this library. Ports `set_bot_ready`.
+pub fn RTVIProcessor.set_bot_ready(p: RTVIProcessor, about: std.json.Value, mut ctx: pipecat.Ctx) {
+    let own = Dump.new()
+    own.str("library", "pipecat-ai")
+    own.str("library_version", p.config.library_version)
+    // The observer serves a legacy client the old bot-output messages, so it has to be told its own version: with
+    // this server's it would expect the new ones.
+    let v = p.client_version
+    let version = if v[0] == LEGACY_SUPPORTED_MAJOR { "${v[0]}.${v[1]}.${v[2]}" } else { PROTOCOL_VERSION.clone() }
+    let capabilities = BotCapabilities { metrics: .Some(p.metrics) }.override(p.config.capabilities)
+    let bot = if about.is_null() || about.is_object() && about.len() == 0 { own.finish() } else { about.clone() }
+    p.send(.BotReady { id: p.client_ready_id.clone(), version, about: bot, capabilities }, mut ctx)
+}
+
+/// Ports `interrupt_bot`.
+pub fn RTVIProcessor.interrupt_bot(p: RTVIProcessor, mut ctx: pipecat.Ctx) { ctx.broadcast_interruption() }
+
+/// Handle a message behind those already waiting. Ignored before `StartFrame` and after `EndFrame`. Ports
+/// `handle_message`.
+pub fn RTVIProcessor.handle_message(mut p: RTVIProcessor, move message: Message, user_id: Option<str>, mut ctx: pipecat.Ctx) {
+    if !p.running { return }
+    p.waiting.push_back(.Message { message: move message, user_id: user_id.clone() })
+    p.work(mut ctx)
+}
+
+/// Upstream's observer reads the client's version from the processor. Here it is told, by a frame going the short
+/// way out of the pipeline.
+priv fn RTVIProcessor.tell_observer(p: RTVIProcessor, mut ctx: pipecat.Ctx) {
+    ctx.push(pipecat.Frame.new(.RTVIClientState(pipecat.RTVIClientStateFrame { ready: p.client_ready, major: p.client_version[0], minor: p.client_version[1], patch: p.client_version[2] })), .Upstream)
+}
+
+/// Handle what waits, unless a flush is in the way.
+priv fn RTVIProcessor.work(mut p: RTVIProcessor, mut ctx: pipecat.Ctx) {
+    while p.flushing.is_none() && p.waiting.pop_front() is .Some(next) {
+        match next {
+            .Disconnected(client_id) => p.reset_client(client_id, mut ctx),
+            .Message { message, user_id } => {
+                try { p.handle(message, user_id, mut ctx)? } catch {
+                    Refusal.Invalid { report } => p.send_error_response(message.id, "Invalid message: $report", mut ctx),
+                    Refusal.Raised { why } => p.send_error_response(message.id, "Exception processing message: $why", mut ctx),
+                }
+            }
+        }
+    }
+}
+
+/// Forget the client if it is the one that left: it is when either side has no id, as there is one client then.
+priv fn RTVIProcessor.reset_client(mut p: RTVIProcessor, client_id: Option<str>, mut ctx: pipecat.Ctx) {
+    if client_id is .Some(left) && p.client_id is .Some(ours) && left != ours { return }
+    p.client_ready = false
+    p.client_ready_id = ""
+    p.client_id = .None
+    p.client_version = [0, 0, 0]
+    p.tell_observer(mut ctx)
+}
+
+/// A frame from the transport. What isn't an RTVI message is ignored, whatever JSON it is.
+priv fn RTVIProcessor.transport_message(mut p: RTVIProcessor, frame: pipecat.Frame, message: std.json.Value, mut ctx: pipecat.Ctx) {
+    if !(pipecat.context.str_field(message, "label") is .Some(label) && label == pipecat.wire.RTVI_LABEL) { return }
+    let user_id = maybe_text_in(frame.meta.metadata, PARTICIPANT_ID)
+    try { p.handle_message(read_message(message)?, user_id, mut ctx) } catch {
+        Refusal.Invalid { report: why } | Refusal.Raised { why } => p.send_error("Invalid RTVI transport message: $why", mut ctx),
+    }
+}
+
+/// Ports `_handle_message`.
+priv fn RTVIProcessor.handle(mut p: RTVIProcessor, m: Message, user_id: Option<str>, mut ctx: pipecat.Ctx) -> () fails { Refusal } {
+    let msg_id = m.id.clone()
+    let nothing = std.json.object().finish()
+    match m.type {
+        "client-ready" => p.on_client_ready(msg_id, maybe_text_in(m.data, "version"), user_id, mut ctx),
+        "disconnect-bot" => ctx.down(.EndWorker(pipecat.EndWorkerFrame {})),
+        "client-message" => {
+            let (type, data) = read_client_message(m.data)?
+            ctx.down(.RTVIClientMessage(pipecat.RTVIClientMessageFrame { msg_id: msg_id.clone(), type: type.clone(), data: data.clone() }))
+            p.events.push(.ClientMessage { msg_id, type, data })
+        },
+        "ui-event" => {
+            let (event, payload) = read_ui_event(if m.data.is_null() { nothing } else { m.data })?
+            ctx.down(.RTVIUIEvent(pipecat.RTVIUIEventFrame { msg_id: msg_id.clone(), event: event.clone(), payload: payload.clone() }))
+            p.events.push(.UIEvent { msg_id, event, payload })
+        },
+        "ui-snapshot" => {
+            let tree = read_ui_snapshot(if m.data.is_null() { nothing } else { m.data })?
+            ctx.down(.RTVIUISnapshot(pipecat.RTVIUISnapshotFrame { msg_id: msg_id.clone(), tree: tree.clone() }))
+            p.events.push(.UISnapshot { msg_id, tree })
+        },
+        "ui-cancel-job-group" => {
+            let (job_id, reason) = read_ui_cancel(if m.data.is_null() { nothing } else { m.data })?
+            ctx.down(.RTVIUICancelJobGroup(pipecat.RTVIUICancelJobGroupFrame { msg_id: msg_id.clone(), job_id: job_id.clone(), reason: reason.clone() }))
+            p.events.push(.UICancelJobGroup { msg_id, job_id, reason })
+        },
+        "llm-function-call-result" => {
+            let (tool_call_id, result) = read_function_call_result(m.data)?
+            ctx.down(.ClientFunctionCallResult(pipecat.ClientFunctionCallResultFrame { tool_call_id, result }))
+        },
+        "send-text" => p.on_send_text(read_send_text(m.data)?, msg_id, user_id, mut ctx),
+        "send-file" => p.on_send_file(read_send_file(m.data)?, mut ctx)?,
+        "raw-audio" => push_audio(read_raw_audio(m.data)?, mut ctx)?,
+        "raw-audio-batch" => push_audio(read_raw_audio_batch(m.data)?, mut ctx)?,
+        "dtmf" => {
+            for key in read_dtmf(m.data)? { ctx.down(.InputDTMF(pipecat.InputDTMFFrame { button: .Some(key.clone()) })) }
+        },
+        other => p.send_error_response(msg_id, "Unsupported type $other", mut ctx),
+    }
+}
+
+/// Python's `[int(v) for v in version.split(".")]`, if there are three. A number past 64 bits is cut to 64.
+priv fn parse_version(version: str) -> Option<[i64; 3]> {
+    let out: Vec<i64> = []
+    for part in std.text.split(version, ".") {
+        let s: view str = pipecat.text.strip(part)
+        let negative = s.starts_with("-")
+        if negative || s.starts_with("+") { s = s[1..s.len()] }
+        let .Some(digits) = digits_of(s) else { return .None }
+        if digits.len() > MAX_INT_DIGITS { return .None }
+        let n: i64 = 0
+        for i in 0..digits.len() { n = std.i64.saturating_add(std.i64.saturating_mul(n, 10), (digits.byte(i) - '0').to_i64()) }
+        out.push(if negative { -n } else { n })
+    }
+    if out.len() == 3 { .Some([out[0], out[1], out[2]]) } else { .None }
+}
+
+/// The client is accepted whatever its version; one that won't work well is told so. Ports `_handle_client_ready`.
+priv fn RTVIProcessor.on_client_ready(mut p: RTVIProcessor, msg_id: str, version: Option<str>, user_id: Option<str>, mut ctx: pipecat.Ctx) {
+    let problem: Option<str> = .None
+    if version is .Some(text) && !text.is_empty() {
+        if parse_version(text) is .Some(v) {
+            p.client_version = v
+            if v[0] != PROTOCOL_MAJOR && v[0] != LEGACY_SUPPORTED_MAJOR {
+                problem = .Some("RTVI version $text is not compatible with server protocol $PROTOCOL_VERSION.")
+            }
+        } else {
+            problem = .Some("Invalid client version format ($text).")
+        }
+    } else {
+        problem = .Some("Client version unknown.")
+    }
+    if problem is .Some(why) { p.send_error_response(msg_id, "$why Compatibility issues may occur.", mut ctx) }
+    ctx.down(.InputTransportStartAudioStreaming(pipecat.InputTransportStartAudioStreamingFrame {}))
+    p.client_ready_id = msg_id.clone()
+    p.client_id = user_id.clone()
+    p.set_client_ready(mut ctx)
+}
+
+/// A count from the client. The kernel's audio frames have no room for a negative or huge one.
+priv fn small_count(v: std.json.Value, what: str) -> u64 fails { Refusal } {
+    if v.as_u64() is .Some(n) { return n }
+    fail .Raised("$what out of range")
+}
+
+/// Pushes 16-bit PCM for the input transport to take in. Every chunk is decoded first, so that a bad one pushes
+/// none. Ports `_handle_audio_buffer`.
+priv fn push_audio(audio: RawAudio, mut ctx: pipecat.Ctx) -> () fails { Refusal } {
+    let chunks: Vec<Vec<u8>> = []
+    for text in audio.chunks { chunks.push(decode_base64(text, true)?) }
+    if chunks.is_empty() { return }
+    let sample_rate = small_count(audio.sample_rate, "sampleRate")?
+    let num_channels = small_count(audio.num_channels, "numChannels")?
+    // The frame counts its samples by dividing by this.
+    if num_channels == 0 { fail .Raised("division by zero") }
+    for pcm in move chunks { ctx.down(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: move pcm, sample_rate, num_channels })) }
+}
+
+/// Ports `_handle_send_text`, up to its wait for the flush.
+priv fn RTVIProcessor.on_send_text(mut p: RTVIProcessor, move text: SendText, msg_id: str, user_id: Option<str>, mut ctx: pipecat.Ctx) {
+    if text.run_immediately {
+        p.interrupt_bot(mut ctx)
+        if p.config.flush { return p.flush_then(move text, msg_id, user_id, mut ctx) }
+    }
+    p.add_text(text, msg_id, user_id, mut ctx)
+}
+
+/// Push the text once all that is in the pipeline is through it, so that what the bot had said is in the context first.
+priv fn RTVIProcessor.flush_then(mut p: RTVIProcessor, move text: SendText, msg_id: str, user_id: Option<str>, mut ctx: pipecat.Ctx) {
+    p.last_flush_id += 1
+    let id = p.last_flush_id
+    let wait = (p.config.flush_timeout_secs * 1_000_000_000.0).to_u64()
+    p.flushing = .Some(Flushing { id, until: ctx.now().saturating_add(wait), text: move text, msg_id: msg_id.clone(), user_id: user_id.clone() })
+    ctx.down(.PipelineFlush(pipecat.PipelineFlushFrame { origin: .Some(p.config.name.clone()), flush_id: id }))
+}
+
+/// The rest of `_handle_send_text`.
+priv fn RTVIProcessor.add_text(p: RTVIProcessor, text: SendText, msg_id: str, user_id: Option<str>, mut ctx: pipecat.Ctx) {
+    let message = pipecat.context.text_message("user", text.content)
+    let toggled = p.toggle_tts(text.audio_response, mut ctx)
+    ctx.down(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [move message], run_llm: .Some(text.run_immediately) }))
+    ctx.down(.RTVISendText(pipecat.RTVISendTextFrame { msg_id: msg_id.clone(), text: text.content.clone(), user_id: user_id.clone(), wall_ms: ctx.wall_time_ms() }))
+    if toggled { p.restore_tts(mut ctx) }
+}
+
+/// Have the response spoken or not as the client asks, if the LLM is set otherwise.
+priv fn RTVIProcessor.toggle_tts(p: RTVIProcessor, audio_response: bool, mut ctx: pipecat.Ctx) -> bool {
+    if p.llm_skip_tts != audio_response { return false }
+    ctx.down(.LLMConfigureOutput(pipecat.LLMConfigureOutputFrame { skip_tts: !audio_response }))
+    true
+}
+
+priv fn RTVIProcessor.restore_tts(p: RTVIProcessor, mut ctx: pipecat.Ctx) {
+    ctx.down(.LLMConfigureOutput(pipecat.LLMConfigureOutputFrame { skip_tts: p.llm_skip_tts }))
+}
+
+/// A URL is passed on as it is: the LLM service, or its provider, fetches it. Ports `_handle_send_file`.
+priv fn RTVIProcessor.on_send_file(mut p: RTVIProcessor, f: SendFile, mut ctx: pipecat.Ctx) -> () fails { Refusal } {
+    let run_llm: Option<bool> = .Some(f.run_immediately)
+    let kind: Option<pipecat.FrameKind> = .None
+    let file = ""
+    let type: pipecat.FileSourceType = .Url
+    match f.source {
+        .Url(url) => file = url.clone(),
+        .Bytes { text, width, height } => {
+            type = .Bytes
+            file = if text.starts_with("data:") { text.clone() } else { "data:${f.format};base64,$text" }
+            if f.format.starts_with("image/") {
+                let at = std.text.find(file, "base64,") catch { std.NotFound { .. } => fail .Raised("list index out of range") }
+                let image = decode_base64(file[at + 7..file.len()], false)?
+                let size = pipecat.ImageSize { width: width.as_u64() ?? 0, height: height.as_u64() ?? 0 }
+                kind = .Some(.UserImageRaw(pipecat.UserImageRawFrame {
+                    image: move image, size, format: .Some(f.format.clone()), text: .Some(f.content.clone()),
+                    append_to_context: .Some(true), run_llm,
+                }))
+            }
+        },
+    }
+    let frame = pipecat.Frame.new(kind ?? .UserFileRaw(pipecat.UserFileRawFrame {
+        file: move file, type, filename: f.name.clone(), format: f.format.clone(), text: f.content.clone(),
+        append_to_context: .Some(true), custom_options: f.custom_options.clone(), run_llm,
+    }))
+    if f.run_immediately { p.interrupt_bot(mut ctx) }
+    p.add_file(move frame, f.audio_response, mut ctx)
+}
+
+priv fn RTVIProcessor.add_file(p: RTVIProcessor, move frame: pipecat.Frame, audio_response: bool, mut ctx: pipecat.Ctx) {
+    let toggled = p.toggle_tts(audio_response, mut ctx)
+    ctx.push(move frame, .Downstream)
+    if toggled { p.restore_tts(mut ctx) }
+}
+
+/// The probe is back, or has taken too long: go on with the text it was for, and what came after.
+priv fn RTVIProcessor.flushed(mut p: RTVIProcessor, mut ctx: pipecat.Ctx) {
+    let .Some(f) = p.flushing.take() else { return }
+    p.add_text(f.text, f.msg_id, f.user_id, mut ctx)
+    p.work(mut ctx)
+}
+
+/// Ports `_cancel_tasks`.
+priv fn RTVIProcessor.stop(mut p: RTVIProcessor) {
+    p.running = false
+    p.waiting.clear()
+    p.flushing = .None
+}
+
+impl pipecat.Processor for RTVIProcessor {
+    fn name(p: RTVIProcessor) -> str { p.config.name.clone() }
+    fn process(mut p: RTVIProcessor, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let returned = false
+        match frame.kind {
+            .Start(f) => {
+                p.metrics = f.enable_metrics
+                p.running = true
+                p.events.push(.BotStarted)
+            },
+            .Cancel(_) | .End(_) => p.stop(),
+            .Error(f) => p.send(.Error { error: f.error.clone(), fatal: f.fatal }, mut ctx),
+            .FatalError(f) => p.send(.Error { error: f.error.clone(), fatal: f.fatal }, mut ctx),
+            .RTVIBotReady(f) => {
+                p.set_bot_ready(f.about, mut ctx)
+                return
+            },
+            .InputTransportMessage(f) => {
+                p.transport_message(frame, f.message, mut ctx)
+                return
+            },
+            .ClientDisconnected(f) => {
+                p.waiting.push_back(.Disconnected(f.client_id.clone()))
+                p.work(mut ctx)
+            },
+            .LLMConfigureOutput(f) => p.llm_skip_tts = f.skip_tts,
+            // Everything ahead of the probe has been through the pipeline, and what follows it stays behind it.
+            .PipelineFlush(f) => returned = f.returning && dir == .Downstream && f.origin == .Some(p.config.name.clone())
+                && p.flushing is .Some(own) && own.id == f.flush_id,
+            _ => {}
+        }
+        ctx.push(move frame, dir)
+        if returned { p.flushed(mut ctx) }
+    }
+    fn on_io(mut p: RTVIProcessor, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: RTVIProcessor, mut ctx: pipecat.Ctx) {
+        if p.flushing is .Some(f) && f.until <= ctx.now() { p.flushed(mut ctx) }
+    }
+    fn deadline(p: RTVIProcessor) -> Option<u64> { if p.flushing is .Some(f) { .Some(f.until) } else { .None } }
+}

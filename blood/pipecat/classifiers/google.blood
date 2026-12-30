@@ -1,0 +1,207 @@
+/// Google Decisions: `POST /v1beta/decisions` of the Gemini API.
+namespace pipecat.classifiers
+
+pub const GOOGLE_DECISIONS_MAX_CHOICE_OPTIONS: u64 = 255
+
+priv const GOOGLE_IMAGES: [str; 8] = ["png", "jpeg", "webp", "heic", "heif", "gif", "bmp", "tiff"]
+priv const GOOGLE_AUDIO: [str; 13] = ["wav", "mp3", "mpeg", "aiff", "aac", "ogg", "flac", "m4a", "opus", "webm", "l16", "alaw", "mulaw"]
+priv const GOOGLE_VIDEO: [str; 8] = ["mp4", "mpeg", "mov", "avi", "webm", "wmv", "x-flv", "3gpp"]
+
+/// What google-genai says of a request that timed out.
+priv const GENAI_TIMEOUT: str = "Request timed out. This is a client-side timeout. You can increase the timeout by setting the `timeout` argument on your request or in the client http options."
+
+/// The MIME types of the files Google Decisions reads. Ports `GOOGLE_DECISIONS_FILE_TYPES`.
+pub fn google_decisions_file_types() -> Vec<str> {
+    let out: Vec<str> = ["application/pdf"]
+    for k in GOOGLE_IMAGES { out.push("image/$k") }
+    for k in GOOGLE_AUDIO { out.push("audio/$k") }
+    for k in GOOGLE_VIDEO { out.push("video/$k") }
+    out
+}
+
+/// Asks Google Decisions. It can see images, hear audio and read files, each up to what one request holds. Ports
+/// `GoogleDecisionsClassifier` and `GoogleDecisionsClient`, with the retries that google-genai adds.
+pub struct GoogleDecisions {
+    pub api_key: str,
+    pub model: str = "gemini-decision-1",
+    /// Where the Gemini API is. Decisions are served on v1beta only.
+    pub base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+    /// Seconds for a request with all its tries.
+    pub timeout: f64 = 10.0,
+    pub max_retries: u64 = 3,
+}
+
+pub fn GoogleDecisions.classifier(move p: GoogleDecisions) -> Classifier<DecisionClient<GoogleDecisions>> fails { ClassifierError } {
+    need_key(p.api_key, "GoogleDecisionsClient")?
+    Classifier.new(DecisionClient.new(move p))
+}
+
+priv fn google_headers(p: GoogleDecisions) -> Vec<pipecat.Header> { [header("x-goog-api-key", p.api_key), header("x-goog-api-client", CLIENT_NAME)] }
+
+/// The fields in the order google-genai writes them.
+priv fn google_question(question: Question) -> std.json.Value {
+    match question {
+        .YesNo(q) => {
+            let criteria: Vec<(str, std.json.Value)> = []
+            if q.no is .Some(no) { criteria.push(("false_description", .Str(text_of(no, .OneLine)))) }
+            if q.yes is .Some(yes) { criteria.push(("true_description", .Str(text_of(yes, .OneLine)))) }
+            let fields: Vec<(str, std.json.Value)> = [("instructions", .Str(text_of(q.instructions, .OneLine)))]
+            if !criteria.is_empty() { fields.push(("criteria", object_json(move criteria))) }
+            fields.push(("type", str_json("noul")))
+            object_json(move fields)
+        }
+        .Choice(q) => {
+            let criteria: Vec<(str, std.json.Value)> = []
+            for o in q.options { criteria.push((o.0.clone(), .Str(if o.1 is .Some(d) { text_of(d, .OneLine) } else { "" }))) }
+            object_json([("criteria", object_json(move criteria)), ("instructions", .Str(text_of(q.instructions, .OneLine))), ("type", str_json("choice"))])
+        }
+        .Score(q) => {
+            let levels = [std.json.Value.Str(text_of(l, .OneLine)) for l in q.levels]
+            object_json([("criteria", pipecat.context.list_value(levels)), ("instructions", .Str(text_of(q.instructions, .OneLine))), ("type", str_json("score"))])
+        }
+    }
+}
+
+priv fn google_block(item: Input) -> std.json.Value {
+    match item {
+        .Image(image) => object_json([("data", .Str(std.enc.base64_str(image.data, .Standard))), ("mime_type", str_json(image.content_type)), ("type", str_json("image"))]),
+        .Audio(clip) => {
+            let wav = pipecat.audio.pcm_to_wav(clip.audio, clip.sample_rate, 1)
+            object_json([("data", .Str(std.enc.base64_str(wav, .Standard))), ("mime_type", str_json("audio/wav")), ("type", str_json("audio"))])
+        }
+        .File(file) => {
+            let family = std.text.split(file.content_type, "/")[0].clone()
+            let kind = if family == "application" { "document" } else { family }
+            match file.content {
+                .Data { data } => object_json([("data", .Str(std.enc.base64_str(data, .Standard))), ("mime_type", str_json(file.content_type)), ("type", str_json(kind))]),
+                .Url { url } => object_json([("mime_type", str_json(file.content_type)), ("type", str_json(kind)), ("uri", str_json(url))]),
+            }
+        }
+    }
+}
+
+/// The JSON of a reply, or null if it is none. google-genai reads the body as text, with a replacement
+/// for what isn't UTF-8, and doesn't skip a byte order mark. An error may have any space around it.
+priv fn genai_json(response: Response, error: bool) -> std.json.Value {
+    let text = std.text.from_utf8_lossy(response.body)
+    if error { text = pipecat.context.python_strip(text) }
+    std.json.Value.parse(text) catch { std.json.Bad {..} => .Null }
+}
+
+impl Provider for GoogleDecisions {
+    fn class_name(p: GoogleDecisions) -> str { "GoogleDecisionsClassifier" }
+    fn label(p: GoogleDecisions) -> str { "Google Decisions" }
+    fn model(p: GoogleDecisions) -> Option<str> { .Some(p.model.clone()) }
+    fn supports(p: GoogleDecisions) -> Supports {
+        Supports { images: true, audio: .Some(AudioSupport { sample_rate: .Some(16000) }), file_types: google_decisions_file_types() }
+    }
+    fn limits(p: GoogleDecisions) -> Limits { Limits { timeout: p.timeout, max_retries: p.max_retries, overall: true } }
+
+    /// The two requests go through different parts of google-genai, which don't agree on when to try again.
+    fn is_busy(p: GoogleDecisions, status: u64, connecting: bool) -> bool {
+        if connecting { return status == 408 || status == 429 || status == 500 || (status >= 502 && status <= 504) || status == 529 }
+        status == 408 || status == 409 || status == 429 || status >= 500
+    }
+    fn retries_loss(p: GoogleDecisions, lost: Lost, connecting: bool) -> bool { connecting && !(lost.why is .Dropped) }
+
+    /// Without google-genai's random part, up to a quarter off or a second more, so that a pipeline replays the same way.
+    fn retry_wait(p: GoogleDecisions, tries: u64, response: Option<view Response>, connecting: bool, wall_ms: u64) -> f64 fails { ClassifierError } {
+        if connecting { return backoff(tries) }
+        let .Some(r) = response else { return backoff(tries) }
+        // Both headers count in whole milliseconds, and nothing catches the error for an endless wait in the second.
+        let asked = 0.0
+        if r.header("retry-after") is .Some(v) {
+            asked = if pipecat.llm.http_date(v) is .Some(at) { (at - wall_ms.to_i64()).to_f64() } else { (parse_float_text(v) ?? 0.0) * 1000.0 }
+            if std.f64.is_infinite(asked) { fail ClassifierError { message: p.rejection("OverflowError('cannot convert float infinity to integer')") } }
+        }
+        if r.header("retry-after-ms") is .Some(v) && parse_float_text(v) is .Some(ms) && ms >= 0.0 && std.f64.is_finite(ms) { asked = ms }
+        asked = std.f64.round_ties_even(asked)
+        if asked > 0.0 { asked / 1000.0 } else { backoff(tries) }
+    }
+
+    fn connect_request(p: GoogleDecisions) -> pipecat.HttpRequest { get_request(joined_url(p.base_url, "/models/${p.model}"), google_headers(p)) }
+    fn connect_refusal(p: GoogleDecisions, response: Response) -> Option<str> {
+        if response.status != 200 { 
+            // This request goes through httpx, which reads a body more strictly.
+            let read = Response { status: response.status, headers: [], body: std.bytes.of_str(response.json().encode()).clone() }
+            return .Some("could not connect to Google Decisions: ${p.failure(read)}")
+         }
+        let reply = genai_json(response, false)
+        if reply.is_null() { return .Some("could not connect to Google Decisions: the reply is not valid JSON") }
+        if !reply.is_object() { return .Some("could not connect to Google Decisions: the reply is not a JSON object") }
+        .None
+    }
+
+    fn request(mut p: GoogleDecisions, name: str, state: std.json.Value, questions: Vec<(str, Question)>, inputs: Vec<Input>) -> pipecat.HttpRequest fails { ClassifierError } {
+        for q in questions { check_options("Google Decisions", q.1, GOOGLE_DECISIONS_MAX_CHOICE_OPTIONS)? }
+        let text = text_of(state, .OneLine)
+        let input: std.json.Value = .Null
+        if inputs.is_empty() { input = .Str(move text) } else {
+            let blocks: Vec<std.json.Value> = [object_json([("text", .Str(move text)), ("type", str_json("text"))])]
+            for item in inputs { blocks.push(google_block(item)) }
+            input = pipecat.context.list_value(blocks)
+        }
+        let body = object_json([("input", input), ("model", str_json(p.model)), ("questions", questions_object(questions, google_question))])
+        json_request(joined_url(p.base_url, "/decisions"), google_headers(p), body, true)
+    }
+
+    fn accepts(p: GoogleDecisions, response: Response) -> bool {
+        let .Some(kind) = response.header("content-type") else { return false }
+        response.status < 400 && kind.starts_with("application/json") && !genai_json(response, false).is_null()
+    }
+
+    fn open_reply(p: GoogleDecisions, body: Vec<u8>) -> std.json.Value fails { ClassifierError } {
+        reply_object(p.label(), std.bytes.of_str(std.text.from_utf8_lossy(body)).clone())?
+    }
+
+    fn failure(p: GoogleDecisions, response: Response) -> str {
+        let error = genai_json(response, true).get("error") ?? .Null
+        let reason = error.get("message") ?? .Null
+        let text = if pipecat.context.python_truth(reason) { pipecat.context.python_strip(pipecat.context.python_str(reason)) } else { "" }
+        if text.is_empty() { "HTTP ${response.status}" } else { "HTTP ${response.status}: $text" }
+    }
+
+    /// google-genai reports the last of its tries as any other error.
+    fn busy_error(p: GoogleDecisions, failure: str, tries: u64) -> str { p.rejection(failure) }
+    fn rejection(p: GoogleDecisions, failure: str) -> str { "Google Decisions request failed: $failure" }
+    fn loss(p: GoogleDecisions, lost: Lost) -> str {
+        if lost.why is .TimedOut { return "Google Decisions request failed: APITimeoutError('$GENAI_TIMEOUT')" }
+        let text = lost.text()
+        "Google Decisions request failed: APIConnectionError(${pipecat.context.python_repr(if text.is_empty() { "Connection error." } else { text })})"
+    }
+
+    fn usage(p: GoogleDecisions, reply: std.json.Value) -> pipecat.TokenUsage fails { ClassifierError } {
+        let usage = reply.get("usage") ?? .Null
+        let input = usage.get("total_input_tokens") ?? .Null
+        let output = usage.get("total_output_tokens") ?? .Null
+        tokens(if pipecat.context.python_truth(input) { strict_count("Google Decisions", usage, "total_input_tokens")? } else { 0 },
+            if pipecat.context.python_truth(output) { strict_count("Google Decisions", usage, "total_output_tokens")? } else { 0 })
+    }
+
+    fn answers(p: GoogleDecisions, reply: std.json.Value, questions: Vec<(str, Question)>) -> Answers fails { ClassifierError } {
+        let given = reply.get("answers") ?? .Null
+        if given.is_null() {
+            let feedback = reply.get("prompt_feedback") ?? .Null
+            let reason = feedback.get("block_reason") ?? .Null
+            if !pipecat.context.python_truth(reason) { fail ClassifierError { message: "Google Decisions reply has no answers" } }
+            let more = feedback.get("block_reason_message") ?? .Null
+            let tail = if pipecat.context.python_truth(more) { ": ${pipecat.context.python_str(more)}" } else { "" }
+            fail ClassifierError { message: "Google Decisions blocked the input: ${pipecat.context.python_str(reason)}$tail" }
+        }
+        let missing = [q.0.clone() for q in questions if given.get_view(q.0).is_none()]
+        if !missing.is_empty() { fail ClassifierError { message: "Google Decisions reply has no answer for ${std.text.join(missing, ", ")}" } }
+        let format = ReplyFormat { label: "Google Decisions", no_choice: "None" }
+        let items: Vec<(str, Answer)> = []
+        for q in questions {
+            let answer = given.get(q.0) ?? .Null
+            // google-genai reads no field of an answer of a type it doesn't know, but stumbles over one that can't be a
+            // key, and then takes the fields as they are.
+            if answer.get_view("type") is .Some(t) && !t.is_array() && !t.is_object() {
+                let kind = t.as_str_view() ?? ""
+                if kind != "noul" && kind != "choice" && kind != "score" { answer = .Null }
+            }
+            items.push((q.0.clone(), format.read(q.0, q.1, answer)?))
+        }
+        Answers { items: move items }
+    }
+}

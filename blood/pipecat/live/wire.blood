@@ -1,0 +1,252 @@
+/// A non-blocking byte stream over TCP, optionally wrapped in TLS. No call here ever waits.
+namespace pipecat.live
+
+/// Most bytes taken from one socket before other connections get their turn.
+priv const READ_LIMIT: u64 = 65_536
+/// Consumed output kept in front of unsent bytes before it is moved out of the way.
+priv const COMPACT_AT: u64 = 65_536
+
+/// A transport failure, in words.
+@derive(Show) pub struct NetError { pub message: str }
+
+fn net_error(message: str) -> NetError { NetError { message: message.clone() } }
+
+priv fn io_message(e: std.sys.IoError) -> str { e.kind.message() }
+
+priv fn is_errno(e: std.sys.IoError, code: i32) -> bool { e.kind == std.sys.io_of(code, "").kind }
+
+/// Whether a socket has nothing to do at the moment, rather than a fault.
+pub fn would_block(e: std.sys.IoError) -> bool {
+    e.kind is .WouldBlock || is_errno(e, std.os.EAGAIN) || is_errno(e, std.os.EINTR)
+}
+
+/// Accepting failed for want of descriptors or memory. The client goes on waiting, so that the socket stays ready.
+pub fn is_exhausted(e: std.sys.IoError) -> bool {
+    is_errno(e, std.os.EMFILE) || is_errno(e, std.os.ENFILE) || is_errno(e, std.os.ENOBUFS) || is_errno(e, std.os.ENOMEM)
+}
+
+/// How long to leave the clients of a listener waiting then, as asyncio does.
+pub const ACCEPT_RETRY_NS: u64 = 1_000_000_000
+
+/// How long to leave them after any other fault.
+pub const ACCEPT_PAUSE_NS: u64 = 200_000_000
+
+/// How long a listener has to look away after this error of accepting, for its socket may stay ready and keep us busy.
+/// `.None` if nobody is waiting.
+pub fn accept_pause(e: std.sys.IoError) -> Option<u64> {
+    if would_block(e) { .None } else if is_exhausted(e) { .Some(ACCEPT_RETRY_NS) } else { .Some(ACCEPT_PAUSE_NS) }
+}
+
+/// One TCP connection and its buffers. Used by `Net`.
+pub struct Wire {
+    /// `.None` until a connection attempt has started.
+    priv fd: Option<std.os.Fd> = .None,
+    priv tls: Option<tls.Conn> = .None,
+    /// The TLS handshake is over. Always true in cleartext.
+    priv ready: bool = true,
+    /// Ciphertext received and not yet opened.
+    priv cipher: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Received plaintext, consumed by the protocol above.
+    priv plain: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Bytes for the socket, sent up to `out_at`.
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv out_at: u64 = 0,
+    /// Plaintext written before the TLS handshake finished.
+    priv early: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The peer sent its last byte.
+    priv eof: bool = false,
+    /// Our side of the stream has ended.
+    priv ended: bool = false,
+    /// TLS ended without `close_notify`, so a body delimited by the end of the stream is suspect.
+    priv truncated: bool = false,
+}
+
+/// A stream over a connection made elsewhere, such as by a protocol with sockets of its own.
+pub fn Wire.over(move fd: std.os.Fd) -> Wire { Wire { fd: .Some(move fd) } }
+
+/// The socket, to wait for.
+pub fn Wire.socket(w: Wire) -> Option<std.os.BorrowedFd> from { w } { if w.fd is .Some(fd) { .Some(fd.borrow()) } else { .None } }
+
+/// The TLS handshake is over, or there is none.
+pub fn Wire.is_ready(w: Wire) -> bool { w.ready }
+
+/// The peer sends no more.
+pub fn Wire.at_end(w: Wire) -> bool { w.eof }
+
+/// What was received since the last call.
+pub fn Wire.take_received(mut w: Wire) -> Vec<u8> {
+    let out = w.plain.view_of().to_vec()
+    w.plain.clear()
+    out
+}
+
+/// Complete a connection attempt whose socket has become writable.
+pub fn Wire.finish_connect(w: Wire) needs { std.sys.Net } fails { NetError } {
+    if w.fd is .Some(fd) { std.sys.Net.connect_finish(fd) catch { e => fail net_error(io_message(e)) } }
+}
+
+/// Bytes not yet handed to the socket.
+pub fn Wire.queued(w: Wire) -> u64 { w.out.len() - w.out_at + w.early.len() }
+
+/// There is output the socket has not taken.
+pub fn Wire.wants_write(w: Wire) -> bool { w.out_at < w.out.len() }
+
+priv fn seal(c: tls.Conn, data: [u8], mut out: std.bytes.Bytes) needs { tls.Tls } fails { NetError } {
+    let sealed = out.with_vec { mut v => try tls.Tls.seal_pair(c, data, b"", mut v) }
+    if sealed is .Err(e) { fail net_error("TLS: $e") }
+}
+
+/// Queue plaintext for the peer.
+pub fn Wire.put(mut w: Wire, data: [u8]) needs { tls.Tls } fails { NetError } {
+    if data.len() == 0 { return }
+    if !w.ready {
+        w.early.push_bytes(data)
+        return
+    }
+    if w.tls is .Some(c) {
+        seal(c, data, mut w.out)?
+    } else {
+        w.out.push_bytes(data)
+    }
+}
+
+/// Forget unsent output, because the peer takes no more.
+pub fn Wire.drop_output(mut w: Wire) {
+    w.out.clear()
+    w.out_at = 0
+}
+
+/// Send as much queued output as the socket takes.
+pub fn Wire.flush(mut w: Wire) needs { std.sys.Net } fails { NetError } {
+    if w.fd is .Some(fd) {
+        while w.out_at < w.out.len() {
+            let sent = try std.sys.Net.send_from(fd, w.out, w.out_at)
+            match sent {
+                .Ok(n) => { w.out_at += n },
+                .Err(e) => {
+                    if !would_block(e) { fail net_error(io_message(e)) }
+                    break
+                },
+            }
+        }
+    }
+    if w.out_at == w.out.len() {
+        w.out.clear()
+        w.out_at = 0
+    } else if w.out_at >= COMPACT_AT {
+        w.out.consume(w.out_at)
+        w.out_at = 0
+    }
+}
+
+/// Take what the socket holds, up to `READ_LIMIT`, into `plain`.
+pub fn Wire.fill(mut w: Wire) needs { std.sys.Net, tls.Tls } fails { NetError } {
+    let secure = w.tls.is_some()
+    if w.fd is .Some(fd) {
+        let taken: u64 = 0
+        while taken < READ_LIMIT && !w.eof {
+            let got = if secure {
+                try std.sys.Net.recv_upto(fd, mut w.cipher, READ_LIMIT - taken)
+            } else {
+                try std.sys.Net.recv_upto(fd, mut w.plain, READ_LIMIT - taken)
+            }
+            match got {
+                .Ok(n) => {
+                    taken += n
+                    if n == 0 {
+                        w.eof = true
+                        w.truncated = secure
+                    }
+                },
+                .Err(e) => {
+                    if !would_block(e) { fail net_error(io_message(e)) }
+                    break
+                },
+            }
+        }
+    }
+    if secure { w.open_records()? }
+}
+
+/// Advance the TLS handshake, then decrypt every complete record received.
+priv fn Wire.open_records(mut w: Wire) needs { tls.Tls } fails { NetError } {
+    if w.tls is .Some(c) {
+        while !w.ready {
+            let before = (w.cipher.len(), w.out.len())
+            let step = w.cipher.with_vec { mut rx => w.out.with_vec { mut tx => try tls.Tls.step(c, mut rx, mut tx) } }
+            match step {
+                .Err(e) => fail net_error("TLS: $e"),
+                .Ok(.NeedMore) => {
+                    if w.cipher.len() == before.0 && w.out.len() == before.1 {
+                        if w.eof { fail net_error("connection closed during the TLS handshake") }
+                        return
+                    }
+                },
+                .Ok(_) => {
+                    w.ready = true
+                    if w.early.len() > 0 {
+                        let early = std.mem.take(mut w.early)
+                        seal(c, early, mut w.out)?
+                    }
+                },
+            }
+        }
+        while true {
+            let before = w.cipher.len()
+            let opened = w.cipher.with_vec { mut rx =>
+                w.plain.with_vec { mut plain => w.out.with_vec { mut tx => try tls.Tls.open_record(c, mut rx, mut plain, mut tx) } }
+            }
+            match opened {
+                .Err(e) => fail net_error("TLS: $e"),
+                .Ok(.NeedMore) => { if w.cipher.len() == before { return } },
+                .Ok(.PeerClosed) => {
+                    w.eof = true
+                    w.truncated = false
+                    return
+                },
+                .Ok(_) => {},
+            }
+        }
+    }
+}
+
+/// Start a TLS client session that offers `protocols`, or names none. The first flight goes out with the next `flush`.
+pub fn Wire.start_tls(mut w: Wire, host: str, move protocols: Vec<str>, roots: std.sync.Shared<tls.TrustStore>)
+    needs { std.sys.Clock, std.sys.Random, tls.Tls } fails { NetError } {
+    let name = tls.ServerName.parse(host) catch { _ => fail net_error("$host is not a valid TLS server name") }
+    let seed: [u8; 32] = [0; 32]
+    let random = std.sys.Random.bytes(32) catch { e => fail net_error("random: $e") }
+    for i in 0..32 { seed[i] = random[i] }
+    let conn = tls.Tls.open_client(name, roots, protocols, [], seed, std.sys.Clock.wall()) catch { e => fail net_error("TLS: $e") }
+    let old = std.mem.replace(mut w.tls, .Some(move conn))
+    if move old is .Some(c) { tls.Tls.close(move c) }
+    w.ready = false
+    w.open_records()?
+}
+
+/// Tell a TLS peer that no more data follows.
+priv fn Wire.finish_tls(mut w: Wire) needs { std.sys.Net, tls.Tls } {
+    if std.mem.replace(mut w.tls, .None) is .Some(c) {
+        let _ = w.out.with_vec { mut tx => tls.Tls.close_notify(move c, mut tx) }
+        w.flush() ?? {}
+    }
+}
+
+/// End our side of the stream, so the peer reads everything sent and then its end. False when that is not possible.
+pub fn Wire.half_close(mut w: Wire) -> bool needs { std.sys.Net, tls.Tls } {
+    w.finish_tls()
+    w.ended = true
+    if w.fd is .Some(fd) {
+        let done = try std.sys.Net.shutdown_write(fd)
+        return done is .Ok(_)
+    }
+    false
+}
+
+/// Release the socket and the TLS session, dropping unsent output.
+pub fn Wire.close(move w: Wire) needs { std.sys.Net, tls.Tls } {
+    w.finish_tls()
+    let Wire { fd, tls: session, .. } = move w
+    if move session is .Some(c) { tls.Tls.close(move c) }
+    if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
+}

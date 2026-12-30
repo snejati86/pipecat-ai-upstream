@@ -1,0 +1,618 @@
+/// Zoom's Voice Agent: speech to speech over a protocol close to OpenAI's, with sessions of Zoom's own.
+/// Ports `services/zoom_ai/realtime/llm.py`. `RealtimeLLMService` does what the two have in common.
+namespace pipecat.realtime_meta
+
+pub const ZOOM_REALTIME_URL: str = "wss://api.zoom.us/v2/ws/aiservices/voice-agent/live"
+pub const ZOOM_REALTIME_MODEL: str = "gemma-4"
+const ZOOM_PROTOCOL: str = "voice-agent.zoom.v2"
+/// What the service plays, and what the Voice Agent speaks.
+const ZOOM_PLAYBACK_RATE: u64 = 24000
+const ZOOM_OUTPUT_RATE: u64 = 16000
+/// Client messages must stay small.
+const ZOOM_MAX_APPEND: u64 = 16384
+/// How much of the user's audio waits for a session that is not ready.
+const ZOOM_PENDING_SECS: u64 = 3
+/// Attempts to reconnect in a row, until a new session has answered.
+const ZOOM_MAX_RECONNECTS: u64 = 3
+const ZOOM_BACKOFF_MS: u64 = 500
+
+/// What Zoom does differently, and what the session has been told.
+pub struct ZoomRealtime {
+    pub api_key: str,
+    pub base_url: str = ZOOM_REALTIME_URL,
+    /// This session's `x-zm-trackingid`.
+    priv tracking_id: str = "",
+    priv input_rate: u64 = 16000,
+    /// The first update went out. The model and how the agent listens are fixed from then on.
+    priv listen_configured: bool = false,
+    /// The first update awaits its answer.
+    priv configuring: bool = false,
+    /// The items of the calls in the provider's conversation, by the calls' ids.
+    priv call_items: Map<str, str> = Map.new<str, str>(),
+    /// The `response.create` that the provider has yet to answer.
+    priv pending_create: Option<str> = .None,
+    /// Session fields without a setting, merged into every update.
+    priv extra: std.json.Value = .Null,
+}
+
+pub fn ZoomRealtime.new(api_key: str) -> ZoomRealtime { ZoomRealtime { api_key: api_key.clone() } }
+
+pub fn ZoomRealtime.with_base_url(move d: ZoomRealtime, url: str) -> ZoomRealtime {
+    d.base_url = url.clone()
+    d
+}
+
+impl pipecat.openai_realtime.RealtimeDialect for ZoomRealtime {
+    fn label(d: ZoomRealtime) -> str { "ZoomAIRealtimeLLMService" }
+    fn endpoint(mut d: ZoomRealtime, model: str) -> pipecat.openai_realtime.RealtimeEndpoint {
+        pipecat.openai_realtime.RealtimeEndpoint { url: d.base_url.clone(), protocol: .Some(ZOOM_PROTOCOL), headers: [
+            pipecat.Header { name: "Authorization", value: "Bearer ${d.api_key}" }, pipecat.Header { name: "User-Agent", value: "pipecat/${pipecat.llm_providers.SDK_VERSION}" },
+            pipecat.Header { name: "x-zm-trackingid", value: d.tracking_id.clone() },
+        ] }
+    }
+    /// The Voice Agent always decides the turns.
+    fn manual_turns(d: ZoomRealtime, session: std.json.Value) -> bool { false }
+    fn session_update(mut d: ZoomRealtime, session: std.json.Value, settings: pipecat.llm.LLMSettings, tools: Option<Vec<std.json.Value>>, mut warnings: Vec<str>) -> Option<std.json.Value> {
+        let first = !d.listen_configured
+        let whole = zoom_session(session, settings, tools, first, d.input_rate)
+        let extra = if first { d.extra.clone() } else { pipecat.context.without_field(d.extra, "listen") }
+        d.configuring = d.configuring || first
+        d.listen_configured = true
+        .Some(obj([("type", .Str("session.update")), ("session", merged(whole, extra))]))
+    }
+    /// The Voice Agent takes no response object: a reply follows the session's settings.
+    fn response_create(mut d: ZoomRealtime, event: std.json.Value) -> std.json.Value {
+        d.pending_create = .Some(text_at(event, "event_id"))
+        pipecat.context.without_field(event, "response")
+    }
+    /// The Voice Agent's model reads a result right after its call.
+    fn output_follows(mut d: ZoomRealtime, tool_call_id: str) -> Option<str> { d.call_items.remove(tool_call_id) }
+}
+
+// The session
+
+/// The fields of `v` that Zoom's API has, with the `type` that is always sent.
+priv fn kept(v: std.json.Value, names: [str], kind: Option<str>) -> std.json.Value {
+    if !v.is_object() { return v.clone() }
+    let out: Vec<(str, std.json.Value)> = []
+    if kind is .Some(k) && v.get_view("type").is_none() { out.push(("type", .Str(k.clone()))) }
+    for name in names { if v.get_view(name) is .Some(x) { out.push((name.clone(), x.to_owned())) } }
+    obj(move out)
+}
+
+priv fn with_part(v: std.json.Value, key: str, part: std.json.Value) -> std.json.Value { if v.get_view(key).is_some() { pipecat.context.with_field(v, key, part) } else { v.clone() } }
+
+/// Zoom's own settings as its API has them. Ports the models of `services/zoom_ai/realtime/events.py`.
+priv fn zoom_setting(name: str, v: std.json.Value) -> std.json.Value {
+    match name {
+        "provider" => kept(v, ["type", "model", "headers", "metadata"], .Some("zoom")),
+        "listen" => {
+            let listen = kept(v, ["format", "transcription"], .None)
+            let t = kept(field(v, "transcription"), ["language", "vocabulary"], .None)
+            with_part(listen, "transcription", with_part(t, "vocabulary", kept(field(t, "vocabulary"), ["phrases"], .None)))
+        },
+        _ => with_part(kept(v, ["format", "voice"], .None), "format", kept(field(v, "format"), ["type", "rate"], .Some("pcm16"))),
+    }
+}
+
+/// `base` with `extra` on top, objects within objects merged alike.
+priv fn merged(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = extra else { return base.clone() }
+    let out = base.clone()
+    for i in 0..keys.len() {
+        let old = field(out, keys[i])
+        out = pipecat.context.with_field(out, keys[i], if old.is_object() && values[i].is_object() { merged(old, values[i]) } else { values[i].clone() })
+    }
+    out
+}
+
+priv fn given(settings: pipecat.llm.LLMSettings, name: str) -> std.json.Value { if settings.get(name) is .Some(v) { v.to_owned() } else { .Null } }
+
+priv fn is_empty_object(v: std.json.Value) -> bool { v is .Object { keys, .. } && keys.len() == 0 }
+
+priv fn pcm16_at(rate: u64) -> std.json.Value { obj([("type", .Str("pcm16")), ("rate", std.json.Value.from_u64(rate))]) }
+
+/// The session for the settings as they are. Only the first update has the model, the audio formats and how the agent
+/// listens, which later ones may not change. Ports `_build_session`.
+priv fn zoom_session(session: std.json.Value, settings: pipecat.llm.LLMSettings, tools: Option<Vec<std.json.Value>>, first: bool, input_rate: u64) -> std.json.Value {
+    let think: Vec<(str, std.json.Value)> = []
+    if first {
+        let provider = given(settings, "provider")
+        let model = settings.model()
+        if !provider.is_object() && !model.is_empty() { provider = obj([("type", .Str("zoom"))]) }
+        if provider.is_object() && text_at(provider, "model").is_empty() && !model.is_empty() { provider = pipecat.context.with_field(provider, "model", .Str(model)) }
+        if provider.is_object() { think.push(("provider", provider)) }
+    }
+    for (from, to) in [("instructions", "instructions"), ("tools", "tools"), ("tool_choice", "tool_choice"), ("max_output_tokens", "response_token_limit"), ("reasoning", "reasoning")] {
+        let value = if from != "tools" { field(session, from) } else if tools is .Some(list) { pipecat.context.list_value(list) } else { std.json.Value.Null }
+        if !value.is_null() { think.push((to.clone(), value)) }
+    }
+    let out: Vec<(str, std.json.Value)> = [("think", obj(move think))]
+    if first {
+        let listen = given(settings, "listen")
+        out.push(("listen", pipecat.context.with_field(if listen.is_object() { listen } else { obj([]) }, "format", pcm16_at(input_rate))))
+    }
+    if !speaks_aloud(session) {
+        // Replies are text alone.
+        if first { out.push(("speak", .Null)) }
+        return obj(move out)
+    }
+    let speak = given(settings, "speak")
+    if !speak.is_object() { speak = obj([]) }
+    if speak.get_view("voice").is_none() && pipecat.openai_realtime.at_path(session, ["audio", "output", "voice"]) is .Some(.Str(voice)) && !voice.is_empty() {
+        speak = pipecat.context.with_field(speak, "voice", .Str(voice))
+    }
+    speak = if first { pipecat.context.with_field(speak, "format", pcm16_at(ZOOM_OUTPUT_RATE)) } else { pipecat.context.without_field(speak, "format") }
+    if !is_empty_object(speak) { out.push(("speak", speak)) }
+    obj(move out)
+}
+
+priv fn speaks_aloud(session: std.json.Value) -> bool {
+    let .List { items } = field(session, "output_modalities") else { return true }
+    for m in items.view_of() { if m.as_str_view() is .Some(t) && t == "audio" { return true } }
+    items.len() == 0
+}
+
+// The service
+
+/// A speech-to-speech service on Zoom's Voice Agent. `inner` does what OpenAI's does alike, and has the functions of
+/// `RealtimeLLMService` that this one doesn't repeat.
+///
+/// Settings are those of `realtime_settings`, with `provider` (where the model runs), `listen` (the user's language and
+/// vocabulary), `speak` (the voice), and `extra`: session fields that no setting has, merged into every update.
+pub struct ZoomAIRealtimeLLMService<H> {
+    pub inner: pipecat.openai_realtime.RealtimeLLMService<ZoomRealtime, H>,
+    priv user_audio: pipecat.openai_realtime.UserAudio = pipecat.openai_realtime.UserAudio.new(),
+    /// The user's audio while no session is ready for it.
+    priv pending: Vec<u8> = [],
+    /// The agent's audio, one stream for each reply: it comes in bursts, and a filter that started over in a gap
+    /// would click.
+    priv voice: pipecat.audio.SincStreamAudioResampler = pipecat.audio.SincStreamAudioResampler.new(),
+    priv voice_rate: u64 = ZOOM_OUTPUT_RATE,
+    /// Half of a sample that a delta ended with.
+    priv half: Vec<u8> = [],
+    /// The error that ended the session, if one did, and what it said.
+    priv terminal: std.json.Value = .Null,
+    priv rejected: bool = false,
+    priv reconnects: u64 = 0,
+    priv retry_at: Option<u64> = .None,
+    /// The connection being made replaces one that was lost, for this reason.
+    priv retrying: Option<str> = .None,
+    priv restore: bool = false,
+}
+
+pub fn ZoomAIRealtimeLLMService.new<H: pipecat.llm.ToolHandler>(move dialect: ZoomRealtime, move handler: H, settings: std.json.Value, move options: pipecat.openai_realtime.RealtimeOptions) -> ZoomAIRealtimeLLMService<H> {
+    let (known, extra) = split_settings(settings)
+    dialect.extra = extra
+    let named = known.get_view("model").is_some() || pipecat.openai_realtime.at_path(known, ["session_properties", "model"]).is_some()
+    if !named { known = pipecat.context.with_field(known, "model", .Str(ZOOM_REALTIME_MODEL)) }
+    let s = ZoomAIRealtimeLLMService<H> { inner: pipecat.openai_realtime.RealtimeLLMService.new(move dialect, move handler, known, move options) }
+    let settled = s.inner.core.base.settings
+    let provider = given(settled, "provider")
+    let kind = text_at(provider, "type")
+    if provider.is_object() && kind != "zoom" && text_at(provider, "model").is_empty() && settled.model() == ZOOM_REALTIME_MODEL {
+        s.inner.core.base.warnings.push("${s.inner.core.base.name}: set `model` to a $kind model; '$ZOOM_REALTIME_MODEL' is Zoom's own")
+    }
+    s
+}
+
+/// The settings this service and OpenAI's know, and the rest, which are session fields to merge in.
+priv fn split_settings(v: std.json.Value) -> (std.json.Value, std.json.Value) {
+    let known: Vec<(str, std.json.Value)> = []
+    let extra = obj([])
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match keys[i] {
+                "provider" | "listen" | "speak" => known.push((keys[i].clone(), zoom_setting(keys[i], values[i]))),
+                "extra" => extra = joined(extra, values[i]),
+                _ if is_openai_setting(keys[i]) => known.push((keys[i].clone(), values[i].clone())),
+                _ => extra = pipecat.context.with_field(extra, keys[i], values[i]),
+            }
+        }
+    }
+    (obj(move known), extra)
+}
+
+/// `v` with the fields of `more`.
+priv fn joined(v: std.json.Value, more: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    if more is .Object { keys, values } { for i in 0..keys.len() { out = pipecat.context.with_field(out, keys[i], values[i]) } }
+    out
+}
+
+priv fn is_openai_setting(name: str) -> bool {
+    match name {
+        "model" | "model_name" | "system_instruction" | "temperature" | "max_tokens" | "top_p" | "top_k" | "frequency_penalty" | "presence_penalty" | "seed"
+        | "filter_incomplete_user_turns" | "user_turn_completion_config" | "extensions" | "session_properties" | "type" | "object" | "id" | "output_modalities"
+        | "instructions" | "audio" | "tools" | "tool_choice" | "max_output_tokens" | "tracing" | "prompt" | "expires_at" | "include" | "reasoning" | "truncation" => true,
+        _ => false,
+    }
+}
+
+/// As `RealtimeLLMService.register_function`.
+pub fn ZoomAIRealtimeLLMService.register_function<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.inner.register_function(name, options)?
+}
+
+/// As `LLMService.resolve_call`.
+pub fn ZoomAIRealtimeLLMService.resolve_call<H: pipecat.llm.ToolHandler>(
+    mut s: ZoomAIRealtimeLLMService<H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str>,
+) { s.inner.resolve_call(id, value, properties, error) }
+
+/// What the application should know, for its log, since the last time.
+pub fn ZoomAIRealtimeLLMService.take_warnings<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>) -> Vec<str> { s.inner.take_warnings() }
+
+/// Start over with a new session, as `RealtimeLLMService.reset_conversation`.
+pub fn ZoomAIRealtimeLLMService.reset_conversation<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>) { s.inner.reset_conversation() }
+
+// Settings
+
+priv fn ZoomAIRealtimeLLMService.update_settings<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, delta: std.json.Value, mut ctx: pipecat.Ctx) {
+    let (known, extra) = split_settings(delta)
+    let changed = s.inner.core.apply_settings(pipecat.openai_realtime.realtime_settings(s.inner.core.dialect, known))
+    if extra is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if s.inner.core.dialect.extra.get_view(keys[i]) is .Some(old) && old == values[i] { continue }
+            s.inner.core.dialect.extra = pipecat.context.with_field(s.inner.core.dialect.extra, keys[i], values[i])
+            changed.push(keys[i].clone())
+        }
+    }
+    if !changed.is_empty() { s.inner.core.base.settings_changed() }
+    if s.inner.core.dialect.listen_configured {
+        if changed.contains("listen") { s.warn(": listen settings apply to the next session, not this one") }
+        if changed.contains("model") || changed.contains("provider") { s.warn(": the model applies to the next session, not this one") }
+    }
+    let handled: Vec<str> = ["session_properties", "system_instruction", "model", "provider", "listen", "speak", "extra"]
+    if changed.any({ n => handled.contains(n) }) { s.inner.core.send_session_update(s.inner.sync, mut ctx) }
+    s.inner.core.base.warn_unhandled([n.clone() for n in changed if !handled.contains(n)])
+}
+
+priv fn ZoomAIRealtimeLLMService.warn<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, message: str) { s.inner.core.base.warnings.push("${s.inner.core.base.name}$message") }
+
+// Audio
+
+priv fn ZoomAIRealtimeLLMService.hear<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, audio: Vec<u8>, sample_rate: u64, mut ctx: pipecat.Ctx) {
+    if s.inner.core.audio_paused { return }
+    let rate = s.inner.core.dialect.input_rate
+    let pcm = s.user_audio.take(audio, sample_rate, rate)
+    if s.inner.core.ready { return s.append_audio(pcm, mut ctx) }
+    s.pending.append_move(move pcm)
+    let limit = rate * 2 * ZOOM_PENDING_SECS
+    if s.pending.len() > limit { s.pending.drop_front(s.pending.len() - limit) }
+}
+
+priv fn ZoomAIRealtimeLLMService.append_audio<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, audio: Vec<u8>, mut ctx: pipecat.Ctx) {
+    let at: u64 = 0
+    while at < audio.len() {
+        let end = std.num.min(at + ZOOM_MAX_APPEND, audio.len())
+        s.inner.core.send("input_audio_buffer.append", [("audio", pipecat.openai_realtime.encode_audio(audio[at..end].to_vec()))], mut ctx)
+        at = end
+    }
+}
+
+/// The agent's audio at the rate it plays at.
+priv fn ZoomAIRealtimeLLMService.voiced<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, event: std.json.Value) -> std.json.Value {
+    let .Some(pcm) = pipecat.context.base64_decode_loose(text_at(event, "delta")) else { return event.clone() }
+    let audio = std.mem.take(mut s.half)
+    audio.append_move(move pcm)
+    if audio.len() % 2 == 1 {
+        s.half = [audio[audio.len() - 1]]
+        audio.truncate(audio.len() - 1)
+    }
+    if s.voice_rate != ZOOM_PLAYBACK_RATE && !audio.is_empty() {
+        audio = match try s.voice.resample(audio.view_of(), s.voice_rate, ZOOM_PLAYBACK_RATE) {
+            .Ok(pcm) => move pcm,
+            .Err(_) => [],
+        }
+    }
+    pipecat.context.with_field(event, "delta", pipecat.openai_realtime.encode_audio(audio))
+}
+
+// The connection
+
+/// `text` with the session's tracking id, by which Zoom's support finds it.
+priv fn ZoomAIRealtimeLLMService.traced<H: pipecat.llm.ToolHandler>(s: ZoomAIRealtimeLLMService<H>, text: str) -> str { "$text (tracking_id=${s.inner.core.dialect.tracking_id})" }
+
+priv fn ZoomAIRealtimeLLMService.connect<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, mut ctx: pipecat.Ctx) {
+    if !s.inner.core.base.link.is_down() { return }
+    s.inner.core.dialect.tracking_id = "zoom_ai_community_pipecat_${uuid4(mut ctx)}"
+    s.inner.core.connect(mut ctx)
+}
+
+priv fn ZoomAIRealtimeLLMService.disconnect<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.retry_at = .None
+    s.retrying = .None
+    s.inner.core.disconnect(mut s.inner.sync, mut ctx)
+}
+
+priv fn ZoomAIRealtimeLLMService.on_open<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.retrying = .None
+    s.terminal = .Null
+    s.rejected = false
+    s.voice = pipecat.audio.SincStreamAudioResampler.new()
+    s.voice_rate = ZOOM_OUTPUT_RATE
+    s.half = []
+    s.inner.core.dialect.listen_configured = false
+    s.inner.core.dialect.configuring = false
+    s.inner.core.dialect.call_items = Map.new<str, str>()
+    s.inner.core.dialect.pending_create = .None
+    s.inner.core.base.connected(mut ctx)
+}
+
+/// The session is over, by an error or because the connection closed: get a new one unless that can't help.
+priv fn ZoomAIRealtimeLLMService.on_ended<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, why: str, mut ctx: pipecat.Ctx) {
+    let cut_short = s.inner.core.response_active
+    s.end_session(mut ctx)
+    s.inner.core.base.link.close(mut ctx)
+    if s.rejected { return }
+    if !s.terminal.is_null() && !is_truthy(field(s.terminal, "retryable")) { return s.give_up(why, mut ctx) }
+    s.warn(": Zoom Voice Agent session ended ($why); reconnecting")
+    s.inner.core.needs_setup = true
+    s.restore = true
+    // A reply the session ended in is asked for in the new one.
+    if cut_short { s.inner.core.run_when_ready = true }
+    s.retry(why, mut ctx)
+}
+
+priv fn ZoomAIRealtimeLLMService.retry<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, why: str, mut ctx: pipecat.Ctx) {
+    if s.reconnects >= ZOOM_MAX_RECONNECTS {
+        s.retrying = .None
+        return s.give_up("$why; reconnecting failed", mut ctx)
+    }
+    s.retry_at = .Some(ctx.now() + (ZOOM_BACKOFF_MS << s.reconnects) * 1_000_000)
+    s.reconnects += 1
+    s.retrying = .Some(why.clone())
+}
+
+priv fn ZoomAIRealtimeLLMService.give_up<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, why: str, mut ctx: pipecat.Ctx) {
+    let category: pipecat.ErrorCategory = if text_at(s.terminal, "type") == REFUSED_KEY { .Authentication } else { .Unknown }
+    s.inner.core.base.fail(s.traced("Zoom Voice Agent session ended: $why"), category, true, mut ctx)
+}
+
+/// Settle what the session left open. Ports `_end_session`.
+priv fn ZoomAIRealtimeLLMService.end_session<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.inner.core.ready = false
+    if s.inner.core.audio.take().is_some() { s.inner.core.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx) }
+    if s.inner.core.response_active || s.inner.core.responding { s.inner.core.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx) }
+    s.inner.core.responding = false
+    s.inner.core.base.out.stop_clocks(mut ctx)
+    s.inner.sync.session_ended()
+    s.inner.core.open_calls = std.Set.new<str>()
+    s.inner.core.pending_calls = Map.new<str, str>()
+    s.inner.core.added = std.Set.new<str>()
+    s.inner.core.response_active = false
+    s.inner.core.response_owed = false
+    s.inner.core.dialect.pending_create = .None
+    for id in move std.mem.take(mut s.inner.core.retrieving) { s.inner.core.note(.ItemMissing { id: move id, message: "Zoom Voice Agent session ended" }) }
+}
+
+// What the provider says
+
+/// The error that says Zoom's provider refused the application's own key. No new session would change it.
+const REFUSED_KEY: str = "invalid_connection_credentials"
+
+priv fn is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Str(s) => !s.is_empty(),
+        .Number { .. } => v.as_f64() != .Some(0.0),
+        .List { items } => items.len() != 0,
+        .Object { keys, .. } => keys.len() != 0,
+    }
+}
+
+priv fn or_empty(v: std.json.Value) -> std.json.Value { if v.is_object() { v.clone() } else { obj([]) } }
+
+/// Fill in what a response needs. Ports `_fill_response`.
+priv fn filled_response(event: std.json.Value) -> std.json.Value {
+    let response = field(event, "response")
+    if !response.is_object() { return event.clone() }
+    if text_at(response, "status") == "failed" && !is_truthy(field(response, "status_details")) {
+        response = pipecat.context.with_field(response, "status_details", obj([("error", obj([("message", .Str("Zoom Voice Agent response failed"))]))]))
+    }
+    let usage = field(response, "usage")
+    if !is_truthy(usage) { usage = obj([]) }
+    for name in ["input_token_details", "output_token_details"] { if usage.get_view(name).is_none() { usage = pipecat.context.with_field(usage, name, obj([])) } }
+    pipecat.context.with_field(event, "response", pipecat.context.with_field(response, "usage", usage))
+}
+
+/// Take a message of the Voice Agent's. Ports `_adapt` and the handlers the service overrides.
+priv fn ZoomAIRealtimeLLMService.on_text<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, text: str, mut ctx: pipecat.Ctx) {
+    let event = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return s.warn(" ignoring a message that is not JSON"),
+    }
+    if field(event, "payload").is_object() { event = field(event, "payload") }
+    let kind = text_at(event, "type")
+    match kind {
+        "error" => return s.on_error(event, mut ctx),
+        "conversation.item.created" => {
+            event = pipecat.context.with_field(event, "type", .Str("conversation.item.added"))
+            s.note_call_item(event)
+        },
+        "conversation.item.added" => s.note_call_item(event),
+        "session.updated" => {
+            if pipecat.openai_realtime.at_path(event, ["session", "speak", "format"]) is .Some(f) && pipecat.openai_realtime.whole_of(f, "rate") is .Some(rate) && rate > 0 && rate != s.voice_rate {
+                s.voice_rate = rate
+                s.voice = pipecat.audio.SincStreamAudioResampler.new()
+            }
+            return s.on_configured(event, mut ctx)
+        },
+        "response.created" | "response.done" => {
+            // A reply's audio never goes on into the next one.
+            s.half = []
+            s.voice.reset()
+            if kind == "response.created" { s.inner.core.dialect.pending_create = .None } else { event = filled_response(event) }
+            if kind == "response.done" && pipecat.openai_realtime.at_path(event, ["response", "status"]) is .Some(.Str(status)) && status == "completed" { s.reconnects = 0 }
+        },
+        "response.output_audio.done" => if s.voice_rate != ZOOM_PLAYBACK_RATE {
+            // The filter holds the last few milliseconds back.
+            let tail = s.voice.flush()
+            if tail.is_empty() { return }
+            event = pipecat.context.with_field(pipecat.context.with_field(event, "type", .Str("response.output_audio.delta")), "delta", pipecat.openai_realtime.encode_audio(tail))
+        },
+        "response.output_audio.delta" => event = s.voiced(event),
+        // A call without arguments may come with none at all, and still needs its result.
+        "response.function_call_arguments.done" => if std.text.trim(text_at(event, "arguments")).is_empty() { event = pipecat.context.with_field(event, "arguments", .Str("{}")) },
+        _ => {},
+    }
+    s.inner.core.on_message(event, mut s.inner.sync, mut ctx)
+}
+
+priv fn ZoomAIRealtimeLLMService.note_call_item<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, event: std.json.Value) {
+    let item = field(event, "item")
+    let (id, call) = (text_at(item, "id"), text_at(item, "call_id"))
+    if text_at(item, "type") == "function_call" && !id.is_empty() && !call.is_empty() { s.inner.core.dialect.call_items.insert(move call, move id) }
+}
+
+/// The session took its settings: give it back the conversation of the one before, and the audio that waited.
+priv fn ZoomAIRealtimeLLMService.on_configured<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, event: std.json.Value, mut ctx: pipecat.Ctx) {
+    s.inner.core.dialect.listen_configured = true
+    s.inner.core.dialect.configuring = false
+    if std.mem.replace(mut s.restore, false) && s.inner.core.needs_setup && s.inner.sync.current_context() is .Some(context) {
+        s.inner.core.send_context(context, mut s.inner.sync, mut ctx)
+        s.inner.core.needs_setup = false
+    }
+    s.inner.core.on_message(event, mut s.inner.sync, mut ctx)
+    let audio = std.mem.take(mut s.pending)
+    s.append_audio(audio, mut ctx)
+}
+
+priv fn ZoomAIRealtimeLLMService.on_error<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, move event: std.json.Value, mut ctx: pipecat.Ctx) {
+    let error = or_empty(field(event, "error"))
+    if error.get_view("type").is_none() { error = pipecat.context.with_field(error, "type", .Str("server_error")) }
+    if error.get_view("message").is_none() {
+        let code = field(error, "code")
+        error = pipecat.context.with_field(error, "message", .Str(if is_truthy(code) { pipecat.context.python_str(code) } else { "Zoom Voice Agent error" }))
+    }
+    let fatal = is_truthy(field(error, "fatal")) || text_at(error, "type") == REFUSED_KEY
+    if fatal { s.terminal = error.clone() }
+    else if text_at(error, "event_id").starts_with("rci_") {
+        // `retrieve_item` waits for this one.
+        error = pipecat.context.with_field(error, "code", .Str(NO_SUCH_ITEM))
+    }
+    else { return s.on_harmless_error(error, text_at(event, "event_id"), mut ctx) }
+    let code = text_at(error, "code")
+    if code == NO_SUCH_ITEM || pipecat.openai_realtime.RealtimeDialect.error_level(s.inner.core.dialect, code) != .Fatal {
+        return s.inner.core.on_message(pipecat.context.with_field(event, "error", error), mut s.inner.sync, mut ctx)
+    }
+    s.on_ended(text_at(error, "message"), mut ctx)
+}
+
+const NO_SUCH_ITEM: str = "item_retrieve_invalid_item_id"
+
+/// An error that the session survives. `event_id` is the event's own, which may name what it answers.
+priv fn ZoomAIRealtimeLLMService.on_harmless_error<H: pipecat.llm.ToolHandler>(mut s: ZoomAIRealtimeLLMService<H>, error: std.json.Value, event_id: str, mut ctx: pipecat.Ctx) {
+    let message = text_at(error, "message")
+    let lower = std.text.lower(message)
+    let busy = lower.contains("already has an active response")
+    if s.inner.core.dialect.pending_create is .Some(id) && (id == event_id || id == text_at(error, "event_id") || message.starts_with("invalid client event: response.") || busy) {
+        // No `response.done` follows a response that was refused.
+        s.inner.core.dialect.pending_create = .None
+        if busy {
+            s.inner.core.response_owed = true
+        } else {
+            s.inner.core.response_active = false
+            s.inner.core.base.out.stop_clocks(mut ctx)
+            s.inner.core.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+        }
+    }
+    if busy || lower.contains("no active response") { return }
+    if s.inner.core.dialect.configuring && text_at(error, "type") == "invalid_request_error" {
+        // The Voice Agent waits for other settings, which there are none of.
+        s.inner.core.dialect.configuring = false
+        s.rejected = true
+        s.inner.core.base.fail(s.traced("Zoom Voice Agent rejected the session settings: $message"), .InvalidRequest, pipecat.ErrorCategory.InvalidRequest.is_permanent(), mut ctx)
+        return s.on_ended("", mut ctx)
+    }
+    s.inner.core.base.fail(s.traced("Zoom Voice Agent error: $message"), .Unknown, false, mut ctx)
+}
+
+/// What Zoom says about a refused handshake.
+priv fn refusal_text(status: u64, body: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8(body) catch { std.Malformed { .. } => return .None }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    let message = field(v, "message")
+    if is_truthy(message) { .Some("Zoom refused the connection (HTTP $status): ${pipecat.context.python_str(message)}") } else { .None }
+}
+
+// The processor
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for ZoomAIRealtimeLLMService<H> {
+    fn name(s: ZoomAIRealtimeLLMService<H>) -> str { s.inner.core.base.name.clone() }
+
+    fn setup(mut s: ZoomAIRealtimeLLMService<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        let start = setup.start_frame()
+        s.inner.core.dialect.input_rate = start.audio_in_sample_rate
+        s.inner.core.prepare(start)
+        s.inner.core.base.set_up(setup, mut ctx)
+        s.connect(mut ctx)
+    }
+
+    fn process(mut s: ZoomAIRealtimeLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        match frame.kind {
+            .Start(f) => if s.inner.core.rates.is_none() { s.inner.core.dialect.input_rate = f.audio_in_sample_rate },
+            .LLMUpdateSettings(f) => {
+                // This service's settings aren't what the inner one makes of them, which has nothing else to do here.
+                let _ = s.inner.core.base.begin(frame, mut ctx)
+                if s.inner.core.base.delta_of(f) is .Some(delta) { s.update_settings(delta, mut ctx) }
+                let _ = s.inner.core.base.finish(s.inner.sync.on_frame(move frame, dir, mut s.inner.core, mut ctx), dir, pipecat.LLMServiceMetadataFrame {}, mut ctx)
+                return s.inner.settle_calls(from, mut ctx)
+            },
+            .InputAudioRaw(f) => {
+                s.hear(f.audio, f.sample_rate, mut ctx)
+                return s.inner.core.base.out.push(move frame, dir, mut ctx)
+            },
+            .UserAudioRaw(f) => {
+                s.hear(f.audio, f.sample_rate, mut ctx)
+                return s.inner.core.base.out.push(move frame, dir, mut ctx)
+            },
+            .End(_) | .Cancel(_) => {
+                s.retry_at = .None
+                s.retrying = .None
+            },
+            _ => {},
+        }
+        s.inner.process(move frame, dir, mut ctx)
+    }
+
+    fn on_io(mut s: ZoomAIRealtimeLLMService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let refusal: Option<str> = if event is .WsRefused { status, body, .. } { refusal_text(status, body) } else { .None }
+        let unreachable = event is .Failed { .. }
+        let .Some(what) = s.inner.core.base.link.on_io(move event) else { return }
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        match move what {
+            .Opened => s.on_open(mut ctx),
+            .Refused { message, category: by_status } => {
+                let category: pipecat.ErrorCategory = if unreachable { .Connectivity } else { by_status }
+                s.inner.core.base.fail(s.traced(refusal ?? "Unable to connect to the Zoom Voice Agent: $message"), category, category.is_permanent(), mut ctx)
+                s.inner.core.base.connected(mut ctx)
+                if s.retrying is .Some(why) { s.retry(why.clone(), mut ctx) }
+            },
+            .Text { text } => s.on_text(text, mut ctx),
+            // The protocol is text alone.
+            .Binary { .. } => {},
+            .Lost { message, clean } => {
+                let why = if text_at(s.terminal, "message") == "" { if clean { "connection closed" } else { message } } else { text_at(s.terminal, "message") }
+                s.on_ended(why, mut ctx)
+            },
+        }
+        s.inner.settle_calls_later(from, mut ctx)
+    }
+
+    fn on_timer(mut s: ZoomAIRealtimeLLMService<H>, mut ctx: pipecat.Ctx) {
+        if std.mem.replace(mut s.inner.core.reset_wanted, false) && !s.inner.core.base.stopped {
+            s.disconnect(mut ctx)
+            s.inner.core.needs_setup = true
+            s.connect(mut ctx)
+        }
+        if s.retry_at is .Some(at) && at <= ctx.now() {
+            s.retry_at = .None
+            s.connect(mut ctx)
+        }
+        s.inner.on_timer(mut ctx)
+    }
+
+    fn deadline(s: ZoomAIRealtimeLLMService<H>) -> Option<u64> { pipecat.earlier(s.inner.deadline(), s.retry_at) }
+}

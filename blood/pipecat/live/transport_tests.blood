@@ -1,0 +1,271 @@
+/// `pipecat.transports.WebsocketTransport` on real sockets: a Python client on the other end, as in
+/// `net_tests.blood`.
+namespace pipecat.live
+
+/// A bot on the phone. It answers 200 ms of speech with a second of its own, stops talking on the key 1,
+/// and on the pound key says goodbye and hangs up.
+priv struct Operator { heard: u64 = 0, loudest: i64 = 0, answered: bool = false }
+
+priv fn say(ms: u64) -> pipecat.FrameKind {
+    let audio: Vec<u8> = []
+    for i in 0..24 * ms { pipecat.audio.push_sample(mut audio, ((i % 97).to_i64() * 200 - 9_600).to_i16()) }
+    .TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate: 24_000, num_channels: 1 })
+}
+
+impl pipecat.Processor for Operator {
+    fn name(p: Operator) -> str { "Operator" }
+    fn process(mut p: Operator, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .InputAudioRaw(v) => {
+                assert v.sample_rate == 16_000
+                p.heard += v.audio.len() / 32
+                for i in 0..v.audio.len() / 2 { p.loudest = std.num.max(p.loudest, pipecat.audio.sample_at(v.audio.view_of(), i).to_i64()) }
+                if p.heard >= 180 && !p.answered {
+                    p.answered = true
+                    ctx.down(say(1_000))
+                }
+                return
+            },
+            .InputDTMF(v) => {
+                if v.button == .Some("1") { ctx.broadcast_interruption() } else {
+                    ctx.down(say(200))
+                    ctx.down(.TTSStopped(pipecat.TTSStoppedFrame {}))
+                    ctx.down(.End(pipecat.EndFrame {}))
+                }
+                return
+            },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: Operator, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Operator, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: Operator) -> Option<u64> { .None }
+}
+
+/// Audio both ways, and no silence at the end.
+priv fn duplex() -> pipecat.transports.TransportParams {
+    pipecat.transports.TransportParams { audio_in_enabled: true, audio_out_enabled: true, audio_out_end_silence_secs: 0 }
+}
+
+priv struct PhoneFault { message: str }
+
+priv fn phone(v: Visitor, api: u64) -> pipecat.transports.WebsocketTransport<pipecat.Node<Operator>, pipecat.serializers.TwilioSerializer, pipecat.transports.NoFilter, pipecat.transports.NoFilter, pipecat.transports.NoMixer> fails { PhoneFault } {
+    assert v.call.provider is .Twilio && v.call.data.from_number == .Some("+15550001")
+    // Hanging up is asked of a server here instead of Twilio's. It knows no calls.
+    let serializer = pipecat.serializers.TwilioSerializer.new(pipecat.serializers.TwilioOptions {
+        stream_sid: v.call.data.stream_id.clone() ?? "", call_sid: v.call.data.call_id.clone(), account_sid: .Some("AC1"), auth_token: .Some("t"),
+        base_url: .Some("http://127.0.0.1:$api"),
+    }) catch { e => fail PhoneFault { message: e.message } }
+    pipecat.transports.WebsocketTransport.new(
+        .Accepted { client: v.client }, pipecat.transports.WebsocketOptions {}, duplex(), move serializer, pipecat.transports.plain_media(), pipecat.Node.new(Operator {}),
+    ) catch { e => fail PhoneFault { message: e.message } }
+}
+
+/// Wait for a call and take it.
+priv fn pick_up(move r: Reception, api: u64) -> Runtime<pipecat.transports.WebsocketTransport<pipecat.Node<Operator>, pipecat.serializers.TwilioSerializer, pipecat.transports.NoFilter, pipecat.transports.NoFilter, pipecat.transports.NoMixer>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { PhoneFault } {
+    let visitor: Option<Visitor> = .None
+    let give_up = std.sys.Clock.now() + 10 * SECOND_NS
+    while visitor.is_none() && std.sys.Clock.now() < give_up { visitor = r.turn(SECOND_NS) catch { _ => .None } }
+    let .Some(v) = visitor else {
+        r.close()
+        fail PhoneFault { message: "nobody called" }
+    }
+    let made = try phone(v, api)
+    match move made {
+        .Ok(transport) => Runtime.adopt(pipecat.Pipeline.new(move transport), r.hand_over(v.client)),
+        .Err(e) => {
+            r.close()
+            fail e
+        },
+    }
+}
+
+test "a phone call over Twilio's protocol, from the ring to the hang-up" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let twilio = Peer.start()?
+        defer twilio.stop()
+        // The caller tries again until somebody listens.
+        let caller = spawn_peer(["client", "${twilio.port("refused")}", "twilio"])?
+        defer caller.abort()
+        let rt = pick_up(Reception.open("127.0.0.1:${twilio.port("refused")}", [], NetConfig {})?, twilio.port("http"))?
+        defer rt.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        rt.start(pipecat.Setup {})
+        assert rt.finish(dns, 20 * SECOND_NS)?
+        let report = client_report(mut caller)
+        // Chunks of 40 ms at 8 kHz; the first may lack what the resampler still holds.
+        assert report.get("sizes")?.encode() == "[320]"
+        // 240 ms on an idle machine. Without a pace it would be next to nothing.
+        assert (report.get("paced")?.as_u64() ?? 0) > 120
+        // Of the 17 chunks left when the caller pressed the key, most never came.
+        assert (report.get("late")?.as_u64() ?? 99) < 9
+        assert report.get("goodbye")?.as_u64() == .Some(1_600)
+        assert report.get("voices")?.encode() == "[true,true]"
+        assert report.get("closed")?.as_u64() == .Some(1000)
+        let operator = rt.pipeline.stage.nodes.second.first.inner
+        assert operator.loudest > 20_000
+        let said = rt.pipeline.stage.take_events()
+        assert said == [.Connected, .Answered { status: 404, body: b"no such path".to_vec() }]
+    }
+}
+
+priv struct TalkFault { message: str }
+
+/// An echo: what the peer says enters at one end and leaves at the other.
+priv fn parrot(move end: pipecat.transports.WebsocketEnd, move options: pipecat.transports.WebsocketOptions) -> Runtime<pipecat.transports.WebsocketTransport<pipecat.Node<Witness>, RawCodec, pipecat.transports.NoFilter, pipecat.transports.NoFilter, pipecat.transports.NoMixer>>
+    needs { std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock } fails { TalkFault } {
+    let t = pipecat.transports.WebsocketTransport.new(move end, move options, duplex(), RawCodec {}, pipecat.transports.plain_media(), pipecat.Node.new(Witness {})) catch { e => fail TalkFault { message: e.message } }
+    Runtime.new(pipecat.Pipeline.new(move t), NetConfig {}) catch { e => fail TalkFault { message: e.message } }
+}
+
+/// Take turns until the transport has reported `count` events more, and return them.
+priv fn listen_to(mut rt: Runtime<pipecat.transports.WebsocketTransport<pipecat.Node<Witness>, RawCodec, pipecat.transports.NoFilter, pipecat.transports.NoFilter, pipecat.transports.NoMixer>>, dns: Resolver, count: u64) -> Vec<pipecat.transports.WebsocketEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { NetError } {
+    let out = rt.pipeline.stage.take_events()
+    let give_up = std.sys.Clock.now() + 10 * SECOND_NS
+    while out.len() < count && std.sys.Clock.now() < give_up {
+        let _ = rt.turn(dns, SECOND_NS)?
+        out.append_move(rt.pipeline.stage.take_events())
+    }
+    out
+}
+
+test "a transport serves one client at a time and tells the last one that it goes away" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let rt = parrot(.Server { host: "localhost", port: 0 }, pipecat.transports.WebsocketOptions {})?
+        defer rt.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        rt.start(pipecat.Setup {})
+        let first = listen_to(mut rt, dns, 1)?
+        let port: u64 = if first[0] is .Ready { port } { port } else { 0 }
+        assert port > 0
+        let client = spawn_peer(["client", "$port", "two"])?
+        defer client.abort()
+        assert listen_to(mut rt, dns, 1)? == [.Connected]
+        rt.send(pipecat.Frame.new(.Text(pipecat.TextFrame { text: "hello" })), .Downstream)
+        // The refused client is not reported.
+        assert listen_to(mut rt, dns, 3)? == [.Disconnected, .Connected, .Disconnected]
+        assert client_report(mut client).encode() == r#"{"first":["hello","still here"],"second":1013,"third":["next"]}"#
+        assert rt.pipeline.stage.nodes.second.first.inner.connected == 2 && rt.pipeline.stage.nodes.second.first.inner.disconnected == 2
+        let last = spawn_peer(["client", "$port", "send", "last"])?
+        defer last.abort()
+        assert listen_to(mut rt, dns, 1)? == [.Connected]
+        // It hears nothing of the end before it has said something.
+        let give_up = std.sys.Clock.now() + 5 * SECOND_NS
+        let heard = false
+        while !heard && std.sys.Clock.now() < give_up {
+            let _ = rt.turn(dns, SECOND_NS)?
+            for f in move rt.pipeline.take_down() { heard = heard || f.kind is .Text(v) && v.text == "last" }
+        }
+        assert heard
+        rt.send(pipecat.Frame.new(.Text(pipecat.TextFrame { text: "bye" })), .Downstream)
+        rt.send(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream)
+        assert rt.finish(dns, 5 * SECOND_NS)?
+        let report = client_report(mut last)
+        assert texts(report) == ["last", "bye", "END 24000"]
+        assert report.get("closed")?.as_u64() == .Some(1001)
+        assert rt.pipeline.stage.take_events() == [.Disconnected]
+        assert rt.pipeline.stage.request_target() == "/"
+        let knock = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)
+        match move knock {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+test "a transport connects to a server before its pipeline starts" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let headers: Vec<pipecat.Header> = [pipecat.Header { name: "Authorization", value: "me" }]
+        let rt = parrot(.Client { uri: "ws://127.0.0.1:${peer.port("ws")}/headers" }, pipecat.transports.WebsocketOptions { additional_headers: move headers })?
+        defer rt.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        rt.start(pipecat.Setup {})
+        assert listen_to(mut rt, dns, 1)? == [.Connected]
+        // The greeting comes back from the echo at the other end, and so on.
+        let give_up = std.sys.Clock.now() + 5 * SECOND_NS
+        let heard: Vec<str> = []
+        while heard.len() < 3 && std.sys.Clock.now() < give_up {
+            let _ = rt.turn(dns, SECOND_NS)?
+            for f in move rt.pipeline.take_down() { if f.kind is .Text(v) { heard.push(v.text.clone()) } }
+        }
+        assert heard.len() >= 3 && heard[0].contains("\"auth\": \"me\"") && heard[2] == heard[0]
+        rt.send(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream)
+        assert rt.finish(dns, 5 * SECOND_NS)?
+        assert rt.pipeline.stage.take_events().is_empty()
+        let lost = parrot(.Client { uri: "ws://127.0.0.1:${peer.port("refused")}/" }, pipecat.transports.WebsocketOptions {})?
+        defer lost.close()
+        lost.start(pipecat.Setup {})
+        let said = listen_to(mut lost, dns, 1)?
+        assert said[0] is .Failed { message } && message.starts_with("could not connect to 127.0.0.1")
+        assert [f.kind.class_name() for f in lost.pipeline.take_up()] == ["ErrorFrame", "OutputTransportReadyFrame"]
+    }
+}
+
+test "a reception keeps to callers it knows, and leaves what they say to the call" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let place = "127.0.0.1:${peer.port("refused")}"
+        let start = r#"{"start":{"streamId":"s","callId":"c"}}"#
+        let odd = spawn_peer(["client", "${peer.port("refused")}", "send", "[1]"])?
+        defer odd.abort()
+        let desk = Reception.open(place, [], NetConfig {})?
+        // Until the client has come, and gone again.
+        let (known, limit) = (false, std.sys.Clock.now() + 20 * SECOND_NS)
+        while (desk.net.next_token <= 2 || desk.net.links.len_linear() > 1) && std.sys.Clock.now() < limit { known = known || (desk.turn(SECOND_NS) catch { e => {
+            desk.close()
+            fail e
+        } }).is_some() }
+        desk.close()
+        assert !known
+        assert client_report(mut odd).get("closed")?.as_u64() == .Some(1011)
+        let caller = spawn_peer(["client", "${peer.port("refused")}", "send", "{}", start, "one", "two"])?
+        defer caller.abort()
+        let visitor: Option<Visitor> = .None
+        let open = Reception.open(place, [], NetConfig {})?
+        let give_up = std.sys.Clock.now() + 5 * SECOND_NS
+        while visitor.is_none() && std.sys.Clock.now() < give_up { visitor = open.turn(SECOND_NS) catch { _ => .None } }
+        let client = if visitor is .Some(v) { v.client } else { 0 }
+        let rt = parrot_for(client, open.hand_over(client))?
+        defer rt.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        assert visitor is .Some(v) && v.call.provider is .Plivo && pipecat.live.header_value(v.headers, "Upgrade") == .Some("websocket")
+        rt.start(pipecat.Setup {})
+        let deadline = std.sys.Clock.now() + 10 * SECOND_NS
+        let heard: Vec<str> = []
+        while heard.len() < 2 && std.sys.Clock.now() < deadline {
+            let _ = rt.turn(dns, SECOND_NS)?
+            for f in move rt.pipeline.take_down() { if f.kind is .Text(v) { heard.push(v.text.clone()) } }
+        }
+        assert heard == ["one", "two"]
+        rt.send(pipecat.Frame.new(.Cancel(pipecat.CancelFrame {})), .Downstream)
+        assert rt.finish(dns, 5 * SECOND_NS)?
+        let report = client_report(mut caller)
+        assert texts(report) == ["one", "two", "CANCEL"] && report.get("closed")?.as_u64() == .Some(1000)
+    }
+}
+
+/// An echo for a client that is there already.
+priv fn parrot_for(client: u64, move net: Net) -> Runtime<pipecat.transports.WebsocketTransport<pipecat.Node<Witness>, RawCodec, pipecat.transports.NoFilter, pipecat.transports.NoFilter, pipecat.transports.NoMixer>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, tls.Tls } fails { TalkFault } {
+    let made = try pipecat.transports.WebsocketTransport.new(.Accepted { client }, pipecat.transports.WebsocketOptions {}, duplex(), RawCodec {}, pipecat.transports.plain_media(), pipecat.Node.new(Witness {}))
+    match move made {
+        .Ok(t) => Runtime.adopt(pipecat.Pipeline.new(move t), move net),
+        .Err(e) => {
+            net.close()
+            fail TalkFault { message: e.message }
+        },
+    }
+}

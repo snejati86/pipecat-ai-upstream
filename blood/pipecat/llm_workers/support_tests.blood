@@ -1,0 +1,168 @@
+/// What the tests of this area share: a runner to drive, a worker that listens, a processor that records, and an
+/// OpenAI-style LLM whose answers the test writes.
+namespace pipecat.llm_workers
+
+fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => .Null } }
+
+fn payload_of(text: str) -> std.json.Value { parsed(text) }
+
+fn map_value(m: Map<str, std.json.Value>) -> std.json.Value { pipecat.context.object_value([(k.clone(), m.lookup(k) ?? .Null) for k in m.keys()]) }
+
+/// Another worker of the session, which only listens and answers what the test tells it to.
+struct Listener { heard: Vec<pipecat.workers.BusMessage> = [], events: Vec<str> = [] }
+
+impl pipecat.workers.JobHandler for Listener {
+    fn on_job_request(mut s: Listener, request: pipecat.workers.JobRequest, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } { .Running }
+    fn overhear(mut s: Listener, message: pipecat.workers.BusMessage, mut core: pipecat.workers.WorkerCore) { s.heard.push(message.clone()) }
+    fn on_event(mut s: Listener, move event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) {
+        match event {
+            .Activated(args) => s.events.push("activated ${args.encode()}"),
+            .Deactivated => s.events.push("deactivated"),
+            .JobUpdate(news) => s.events.push("update ${news.data.encode()}"),
+            .JobCompleted(r) => s.events.push("completed ${map_value(r.responses).encode()}"),
+            .JobResponse(r) => s.events.push("${r.status.value()} ${r.response.encode()}"),
+            .Stopped => s.events.push("stopped"),
+            _ => {}
+        }
+    }
+}
+
+impl WorkerIo for Listener {}
+
+/// Passes every frame on and remembers those that are not audio.
+struct Recorder { label: str = "Recorder", frames: Vec<pipecat.Frame> = [], ways: Vec<pipecat.Direction> = [] }
+
+impl pipecat.Processor for Recorder {
+    fn name(p: Recorder) -> str { p.label.clone() }
+    fn process(mut p: Recorder, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if !(frame.kind is .Start(_) | .Metrics(_) | .PipelineFlush(_)) {
+            p.frames.push(frame.clone())
+            p.ways.push(dir)
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: Recorder, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Recorder, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: Recorder) -> Option<u64> { .None }
+}
+
+fn Recorder.classes(p: Recorder) -> str { std.text.join([f.kind.class_name() for f in p.frames], " ") }
+
+/// The text of every message in the frames that add messages.
+fn Recorder.appended(p: Recorder) -> str {
+    let out: Vec<str> = []
+    for f in p.frames {
+        if f.kind is .LLMMessagesAppend(m) {
+            for x in m.messages { out.push("${(x.get("content") catch { _ => .Null }).as_str() ?? ""}/${if m.run_llm is .Some(on) { "$on" } else { "-" }}") }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn recorder() -> Inlet<pipecat.Node<Recorder>> { inlet(pipecat.Node.new(Recorder {})) }
+
+/// A session of these workers that has started, with its clock at 0. It goes on when all have finished.
+fn started<T: Staff>(move staff: T) -> Session<T> fails { pipecat.workers.DuplicateRoute } {
+    let runner = pipecat.workers.WorkerRunner.new(.Some("runner"), pipecat.workers.WorkerBus.local(), 7, 1_700_000_000_000)
+    let s = Session.new(move runner, move staff)?
+    s.run(false)
+    s
+}
+
+/// A worker that listens.
+fn listener(name: str) -> Member<Listener> { member(pipecat.workers.WorkerOptions { name: name.clone() }, Listener {}) }
+
+fn Session.wait_ms<T: Staff>(mut s: Session<T>, ms: u64) { s.advance(ms * 1_000_000) }
+
+/// Send a message from worker `name`.
+fn Session.post<T: Staff>(mut s: Session<T>, name: str, target: Option<str>, body: pipecat.workers.BusBody) {
+    let m = pipecat.workers.BusMessage.broadcast(name, body.clone())
+    m.target = target.clone()
+    let _ = s.with_core(name, { mut _staff, mut core, move m => core.send_bus_message(m) }, move m)
+}
+
+// The LLM
+
+fn openai() -> pipecat.llm.LLMService<pipecat.llm.OpenAIDialect, WorkerTools> {
+    pipecat.llm.LLMService.new(pipecat.llm.OpenAIDialect { api_key: "k" }, WorkerTools {}, pipecat.llm.openai_settings("m"), pipecat.llm.ServiceOptions {})
+}
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in fields { o.push(k, v.clone()) }
+    o.finish()
+}
+
+fn text_event(text: str) -> str { object([("choices", pipecat.context.list_value([object([("delta", object([("content", .Str(text.clone()))]))])]))]).encode() }
+
+fn call_event(index: u64, id: str, name: str, arguments: str) -> str {
+    let function = object([("name", .Str(name.clone())), ("arguments", .Str(arguments.clone()))])
+    let call = object([("index", std.json.Value.from_u64(index)), ("id", .Str(id.clone())), ("function", function)])
+    object([("choices", pipecat.context.list_value([object([("delta", object([("tool_calls", pipecat.context.list_value([call]))]))])]))]).encode()
+}
+
+/// A request to the model: the worker, the operation, and the messages and tools it had.
+struct Asked { worker: str, node: u64, op: u64, body: std.json.Value }
+
+fn Asked.messages(a: Asked) -> str { (a.body.get("messages") catch { _ => .Null }).encode() }
+
+/// The requests made to the model since the last call.
+fn Session.take_asked<T: Staff>(mut s: Session<T>) -> Vec<Asked> {
+    let out: Vec<Asked> = []
+    for (worker, r) in move s.take_io() {
+        if r.command is .Http { op, request, .. } {
+            out.push(Asked { worker: worker.clone(), node: r.node, op, body: parsed(std.text.from_utf8_lossy(request.body)) })
+        }
+    }
+    out
+}
+
+/// Answer a request with `events`, each the JSON of one.
+fn Session.answer<T: Staff>(mut s: Session<T>, asked: Asked, events: Vec<str>) {
+    s.deliver(asked.worker, asked.node, .HttpHead { op: asked.op, status: 200, headers: [] })
+    for e in events { s.deliver(asked.worker, asked.node, .HttpChunk { op: asked.op, data: std.bytes.of_str("data: $e\n\n") }) }
+    s.deliver(asked.worker, asked.node, .HttpChunk { op: asked.op, data: std.bytes.of_str("data: [DONE]\n\n") })
+}
+
+/// Answer the only request there is, and return its messages.
+fn Session.answer_next<T: Staff>(mut s: Session<T>, events: Vec<str>) -> str {
+    let asked = s.take_asked()
+    if asked.len() != 1 { return "${asked.len()} requests" }
+    s.answer(asked[0], events)
+    asked[0].messages()
+}
+
+/// An app whose tools the tests steer: `quick` answers at once, `slow` and `background` when told to, `broken` fails,
+/// and `report` has a backend say something.
+struct Bench { calls: Vec<str> = [], cancelled: Vec<str> = [], queues: Vec<str> = [] }
+
+fn bench_schema(name: str) -> pipecat.ToolSchema { pipecat.ToolSchema { name: name.clone(), description: "d", properties: std.json.object().finish() } }
+
+fn bench_tools() -> Vec<WorkerTool> {
+    [
+        tool(bench_schema("quick"), true, .None), tool(bench_schema("slow"), true, .None), tool(bench_schema("background"), false, .None),
+        tool(bench_schema("broken"), true, .None), tool(bench_schema("report"), true, .None),
+    ]
+}
+
+impl WorkerApp for Bench {
+    fn tools(b: Bench) -> Vec<WorkerTool> { bench_tools() }
+    fn on_tool(mut b: Bench, call: pipecat.FunctionCall, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.llm.ToolOutcome {
+        b.calls.push("${call.tool_call_id} ${desk.tool_call_active()}")
+        for text in b.queues { desk.queue(speak("${call.tool_call_id}: $text")) }
+        match call.function_name {
+            "quick" => .Result(parsed("{\"temp\":62}")),
+            "broken" => .Failed("the tool broke"),
+            "report" => {
+                desk.send_output(BackendOutput { text: "Halfway there." }, false)
+                desk.send_output(BackendOutput { text: "shaped" }, true)
+                .Result(.Str("told"))
+            }
+            _ => .Pending
+        }
+    }
+    fn on_tool_cancelled(mut b: Bench, tool_call_id: str, mut desk: Desk, mut core: pipecat.workers.WorkerCore) { b.cancelled.push(tool_call_id.clone()) }
+}
+
+/// A note in the conversation that runs nothing.
+fn speak(text: str) -> pipecat.FrameKind { .LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [pipecat.context.text_message("developer", text)], run_llm: .Some(false) }) }

@@ -1,0 +1,489 @@
+/// Ultravox Realtime, a model that hears speech and answers with speech or text. Ports `services/ultravox/llm.py`.
+///
+/// The provider holds the conversation from the start of a call and decides by itself when to answer, so a context
+/// starts nothing. What the pipeline adds to its context goes into the call as text of the user's.
+namespace pipecat.realtime_more
+
+/// The rate of the audio in both directions.
+pub const ULTRAVOX_SAMPLE_RATE: u64 = 48000
+const ULTRAVOX_API: str = "https://api.ultravox.ai/api"
+
+/// Answers the call of an asynchronous function at once, since the conversation stands still until it is answered.
+const ASYNC_TOOL_STARTED: str = "The actual result for this tool call is not yet ready. A follow-up message will arrive shortly with the actual result. In the meantime, keep the conversation going naturally."
+
+/// What the model gives out. Ports the `output_medium` of the parameters.
+@derive(Copy, Eq, Show) pub enum OutputMedium { Text, Voice }
+
+/// How the service gets into a call.
+pub enum UltravoxParams {
+    /// Make a call with an agent set up at Ultravox. Without `max_duration_secs` the agent's own limit holds.
+    /// `extra` holds more fields of the request. Ports `AgentInputParams`.
+    Agent {
+        api_key: str, agent_id: str, template_context: std.json.Value = .Null, metadata: std.json.Value = .Null,
+        output_medium: Option<OutputMedium> = .None, max_duration_secs: Option<f64> = .None, extra: std.json.Value = .Null,
+    },
+    /// Make a call of its own kind. Ports `OneShotInputParams`.
+    OneShot {
+        api_key: str, system_prompt: Option<str> = .None, temperature: f64 = 0.0, model: Option<str> = .None, voice: Option<str> = .None,
+        metadata: std.json.Value = .Null, output_medium: Option<OutputMedium> = .None, max_duration_secs: f64 = 3600.0,
+        extra: std.json.Value = .Null,
+    },
+    /// Join a call that exists. Ports `JoinUrlInputParams`.
+    JoinUrl { url: str },
+}
+
+/// Why the parameters of a call can't be used.
+@derive(Eq, Show) pub struct UltravoxError { pub message: str }
+
+/// Construction options besides the parameters and settings.
+pub struct UltravoxOptions {
+    pub name: str = "UltravoxRealtimeLLMService",
+    /// The tools of a one-shot call. Another kind of call doesn't take any.
+    pub one_shot_tools: Vec<pipecat.ToolSchema> = [],
+    pub service: pipecat.llm.ServiceOptions = pipecat.llm.ServiceOptions {},
+}
+
+/// What a service being connected waits for.
+@derive(Copy, Eq, Show) priv enum Answering { Nothing, Text, Voice }
+
+/// The Ultravox service. `H` runs the functions the model calls.
+///
+/// It makes and joins its call during pipeline setup. Transcripts of the user go upstream. The provider tells of no
+/// turns; `LLMContextAggregatorPair` knows what to make of that.
+pub struct UltravoxLLMService<H> {
+    pub base: pipecat.openai_realtime.RealtimeBase<H>,
+    priv params: UltravoxParams,
+    priv tools: Vec<pipecat.ToolSchema> = [],
+    priv sync: pipecat.context.RealtimeContextSync,
+    /// The request that makes the call.
+    priv request: Exchange = Exchange {},
+    priv answering: Answering = .Nothing,
+    priv last_user: str = "",
+    priv audio: pipecat.openai_realtime.UserAudio = pipecat.openai_realtime.UserAudio.new(),
+    /// Calls answered with `ASYNC_TOOL_STARTED`. Their results go in as text.
+    priv started: std.Set<str> = std.Set.new<str>(),
+    /// Texts the context records by itself, whose transcripts have yet to come back.
+    priv recorded: Vec<str> = [],
+    priv warned_no_turns: bool = false,
+}
+
+priv fn check_duration(secs: f64) fails { UltravoxError } {
+    if !(secs >= 10.0 && secs <= 3600.0) { fail UltravoxError { message: "max_duration must be from 10 seconds to 1 hour" } }
+}
+
+/// A UUID as Python writes it, or `.None` for what its `UUID` refuses.
+priv fn canonical_uuid(s: str) -> Option<str> {
+    let bare = std.text.replace(std.text.replace(std.text.replace(s, "urn:", ""), "uuid:", ""), "-", "")
+    if bare.starts_with("{") || bare.ends_with("}") { bare = std.text.replace(std.text.replace(bare, "{", ""), "}", "") }
+    if bare.len() != 32 { return .None }
+    for b in std.bytes.of_str(bare).view_of() { if !(b >= 48 && b <= 57 || b >= 97 && b <= 102 || b >= 65 && b <= 70) { return .None } }
+    let hex = std.text.lower(bare)
+    .Some("${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}")
+}
+
+/// The parameters with their ids as the API wants them.
+priv fn checked(move params: UltravoxParams) -> UltravoxParams fails { UltravoxError } {
+    match move params {
+        .Agent { api_key, agent_id, template_context, metadata, output_medium, max_duration_secs, extra } => {
+            let .Some(id) = canonical_uuid(agent_id) else { fail UltravoxError { message: "agent_id is not a UUID" } }
+            if max_duration_secs is .Some(secs) { check_duration(secs)? }
+            .Agent { api_key, agent_id: id, template_context, metadata, output_medium, max_duration_secs, extra }
+        },
+        .OneShot { api_key, system_prompt, temperature, model, voice, metadata, output_medium, max_duration_secs, extra } => {
+            if !(temperature >= 0.0 && temperature <= 1.0) { fail UltravoxError { message: "temperature must be from 0 to 1" } }
+            check_duration(max_duration_secs)?
+            let known: Option<str> = .None
+            if voice is .Some(v) {
+                known = canonical_uuid(v)
+                if known.is_none() { fail UltravoxError { message: "voice is not a UUID" } }
+            }
+            .OneShot { api_key, system_prompt, temperature, model, voice: known, metadata, output_medium, max_duration_secs, extra }
+        },
+        .JoinUrl { url } => .JoinUrl { url },
+    }
+}
+
+/// `settings` are an `UltravoxRealtimeLLMSettings` as JSON. Only `output_medium` (`voice` or `text`) does anything, and
+/// only as an update.
+pub fn UltravoxLLMService.new<H: pipecat.llm.ToolHandler>(move params: UltravoxParams, move handler: H, settings: std.json.Value, move options: UltravoxOptions) -> UltravoxLLMService<H> fails { UltravoxError } {
+    let initial = realtime_settings()
+    initial.set("output_medium", .Null)
+    let _ = initial.apply_update(pipecat.llm.LLMSettings.from_json(settings))
+    let known = checked(move params)?
+    let base = pipecat.openai_realtime.RealtimeBase.new(options.name, move handler, move initial, options.service)
+    base.out.watch_calls()
+    let tools = move options.one_shot_tools
+    if !tools.is_empty() && !(known is .OneShot { .. }) {
+        base.warnings.push("one_shot_selected_tools may only be set when using OneShotInputParams; ignoring.")
+        tools = []
+    }
+    UltravoxLLMService<H> { base: move base, params: move known, tools: move tools, sync: ultravox_sync(options.name) }
+}
+
+/// The settings every LLM service starts from, none of them given.
+fn realtime_settings() -> pipecat.llm.LLMSettings {
+    let s = pipecat.llm.LLMSettings.from_json(.Null)
+    for name in ["model", "system_instruction", "temperature", "max_tokens", "top_p", "top_k", "frequency_penalty", "presence_penalty", "seed"] { s.set(name, .Null) }
+    s.set("filter_incomplete_user_turns", .Bool(false))
+    s.set("user_turn_completion_config", .Null)
+    s
+}
+
+priv fn ultravox_sync(name: str) -> pipecat.context.RealtimeContextSync {
+    pipecat.context.RealtimeContextSync.new(name, pipecat.context.SyncOptions {
+        function_call_results_trigger_response: true, can_delete: false, can_insert: false, cannot_add_roles: ["assistant"],
+    })
+}
+
+/// Let the model call `name`. Its definition is the agent's, or one of `one_shot_tools`.
+pub fn UltravoxLLMService.register_function<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.base.calls.register(.Some(name.clone()), options)?
+}
+
+/// Send every call that no registered name matches to the handler.
+pub fn UltravoxLLMService.register_catch_all<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.base.calls.register(.None, options)?
+}
+
+/// Report the result of a pending call, or its failure. It takes effect when the pipeline next runs timers.
+pub fn UltravoxLLMService.resolve_call<H: pipecat.llm.ToolHandler>(
+    mut s: UltravoxLLMService<H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str>,
+) { s.base.calls.queue_report(id, value, properties, error) }
+
+/// What the application should know, for its log, since the last time.
+pub fn UltravoxLLMService.take_warnings<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>) -> Vec<str> {
+    let out = std.mem.take(mut s.base.warnings)
+    out.append_move(std.mem.take(mut s.sync.warnings))
+    out
+}
+
+// Connecting
+
+priv fn medium_name(m: OutputMedium) -> str { match m { .Text => "MESSAGE_MEDIUM_TEXT", .Voice => "MESSAGE_MEDIUM_VOICE" } }
+priv fn duration_text(secs: f64) -> str { "${std.text.fmt_f64_fixed(secs, 6)}s" }
+priv fn mapping(v: std.json.Value) -> std.json.Value { if v.is_null() { object([]) } else { v.clone() } }
+
+priv fn server_medium() -> std.json.Value {
+    object([("serverWebSocket", object([("inputSampleRate", std.json.Value.from_u64(ULTRAVOX_SAMPLE_RATE))]))])
+}
+
+/// A tool in the form the API takes. Ports `_to_selected_tools`.
+priv fn selected_tool(t: pipecat.ToolSchema) -> std.json.Value {
+    let parameters: Vec<std.json.Value> = []
+    if t.properties is .Object { keys, values } {
+        for i in 0..keys.len() {
+            parameters.push(object([
+                ("name", text(keys[i])), ("location", .Str("PARAMETER_LOCATION_BODY")), ("schema", values[i].clone()), ("required", .Bool(t.required.contains(keys[i]))),
+            ]))
+        }
+    }
+    object([("temporaryTool", object([
+        ("modelToolName", text(t.name)), ("description", text(t.description)), ("dynamicParameters", list(move parameters)), ("client", object([])),
+    ]))])
+}
+
+/// The request that makes the call, `.None` when there is one to join. Ports `_start_agent_call` and `_start_one_shot_call`.
+fn call_request(params: UltravoxParams, tools: Vec<pipecat.ToolSchema>) -> Option<pipecat.HttpRequest> {
+    let (url, key, body) = match params {
+        .JoinUrl { .. } => return .None,
+        .Agent { api_key, agent_id, template_context, metadata, output_medium, max_duration_secs, extra } => {
+            let fields: Vec<(str, std.json.Value)> = [("templateContext", mapping(template_context)), ("metadata", mapping(metadata)), ("medium", server_medium())]
+            if output_medium is .Some(m) { fields.push(("initialOutputMedium", .Str(medium_name(m)))) }
+            if max_duration_secs is .Some(secs) { fields.push(("maxDuration", .Str(duration_text(secs)))) }
+            ("$ULTRAVOX_API/agents/$agent_id/calls", api_key.clone(), pipecat.context.merged(object(move fields), extra))
+        },
+        .OneShot { api_key, system_prompt, temperature, model, voice, metadata, output_medium, max_duration_secs, extra } => {
+            let fields: Vec<(str, std.json.Value)> = [
+                ("systemPrompt", text_or_null(system_prompt)), ("temperature", std.json.Value.from_f64(temperature)), ("model", text_or_null(model)),
+                ("voice", text_or_null(voice)), ("metadata", mapping(metadata)), ("maxDuration", .Str(duration_text(max_duration_secs))),
+                ("selectedTools", list([selected_tool(t) for t in tools])), ("medium", server_medium()),
+            ]
+            if output_medium is .Some(m) { fields.push(("initialOutputMedium", .Str(medium_name(m)))) }
+            ("$ULTRAVOX_API/calls", api_key.clone(), pipecat.context.merged(object(move fields), extra))
+        },
+    }
+    .Some(pipecat.HttpRequest {
+        url, headers: [pipecat.Header { name: "X-Api-Key", value: key }, pipecat.Header { name: "Content-Type", value: "application/json" }],
+        body: std.bytes.of_str(pipecat.context.json_dumps(body, true)),
+    })
+}
+
+priv fn UltravoxLLMService.connect<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, mut ctx: pipecat.Ctx) {
+    match s.params {
+        .JoinUrl { url } => s.join(url, mut ctx),
+        _ => if call_request(s.params, s.tools) is .Some(r) { s.request.start(r, mut ctx) },
+    }
+}
+
+priv fn UltravoxLLMService.join<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, url: str, mut ctx: pipecat.Ctx) {
+    s.base.link.dial(pipecat.openai_realtime.RealtimeEndpoint { url: url.clone() }, mut ctx)
+}
+
+priv fn UltravoxLLMService.refused<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, why: str, category: pipecat.ErrorCategory, mut ctx: pipecat.Ctx) {
+    s.base.warn("failed to connect: $why")
+    s.base.fail("Failed to connect to Ultravox", category, true, mut ctx)
+    s.base.connected(mut ctx)
+}
+
+priv fn UltravoxLLMService.call_made<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, status: u64, body: str, mut ctx: pipecat.Ctx) {
+    if status != 201 { return s.refused("Ultravox API error $status: $body", .Unknown, mut ctx) }
+    match str_at(parse(body), "joinUrl") {
+        .Some(url) => s.join(url, mut ctx),
+        .None => s.refused("the API returned no joinUrl", .Unknown, mut ctx),
+    }
+}
+
+/// Ports `_disconnect`.
+priv fn UltravoxLLMService.disconnect<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.request.abandon(mut ctx)
+    s.base.link.close(mut ctx)
+    s.sync.session_ended()
+    s.started = std.Set.new<str>()
+    s.recorded = []
+}
+
+// Sending
+
+/// Whether a send went through. One on a connection that was lost is an error, and one without any is nothing.
+priv fn UltravoxLLMService.sent<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, done: bool, mut ctx: pipecat.Ctx) {
+    if done || s.base.link.lost().is_none() { return }
+    s.base.fail("Ultravox websocket send error", .Unknown, true, mut ctx)
+}
+
+priv fn UltravoxLLMService.send<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, message: std.json.Value, mut ctx: pipecat.Ctx) {
+    let done = s.base.link.send(message, mut ctx)
+    s.sent(done, mut ctx)
+}
+
+/// Send text as the user's. `urgency` is `soon` for something to answer and `later` for something to know; without it
+/// the provider decides. `recorded` is whether the context gets the text by another way than its transcript.
+priv fn UltravoxLLMService.send_text<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, t: str, urgency: Option<str>, recorded: bool, mut ctx: pipecat.Ctx) {
+    if s.base.link.is_down() { return }
+    if recorded { s.recorded.push(t.clone()) }
+    let fields: Vec<(str, std.json.Value)> = [("type", .Str("user_text_message")), ("text", text(t))]
+    if urgency is .Some(u) { fields.push(("urgency", text(u))) }
+    s.send(object(move fields), mut ctx)
+}
+
+priv fn UltravoxLLMService.send_tool_result<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, id: str, result: str, mut ctx: pipecat.Ctx) {
+    s.send(object([("type", .Str("client_tool_result")), ("invocationId", text(id)), ("result", text(result))]), mut ctx)
+}
+
+/// Send a call's last result: as text if the call was answered when it started. Ports `_send_final_tool_result`.
+priv fn UltravoxLLMService.settle_call<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, id: str, result: str, mut ctx: pipecat.Ctx) {
+    if s.started.contains(id) { return s.send_text("[Async tool result for tool_call_id=$id] $result", .None, true, mut ctx) }
+    s.send_tool_result(id, result, mut ctx)
+}
+
+priv fn UltravoxLLMService.set_output_medium<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, mut ctx: pipecat.Ctx) {
+    let given = s.base.settings.get("output_medium") ?? std.json.Value.Null
+    let medium = if given.as_str_view() is .Some(m) { std.text.lower(m) } else { "" }
+    if medium == "audio" { medium = "voice" }
+    if medium != "voice" && medium != "text" { return s.base.warnings.push("Unsupported Ultravox output medium: ${pipecat.context.python_str(given)}") }
+    s.send(object([("type", .Str("set_output_medium")), ("medium", .Str(medium))]), mut ctx)
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.context.SyncTarget for UltravoxLLMService<H> {
+    fn seed_session(mut s: UltravoxLLMService<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {}
+    fn append_messages(mut s: UltravoxLLMService<H>, messages: Vec<pipecat.context.SyncMessage>, run_llm: Option<bool>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        let urgency = if run_llm == .Some(true) { "soon" } else { "later" }
+        for m in messages {
+            let t = pipecat.context.message_text(m.value)
+            if !t.is_empty() { s.send_text(t, .Some(urgency.clone()), true, mut ctx) }
+        }
+    }
+    fn send_result(mut s: UltravoxLLMService<H>, result: pipecat.context.SyncResult, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        if result.is_final { return s.settle_call(result.tool_call_id, result.result, mut ctx) }
+        let t = "[Async tool progress for tool_call_id=${result.tool_call_id}, still running] ${result.result}"
+        s.send_text(t, .Some(if result.run_llm { "soon" } else { "later" }), true, mut ctx)
+    }
+    fn cancel_call(mut s: UltravoxLLMService<H>, tool_call_id: str, run_llm: bool, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        // The model answers any result, and nobody asked for an answer after an interruption.
+        if run_llm { s.settle_call(tool_call_id, "CANCELLED", mut ctx) }
+    }
+    fn request_response(mut s: UltravoxLLMService<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {}
+}
+
+priv fn UltravoxLLMService.lend_sync<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>) -> pipecat.context.RealtimeContextSync { std.mem.replace(mut s.sync, ultravox_sync(s.base.name)) }
+
+/// Start the calls that may run, and tell the provider what became of calls.
+priv fn UltravoxLLMService.settle<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.base.start_calls(mut ctx)
+    let news = s.base.out.take_call_news()
+    if news.is_empty() { return }
+    let sync = s.lend_sync()
+    for kind in news { sync.on_pushed(kind, true, mut s, mut ctx) }
+    s.sync = move sync
+}
+
+priv fn UltravoxLLMService.hear<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, audio: Vec<u8>, rate: u64, user: str, mut ctx: pipecat.Ctx) {
+    if s.base.link.is_down() { return }
+    s.last_user = user.clone()
+    let pcm = s.audio.take(audio, rate, ULTRAVOX_SAMPLE_RATE)
+    let done = s.base.link.send_binary(move pcm, mut ctx)
+    s.sent(done, mut ctx)
+}
+
+// Receiving
+
+/// The first of an answer. Reports how long it took to come.
+priv fn UltravoxLLMService.answer_starts<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, how: Answering, mut ctx: pipecat.Ctx) {
+    if s.answering != .Nothing { return }
+    s.base.out.start_processing(ctx.now())
+    s.base.out.stop_ttfb(mut ctx)
+    s.base.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx)
+    if how == .Voice { s.base.out.down(.TTSStarted(pipecat.TTSStartedFrame {}), mut ctx) }
+    s.answering = how
+}
+
+priv fn UltravoxLLMService.answer_ends<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.base.out.stop_processing(mut ctx)
+    if s.answering == .Voice { s.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx) }
+    s.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+    s.answering = .Nothing
+}
+
+priv fn UltravoxLLMService.on_message<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, message: str, mut ctx: pipecat.Ctx) {
+    let data = parse(message)
+    if !data.is_object() { return s.base.fail("Ultravox websocket receive error", .Unknown, true, mut ctx) }
+    match str_at(data, "type") ?? "" {
+        "state" => if s.answering != .Nothing && str_at(data, "state") != .Some("speaking") { s.answer_ends(mut ctx) },
+        // The user interrupted the bot. The state that follows ends the answer.
+        "playback_clear_buffer" => {
+            s.base.out.stop_clocks(mut ctx)
+            s.base.out.broadcast_interruption(mut ctx)
+        },
+        "client_tool_invocation" => s.on_tool(data, mut ctx),
+        "transcript" => match str_at(data, "role") ?? "" {
+            "user" => {
+                if !pipecat.context.python_truth(field(data, "final")) {
+                    return s.base.warnings.push("Unexpected non-final user transcript from Ultravox Realtime; ignoring.")
+                }
+                s.on_user_transcript(str_at(data, "text") ?? "", mut ctx)
+            },
+            "agent" => s.on_agent_transcript(data, mut ctx),
+            _ => {},
+        },
+        _ => {},
+    }
+}
+
+priv fn UltravoxLLMService.on_tool<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, data: std.json.Value, mut ctx: pipecat.Ctx) {
+    let (name, id) = (str_at(data, "toolName") ?? "", str_at(data, "invocationId") ?? "")
+    if s.base.calls.is_async(name) && !s.started.contains(id) {
+        s.send_tool_result(id, ASYNC_TOOL_STARTED, mut ctx)
+        let _ = s.started.insert(id.clone())
+    }
+    s.base.calls.request([pipecat.FunctionCall { function_name: move name, tool_call_id: move id, arguments: field(data, "parameters") }], mut s.base.out, mut ctx)
+}
+
+/// The provider reports every text it was sent as the user's, too. What the context has already is left out.
+priv fn UltravoxLLMService.on_user_transcript<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, t: str, mut ctx: pipecat.Ctx) {
+    if pull(mut s.recorded, { r => r == t }).is_some() { return }
+    let f = pipecat.TranscriptionFrame { text: t.clone(), user_id: s.last_user.clone(), timestamp: pipecat.stt.iso_time(ctx), result: text(t) }
+    s.base.out.push(pipecat.Frame.new(.Transcription(move f)), .Upstream, mut ctx)
+}
+
+/// Ports `_handle_agent_transcript`. A transcript comes whole in `text`, or in pieces in `delta`.
+priv fn UltravoxLLMService.on_agent_transcript<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>, data: std.json.Value, mut ctx: pipecat.Ctx) {
+    let whole = str_at(data, "text") ?? ""
+    let delta = str_at(data, "delta") ?? ""
+    let transcript = if whole.is_empty() { delta.clone() } else { move whole }
+    let last = pipecat.context.python_truth(field(data, "final"))
+    match str_at(data, "medium") ?? "" {
+        "voice" => {
+            if !transcript.is_empty() && !last { s.base.out.down(.LLMText(pipecat.LLMTextFrame { text: move transcript, append_to_context: false }), mut ctx) }
+            if !delta.is_empty() {
+                s.base.out.down(.TTSText(pipecat.TTSTextFrame { text: move delta, text_type: "word", includes_inter_frame_spaces: true }), mut ctx)
+            }
+        },
+        "text" => {
+            if last {
+                s.base.out.stop_processing(mut ctx)
+                s.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+                s.answering = .Nothing
+            } else if !transcript.is_empty() {
+                s.answer_starts(.Text, mut ctx)
+                s.base.out.down(.LLMText(pipecat.LLMTextFrame { text: move transcript }), mut ctx)
+            }
+        },
+        _ => {},
+    }
+}
+
+// The processor
+
+/// Say once that a realtime service leaves turns to others. Ports `_warn_if_realtime_service_emits_no_turn_frames`.
+priv fn UltravoxLLMService.metadata<H: pipecat.llm.ToolHandler>(mut s: UltravoxLLMService<H>) -> pipecat.LLMServiceMetadataFrame {
+    if !std.mem.replace(mut s.warned_no_turns, true) {
+        s.base.warn("is not emitting turn frames (UserStartedSpeakingFrame/UserStoppedSpeakingFrame): other processors, such as RTVI, may expect them. Local voice activity detection in the user aggregator makes them, approximately.")
+    }
+    pipecat.LLMServiceMetadataFrame { service_name: s.base.name.clone(), kind: .Some("realtime") }
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for UltravoxLLMService<H> {
+    fn name(s: UltravoxLLMService<H>) -> str { s.base.name.clone() }
+
+    fn setup(mut s: UltravoxLLMService<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.base.set_up(setup, mut ctx)
+        s.connect(mut ctx)
+    }
+
+    fn process(mut s: UltravoxLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if s.base.begin(frame, mut ctx) == .Consumed { return s.settle(mut ctx) }
+        let sync = s.lend_sync()
+        frame = sync.on_frame(move frame, dir, mut s, mut ctx)
+        s.sync = move sync
+        match frame.kind {
+            .LLMContext(_) => return s.settle(mut ctx),
+            .LLMUpdateSettings(f) => if s.base.delta_of(f) is .Some(delta) {
+                let changed = s.base.settings.apply_update(pipecat.llm.LLMSettings.from_json(delta))
+                if !changed.is_empty() { s.base.settings_changed() }
+                if changed.contains("output_medium") { s.set_output_medium(mut ctx) }
+                s.base.warn_unhandled([n.clone() for n in changed if n != "output_medium"])
+            },
+            .InputTextRaw(f) => s.send_text(f.text, .None, false, mut ctx),
+            .InputAudioRaw(f) => s.hear(f.audio, f.sample_rate, "", mut ctx),
+            .UserAudioRaw(f) => s.hear(f.audio, f.sample_rate, f.user_id, mut ctx),
+            .VADUserStoppedSpeaking(f) => if f.stop_secs != 0.0 { s.base.out.start_ttfb(monotonic(f.timestamp - f.stop_secs, ctx)) },
+            .End(_) | .Cancel(_) => s.disconnect(mut ctx),
+            _ => {},
+        }
+        if s.base.finish(move frame, dir, s.metadata(), mut ctx) == .Connect { s.connect(mut ctx) }
+        s.settle(mut ctx)
+    }
+
+    fn on_io(mut s: UltravoxLLMService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if s.request.owns(event.op()) {
+            match move s.request.on_io(move event) {
+                .Pending => {},
+                .Response { status, body } => s.call_made(status, body, mut ctx),
+                .Failed { message } => s.refused(message, .Connectivity, mut ctx),
+            }
+            return
+        }
+        let .Some(what) = s.base.link.on_io(move event) else { return }
+        match move what {
+            .Opened => {
+                s.sync.conversation_set_up()
+                s.base.connected(mut ctx)
+            },
+            .Refused { message, category } => s.refused(message, category, mut ctx),
+            .Text { text: t } => s.on_message(t, mut ctx),
+            .Binary { data } => if !data.is_empty() {
+                s.answer_starts(.Voice, mut ctx)
+                s.base.out.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move data, sample_rate: ULTRAVOX_SAMPLE_RATE, num_channels: 1 }), mut ctx)
+            },
+            // Upstream only finds out when it next sends something.
+            .Lost { message, .. } => s.base.warn("lost its connection: $message"),
+        }
+        s.settle(mut ctx)
+    }
+
+    fn on_timer(mut s: UltravoxLLMService<H>, mut ctx: pipecat.Ctx) {
+        s.base.tick(mut ctx)
+        s.settle(mut ctx)
+    }
+
+    fn deadline(s: UltravoxLLMService<H>) -> Option<u64> { s.base.calls.deadline() }
+}

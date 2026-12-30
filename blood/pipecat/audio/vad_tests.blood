@@ -1,0 +1,257 @@
+/// Ports of test_vad_controller, test_vad_processor and test_base_smart_turn_buffer, and tests of
+/// the energy-based confidence source.
+namespace pipecat.audio
+
+/// Returns the given states in order, then `Quiet`.
+priv struct MockDetector { states: Vec<VADState>, at: u64 = 0, params: pipecat.VADParams = pipecat.VADParams {}, rate: u64 = 0 }
+
+impl SpeechDetector for MockDetector {
+    fn set_sample_rate(mut d: MockDetector, sample_rate: u64) { d.rate = sample_rate }
+    fn params(d: MockDetector) -> pipecat.VADParams { d.params }
+    fn set_params(mut d: MockDetector, params: pipecat.VADParams) { d.params = params }
+    fn analyze_audio(mut d: MockDetector, audio: [u8]) -> VADState {
+        d.at += 1
+        if d.at <= d.states.len() { d.states[d.at - 1] } else { .Quiet }
+    }
+}
+
+priv fn audio_frame() -> pipecat.FrameKind {
+    .InputAudioRaw(pipecat.InputAudioRawFrame { audio: Vec.filled(1024, 0u8), sample_rate: 16000, num_channels: 1 })
+}
+
+/// A pipeline of one VAD processor over the scripted states, and what it emits for one frame each.
+priv fn emitted(states: Vec<VADState>) -> str {
+    let n = states.len()
+    let p = pipecat.Pipeline.new(pipecat.Node.new(VADProcessor.new(MockDetector { states: states.clone() }, VADControllerOptions {})))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    for _ in 0..n { p.send_kind(audio_frame()) }
+    pipecat.class_names(p.take_down())
+}
+
+test "VAD processor forwards each frame before what it caused" {
+    let start = "StartFrame SpeechControlParamsFrame InputAudioRawFrame"
+    assert emitted([.Quiet]) == start
+    assert emitted([.Quiet, .Speaking]) == "$start InputAudioRawFrame VADUserStartedSpeakingFrame UserSpeakingFrame"
+    assert emitted([.Speaking, .Quiet])
+        == "$start VADUserStartedSpeakingFrame UserSpeakingFrame InputAudioRawFrame VADUserStoppedSpeakingFrame"
+    assert emitted([.Speaking]) == "$start VADUserStartedSpeakingFrame UserSpeakingFrame"
+    assert emitted([.Starting]) == start
+    assert emitted([.Stopping]) == start
+    assert emitted([.Quiet, .Quiet]) == "$start InputAudioRawFrame"
+}
+
+test "VAD frames go both ways with their parameters and wall-clock time" {
+    let params = pipecat.VADParams { start_secs: 0.3, stop_secs: 0.8 }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(VADProcessor.new(MockDetector { states: [.Speaking, .Quiet], params }, VADControllerOptions {})))
+    p.set_time(0, 1_700_000_000_500)
+    p.send_kind(.Start(pipecat.StartFrame { audio_in_sample_rate: 8000 }))
+    p.send_kind(audio_frame())
+    p.send_kind(audio_frame())
+    assert p.stage.inner.controller.detector.rate == 8000
+    let up = p.take_up()
+    assert pipecat.class_names(up) == "SpeechControlParamsFrame VADUserStartedSpeakingFrame UserSpeakingFrame VADUserStoppedSpeakingFrame"
+    assert up[0].kind is .SpeechControlParams(f) && f.vad_params is .Some(v) && v.stop_secs == 0.8
+    assert up[1].kind is .VADUserStartedSpeaking(f) && f.start_secs == 0.3 && f.timestamp == 1_700_000_000.5
+    assert up[3].kind is .VADUserStoppedSpeaking(f) && f.stop_secs == 0.8
+}
+
+test "a parameter update reconfigures the detector and is announced" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(VADProcessor.new(MockDetector { states: [] }, VADControllerOptions {})))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let _ = p.take_down()
+    p.send_kind(.VADParamsUpdate(pipecat.VADParamsUpdateFrame { params: pipecat.VADParams { stop_secs: 1.5 } }))
+    let out = p.take_down()
+    assert pipecat.class_names(out) == "VADParamsUpdateFrame SpeechControlParamsFrame"
+    assert out[1].kind is .SpeechControlParams(f) && f.vad_params is .Some(v) && v.stop_secs == 1.5
+    assert p.stage.inner.controller.detector.params.stop_secs == 1.5
+}
+
+test "speech activity is limited to one event per period" {
+    let c = VADController.new(MockDetector { states: Vec.filled(30, VADState.Speaking) }, VADControllerOptions {})
+    c.setup(16000, 0)
+    let count: u64 = 0
+    // 20 ms chunks for 600 ms: activity at 0, 200 and 400 ms.
+    for i in 0..30u64 {
+        for e in c.process_audio([0u8, 0], i * 20_000_000) { if e is .SpeechActivity { count += 1 } }
+    }
+    assert count == 3
+}
+
+test "idle audio while speaking forces speech to stop once" {
+    let opt = VADControllerOptions { audio_idle_timeout: 0.1 }
+    let states: Vec<VADState> = [.Speaking, .Speaking, .Speaking]
+    let p = pipecat.Pipeline.new(pipecat.Node.new(VADProcessor.new(MockDetector { states: move states }, opt)))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.advance(500_000_000)
+    p.send_kind(audio_frame())
+    p.advance(60_000_000)
+    p.send_kind(audio_frame())
+    let _ = p.take_down()
+    p.advance(99_000_000)
+    assert p.take_down().len() == 0
+    p.advance(1_000_000)
+    assert pipecat.class_names(p.take_down()) == "VADUserStoppedSpeakingFrame"
+    p.advance(5_000_000_000)
+    assert p.take_down().len() == 0
+    // Audio resuming in speech starts it again.
+    p.send_kind(audio_frame())
+    assert pipecat.class_names(p.take_down()) == "InputAudioRawFrame VADUserStartedSpeakingFrame UserSpeakingFrame"
+}
+
+test "idle audio does nothing while quiet, when disabled, or after the end" {
+    let quiet = pipecat.Pipeline.new(pipecat.Node.new(VADProcessor.new(MockDetector { states: [.Quiet] }, VADControllerOptions {})))
+    quiet.send_kind(.Start(pipecat.StartFrame {}))
+    quiet.send_kind(audio_frame())
+    assert quiet.deadline().is_none()
+    let off = VADControllerOptions { audio_idle_timeout: 0.0 }
+    let never = pipecat.Pipeline.new(pipecat.Node.new(VADProcessor.new(MockDetector { states: [.Speaking] }, off)))
+    never.send_kind(.Start(pipecat.StartFrame {}))
+    never.send_kind(audio_frame())
+    assert never.deadline().is_none()
+    let ended = pipecat.Pipeline.new(pipecat.Node.new(VADProcessor.new(MockDetector { states: [.Speaking] }, VADControllerOptions {})))
+    ended.send_kind(.Start(pipecat.StartFrame {}))
+    ended.send_kind(audio_frame())
+    assert ended.deadline() == .Some(1_000_000_000)
+    ended.send_kind(.End(pipecat.EndFrame {}))
+    assert ended.deadline().is_none()
+}
+
+test "changing parameters resets speech but not volume" {
+    let a = VADAnalyzer.new(EnergyConfidence {}, .None, pipecat.VADParams {})
+    a.set_sample_rate(16000)
+    assert a.analyze_audio(noise(1, 32000, 12000)) == .Speaking
+    let volume = a.smoothed_volume()
+    a.set_params(pipecat.VADParams { stop_secs: 0.5 })
+    assert a.smoothed_volume() == volume && volume > 0.6
+    assert a.analyze_audio([0u8, 0]) == .Quiet
+}
+
+test "a fixed sample rate overrides the pipeline's" {
+    let a = VADAnalyzer.new(EnergyConfidence {}, .Some(8000), pipecat.VADParams {})
+    a.set_sample_rate(16000)
+    assert a.rate() == 8000
+    let t = SmartTurn.new(RecordingModel {}, .Some(8000), SmartTurnParams {})
+    t.set_sample_rate(16000)
+    assert t.sample_rate() == 8000
+}
+
+/// Speech-like audio: a 150 Hz voice with harmonics, in syllables of about 4 per second.
+priv fn voice(secs: f64) -> Vec<u8> {
+    let n = (secs * 16000.0).to_u64()
+    let out: Vec<u8> = []
+    let g = Lcg { s: 4 }
+    for i in 0..n {
+        let t = i.to_f64() / 16000.0
+        let x = 0.0f64
+        for h in 1..=6u64 { x += std.f64.sin(std.f64.TAU * 150.0 * h.to_f64() * t) / h.to_f64() }
+        let envelope = 0.25 + 0.75 * std.f64.abs(std.f64.sin(std.f64.PI * 4.0 * t))
+        let hiss = lcg_next(mut g, 61).to_f64() - 30.0
+        push_sample(mut out, (x * envelope * 6000.0 + hiss).to_i16())
+    }
+    out
+}
+
+test "energy confidence finds speech between stretches of room noise" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(
+        VADProcessor.new(VADAnalyzer.new(EnergyConfidence {}, .None, pipecat.VADParams {}), VADControllerOptions {})))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let audio = noise(1, 32000, 30)
+    audio.append_move(voice(2.0))
+    audio.append_move(noise(2, 32000, 30))
+    let started: Vec<u64> = []
+    let stopped: Vec<u64> = []
+    for i in 0..300u64 {
+        let chunk = audio.view_of()[i * 640..(i + 1) * 640].to_vec()
+        p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: move chunk, sample_rate: 16000, num_channels: 1 }))
+        for f in p.take_down() {
+            if f.kind is .VADUserStartedSpeaking(_) { started.push(p.now() / 1_000_000) }
+            if f.kind is .VADUserStoppedSpeaking(_) { stopped.push(p.now() / 1_000_000) }
+        }
+        p.advance(20_000_000)
+    }
+    assert started.len() == 1 && stopped.len() == 1
+    assert started[0] >= 2200 && started[0] <= 2700
+    // The voice fades into its last pause just before 4 s, so `stop_secs` starts counting there.
+    assert stopped[0] >= 4000 && stopped[0] <= 4800
+}
+
+test "energy confidence adapts to steady noise and ignores silence" {
+    let e = EnergyConfidence {}
+    assert e.voice_confidence(Vec.filled(1024, 0u8), 16000) == 0.0
+    let hum = noise(1, 512, 300)
+    assert e.voice_confidence(hum, 16000) == 1.0
+    for i in 0..1000u64 { let _ = e.voice_confidence(noise(i, 512, 300), 16000) }
+    assert e.voice_confidence(hum, 16000) < 0.1
+    assert e.voice_confidence(noise(3, 512, 12000), 16000) == 1.0
+    // The floor falls at once when the noise stops.
+    let _ = e.voice_confidence(noise(4, 512, 60), 16000)
+    assert e.voice_confidence(hum, 16000) > 0.5
+}
+
+priv fn turn(params: SmartTurnParams) -> SmartTurn<RecordingModel> {
+    let t = SmartTurn.new(RecordingModel { complete: true }, .None, params)
+    t.set_sample_rate(16000)
+    t
+}
+
+test "the analyzed segment is the appended audio, and completing clears it" {
+    let t = turn(SmartTurnParams {})
+    assert t.append_audio(pcm([100, -200, 300, -400]), true, 0) == .Incomplete
+    assert t.segment() == [100.0f32 / 32768.0, -200.0f32 / 32768.0, 300.0f32 / 32768.0, -400.0f32 / 32768.0]
+    let (state, metrics) = t.analyze_end_of_turn(0)
+    assert state == .Complete
+    assert metrics is .Some(m) && m.value is .Turn { is_complete, probability, .. } && is_complete && probability == 0.5 && m.processor == "BaseSmartTurn"
+    assert !t.speech_triggered()
+    let (after, none) = t.analyze_end_of_turn(0)
+    assert after == .Incomplete && none.is_none()
+}
+
+test "audio before speech is trimmed" {
+    let t = turn(SmartTurnParams { pre_speech_ms: 100.0, stop_secs: 0.2, max_duration_secs: 0.5 })
+    for i in 0..50u64 { let _ = t.append_audio(pcm(Vec.filled(16, 0i16)), false, i * 20_000_000) }
+    // 0.8 s at one chunk per 20 ms, and the chunk on the boundary.
+    assert t.segment().len() == 41 * 16
+}
+
+test "clear stops a stale silence timer and drops old audio" {
+    let t = turn(SmartTurnParams { stop_secs: 0.2 })
+    for i in 0..4u64 { let _ = t.append_audio(pcm(Vec.filled(320, 1000i16)), true, i) }
+    assert t.speech_triggered()
+    t.clear()
+    assert !t.speech_triggered()
+    for i in 0..30u64 { assert t.append_audio(pcm(Vec.filled(320, 0i16)), false, i) == .Incomplete }
+    t.clear()
+    for i in 0..4u64 { let _ = t.append_audio(pcm(Vec.filled(320, 2000i16)), true, i) }
+    let segment = t.segment()
+    assert segment.len() == 1280
+    for s in segment { assert s == 2000.0f32 / 32768.0 }
+}
+
+test "a timed-out model ends the turn, a failed one does not" {
+    let t = turn(SmartTurnParams {})
+    let _ = t.append_audio(pcm([1, 2]), true, 0)
+    let (kept, metrics) = t.finish_analysis(smart_turn_response(500, [0u8]), 25_000_000)
+    assert kept == .Incomplete && t.speech_triggered()
+    assert metrics is .Some(m) && m.value is .Turn { e2e_processing_time_ms, .. } && e2e_processing_time_ms == 25.0
+    let (ended, none) = t.finish_analysis(.TimedOut, 0)
+    assert ended == .Complete && none.is_none() && !t.speech_triggered()
+}
+
+test "smart turn service request and answers" {
+    let headers = [pipecat.Header { name: "Authorization", value: "token" }]
+    let r = smart_turn_request("http://localhost/predict", headers.to_vec(), [0.5f32, -0.5])
+    assert r.method == "POST" && r.headers.len() == 2 && r.headers[1].value == "application/octet-stream"
+    assert r.body.len() == 128 + 8
+    assert smart_turn_response(200, std.bytes.of_str("{\"prediction\": 1, \"probability\": 0.9}"))
+        is .Predicted { complete, probability } && complete && probability == 0.9
+    for body in ["{\"prediction\": 0, \"probability\": 0.2}", "not json", "{}"] {
+        assert smart_turn_response(200, std.bytes.of_str(body)) is .Predicted { complete, .. } && !complete
+    }
+}
+
+test "smart turn parameters as JSON" {
+    let json = turn(SmartTurnParams {}).params()
+    assert json.get_view("stop_secs") is .Some(v) && v.as_f64() == .Some(3.0)
+    assert json.get_view("pre_speech_ms") is .Some(v) && v.as_f64() == .Some(500.0)
+    assert json.get_view("max_duration_secs") is .Some(v) && v.as_f64() == .Some(8.0)
+}

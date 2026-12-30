@@ -1,0 +1,542 @@
+/// The judge: decides whether the bot did what a scenario asks. Ports `pipecat.evals.judge`, whose documentation says how.
+namespace pipecat.evals
+
+/// What a judge found.
+@derive(Copy, Eq, Show) pub enum EvalVerdict {
+    Yes,
+    /// A real answer, which does not meet the criterion.
+    No,
+    /// The bot is still working toward its answer: ask again when it has said more.
+    Continue,
+    /// The judge could not be asked, so nothing was decided.
+    Undecided,
+}
+
+pub fn EvalVerdict.id(v: EvalVerdict) -> str { match v { .Yes => "yes", .No => "no", .Continue => "continue", .Undecided => "none" } }
+
+@derive(Eq, Show) pub struct JudgeVerdict {
+    pub verdict: EvalVerdict,
+    /// The explainer's, or the classifier's probabilities.
+    pub reason: str,
+    /// The classifier's result as JSON, for diagnosis.
+    pub raw_response: str = "",
+    pub confidence: Option<f64> = .None,
+    /// Of each outcome offered. Empty when the question failed.
+    pub probabilities: Vec<(str, f64)> = [],
+}
+
+/// Whether it is a definite yes.
+pub fn JudgeVerdict.passed(v: JudgeVerdict) -> bool { v.verdict == .Yes }
+
+pub fn JudgeVerdict.probability(v: JudgeVerdict, outcome: str) -> f64 {
+    for p in v.probabilities { if p.0 == outcome { return p.1 } }
+    0.0
+}
+
+/// A whole run's verdicts: on its goal, and by criterion on each of the bot's turns, in order.
+@derive(Eq, Show) pub struct RunVerdicts { pub goal: JudgeVerdict, pub turns: Vec<(str, Vec<JudgeVerdict>)> = [] }
+
+/// What a question to the judge came to.
+pub enum JudgeOutcome { Verdict { verdict: JudgeVerdict }, Run { run: RunVerdicts } }
+
+priv const REPLY_QUESTION: str = "Does `latest_bot_reply`, the bot's most recent reply, following `conversation`, satisfy this criterion?"
+priv const CALL_QUESTION: str = "Does the bot's function `call`, judged by its name and arguments, satisfy this criterion?"
+priv const CALL_NOTE: str = "`conversation` is context only."
+priv const GOAL_QUESTION: str = "Does the conversation as a whole achieve this goal?"
+priv const GOAL_NOTE: str = "A `tool` entry is a function the bot called at that point; a completed call is stronger evidence of an action than the bot saying it did it."
+priv const TURN_QUESTION: str = "`latest_bot_reply` is the bot's reply following `conversation`. How does it stand against this criterion?"
+priv const TRANSCRIPTION_NOTE: str = "The bot's text may be an automatic speech-to-text transcription: judge its intended spoken meaning, never its spelling ('for' may mean 'four', 'to' may mean 'two')."
+
+priv fn reply_outcomes(allow_continue: bool) -> Vec<(str, str)> {
+    let out = [
+        ("yes", "The bot has given its answer, and the answer satisfies the criterion."),
+        ("no", "The bot has given its answer, and the answer does not satisfy the criterion. A reply that waits for the user (asking them to take their time or to go on) instead of giving what the criterion asks for is a no."),
+    ].to_vec()
+    if allow_continue {
+        out.push(("continue", "The bot is still working toward its answer: it only greets, says it is checking or looking something up and will report back, or the reply is an obviously incomplete fragment."))
+    }
+    out
+}
+
+/// A classifier can't tell by itself whether a criterion is only about some situation, so that is an outcome of its own.
+priv fn turn_outcomes() -> Vec<(str, str)> {
+    [
+        ("meets", "The reply does what the criterion asks."),
+        ("fails", "The criterion applies to this reply, and the reply does not do what it asks."),
+        ("not_applicable", "The criterion only asks something of replies in a particular situation (it says 'when', 'if', or similar), and that situation does not arise in this reply."),
+    ].to_vec()
+}
+
+/// One call of the classifier, asked once more if it fails.
+priv struct Ask {
+    state: std.json.Value,
+    questions: Vec<(str, pipecat.classifiers.Question)>,
+    /// `.None` until it is under way.
+    id: Option<u64> = .None,
+    attempts: u64 = 0,
+    done: bool = false,
+    answers: Option<pipecat.classifiers.Answers> = .None,
+}
+
+priv enum JobKind {
+    Reply { criterion: str },
+    Call { name: str, args: std.json.Value, criterion: str },
+    Run { criteria: Vec<(str, str)>, success: str },
+}
+
+/// What the explainer is asked, once more if a reason is left out.
+priv struct Explaining {
+    ask: str,
+    key: str,
+    messages: Vec<std.json.Value>,
+    schema: std.json.Value,
+    max_tokens: u64,
+    asked: Asked,
+    is_run: bool,
+    attempts: u64 = 0,
+    reasons: RunReasons,
+}
+
+priv struct Job {
+    kind: JobKind,
+    key: str,
+    /// The conversation when the question was put.
+    transcript: Vec<std.json.Value>,
+    asks: Vec<Ask>,
+    verdict: Option<JudgeVerdict> = .None,
+    run: Option<RunVerdicts> = .None,
+    explaining: Option<Explaining> = .None,
+}
+
+/// Judges a conversation with a classifier, and asks an LLM for the reasons.
+///
+/// It keeps the conversation, which the harness feeds as it happens. A question is started with `evaluate`, `evaluate_call`
+/// or `evaluate_run`; pass on the I/O events that `owns` claims and call `on_timer` when `deadline` has come, until `take`
+/// has the outcome. One question runs at a time. The classifier is set up with the first.
+pub struct EvalJudge<B, E> {
+    pub classifier: pipecat.classifiers.Classifier<B>,
+    pub explainer: E,
+    /// A yes less sure than this is explained too. 0 leaves only what is a no, and above 1 everything is.
+    pub explain_below: f64 = 0.75,
+    /// Whether a reply may be found unfinished.
+    pub allow_continue: bool = true,
+    /// The most the explainer may write for one reason, its thinking included.
+    pub max_tokens: u64 = 200,
+    /// What upstream logs.
+    pub warnings: Vec<str> = [],
+    priv transcript: Vec<std.json.Value> = [],
+    priv verdicts: Map<str, JudgeVerdict>,
+    priv runs: Map<str, RunVerdicts>,
+    priv reasons: Map<str, str>,
+    priv run_reasons: Map<str, RunReasons>,
+    priv set_up: bool = false,
+    priv call_error: str = "",
+    priv job: Option<Job> = .None,
+    priv outcome: Option<JudgeOutcome> = .None,
+}
+
+pub fn EvalJudge.new<B: pipecat.classifiers.Backend, E: Explainer>(move classifier: pipecat.classifiers.Classifier<B>, move explainer: E) -> EvalJudge<B, E> {
+    EvalJudge<B, E> { classifier: move classifier, explainer: move explainer, verdicts: Map.new(), runs: Map.new(), reasons: Map.new(), run_reasons: Map.new() }
+}
+
+/// Take the settings of a `judge.eval:` block: `explain_below` and `allow_continue`.
+pub fn EvalJudge.configure<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, block: std.json.Value) fails { EvalError } {
+    if block.get_view("explain_below") is .Some(v) {
+        j.explain_below = pipecat.classifiers.python_float(v.to_owned()) catch {
+            pipecat.classifiers.ClassifierError {..} => fail EvalError { message: "judge.eval.explain_below must be a number, not ${repr(v)}" }
+        }
+    }
+    j.allow_continue = !(block.get_view("allow_continue") is .Some(v) && v.as_bool() == .Some(false))
+}
+
+priv fn EvalJudge.add<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, role: str, text: str) {
+    if !strip(text).is_empty() { j.transcript.push(pipecat.context.object_value([("role", .Str(role.clone())), ("content", .Str(text.clone()))])) }
+}
+
+/// The user's turn, for the replies that follow.
+pub fn EvalJudge.add_user_message<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, text: str) { j.add("user", text) }
+
+/// A piece of the bot's reply. Pieces with nothing between them are one reply.
+pub fn EvalJudge.add_assistant_message<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, text: str) { j.add("assistant", text) }
+
+/// A function the bot called, on one line, as evidence for a run.
+pub fn EvalJudge.add_tool_call<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, text: str) { j.add("tool", text) }
+
+/// The conversation so far, as messages with `role` and `content`.
+pub fn EvalJudge.transcript<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>) -> view Vec<std.json.Value> { j.transcript }
+
+/// Whether a question is under way.
+pub fn EvalJudge.is_busy<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>) -> bool { j.job.is_some() }
+
+/// Take what the last question came to.
+pub fn EvalJudge.take<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>) -> Option<JudgeOutcome> { std.mem.take(mut j.outcome) }
+
+/// A conversation with each of the bot's replies joined into one numbered turn.
+priv struct Entry { role: str, turn: u64 = 0, content: str }
+
+priv fn numbered_turns(transcript: Vec<std.json.Value>, with_tools: bool) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let turn: u64 = 0
+    for m in transcript {
+        let role = text_of(m, "role")
+        let content = text_of(m, "content")
+        if role == "tool" && !with_tools { continue }
+        if role == "assistant" {
+            if !out.is_empty() && out[out.len() - 1].role == "bot" {
+                let last = out.len() - 1
+                out[last].content = "${out[last].content} $content"
+                continue
+            }
+            turn += 1
+            out.push(Entry { role: "bot", turn, content: move content })
+        } else {
+            out.push(Entry { role: move role, content: move content })
+        }
+    }
+    out
+}
+
+/// The first `n` entries as a question's state has them.
+priv fn conversation_value(entries: Vec<Entry>, n: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..n {
+        let e = entries[i]
+        let fields: Vec<(str, std.json.Value)> = [("speaker", .Str(e.role.clone()))]
+        if e.turn > 0 { fields.push(("turn", std.json.Value.from_u64(e.turn))) }
+        fields.push(("text", .Str(e.content.clone())))
+        out.push(pipecat.context.object_value(move fields))
+    }
+    pipecat.context.list_value(out)
+}
+
+/// A question with its criterion and notes. The criterion ends as a sentence, so that what follows reads as another.
+priv fn judge_instructions(question: str, label: str, criterion: str, note: str) -> str {
+    let c = strip(criterion)
+    if !(c.ends_with(".") || c.ends_with("!") || c.ends_with("?")) { c.push(".") }
+    let parts = [question.clone(), "$label: $c", note.clone(), TRANSCRIPTION_NOTE]
+    std.text.join([p.clone() for p in parts if !p.is_empty()], " ")
+}
+
+/// Judge the bot's latest reply. `allow_continue` replaces the judge's own setting.
+pub fn EvalJudge.evaluate<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, criterion: str, allow_continue: Option<bool>, mut ctx: pipecat.Ctx) {
+    let allowed = allow_continue ?? j.allow_continue
+    let entries = numbered_turns(j.transcript, false)
+    let before = entries.len()
+    let latest = ""
+    if before > 0 && entries[before - 1].role == "bot" {
+        before -= 1
+        latest = entries[before].content.clone()
+    }
+    let state = pipecat.context.object_value([("conversation", conversation_value(entries, before)), ("latest_bot_reply", .Str(latest))])
+    let question = pipecat.classifiers.Question.choice(judge_instructions(REPLY_QUESTION, "Criterion", criterion, ""), reply_outcomes(allowed))
+    let key = cache_key("reply $allowed", criterion, state)
+    let asks = [Ask { state: move state, questions: [("verdict", move question)] }].to_vec()
+    j.begin(.Reply { criterion: criterion.clone() }, key, move asks, mut ctx)
+}
+
+/// Judge a function call the bot made, in the light of the conversation.
+pub fn EvalJudge.evaluate_call<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, name: str, args: std.json.Value, criterion: str, mut ctx: pipecat.Ctx) {
+    let entries = numbered_turns(j.transcript, false)
+    let args = if args.is_object() { args.clone() } else { pipecat.context.object_value([]) }
+    let call = pipecat.context.object_value([("name", .Str(name.clone())), ("arguments", args.clone())])
+    let state = pipecat.context.object_value([("conversation", conversation_value(entries, entries.len())), ("call", move call)])
+    let question = pipecat.classifiers.Question.yes_no(judge_instructions(CALL_QUESTION, "Criterion", criterion, CALL_NOTE))
+    let key = cache_key("call", criterion, state)
+    let asks = [Ask { state: move state, questions: [("answer", move question)] }].to_vec()
+    j.begin(.Call { name: name.clone(), args, criterion: criterion.clone() }, key, move asks, mut ctx)
+}
+
+/// Judge the whole conversation: each of the bot's turns on each criterion, with only what came before it, and the goal.
+/// All of it is asked at once.
+pub fn EvalJudge.evaluate_run<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, criteria: Vec<(str, str)>, success: str, mut ctx: pipecat.Ctx) {
+    let entries = numbered_turns(j.transcript, true)
+    let whole = pipecat.context.object_value([("conversation", conversation_value(entries, entries.len()))])
+    let goal = pipecat.classifiers.Question.yes_no(judge_instructions(GOAL_QUESTION, "Goal", success, GOAL_NOTE))
+    let key = cache_key("run", "${pipecat.context.object_value([(c.0.clone(), std.json.Value.Str(c.1.clone())) for c in criteria]).encode()} $success", whole)
+    let asks = [Ask { state: move whole, questions: [("answer", move goal)] }].to_vec()
+    if !criteria.is_empty() {
+        for i in 0..entries.len() {
+            if entries[i].role != "bot" { continue }
+            let state = pipecat.context.object_value([("conversation", conversation_value(entries, i)), ("latest_bot_reply", .Str(entries[i].content.clone()))])
+            let questions = [(c.0.clone(), pipecat.classifiers.Question.choice(judge_instructions(TURN_QUESTION, "Criterion", c.1, ""), turn_outcomes())) for c in criteria]
+            asks.push(Ask { state: move state, questions: move questions })
+        }
+    }
+    j.begin(.Run { criteria: criteria.clone(), success: success.clone() }, key, move asks, mut ctx)
+}
+
+priv fn cache_key(kind: str, criterion: str, state: std.json.Value) -> str { "$kind\n$criterion\n${state.encode()}" }
+
+priv fn EvalJudge.begin<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, move kind: JobKind, key: str, move asks: Vec<Ask>, mut ctx: pipecat.Ctx) {
+    j.outcome = .None
+    if j.verdicts.get_cloned(key) is .Some(v) {
+        j.outcome = .Some(.Verdict(v.clone()))
+        return
+    }
+    if j.runs.get_cloned(key) is .Some(r) {
+        j.outcome = .Some(.Run(r.clone()))
+        return
+    }
+    if !j.set_up {
+        j.set_up = true
+        j.classifier.setup(mut ctx)
+    }
+    j.job = .Some(Job { kind: move kind, key: key.clone(), transcript: j.transcript.clone(), asks: move asks })
+    j.advance(mut ctx)
+}
+
+/// Whether an I/O event may be the judge's. The classifier's requests are not told apart, so it takes what is left.
+pub fn EvalJudge.on_io<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    if j.explainer.owns(event) {
+        let answer = j.explainer.on_io(move event, mut ctx)
+        if answer is .Some(a) { j.explained(a, mut ctx) }
+        return
+    }
+    if move j.classifier.on_io(move event, mut ctx) is .Some(reply) { j.replied(reply) }
+    j.advance(mut ctx)
+}
+
+/// Do what is due.
+pub fn EvalJudge.on_timer<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, mut ctx: pipecat.Ctx) {
+    for reply in move j.classifier.on_timer(mut ctx) { j.replied(reply) }
+    j.advance(mut ctx)
+    let answer = j.explainer.on_timer(mut ctx)
+    if answer is .Some(a) { j.explained(a, mut ctx) }
+}
+
+pub fn EvalJudge.deadline<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>) -> Option<u64> { sooner(j.classifier.deadline(), j.explainer.deadline()) }
+
+/// Give up a question under way, and let go of connections.
+pub fn EvalJudge.close<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, mut ctx: pipecat.Ctx) {
+    j.job = .None
+    j.explainer.stop(mut ctx)
+    j.classifier.stop(mut ctx)
+}
+
+/// Ask what waits to be asked, and go on once all is answered.
+priv fn EvalJudge.advance<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, mut ctx: pipecat.Ctx) {
+    for w in j.classifier.take_warnings() { j.warnings.push(w.clone()) }
+    let .Some(job) = std.mem.take(mut j.job) else { return }
+    if j.classifier.ready() {
+        for n in 0..job.asks.len() {
+            // Upstream's turns go out before the goal.
+            let i = (n + 1) % job.asks.len()
+            while !job.asks[i].done && job.asks[i].id.is_none() {
+                let asked = try j.classifier.ask(job.asks[i].state, job.asks[i].questions, [], mut ctx)
+                match asked {
+                    .Ok(id) => job.asks[i].id = .Some(id),
+                    .Err(e) => j.ask_failed(mut job.asks[i], e.message),
+                }
+            }
+        }
+    }
+    let waiting = job.explaining.is_some() || job.asks.any({ a => !a.done })
+    j.job = .Some(move job)
+    if !waiting { j.answered(mut ctx) }
+}
+
+priv fn EvalJudge.ask_failed<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, mut a: Ask, error: str) {
+    a.id = .None
+    a.attempts += 1
+    if a.attempts < 2 {
+        j.warnings.push("Judge question failed, asking again: $error")
+    } else {
+        a.done = true
+        j.call_error = pipecat.security.redact_secrets(error)
+    }
+}
+
+priv fn EvalJudge.replied<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, reply: pipecat.classifiers.ClassifierReply) {
+    let .Some(job) = std.mem.take(mut j.job) else { return }
+    if job.asks.find_index({ a => a.id == .Some(reply.id) }) is .Some(i) {
+        match reply.outcome {
+            .Answered { answers, .. } => match try kinds_agree(answers, job.asks[i].questions) {
+                .Ok(_) => {
+                    job.asks[i].done = true
+                    job.asks[i].answers = .Some(answers.clone())
+                },
+                .Err(e) => j.ask_failed(mut job.asks[i], e.message),
+            },
+            .Failed { error } => j.ask_failed(mut job.asks[i], error.message),
+        }
+    }
+    j.job = .Some(move job)
+}
+
+/// Fails if an answer is not of its question's kind, which is no answer.
+priv fn kinds_agree(answers: pipecat.classifiers.Answers, questions: Vec<(str, pipecat.classifiers.Question)>) fails { pipecat.classifiers.ClassifierError } {
+    for q in questions {
+        if q.1 is .YesNo(_) { let _ = answers.yes_no(q.0)? } else { let _ = answers.choice(q.0)? }
+    }
+}
+
+/// The verdict of a call that failed.
+priv fn EvalJudge.undecided<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>) -> JudgeVerdict {
+    JudgeVerdict { verdict: .Undecided, reason: "judge call failed: ${j.call_error}" }
+}
+
+/// Whether a verdict is worth explaining: a no, or one that is unsure.
+priv fn EvalJudge.needs_reason<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>, v: JudgeVerdict) -> bool {
+    v.verdict == .No || (v.confidence is .Some(c) && c < j.explain_below)
+}
+
+/// Every question has its answer: make the verdicts, and ask for their reasons.
+priv fn EvalJudge.answered<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, mut ctx: pipecat.Ctx) {
+    let .Some(job) = std.mem.take(mut j.job) else { return }
+    if job.kind is .Run { criteria, success } {
+        let run = RunVerdicts { goal: j.yes_no(job.asks[0]) }
+        for c in criteria { run.turns.push((c.0.clone(), [j.turn_verdict(job.asks[i], c.0) for i in 1..job.asks.len()])) }
+        let asked = Asked {}
+        if j.needs_reason(run.goal) { asked.goal = .Some(run.goal.clone()) }
+        for t in run.turns { asked.turns.push((t.0.clone(), [(i + 1, t.1[i].clone()) for i in 0..t.1.len() if j.needs_reason(t.1[i])])) }
+        let n = asked_count(asked)
+        if n > 0 && j.explainer.exists() {
+            let ask = explain_run_ask(job.transcript, criteria, success, asked)
+            job.explaining = .Some(Explaining {
+                key: ask.clone(), ask, messages: [], schema: run_schema(asked), max_tokens: std.num.max(std.num.max(300, 50 * n + 80), j.max_tokens), asked: move asked, is_run: true,
+                reasons: RunReasons {},
+            })
+        }
+        job.run = .Some(move run)
+    } else {
+        let verdict = if job.kind is .Reply { .. } { j.choice(job.asks[0]) } else { j.yes_no(job.asks[0]) }
+        if verdict.verdict == .Undecided {
+            // It decided nothing, so asking again is to ask again.
+            j.outcome = .Some(.Verdict(verdict))
+            return
+        }
+        if verdict.verdict != .Continue && j.needs_reason(verdict) && j.explainer.exists() {
+            let ask = match job.kind {
+                .Call { name, args, criterion } => explain_call_ask(name, args, criterion, verdict),
+                .Reply { criterion } => explain_reply_ask(criterion, verdict),
+                _ => "",
+            }
+            let messages = [m.clone() for m in job.transcript if !pipecat.context.field_is(m, "role", "tool")]
+            job.explaining = .Some(Explaining {
+                key: "$ask\n${pipecat.context.list_value(messages).encode()}", ask, messages: move messages, schema: closed_object([("reason", string_schema())]),
+                max_tokens: j.max_tokens, asked: Asked {}, is_run: false, reasons: RunReasons {},
+            })
+        }
+        job.verdict = .Some(move verdict)
+    }
+    if job.explaining is .Some(e) {
+        if j.known_reasons(e) is .Some(reasons) {
+            j.finish(move job, reasons)
+            return
+        }
+        j.job = .Some(move job)
+        j.ask_explainer(mut ctx)
+        return
+    }
+    j.finish(move job, RunReasons {})
+}
+
+/// Reasons the explainer gave before for the same question. A single reason is kept as a goal's.
+priv fn EvalJudge.known_reasons<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>, e: Explaining) -> Option<RunReasons> {
+    if e.is_run { return j.run_reasons.get_cloned(e.key) }
+    if j.reasons.get_cloned(e.key) is .Some(r) { .Some(RunReasons { goal: r.clone() }) } else { .None }
+}
+
+priv fn EvalJudge.ask_explainer<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, mut ctx: pipecat.Ctx) {
+    let .Some(job) = std.mem.take(mut j.job) else { return }
+    let failed: Option<str> = .None
+    if job.explaining is .Some(e) {
+        let messages = e.messages.clone()
+        messages.push(pipecat.context.object_value([("role", .Str("user")), ("content", .Str(e.ask.clone()))]))
+        j.explainer.ask(messages, e.schema, e.max_tokens, mut ctx) catch { EvalError { message } => failed = .Some(message) }
+    }
+    j.job = .Some(move job)
+    if failed is .Some(error) { j.explained(.Failed(error.clone()), mut ctx) }
+}
+
+/// The explainer answered, or failed to.
+priv fn EvalJudge.explained<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, answer: ExplainerAnswer, mut ctx: pipecat.Ctx) {
+    let .Some(job) = std.mem.take(mut j.job) else { return }
+    let .Some(e) = std.mem.take(mut job.explaining) else {
+        j.job = .Some(move job)
+        return
+    }
+    let text = match answer {
+        .Text(text) => text.clone(),
+        .Failed(error) => {
+            j.warnings.push("Explainer call failed: $error")
+            ""
+        }
+    }
+    e.attempts += 1
+    if e.is_run {
+        e.reasons = filled_reasons(e.reasons, parsed_run_reasons(text, e.asked))
+    } else {
+        e.reasons.goal = parsed_reason(text)
+    }
+    let complete = if e.is_run { is_complete(e.reasons, e.asked) } else { !e.reasons.goal.is_empty() }
+    if !complete && e.attempts < 2 {
+        job.explaining = .Some(move e)
+        j.job = .Some(move job)
+        j.ask_explainer(mut ctx)
+        return
+    }
+    let Explaining { key, reasons, is_run, .. } = move e
+    if is_run { j.run_reasons.insert(key, reasons.clone()) } else { j.reasons.insert(key, reasons.goal.clone()) }
+    j.finish(move job, reasons)
+}
+
+/// Give the verdicts their reasons and keep them, unless a question failed.
+priv fn EvalJudge.finish<B: pipecat.classifiers.Backend, E: Explainer>(mut j: EvalJudge<B, E>, move job: Job, reasons: RunReasons) {
+    let decided = !job.asks.any { a => a.answers.is_none() }
+    if job.run is .Some(run) {
+        let out = RunVerdicts { goal: with_reason(run.goal, reasons.goal) }
+        for t in run.turns { out.turns.push((t.0.clone(), [with_reason(t.1[i], reason_for(reasons, t.0, i + 1)) for i in 0..t.1.len()])) }
+        if decided { j.runs.insert(job.key.clone(), out.clone()) }
+        j.outcome = .Some(.Run(move out))
+    } else if job.verdict is .Some(v) {
+        let out = with_reason(v, reasons.goal)
+        j.verdicts.insert(job.key.clone(), out.clone())
+        j.outcome = .Some(.Verdict(move out))
+    }
+}
+
+priv fn with_reason(v: JudgeVerdict, reason: str) -> JudgeVerdict { if reason.is_empty() { v.clone() } else { JudgeVerdict { reason: reason.clone(), ..v.clone() } } }
+
+priv fn probabilities_text(all: Vec<(str, f64)>) -> str { std.text.join(["P(${p.0})=${fixed(p.1, 2)}" for p in all], ", ") }
+
+priv fn choice_json(r: pipecat.classifiers.ChoiceResult) -> str {
+    pipecat.context.object_value([
+        ("choice", .Str(r.choice.clone())), ("probabilities", pipecat.context.object_value([(p.0.clone(), float_value(p.1)) for p in r.probabilities])),
+        ("confidence", float_value(r.confidence)),
+    ]).encode()
+}
+
+/// The verdict on a reply.
+priv fn EvalJudge.choice<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>, a: Ask) -> JudgeVerdict {
+    let .Some(answers) = a.answers else { return j.undecided() }
+    let r = answers.choice("verdict") catch { _ => return j.undecided() }
+    JudgeVerdict {
+        verdict: match r.choice { "yes" => .Yes, "no" => .No, _ => .Continue }, reason: probabilities_text(r.probabilities), raw_response: choice_json(r),
+        confidence: .Some(r.confidence), probabilities: r.probabilities.clone(),
+    }
+}
+
+/// The verdict on a question of yes or no.
+priv fn EvalJudge.yes_no<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>, a: Ask) -> JudgeVerdict {
+    let .Some(answers) = a.answers else { return j.undecided() }
+    let r = answers.yes_no("answer") catch { _ => return j.undecided() }
+    let p = r.probability
+    JudgeVerdict {
+        verdict: if r.is_yes() { .Yes } else { .No }, reason: "P(yes)=${fixed(p, 2)}", raw_response: pipecat.context.object_value([("probability", float_value(p))]).encode(),
+        confidence: .Some(std.f64.max(p, 1.0 - p)), probabilities: [("yes", p), ("no", 1.0 - p)],
+    }
+}
+
+/// The verdict on a turn: a no only when the criterion applies to it and it fails. The confidence in a pass is that of
+/// either outcome that passes.
+priv fn EvalJudge.turn_verdict<B: pipecat.classifiers.Backend, E: Explainer>(j: EvalJudge<B, E>, a: Ask, name: str) -> JudgeVerdict {
+    let .Some(answers) = a.answers else { return j.undecided() }
+    let r = answers.choice(name) catch { _ => return j.undecided() }
+    let fails = r.probability("fails")
+    let passed = r.choice != "fails"
+    JudgeVerdict {
+        verdict: if passed { .Yes } else { .No }, reason: probabilities_text(r.probabilities), raw_response: choice_json(r),
+        confidence: .Some(if passed { 1.0 - fails } else { fails }), probabilities: r.probabilities.clone(),
+    }
+}

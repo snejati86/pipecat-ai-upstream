@@ -1,0 +1,265 @@
+/// What every speech-to-speech service shares, whatever its protocol: the connection, the prompt and settings, the
+/// functions the model calls, metrics, and the frames `LLMService` handles for all services.
+///
+/// A service for a protocol of its own holds a `RealtimeBase` and calls `begin` for each frame, handles the frame, and
+/// then `finish`es it. `RealtimeLLMService` and `LiveLLMService` do.
+namespace pipecat.openai_realtime
+
+pub struct RealtimeBase<H> {
+    pub name: str,
+    pub handler: H,
+    pub out: pipecat.llm.Output,
+    pub calls: pipecat.llm.Calls,
+    pub link: RealtimeLink = RealtimeLink {},
+    /// `system_instruction` holds the prompt given last. `system_instruction()` composes the whole one.
+    pub settings: pipecat.llm.LLMSettings,
+    /// What the application should know, for its log.
+    pub warnings: Vec<str> = [],
+    /// The context the model's calls run with.
+    pub context: pipecat.LLMContext = pipecat.LLMContext {},
+    /// `EndFrame` or `CancelFrame` came.
+    pub stopped: bool = false,
+    priv appended: Vec<str> = [],
+    priv speakers: Vec<str> = [],
+    /// Connecting began in `setup`, ahead of `StartFrame`.
+    priv early: bool = false,
+    /// `StartFrame` waits for the connection.
+    priv starting: bool = false,
+}
+
+/// How far `begin` got with a frame.
+@derive(Copy, Eq, Show) pub enum Begun {
+    /// The service goes on with the frame.
+    Continue,
+    /// The frame was for the base alone and goes no further.
+    Consumed,
+}
+
+/// What the service has to do about a frame that `finish` pushed.
+@derive(Copy, Eq, Show) pub enum Finished {
+    Nothing,
+    /// The pipeline started and `setup` has not run: connect now.
+    Connect,
+}
+
+/// What a service's settings are before any are given. Those that are off are there, so that turning them off again changes nothing.
+pub fn initial_settings(model: str) -> pipecat.llm.LLMSettings {
+    pipecat.llm.LLMSettings.from_json(pipecat.context.object_value([
+        ("model", .Str(model.clone())), ("system_instruction", .Null), ("temperature", .Null), ("max_tokens", .Null), ("top_p", .Null), ("top_k", .Null),
+        ("frequency_penalty", .Null), ("presence_penalty", .Null), ("seed", .Null), ("filter_incomplete_user_turns", .Bool(false)), ("user_turn_completion_config", .Null),
+    ]))
+}
+
+pub fn RealtimeBase.new<H: pipecat.llm.ToolHandler>(name: str, move handler: H, move settings: pipecat.llm.LLMSettings, options: pipecat.llm.ServiceOptions) -> RealtimeBase<H> {
+    let out = pipecat.llm.Output.new(name, settings.model())
+    let calls = pipecat.llm.Calls.new(options.run_in_parallel, options.group_parallel_tools, options.function_call_timeout_secs)
+    RealtimeBase<H> { name: name.clone(), handler: move handler, out: move out, calls: move calls, settings: move settings }
+}
+
+pub fn RealtimeBase.warn<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, message: str) { b.warnings.push("${b.name} $message") }
+
+/// Add text after the prompt that stays whatever happens to the prompt.
+pub fn RealtimeBase.append_instruction<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, text: str) { b.appended.push(text.clone()) }
+
+/// The prompt with everything the service adds to it, or `.None` when that is nothing.
+pub fn RealtimeBase.system_instruction<H: pipecat.llm.ToolHandler>(b: RealtimeBase<H>) -> Option<str> {
+    let parts: Vec<str> = []
+    if b.settings.text("system_instruction") is .Some(base) && !base.is_empty() { parts.push(base.to_owned()) }
+    parts.append_cloned(b.appended)
+    if !b.speakers.is_empty() { parts.push(pipecat.llm.speaker_instructions(b.speakers)) }
+    parts.append_move(b.calls.instructions())
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n\n")) }
+}
+
+/// The settings a frame for this service brings. `settings` is the deprecated spelling of `delta`.
+pub fn RealtimeBase.delta_of<H: pipecat.llm.ToolHandler>(b: RealtimeBase<H>, f: pipecat.LLMUpdateSettingsFrame) -> Option<std.json.Value> {
+    if f.service is .Some(name) && name != b.name { return .None }
+    let delta = if f.delta.is_null() { f.settings } else { f.delta }
+    if delta.is_null() { .None } else { .Some(delta.clone()) }
+}
+
+/// Settings changed, which may be what makes the service work.
+pub fn RealtimeBase.settings_changed<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>) {
+    b.out.set_model(b.settings.model())
+    b.out.set_usable(true)
+}
+
+/// Say which updated settings a running session does not take.
+pub fn RealtimeBase.warn_unhandled<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, move names: Vec<str>) {
+    if names.is_empty() { return }
+    names.sort()
+    b.warnings.push("${b.name}: runtime update of [${std.text.join(names, ", ")}] is not currently supported")
+}
+
+/// Report an error of the service's own, which may leave it unusable.
+pub fn RealtimeBase.fail<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, message: str, category: pipecat.ErrorCategory, permanent: bool, mut ctx: pipecat.Ctx) {
+    if permanent {
+        ctx.push_permanent_error(message, category)
+        b.out.set_usable(false)
+    } else {
+        b.out.fail(message, category, mut ctx)
+    }
+}
+
+/// Send a message to the provider. Without a connection it is dropped, and one that was lost is an error.
+pub fn RealtimeBase.send<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, message: std.json.Value, permanent: bool, mut ctx: pipecat.Ctx) {
+    if b.link.send(message, mut ctx) { return }
+    let .Some(why) = b.link.lost() else { return }
+    b.fail("Error sending client event: $why", .Unknown, permanent, mut ctx)
+}
+
+/// `setup` runs: the service connects now, and `StartFrame` waits for it.
+pub fn RealtimeBase.set_up<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+    b.out.configure(setup.start_frame())
+    b.early = true
+    b.starting = true
+    ctx.hold_frames()
+}
+
+/// The connection was made or refused, so frames may come.
+pub fn RealtimeBase.connected<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut b.starting, false) { ctx.release_frames() }
+}
+
+/// Do what every LLM service does about a frame before the service itself looks at it.
+pub fn RealtimeBase.begin<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> Begun {
+    match frame.kind {
+        .Start(f) => b.out.configure(f),
+        .Interruption(_) => {
+            b.out.stop_clocks(mut ctx)
+            b.calls.interrupt(mut b.handler, mut b.out, mut ctx)
+        },
+        .UserTurnResponseCancel(_) => if b.out.is_speculating() {
+            ctx.drop_queued()
+            b.out.stop_clocks(mut ctx)
+        },
+        .LLMConfigureOutput(f) => b.out.set_skip_tts(f.skip_tts),
+        .TTSMetadata(f) => { b.speakers = f.speakers.clone() },
+        .LLMCancelFunctionCalls(f) => b.calls.cancel_ids(f.tool_call_ids, mut b.handler, mut b.out, mut ctx),
+        .LLMContext(f) => b.out.begin_speculation(f.speculation),
+        .FunctionCallResult(_) | .DeferredFunctionCallResult(_) => {
+            if b.calls.accept_frame(frame.kind, mut b.out, mut ctx) { return .Consumed }
+        },
+        .End(_) | .Cancel(_) => {
+            b.stopped = true
+            b.starting = false
+            b.calls.abandon(frame.kind is .Cancel(_), mut b.handler)
+        },
+        _ => {},
+    }
+    .Continue
+}
+
+/// Push a frame on, and do what comes after. `metadata` describes the service when the pipeline asks.
+pub fn RealtimeBase.finish<H: pipecat.llm.ToolHandler>(
+    mut b: RealtimeBase<H>, move frame: pipecat.Frame, dir: pipecat.Direction, metadata: pipecat.LLMServiceMetadataFrame, mut ctx: pipecat.Ctx,
+) -> Finished {
+    if frame.kind is .ServiceSwitcherRequestMetadata(_) { b.out.broadcast(.LLMServiceMetadata(metadata.clone()), mut ctx) }
+    let answered = frame.kind is .Start(_) || frame.kind is .LLMContextSummaryRequest(_) || frame.kind is .ClientFunctionCallResult(_)
+    let kind: Option<pipecat.FrameKind> = if answered { .Some(frame.kind.clone()) } else { .None }
+    b.out.push(move frame, dir, mut ctx)
+    let .Some(kind) = kind else { return .Nothing }
+    match kind {
+        .Start(_) => {
+            b.out.broadcast(.LLMServiceMetadata(metadata.clone()), mut ctx)
+            if !b.early { return .Connect }
+        },
+        .LLMContextSummaryRequest(f) => b.refuse_summary(f, mut ctx),
+        .ClientFunctionCallResult(f) => b.calls.accept_client(f, mut b.handler, mut b.out, mut ctx),
+        _ => {},
+    }
+    .Nothing
+}
+
+/// A realtime model answers nothing but its conversation, so it can't summarize one.
+priv fn RealtimeBase.refuse_summary<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, f: pipecat.LLMContextSummaryRequestFrame, mut ctx: pipecat.Ctx) {
+    let cause = if !pipecat.llm.has_messages_to_summarize(f.context, f.min_messages_to_keep) {
+        "No messages to summarize"
+    } else {
+        "LLM service ${b.name} does not implement run_inference"
+    }
+    let error = "Error generating context summary: $cause"
+    b.out.fail(error, .Unknown, mut ctx)
+    b.out.broadcast(.LLMContextSummaryResult(pipecat.LLMContextSummaryResultFrame {
+        request_id: f.request_id.clone(), last_summarized_index: -1, error: .Some(move error),
+    }), mut ctx)
+}
+
+/// Run the calls that may run now. Call it at the end of everything that can lead to one.
+pub fn RealtimeBase.start_calls<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, mut ctx: pipecat.Ctx) {
+    b.calls.start(mut b.handler, b.context, mut b.out, mut ctx)
+}
+
+/// Deliver the results reported from outside, and cancel calls that took too long.
+pub fn RealtimeBase.tick<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, mut ctx: pipecat.Ctx) {
+    b.calls.take_reports(mut b.out, mut ctx)
+    b.calls.expire(mut b.handler, mut b.out, mut ctx)
+}
+
+/// The frames about function calls that went downstream since `ctx` held `from` frames, for the provider to hear of.
+/// Take `from` with `pushed_count`.
+pub fn call_frames_since(from: u64, ctx: pipecat.Ctx) -> Vec<pipecat.FrameKind> {
+    let out: Vec<pipecat.FrameKind> = []
+    for i in from..ctx.emitted.len() {
+        if ctx.emitted[i].dir != .Downstream { continue }
+        let kind = ctx.emitted[i].frame.kind
+        if is_call_frame(kind) { out.push(kind.clone()) }
+    }
+    out
+}
+
+pub fn pushed_count(ctx: pipecat.Ctx) -> u64 { ctx.emitted.len() }
+
+pub fn is_call_frame(kind: pipecat.FrameKind) -> bool {
+    kind is .FunctionCallInProgress(_) || kind is .FunctionCallResult(_) || kind is .FunctionCallCancel(_)
+}
+
+/// A field of a provider's event as text, empty when it has none.
+pub fn text_of(v: std.json.Value, key: str) -> str { if pipecat.context.str_field(v, key) is .Some(t) { t.to_owned() } else { "" } }
+
+/// A whole number in an event that was checked, written in any of the ways that Python's models read one: in a string, too.
+/// One too large is as large as it can be, and a negative one is `.None`.
+pub fn whole_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(n) = v.get_view(key) else { return .None }
+    if n.as_u64() is .Some(exact) { return .Some(exact) }
+    let x = match n {
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Str(s) => match try std.num.parse_f64(pipecat.context.python_strip(s)) {
+            .Ok(x) => x,
+            .Err(_) => return .None,
+        },
+        _ => n.as_f64() ?? return .None,
+    }
+    if x < 0.0 { .None } else { .Some(x.to_u64()) }
+}
+
+/// A count in a provider's event. A null is `.None`, and an absent one 0, as upstream's models have it.
+priv fn count_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(n) = v.get_view(key) else { return .Some(0) }
+    n.as_u64()
+}
+
+/// The event `kind`, with an id of our own.
+pub fn client_event(kind: str, move fields: Vec<(str, std.json.Value)>, mut ctx: pipecat.Ctx) -> std.json.Value {
+    let all: Vec<(str, std.json.Value)> = [("event_id", .Str(client_id("event", mut ctx))), ("type", .Str(kind.clone()))]
+    all.append_move(move fields)
+    pipecat.context.object_value(move all)
+}
+
+pub fn encode_audio(audio: Vec<u8>) -> std.json.Value { .Str(std.enc.base64_str(audio.view_of(), .Standard)) }
+
+/// The user's audio on its way to the provider's rate. It starts over when the rate it comes at changes.
+pub struct UserAudio { priv inner: pipecat.audio.SincStreamAudioResampler = pipecat.audio.SincStreamAudioResampler.new(), priv from: u64 = 0, priv to: u64 = 0 }
+
+pub fn UserAudio.new() -> UserAudio { UserAudio {} }
+
+/// The next chunk of a stream at `rate`. The resampler holds a little back, so the first may be empty.
+pub fn UserAudio.take(mut u: UserAudio, audio: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    if from == to || from == 0 { return audio.clone() }
+    if u.from != from || u.to != to { u = UserAudio { from, to } }
+    match try u.inner.resample(audio.view_of()[0..audio.len() / 2 * 2], from, to) {
+        .Ok(pcm) => move pcm,
+        // Nothing to do about a rate no filter can be made for.
+        .Err(_) => [],
+    }
+}

@@ -1,0 +1,262 @@
+/// The runner's parts that no recording covers.
+namespace pipecat.runner
+
+/// Tells `/tmp/pipecat-runner-direct-PID` what sessions it was given.
+priv layer Witness: Bot needs { World } {
+    fn transports() -> Vec<Transport> { [.Sip, .Daily] }
+    fn run(move session: Session) fails { RunnerError } {
+        let where: str = match session.meeting { .Sip { account } => "${account.user}@${account.domain}", .Daily { room_url, .. } => room_url.clone(), _ => "?" }
+        let own = session.options.text("mood") ?? "none"
+        std.sys.write_text(witness_path(std.sys.Process.pid().to_u64()), "$where ${session.body.encode()} $own") catch { _ => {} }
+        session.close()
+        fail RunnerError { message: "that was all" }
+    }
+}
+
+priv fn witness_path(pid: u64) -> str { "/tmp/pipecat-runner-direct-$pid" }
+
+priv fn runner_for(args: Vec<str>, env: std.sys.EnvMap) -> Runner fails { RunnerError } {
+    let notes: Vec<Note> = []
+    let settings = provide { std.sys.Env.Fixed(env.clone()) } { RunnerSettings.from_options(parse_options(runner_options(), args)?, mut notes)? }
+    Runner { settings, brought: [], secret: "s", env: env.clone() }
+}
+
+priv fn drop_state(move s: std.sync.Mutex<RunnerState>) { let _ = std.sync.Mutex.into_inner(move s) }
+
+priv fn contents(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "gone" } }
+
+priv fn asked(headers: Vec<(str, str)>, path: str, query: str) -> WebRequest {
+    WebRequest { method: "GET", path: path.clone(), query: query.clone(), headers: [pipecat.Header { name: h.0.clone(), value: h.1.clone() } for h in headers] }
+}
+
+priv fn welcomed(r: Runner, state: std.sync.Mutex<RunnerState>, q: WebRequest, key: str) -> bool needs { std.sys.Clock } {
+    let notes: Vec<Note> = []
+    r.admit(state, q, key, mut notes) is .Welcome { .. }
+}
+
+test "a WebSocket token works once, for its time, and unaltered" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        let r = runner_for(["--ws-auth", "token"], std.sys.EnvMap.empty())?
+        let state = std.sync.Mutex.new(RunnerState {})
+        defer drop_state(move state)
+        let a = r.new_ws_token(300)?
+        assert a != r.new_ws_token(300)?
+        assert r.use_ws_token(state, a) && !r.use_ws_token(state, a)
+        let late = r.new_ws_token(300)?
+        std.sys.Clock.Test.advance(std.time.seconds(301))
+        assert !r.use_ws_token(state, late)
+        // What was used is forgotten once it would not be taken anyway.
+        assert r.use_ws_token(state, r.new_ws_token(300)?) && state.with { mut s => s.used_tokens.len() } == 1
+        let b = r.new_ws_token(300)?
+        for bad in ["${b}0", "x$b", "no-dot", "", ".", "%%%.${b[b.len() - 64..]}", b[0..b.len() - 1].clone()] { assert !r.use_ws_token(state, bad) }
+        // Where the client puts it.
+        assert welcomed(r, state, asked([("Authorization", "bearer  ${r.new_ws_token(9)?} ")], "/ws", ""), "")
+        assert welcomed(r, state, asked([], "/ws-client", "a=1&token=${r.new_ws_token(9)?}"), "")
+        assert welcomed(r, state, asked([], "/ws/${r.new_ws_token(9)?}", ""), "")
+        // The header counts before the query, and the path before both.
+        assert !welcomed(r, state, asked([("Authorization", "Bearer x")], "/ws", "token=${r.new_ws_token(9)?}"), "")
+        assert !welcomed(r, state, asked([], "/ws/x", "token=${r.new_ws_token(9)?}"), "")
+        // A header that is cut in the middle of a character is no token.
+        for odd in ["Bearer\u{e9}", "Beare\u{1f600}x", "\u{e9}", ""] {
+            let q = asked([("Authorization", odd.clone())], "/ws", "")
+            std.test.assert_eq_str("token of '$odd'", ws_token(q) ?? "none", "none")
+            assert !welcomed(r, state, q, "")
+        }
+        for path in ["/", "/other", "/ws/", "/ws/a/b", "/wsx", "/status"] { assert !welcomed(r, state, asked([], path, "token=${r.new_ws_token(9)?}"), "") }
+    }
+}
+
+test "origins and Amazon Connect's key" {
+    provide { std.sys.Clock.Test } {
+        let r = runner_for(["--allowed-origins", "https://A.example", "https://b.example"], std.sys.EnvMap.empty())?
+        let state = std.sync.Mutex.new(RunnerState {})
+        defer drop_state(move state)
+        for (origin, ok) in [("https://a.example", true), ("HTTPS://B.EXAMPLE", true), ("https://c.example", false), ("", false), ("https://a.example.evil", false)] {
+            assert welcomed(r, state, asked(if origin == "" { [] } else { [("origin", origin.clone())] }, "/ws-client", ""), "") == ok
+        }
+        let connect: Vec<(str, str)> = [("a2a-extensions", "x"), ("authorization", "Bearer k")]
+        assert welcomed(r, state, asked(connect, "/ws", ""), "k") && !welcomed(r, state, asked(connect, "/ws", ""), "K") && !welcomed(r, state, asked(connect, "/ws", ""), "")
+        let only = runner_for(["-t", "amazon_connect"], std.sys.EnvMap.empty())?
+        assert !welcomed(only, state, asked([], "/ws", ""), "k") && welcomed(only, state, asked([("authorization", "Bearer k")], "/ws", ""), "k")
+    }
+}
+
+test "a session's uploads go with it" {
+    provide { std.sys.Host, tls.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let folder = "/tmp/pipecat-runner-session-${std.sys.Process.pid()}"
+        let r = runner_for([], std.sys.EnvMap.empty())?
+        r.uploads = .Some(pipecat.extensions.LocalFileStorage { folder: folder.clone(), max_files: 10 })
+        let state = std.sync.Mutex.new(RunnerState {})
+        defer drop_state(move state)
+        remember(state, "s1")
+        let notes: Vec<Note> = []
+        let body = std.bytes.of_str("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhi\r\n--b--\r\n")
+        let kept: Vec<str> = []
+        for path in ["/sessions/s1/files", "/files"] {
+            let q = WebRequest { method: "POST", path: path.clone(), headers: [pipecat.Header { name: "Content-Type", value: "multipart/form-data; boundary=b" }], body: body.clone() }
+            let reply = match move r.answer(state, q, mut notes) {
+                .Reply { reply } => reply,
+                .Begin { reply, session, .. } => {
+                    session.close()
+                    reply
+                },
+            }
+            assert reply.status == 200
+            let v = std.json.Value.parse(std.text.from_utf8_lossy(reply.body)) ?? .Null
+            kept.push(field_or(field_or(v, "source", .Null), "url", .Null).as_str() ?? "")
+        }
+        let paths: Vec<str> = [u.replace("pipecat:", "$folder/") for u in kept]
+        assert contents(paths[0]) == "hi" && contents(paths[1]) == "hi"
+        r.forget(state, "s1")
+        assert contents(paths[0]) == "gone" && contents(paths[1]) == "hi"
+        assert !is_active(state, "s1")
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "links do not lead out of the downloads folder" {
+    provide { std.sys.Host } {
+        let root = "/tmp/pipecat-runner-links-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all("$root/in/sub")?
+        std.sys.write_text("$root/secret", "s")?
+        std.sys.write_text("$root/in/open", "o")?
+        for (to, link) in [("../secret", "out"), ("open", "fine"), ("loop", "loop"), ("..", "up"), ("$root/in/open", "sub/abs")] { std.sys.Fs.symlink(to, "$root/in/$link")? }
+        let r = runner_for(["-f", "$root/in"], std.sys.EnvMap.empty())?
+        let notes: Vec<Note> = []
+        for (path, status) in [("open", 200u16), ("fine", 200), ("out", 403), ("up/secret", 403), ("up/in/open", 200), ("sub/abs", 200), ("loop", 404), ("sub/../../secret", 403), ("nothing", 404)] {
+            std.test.assert_eq_str(path, "${r.download(path, mut notes).status}", "$status")
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a relative downloads folder, and none" {
+    provide { std.sys.Host } {
+        let root = "runner-relative-${std.sys.Process.pid()}"
+        let here = std.sys.Fs.read_link("/proc/self/cwd")?
+        std.sys.Fs.make_dir_all("$root/in")?
+        std.sys.write_text("$root/in/..open", "o")?
+        std.sys.Fs.symlink("$here/$root/in/..open", "$root/in/whole")?
+        std.sys.Fs.symlink("$here/$root", "$root/in/out")?
+        let r = runner_for(["-f", "$root/in"], std.sys.EnvMap.empty())?
+        let notes: Vec<Note> = []
+        for (path, status) in [("..open", 200u16), ("whole", 200), ("out", 403), ("../in/whole", 200), ("..", 403)] { std.test.assert_eq_str(path, "${r.download(path, mut notes).status}", "$status") }
+        std.sys.Fs.remove_tree(root)?
+        // An empty name of a folder is not the current one.
+        let none = runner_for(["-f", ""], std.sys.EnvMap.empty())?
+        assert none.download("package.blood", mut notes).status == 404 && notes.len() == 1
+    }
+}
+
+test "mangled requests stop nothing" {
+    let bits: Vec<[u8]> = [
+        b"GET ", b"POST ", b"/", b"/start", b"/files/", b"/files", b"/sessions/", b"s1", b"?token=", b"%", b"%2e%2e", b"%ff", b" HTTP/1.1", b"\r\n", b"\r\n\r\n", b":", b"Host: h", b"Authorization: Bearer ", b"Upgrade: websocket\r\nConnection: upgrade",
+        b"Content-Type: multipart/form-data; boundary=b", b"--b", b"--b--", b"Content-Disposition: form-data; name=\"file\"; filename=\"a", b"\"", b"\\", b";", b"=", b"{\"transport\": ", b"\"websocket\"", b"}", b"[", b"null", b"\xc3\xa9", b"\xff", b"\x00", b"Origin: ", b"Content-Length: 5", b"://", b"@", b" ",
+    ]
+    provide { std.sys.Host, tls.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let r = runner_for(["--ws-auth", "token", "-f", "testdata/runner/files", "-t", "websocket"], std.sys.EnvMap.empty())?
+        let state = std.sync.Mutex.new(RunnerState {})
+        defer drop_state(move state)
+        let seed: u64 = 20270117
+        let whole: u64 = 0
+        for round in 0..6000 {
+            let raw: Vec<u8> = []
+            if round % 2 == 0 { for b in b"POST /start HTTP/1.1\r\nHost: h\r\n" { raw.push(b) } }
+            for _ in 0..(round % 23) + 1 {
+                seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+                for b in bits[(seed >> 8) % bits.len()] { raw.push(b) }
+            }
+            for b in b"\r\n\r\n" { raw.push(b) }
+            let scanned: u64 = 0
+            let at = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") + 4
+            let _ = check_head(raw, mut scanned)
+            let body = raw[at..].to_vec()
+            let _ = form_file("multipart/form-data; boundary=b", body, "file")
+            let .Some(q) = read_request(raw, at, move body) else { continue }
+            whole += 1
+            let notes: Vec<Note> = []
+            let _ = r.admit(state, q, "k", mut notes)
+            match move r.answer(state, q, mut notes) { .Reply { reply } => { let _ = reply.encode(true) }, .Begin { session, .. } => session.close() }
+        }
+        assert whole > 1000
+    }
+}
+
+test "odd JSON" {
+    provide { std.sys.Host, tls.Unaudited, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let r = runner_for(["-t", "websocket"], std.sys.EnvMap.empty())?
+        let state = std.sync.Mutex.new(RunnerState {})
+        defer drop_state(move state)
+        let deep = "[".repeat(200_000)
+        for (body, status) in [(deep.clone(), 200u16), ("{\"a\":$deep", 200), ("{\"transport\": \"daily\", \"transport\": \"websocket\"}", 200), ("{\"transport\": \"websocket\", \"transport\": \"daily\"}", 400)] {
+            let notes: Vec<Note> = []
+            let q = WebRequest { method: "POST", path: "/start", body: std.bytes.of_str(body) }
+            match move r.answer(state, q, mut notes) {
+                .Reply { reply } => std.test.assert_eq_str(body[0..std.num.min(body.len(), 40)].clone(), "${reply.status}", "$status"),
+                .Begin { session, .. } => session.close(),
+            }
+        }
+    }
+}
+
+test "the environment says it is local" { provide { std.sys.Host } { assert dotenv_over(std.sys.EnvMap.empty()).get("ENV") == .Some("local") } }
+
+test "the body of WebSocket sessions" {
+    provide { std.sys.Host } {
+        let path = "/tmp/pipecat-runner-body-${std.sys.Process.pid()}.yaml"
+        std.sys.write_text(path, "image: a.png\nn: 2\n")?
+        assert read_runner_body(.Some(path.clone()))?.encode() == "{\"image\":\"a.png\",\"n\":2}"
+        std.sys.write_text(path, "a: [")?
+        assert (try read_runner_body(.Some(path.clone()))).is_err()
+        std.sys.Fs.remove(path)?
+        assert read_runner_body(.None)?.is_null() && (try read_runner_body(.Some(path.clone()))) == .Err(RunnerError { message: "cannot read $path" })
+    }
+}
+
+test "a bot runs at once, with its own options" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.LiteralLookup, Witness } {
+        let mood = OptionSpec { names: ["--mood"] }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty().set("SIP_USER", "u")?.set("SIP_DOMAIN", "d.example")?) } {
+            let path = witness_path(std.sys.Process.pid().to_u64())
+            assert run_bot(["-d", "-t", "sip", "--mood", "calm"], [mood.clone()]) == 0
+            assert std.sys.Fs.read_text(path)? == "u@d.example {} calm"
+            std.sys.Fs.remove(path)?
+            // Not without an account of Daily's, nor with options that make no sense.
+            assert run_bot(["-d"], []) == 1 && run_bot(["-d", "-t", "twilio"], []) == 1 && run_bot(["--port", "-5"], []) == 1
+            assert run_bot(["--mood", "calm"], []) == 2 && run_bot(["-h"], [mood.clone()]) == 0
+            assert run_bot(["-t", "vonage"], []) == 1
+        }
+    }
+}
+
+test "a request in pieces, and what is no request" {
+    let whole = std.bytes.of_str("POST /a%20b?x=%41&y HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nX-Two:  v \r\n\r\nabc")
+    let scanned: u64 = 0
+    let end = whole.len() - 3
+    for n in 0..end { assert check_head(whole[0..n], mut scanned) is .More }
+    assert check_head(whole, mut scanned) == .Whole { end, length: 3, chunked: false, upgrade: false }
+    let q = read_request(whole, end, b"abc".to_vec()) ?? WebRequest { method: "none", path: "" }
+    assert q.method == "POST" && q.path == "/a b" && q.param("x") == .Some("A") && q.param("y") == .Some("") && q.param("z").is_none() && q.header("x-TWO") == .Some("v")
+    for bad in ["GET\r\n\r\n", "GET / HTTP/1.1\r\nno colon\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "\x00\x01\r\n\r\n"] {
+        let at: u64 = 0
+        assert check_head(std.bytes.of_str(bad), mut at) is .Refused { .. }
+    }
+    assert read_request(b"GET http://h.example/p?q HTTP/1.1\r\n\r\n", 37, []) is .Some(a) && a.path == "/p"
+    let reply = WebReply { status: 200, headers: [("x", "a\r\nb: c")], body: b"hey".to_vec() }
+    let sent = reply.encode(true).to_str() ?? ""
+    assert !sent.contains("\r\nb: c") && sent.ends_with("\r\n\r\nhey") && std.text.ascii_lower_str(reply.encode(false).to_str() ?? "").contains("content-length: 3\r\n")
+}
+
+test "a note is one line, and an error keeps credentials to itself" {
+    assert Note.info("GET /\nforged").line() == "GET /\\nforged"
+    assert Note.error("invalid WebSocket URL: wss://x/?token=abc123").line() == "invalid WebSocket URL: wss://x/?token=[REDACTED]"
+}
+
+test "quotes and semicolons within a form's quoted names" {
+    // As `parse_options_header` of python_multipart reads them.
+    let odd = "form-data; name=\"file\"; filename=\"a\\\"; b.txt\"; x=1"
+    assert header_param(odd, "filename") == .Some("a\"; b.txt") && header_param(odd, "name") == .Some("file") && header_param(odd, "x") == .Some("1")
+    let ended = "form-data; filename=\"a\\\\\"; name=\"file\"; x=\"1;2\""
+    assert header_param(ended, "filename") == .Some("a\\") && header_param(ended, "name") == .Some("file") && header_param(ended, "x") == .Some("1;2")
+}

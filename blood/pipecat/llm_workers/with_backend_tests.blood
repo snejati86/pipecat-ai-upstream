@@ -1,0 +1,512 @@
+// Ports tests/test_llm_with_backend.py. The frontend and the backend are real services whose answers the tests write.
+namespace pipecat.llm_workers
+
+/// Stands in for the backend: takes the attachment and records each message, which it answers with `status`.
+struct FakeBackend { status: str = "idle", requests: Vec<str> = [], attached: str = "", silent: bool = false, held: Vec<str> = [], cancelled: Vec<str> = [] }
+
+impl pipecat.workers.JobHandler for FakeBackend {
+    fn job_routes(b: FakeBackend) -> Vec<pipecat.workers.JobRoute> { [pipecat.workers.JobRoute { name: ATTACH_JOB_NAME }, pipecat.workers.JobRoute { name: MESSAGE_JOB_NAME }] }
+    fn on_job(mut b: FakeBackend, request: pipecat.workers.JobRequest, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        if request.job_name == .Some(ATTACH_JOB_NAME) {
+            b.attached = request.job_id.clone()
+            return .Running
+        }
+        b.requests.push(text_of(request.payload, "request"))
+        if b.silent {
+            b.held.push(request.job_id.clone())
+            return .Running
+        }
+        core.send_job_response(request.job_id, pipecat.context.object_value([("backend", .Str(b.status.clone()))]), .Completed, false) catch { _ => {} }
+        .Done
+    }
+    fn on_event(mut b: FakeBackend, move event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) {
+        if event is .Message(m) && m.body is .JobCancel { job_id, .. } { b.cancelled.push(job_id.clone()) }
+    }
+}
+impl WorkerIo for FakeBackend {}
+
+/// Answers after `after_ms`: "yes" for the user messages in `yes`.
+struct ScriptedClassifier { after_ms: u64, yes: Vec<str> = [], broken: bool = false, states: Vec<std.json.Value> = [], pending: Vec<(u64, u64, f64)> = [] }
+
+impl pipecat.classifiers.Backend for ScriptedClassifier {
+    fn class_name(b: ScriptedClassifier) -> str { "ScriptedClassifier" }
+    fn model(b: ScriptedClassifier) -> Option<str> { .None }
+    fn supports(b: ScriptedClassifier) -> pipecat.classifiers.Supports { pipecat.classifiers.Supports {} }
+    fn ask(mut b: ScriptedClassifier, name: str, id: u64, state: std.json.Value, move questions: Vec<(str, pipecat.classifiers.Question)>, inputs: Vec<pipecat.classifiers.Input>, mut ctx: pipecat.Ctx) fails { pipecat.classifiers.ClassifierError } {
+        b.states.push(state.clone())
+        let turns = state.get("conversation") catch { _ => .Null }
+        let last = if turns.len() > 0 { text_of(turns.at(turns.len() - 1) ?? .Null, "text") } else { "" }
+        b.pending.push((id, ctx.now() + b.after_ms * 1_000_000, if b.yes.contains(last) { 0.95 } else { 0.05 }))
+    }
+    fn on_io(mut b: ScriptedClassifier, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<pipecat.classifiers.Reply> { .None }
+    fn on_timer(mut b: ScriptedClassifier, mut ctx: pipecat.Ctx) -> Vec<pipecat.classifiers.Reply> {
+        let out: Vec<pipecat.classifiers.Reply> = []
+        for (id, at, probability) in b.pending {
+            if at > ctx.now() { continue }
+            if b.broken {
+                out.push(pipecat.classifiers.Reply { id, outcome: .Failed(pipecat.classifiers.ClassifierError { message: "unavailable" }) })
+            } else {
+                let answers = pipecat.classifiers.Answers { items: [("needs_backend", .YesNo(pipecat.classifiers.YesNoResult { probability }))] }
+                out.push(pipecat.classifiers.Reply { id, outcome: .Answered { answers, usage: .None } })
+            }
+        }
+        b.pending.retain { x => x.1 > ctx.now() }
+        out
+    }
+    fn deadline(b: ScriptedClassifier) -> Option<u64> {
+        let best: Option<u64> = .None
+        for x in b.pending { best = pipecat.earlier(best, .Some(x.1)) }
+        best
+    }
+    fn cancel(mut b: ScriptedClassifier, id: u64, mut ctx: pipecat.Ctx) { b.pending.retain { x => x.0 != id } }
+    fn stop(mut b: ScriptedClassifier, mut ctx: pipecat.Ctx) { b.pending = [] }
+}
+
+priv struct Pairing { s: Session<Team<Member<PipelineHost<pipecat.Chain<LLMWithBackend<pipecat.llm.OpenAIDialect, WorkerTools, pipecat.extensions.StandardExtension, ScriptedClassifier>, Inlet<pipecat.Node<Recorder>>>, pipecat.flow_control.NoObserver, BackendLink<NoApp>>>, Member<FakeBackend>>> }
+
+priv fn frontend_host(move options: ConnectorOptions, move classifier: Option<ScriptedClassifier>) -> PipelineHost<pipecat.Chain<LLMWithBackend<pipecat.llm.OpenAIDialect, WorkerTools, pipecat.extensions.StandardExtension, ScriptedClassifier>, Inlet<pipecat.Node<Recorder>>>, pipecat.flow_control.NoObserver, BackendLink<NoApp>> fails { ConnectorError } {
+    let connector = BackendConnector.new("backend", .Cascade, move options)?
+    let llm = openai()
+    llm.set_system_instruction("You are a voice assistant.")
+    let stage = LLMWithBackend.new(move llm, standard_frontend_extension, connector, move classifier)?
+    let host_options = HostOptions { name: "frontend", enable_rtvi: .Some(false) }
+    PipelineHost.new(pipecat.chain(move stage, recorder()), pipecat.flow_control.NoObserver {}, BackendLink.new(NoApp {}, move connector, false), move host_options)
+}
+
+priv fn paired(move options: ConnectorOptions, move classifier: Option<ScriptedClassifier>) -> Pairing fails { ConnectorError, pipecat.workers.DuplicateRoute } {
+    let host = frontend_host(move options, move classifier)?
+    Pairing { s: started(team(host.member(), member(pipecat.workers.WorkerOptions { name: "backend" }, FakeBackend {})))? }
+}
+
+priv fn Pairing.queue(mut p: Pairing, move kind: pipecat.FrameKind) {
+    let _ = p.s.with_core("frontend", { mut t, mut core, move f => t.first.worker.queue_frame(mut core, f, .Downstream) }, pipecat.Frame.new(move kind))
+}
+
+/// Hand the frontend this conversation, given as JSON.
+priv fn Pairing.turn(mut p: Pairing, messages: str) {
+    let list = parsed(messages)
+    p.queue(.LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: [list.at(i) ?? .Null for i in 0..list.len()] } }))
+}
+
+priv fn Pairing.say(mut p: Pairing, text: str) { p.turn("[{\"role\":\"user\",\"content\":\"$text\"}]") }
+
+priv fn Pairing.deliver(mut p: Pairing, move event: BackendEvent) {
+    let _ = p.s.with_core("frontend", { mut t, mut core, move event =>
+        t.first.worker.act(mut core, { mut link, mut desk, mut _core, move event => link.connector.deliver(event, mut desk) }, move event)
+    }, move event)
+}
+
+/// The backend ends the attachment, as one that goes away does.
+priv fn Pairing.leave(mut p: Pairing) {
+    let _ = p.s.with_core("backend", { mut t, mut core, move _x => core.send_job_response(t.second.worker.attached, std.json.object().finish(), .Completed, false) catch { _ => {} } }, true)
+}
+
+priv fn described(f: pipecat.Frame) -> Option<str> {
+    match f.kind {
+        .FunctionCallInProgress(c) => .Some("call ${if c.tool_call_id.starts_with("early_delegation_") { "early" } else { c.tool_call_id }} ${c.function_name}"),
+        .FunctionCallResult(c) => .Some("result ${c.result.encode()} ${if c.properties is .Some(p) { "${p.run_llm ?? true}" } else { "-" }}"),
+        .FunctionCallsStarted(c) => .Some("started ${std.text.join([x.function_name.clone() for x in c.function_calls], ",")}"),
+        .LLMText(t) => .Some("text ${t.text}"),
+        .Text(t) => .Some("plain ${t.text}"),
+        .LLMFullResponseStart(_) => .Some("("),
+        .LLMFullResponseEnd(_) => .Some(")"),
+        // The delegate call, being asynchronous, is background work of its own.
+        .BackgroundWorkStarted(w) if w.work_id == "backend" => .Some("working backend"),
+        .BackgroundWorkFinished(w) if w.work_id == "backend" => .Some("rests backend"),
+        .ExternalFunctionCallsStarted(c) => .Some("external started ${std.text.join([x.function_name.clone() for x in c.function_calls], ",")}"),
+        .ExternalFunctionCallInProgress(c) => .Some("external ${c.tool_call_id} ${c.function_name}"),
+        .ExternalFunctionCallResult(c) => .Some("external result ${c.function_name}"),
+        .RTVIServerMessage(m) => .Some("trace ${m.data.encode()}"),
+        .LLMMessagesAppend(m) => .Some("append ${pipecat.context.message_text(m.messages[0])}/${m.run_llm ?? false}/${f.meta.interruptible}"),
+        _ => .None
+    }
+}
+
+/// What left the frontend since the last call.
+priv fn PipelineHost.take_frames<A: WorkerApp>(mut h: PipelineHost<pipecat.Chain<LLMWithBackend<pipecat.llm.OpenAIDialect, WorkerTools, pipecat.extensions.StandardExtension, ScriptedClassifier>, Inlet<pipecat.Node<Recorder>>>, pipecat.flow_control.NoObserver, A>) -> str {
+    let frames = h.pipeline.ask_stage({ mut s, move _x => std.mem.take(mut s.second.second.first.stage.second.stage.inner.frames) }, true)
+    let out: Vec<str> = []
+    for f in frames { if described(f) is .Some(text) { out.push(text) } }
+    std.text.join(out, " | ").replace("\n\n$BACKEND_MESSAGE_RELAY_INSTRUCTION", " +relay")
+}
+
+priv fn Pairing.frames(mut p: Pairing) -> str { p.s.staff.first.worker.take_frames() }
+
+/// Answer the frontend's one request with a `delegate` call.
+priv fn Pairing.delegates(mut p: Pairing) { let _ = p.s.answer_next([call_event(0, "c1", "delegate", "{}")]) }
+
+// The connector
+
+test "a text frontend hands over the transcript, and one that hears the user words the request" {
+    let c = BackendConnector.new("backend", .Cascade, ConnectorOptions {})?
+    std.test.assert_eq_str("strategy", c.request_strategy.name, "TranscriptBackendRequestStrategy")
+    assert c.tool().name == "delegate" && c.tool().properties.len() == 0
+    assert c.tool().description.contains("One handoff per reply")
+    let r = BackendConnector.new("backend", .Realtime, ConnectorOptions {})?
+    std.test.assert_eq_str("strategy", r.request_strategy.name, "ExplicitBackendRequestStrategy")
+    std.test.assert_eq_str("required", std.text.join(r.tool().required, " "), "request")
+    let given = BackendConnector.new("backend", .Realtime, ConnectorOptions { request_strategy: .Some(explicit_strategy()) })?
+    std.test.assert_eq_str("given", given.request_strategy.name, "ExplicitBackendRequestStrategy")
+    let refused = ""
+    try { let _ = BackendConnector.new("backend", .Realtime, ConnectorOptions { request_strategy: .Some(transcript_strategy()) })? } catch { e => refused = e.message }
+    assert refused.starts_with("TranscriptBackendRequestStrategy reads the conversation from the frontend's context")
+}
+
+test "the strategy's guidance sits inside the pairing instruction" {
+    let guidance = BackendConnector.new("backend", .Cascade, ConnectorOptions {})?.frontend_instruction() ?? ""
+    assert guidance.starts_with("THE BACKEND:")
+    assert !guidance.contains("{strategy}")
+    assert std.text.split(guidance, "\n\n")[0].ends_with(" $TRANSCRIPT_FRONTEND_INSTRUCTION")
+    let placed = BackendConnector.new("backend", .Cascade, ConnectorOptions { frontend_pairing_instruction: "Hand over: {strategy} Then talk." })?
+    std.test.assert_eq_str("placed", placed.frontend_instruction() ?? "", "Hand over: $TRANSCRIPT_FRONTEND_INSTRUCTION Then talk.")
+    let appended = BackendConnector.new("backend", .Cascade, ConnectorOptions { frontend_pairing_instruction: "Hand things over." })?
+    std.test.assert_eq_str("appended", appended.frontend_instruction() ?? "", "Hand things over.\n\n$TRANSCRIPT_FRONTEND_INSTRUCTION")
+}
+
+test "a strategy takes other texts, and one of the application's composes the request itself" {
+    let s = explicit_strategy()
+    s.frontend_instruction = .Some("Say it plainly.")
+    s.tool_description = "Hand it over."
+    s.request_instruction = "Do it now."
+    let c = BackendConnector.new("backend", .Cascade, ConnectorOptions { request_strategy: .Some(s) })?
+    assert (c.frontend_instruction() ?? "").contains("waiting. Say it plainly.")
+    std.test.assert_eq_str("tool", c.tool().description, "Hand it over.")
+    let call = pipecat.FunctionCall { function_name: "delegate", tool_call_id: "c", arguments: parsed("{\"request\":\" Book a taxi \"}") }
+    std.test.assert_eq_str("request", c.request_strategy.compose_request(call, pipecat.LLMContext {}) ?? "-", "Book a taxi\n\nDo it now.")
+    let own = BackendRequestStrategy { name: "Own", tool_parameters: std.json.object().finish(), compose: .Some({ call, context => .Some("${call.tool_call_id} ${context.messages.len()}") }) }
+    std.test.assert_eq_str("own", own.compose_request(call, pipecat.LLMContext {}) ?? "-", "c 0")
+}
+
+// Delegating
+
+test "a delegation reaches the backend and settles with what that was doing" {
+    let p = paired(ConnectorOptions {}, .None)?
+    p.say("weather in seattle?")
+    p.delegates()
+    std.test.assert_eq_str("frames", p.frames(), "( | started delegate | ) | call c1 delegate | result {\"status\":\"delegated\",\"backend\":\"idle\"} true | working backend")
+    let requests = p.s.staff.second.worker.requests
+    assert requests.len() == 1
+    assert requests[0].starts_with("Voice conversation so far:\nUSER: weather in seattle?\n\nAct on the user's most recent request")
+}
+
+test "each transcript has only what the backend has not seen, and a call with nothing new sends nothing" {
+    let p = paired(ConnectorOptions {}, .None)?
+    p.say("weather in seattle?")
+    p.delegates()
+    let _ = p.frames()
+    p.say("weather in seattle?")
+    p.delegates()
+    std.test.assert_eq_str("nothing new", p.frames(), "( | started delegate | ) | call c1 delegate | result {\"status\":\"already_delegated\"} false")
+    p.turn("[{\"role\":\"user\",\"content\":\"weather in seattle?\"},{\"role\":\"assistant\",\"content\":\"It's raining.\"},{\"role\":\"developer\",\"content\":\"Backend: Looking it up.\"},{\"role\":\"user\",\"content\":\"and boston?\"}]")
+    p.delegates()
+    let requests = p.s.staff.second.worker.requests
+    assert requests.len() == 2
+    assert requests[1].starts_with("Voice conversation since the previous delegation:\nASSISTANT: It's raining.\nUSER: and boston?\n\nAct on")
+}
+
+test "the frontend can be left quiet" {
+    let p = paired(ConnectorOptions { respond_on_delegate: false }, .None)?
+    p.say("do it")
+    p.delegates()
+    assert p.frames().contains("\"backend\":\"idle\"} false")
+}
+
+test "a delegation fails when the backend never attaches" {
+    let host = frontend_host(ConnectorOptions { timeout_secs: .Some(0.05) }, .None)?
+    let s = started(host.member())?
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", "do it")] }
+    let _ = s.with_core("frontend", { mut m, mut core, move f => m.worker.queue_frame(mut core, f, .Downstream) }, pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { context })))
+    let _ = s.answer_next([call_event(0, "c1", "delegate", "{}")])
+    std.test.assert_eq_str("waits", s.staff.worker.take_frames(), "( | started delegate | ) | call c1 delegate")
+    s.wait_ms(50)
+    let out = s.staff.worker.take_frames()
+    std.test.assert_eq_str("failed", out, "result \"The function `delegate` failed and returned no result.\" -")
+}
+
+test "the backend's work starts once per lull and is over with an error or the session" {
+    let p = paired(ConnectorOptions {}, .None)?
+    p.say("do it")
+    p.delegates()
+    p.turn("[{\"role\":\"user\",\"content\":\"do it\"},{\"role\":\"user\",\"content\":\"and this\"}]")
+    p.delegates()
+    assert std.text.split(p.frames(), "working backend").len() == 2
+    p.deliver(.Idle)
+    p.deliver(.Idle)
+    std.test.assert_eq_str("idle", p.frames(), "rests backend")
+    p.turn("[{\"role\":\"user\",\"content\":\"do it\"},{\"role\":\"user\",\"content\":\"and this\"},{\"role\":\"user\",\"content\":\"once more\"}]")
+    p.delegates()
+    assert p.frames().ends_with("working backend")
+    p.deliver(.Error("provider down"))
+    std.test.assert_eq_str("error", p.frames(), "rests backend | append Backend: The work could not be completed. +relay/true/false")
+    p.say("again")
+    p.delegates()
+    let _ = p.frames()
+    p.leave()
+    std.test.assert_eq_str("gone", p.frames(), "rests backend")
+}
+
+test "outputs and calls join the frontend's conversation, and run it as they ask" {
+    let p = paired(ConnectorOptions {}, .None)?
+    p.deliver(.Output(BackendOutput { text: "Let me check.", prefers_spoken: false }))
+    p.deliver(.Output(BackendOutput { text: "Weather first.", is_thought: true, prefers_spoken: false }))
+    p.deliver(.Output(BackendOutput { text: "It's 62 and raining." }))
+    p.deliver(.Output(BackendOutput { text: "" }))
+    std.test.assert_eq_str("outputs", p.frames(), "append Backend (note): Let me check./false/false | append Backend (thinking): Weather first./false/false | append Backend: It's 62 and raining. +relay/true/false")
+    p.deliver(.ToolCall(BackendToolCall { phase: .InProgress, function_name: "get_weather", tool_call_id: "t1", arguments: parsed("{\"location\":\"Seattle\",\"days\":2}") }))
+    p.deliver(.ToolCall(BackendToolCall { phase: .Result, function_name: "get_weather", tool_call_id: "t1", result: parsed("{}") }))
+    std.test.assert_eq_str("calls", p.frames(), "external t1 get_weather | append Backend (working): get_weather(location='Seattle', days=2)/false/false | external result get_weather")
+}
+
+test "another wording can be rendered" {
+    let terse: fn(BackendOutput) -> Option<std.json.Value> = { o => if o.is_thought { .None } else { .Some(pipecat.context.text_message("user", "[be] ${o.text}")) } }
+    let p = paired(ConnectorOptions { render_output: .Some(terse) }, .None)?
+    p.deliver(.Output(BackendOutput { text: "thinking", is_thought: true }))
+    p.deliver(.Output(BackendOutput { text: "done" }))
+    std.test.assert_eq_str("frames", p.frames(), "append [be] done/true/false")
+}
+
+test "the pairing's tool and instruction stand beside the frontend's own" {
+    let p = paired(ConnectorOptions {}, .None)?
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", "hi")], tools: [bench_schema("get_current_time")] }
+    p.queue(.LLMContext(pipecat.LLMContextFrame { context }))
+    let asked = p.s.take_asked()
+    let body = asked[0].body
+    let tools = body.get("tools")?
+    std.test.assert_eq_str("tools", std.text.join([text_of(tools.at(i)?.get("function")?, "name") for i in 0..tools.len()], " "), "get_current_time delegate")
+    let system = pipecat.context.message_text(body.get("messages")?.at(0)?)
+    assert system.starts_with("You are a voice assistant.")
+    assert system.contains("delegate tool")
+}
+
+test "client tracing sends each exchange as a server message" {
+    let p = paired(ConnectorOptions { client_trace: true }, .None)?
+    p.say("weather?")
+    p.delegates()
+    p.deliver(.Output(BackendOutput { text: "Rain." }))
+    p.deliver(.Idle)
+    let traces = [t.clone() for t in std.text.split(p.frames(), " | ") if t.starts_with("trace ")]
+    assert traces.len() == 3
+    assert traces[0].contains("\"event\":\"request\"") && traces[0].contains("USER: weather?") && traces[0].contains("\"backend\":\"idle\"")
+    std.test.assert_eq_str("output", traces[1], "trace {\"type\":\"llm-with-backend\",\"event\":\"output\",\"text\":\"Rain.\",\"spoken\":true,\"thought\":false}")
+    std.test.assert_eq_str("idle", traces[2], "trace {\"type\":\"llm-with-backend\",\"event\":\"idle\"}")
+}
+
+test "a local backend is heard through the frontend's conversation" {
+    let connector = BackendConnector.new("backend", .Cascade, ConnectorOptions {})?
+    let none: Option<ScriptedClassifier> = .None
+    let stage = LLMWithBackend.new(openai(), standard_frontend_extension, connector, move none)?
+    let front = PipelineHost.new(pipecat.chain(move stage, recorder()), pipecat.flow_control.NoObserver {}, BackendLink.new(NoApp {}, move connector, true), HostOptions { name: "frontend", enable_rtvi: .Some(false) })
+    let back = backend_worker(openai(), pipecat.LLMContext {}, pipecat.flow_control.NoObserver {}, Bench {}, BackendOptions { name: "backend" })?
+    let s = started(team(front.member(), back.member()))?
+    let children = s.with_core("frontend", { mut _t, mut core, move _x => std.text.join(core.children(), " ") }, true) ?? ""
+    std.test.assert_eq_str("child", children, "backend")
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", "weather in seattle?")] }
+    let _ = s.with_core("frontend", { mut t, mut core, move f => t.first.worker.queue_frame(mut core, f, .Downstream) }, pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { context })))
+    let _ = s.answer_next([call_event(0, "c1", "delegate", "{}")])
+    let _ = s.answer_next([text_event("Let me check."), call_event(0, "b1", "quick", "{\"location\":\"Seattle\"}")])
+    let _ = s.answer_next([text_event(">> It's 62 and raining.")])
+    std.test.assert_eq_str("frames", s.staff.first.worker.take_frames(), "( | started delegate | ) | call c1 delegate | result {\"status\":\"delegated\",\"backend\":\"idle\"} true | working backend | external started quick | append Backend (note): Let me check./false/false | external b1 quick | append Backend (working): quick(location='Seattle')/false/false | external result quick | append Backend: It's 62 and raining. +relay/true/false | rests backend")
+}
+
+// Predictive delegation
+
+priv fn yes_after(ms: u64) -> Option<ScriptedClassifier> { .Some(ScriptedClassifier { after_ms: ms, yes: ["Fix the flaky test.", "Thanks."] }) }
+
+/// How the race went: whether the classifier's "yes" delegated the turn.
+priv fn Pairing.delegated(p: Pairing) -> u64 { p.s.staff.second.worker.requests.len() }
+
+/// What the classifier was asked about.
+priv fn Pairing.states(p: Pairing) -> Vec<std.json.Value> { p.s.staff.first.worker.stage().first.predictive_delegation()[0].classifier.backend.states.clone() }
+
+test "a yes before the frontend's first output delegates the turn early" {
+    let p = paired(ConnectorOptions {}, yes_after(50))?
+    p.say("Fix the flaky test.")
+    p.queue(.Text(pipecat.TextFrame { text: "queued behind" }))
+    let asked = p.s.take_asked()
+    p.s.wait_ms(49)
+    std.test.assert_eq_str("racing", p.frames(), "(")
+    p.s.wait_ms(1)
+    std.test.assert_eq_str("won", p.frames(), "started delegate | call early delegate | ) | plain queued behind | result {\"status\":\"delegated\",\"backend\":\"idle\"} true | working backend")
+    assert p.delegated() == 1
+    // The inference is cancelled: what comes of it changes nothing.
+    p.s.answer(asked[0], [text_event("Hello")])
+    std.test.assert_eq_str("dropped", p.frames(), "")
+}
+
+test "an early delegation can leave the frontend quiet too" {
+    let p = paired(ConnectorOptions { respond_on_delegate: false }, yes_after(50))?
+    p.say("Fix the flaky test.")
+    p.s.wait_ms(50)
+    assert p.frames().contains("\"backend\":\"idle\"} false")
+}
+
+test "a yes after the frontend's first text or call leaves the turn to it" {
+    let p = paired(ConnectorOptions {}, yes_after(50))?
+    p.say("Fix the flaky test.")
+    let asked = p.s.take_asked()
+    p.s.deliver("frontend", asked[0].node, .HttpHead { op: asked[0].op, status: 200, headers: [] })
+    p.s.deliver("frontend", asked[0].node, .HttpChunk { op: asked[0].op, data: std.bytes.of_str("data: ${text_event("Hello")}\n\n") })
+    p.s.wait_ms(60)
+    p.s.deliver("frontend", asked[0].node, .HttpChunk { op: asked[0].op, data: std.bytes.of_str("data: ${text_event(" there")}\n\ndata: [DONE]\n\n") })
+    std.test.assert_eq_str("frames", p.frames(), "( | text Hello | text  there | )")
+    assert p.delegated() == 0
+    let q = paired(ConnectorOptions {}, yes_after(50))?
+    q.say("Fix the flaky test.")
+    q.delegates()
+    q.s.wait_ms(60)
+    assert q.delegated() == 1
+    assert q.frames().contains("call c1 delegate")
+}
+
+test "a no, or a classifier that fails, leaves the turn to the frontend" {
+    for c in [ScriptedClassifier { after_ms: 50 }, ScriptedClassifier { after_ms: 50, yes: ["Fix the flaky test."], broken: true }] {
+        let p = paired(ConnectorOptions {}, .Some(c.clone()))?
+        p.say("Fix the flaky test.")
+        p.s.wait_ms(60)
+        let _ = p.s.answer_next([text_event("Hello")])
+        std.test.assert_eq_str("frames", p.frames(), "( | text Hello | )")
+        assert p.delegated() == 0
+    }
+}
+
+test "a yes for a turn still queued is carried out once it starts" {
+    let p = paired(ConnectorOptions {}, yes_after(50))?
+    p.say("Tell me a joke.")
+    let asked = p.s.take_asked()
+    p.say("Fix the flaky test.")
+    p.s.wait_ms(60)
+    std.test.assert_eq_str("held", p.frames(), "(")
+    p.s.answer(asked[0], [text_event("Hello")])
+    p.s.wait_ms(0)
+    std.test.assert_eq_str("then", p.frames(), "text Hello | ) | ( | started delegate | call early delegate | ) | result {\"status\":\"delegated\",\"backend\":\"idle\"} true | working backend")
+}
+
+test "an interruption leaves the turn to the frontend" {
+    let p = paired(ConnectorOptions {}, yes_after(50))?
+    p.say("Fix the flaky test.")
+    p.s.wait_ms(20)
+    p.queue(.Interruption(pipecat.InterruptionFrame {}))
+    p.s.wait_ms(100)
+    assert p.delegated() == 0
+}
+
+test "only a new user message is raced" {
+    let p = paired(ConnectorOptions {}, .Some(ScriptedClassifier { after_ms: 0 }))?
+    p.turn("[{\"role\":\"developer\",\"content\":\"Greet the user.\"}]")
+    let _ = p.s.answer_next([text_event("Hi")])
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Fix the")] }
+    p.queue(.LLMContext(pipecat.LLMContextFrame { context, speculation: true }))
+    let _ = p.s.answer_next([text_event("Hm")])
+    assert p.states().is_empty()
+    for i in 0..2 {
+        p.say("Fix the flaky test.")
+        let _ = p.s.answer_next([text_event("Sure")])
+    }
+    assert p.states().len() == 1
+}
+
+test "no turn is raced while the frontend filters incomplete turns" {
+    let p = paired(ConnectorOptions {}, yes_after(50))?
+    // One is raced before the filter is there.
+    p.say("Fix the flaky test.")
+    p.s.wait_ms(50)
+    let _ = p.s.take_asked()
+    assert p.delegated() == 1
+    p.queue(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: pipecat.turns.UserTurnCompletionConfig {}.settings_delta() }))
+    let _ = p.frames()
+    p.say("Thanks.")
+    p.s.wait_ms(100)
+    let _ = p.s.answer_next([text_event("${pipecat.turns.UserTurnCompletionConfig {}.markers()[0]} You're"), text_event(" welcome.")])
+    assert p.states().len() == 1
+    assert p.delegated() == 1
+    let text = p.frames()
+    assert text.contains("You're") && text.contains(" welcome.") && !text.contains(pipecat.turns.UserTurnCompletionConfig {}.markers()[0])
+}
+
+test "the classifier sees the frontend's instruction and the latest conversation" {
+    let p = paired(ConnectorOptions {}, yes_after(50))?
+    let said = pipecat.context.text_message("developer", "Backend: Fixed it.\n\n$BACKEND_MESSAGE_RELAY_INSTRUCTION").encode()
+    p.turn("[{\"role\":\"user\",\"content\":\"Fix the flaky test.\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"delegate\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"{}\"},$said,{\"role\":\"user\",\"content\":\"Hm\"}]")
+    let state = p.states()[0]
+    assert text_of(state, "assistant").starts_with("You are a voice assistant.\n\nTHE BACKEND:")
+    std.test.assert_eq_str("conversation", state.get("conversation")?.encode(), "[{\"speaker\":\"user\",\"text\":\"Fix the flaky test.\"},{\"speaker\":\"assistant\",\"action\":\"handed the request to the backend\"},{\"speaker\":\"backend\",\"text\":\"Backend: Fixed it.\"},{\"speaker\":\"user\",\"text\":\"Hm\"}]")
+}
+
+test "the race stands closest to the frontend, whatever is attached later" {
+    let race: FrontendExtension<pipecat.extensions.StandardExtension> = FrontendExtension<pipecat.extensions.StandardExtension> { pairing: [], race: [DelegationRace {}], own: [] }
+    let filter = frontend_extension(pipecat.extensions.turn_completion_extension(pipecat.turns.LLMTurnCompletionExtension {}))
+    assert race.order() < filter.order()
+}
+
+test "predictive delegation needs a text frontend and a call without arguments" {
+    let heard = BackendConnector.new("backend", .AudioInput, ConnectorOptions {})?
+    let error = ""
+    try { let _ = LLMWithBackend.new(openai(), standard_frontend_extension, heard, yes_after(0))? } catch { e => error = e.message }
+    assert error.contains("takes the user's turn as text")
+    let worded = BackendConnector.new("backend", .Cascade, ConnectorOptions { request_strategy: .Some(explicit_strategy()) })?
+    try { let _ = LLMWithBackend.new(openai(), standard_frontend_extension, worded, yes_after(0))? } catch { e => error = e.message }
+    assert error.contains("ExplicitBackendRequestStrategy can't build a request")
+}
+
+test "a delegation cancelled while it waits for the backend is not sent" {
+    let host = frontend_host(ConnectorOptions {}, .None)?
+    let s = started(host.member())?
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", "do it")] }
+    let put: fn(mut Member<PipelineHost<pipecat.Chain<LLMWithBackend<pipecat.llm.OpenAIDialect, WorkerTools, pipecat.extensions.StandardExtension, ScriptedClassifier>, Inlet<pipecat.Node<Recorder>>>, pipecat.flow_control.NoObserver, BackendLink<NoApp>>>, mut pipecat.workers.WorkerCore, move pipecat.Frame) -> () = { mut m, mut core, move f => m.worker.queue_frame(mut core, f, .Downstream) }
+    let _ = s.with_core("frontend", put, pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { context })))
+    let _ = s.answer_next([call_event(0, "c1", "delegate", "{}")])
+    assert s.staff.worker.app.connector.waiting.len() == 1
+    let _ = s.with_core("frontend", put, pipecat.Frame.new(.LLMCancelFunctionCalls(pipecat.LLMCancelFunctionCallsFrame { tool_call_ids: ["c1"] })))
+    assert s.staff.worker.app.connector.waiting.is_empty()
+}
+
+test "a backend may take any time to answer" {
+    for secs in [1.0e30f64, 1.8e10f64, std.f64.INFINITY] {
+        let p = paired(ConnectorOptions { timeout_secs: .Some(secs) }, .None)?
+        p.s.wait_ms(10)
+        p.say("do it")
+        p.delegates()
+        assert p.frames().ends_with("working backend")
+        let host = frontend_host(ConnectorOptions { timeout_secs: .Some(secs) }, .None)?
+        let s = started(host.member())?
+        s.wait_ms(10)
+        let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", "do it")] }
+        let _ = s.with_core("frontend", { mut m, mut core, move f => m.worker.queue_frame(mut core, f, .Downstream) }, pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { context })))
+        let _ = s.answer_next([call_event(0, "c1", "delegate", "{}")])
+        s.wait_ms(100_000)
+        assert s.staff.worker.app.connector.waiting.len() == 1
+    }
+}
+
+test "a delegation cancelled before the backend acknowledged it is taken back" {
+    let p = paired(ConnectorOptions {}, .None)?
+    p.s.staff.second.worker.silent = true
+    p.say("do it")
+    p.delegates()
+    assert p.s.staff.second.worker.held.len() == 1
+    p.queue(.LLMCancelFunctionCalls(pipecat.LLMCancelFunctionCallsFrame { tool_call_ids: ["c1"] }))
+    std.test.assert_eq_str("cancelled", std.text.join(p.s.staff.second.worker.cancelled, ","), std.text.join(p.s.staff.second.worker.held, ","))
+    p.s.wait_ms(60_000)
+    let frames = p.frames()
+    assert !frames.contains("working backend")
+    assert !frames.contains("result ")
+}
+
+test "a frontend between the aggregators delegates too" {
+    let connector = BackendConnector.new("backend", .Cascade, ConnectorOptions {})?
+    let none: Option<ScriptedClassifier> = .None
+    let stage = LLMWithBackend.new(openai(), standard_frontend_extension, connector, move none)?
+    let no_vad: pipecat.aggregators.VadSource<pipecat.audio.VADAnalyzer<pipecat.audio.EnergyConfidence>> = .None
+    let user: pipecat.aggregators.LLMUserAggregatorParams<pipecat.turns.NoTurnAnalyzer> = pipecat.aggregators.LLMUserAggregatorParams {}
+    let pair = pipecat.aggregators.LLMContextAggregatorPair.new(
+        pipecat.LLMContext {}, move user, pipecat.aggregators.LLMAssistantAggregatorParams {}, pipecat.aggregators.PairOptions {},
+        move no_vad, { => pipecat.turns.NoTurnAnalyzer {} }, pipecat.turns.NoTurnClassifier {},
+    )?
+    let front = PipelineHost.new(pair.around(move stage), pipecat.flow_control.NoObserver {}, BackendLink.new(NoApp {}, move connector, false), HostOptions { name: "frontend", enable_rtvi: .Some(false) })
+    let s = started(team(front.member(), member(pipecat.workers.WorkerOptions { name: "backend" }, FakeBackend {})))?
+    let said = pipecat.Frame.new(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [pipecat.context.text_message("user", "weather in seattle?")], run_llm: .Some(true) }))
+    let _ = s.with_core("frontend", { mut t, mut core, move f => t.first.worker.queue_frame(mut core, f, .Downstream) }, move said)
+    let _ = s.answer_next([call_event(0, "c1", "delegate", "{}")])
+    let requests = s.staff.second.worker.requests
+    assert requests.len() == 1 && requests[0].starts_with("Voice conversation so far:\nUSER: weather in seattle?")
+}

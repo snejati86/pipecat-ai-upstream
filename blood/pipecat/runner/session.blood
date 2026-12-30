@@ -1,0 +1,361 @@
+/// A bot, and the sessions the runner starts for it.
+namespace pipecat.runner
+
+/// A WebSocket that the runner has accepted.
+pub struct Line {
+    pub net: pipecat.live.Net,
+    pub client: u64,
+    /// A phone company speaks first, in its own protocol. Otherwise it is a web page or an app that speaks RTVI in
+    /// upstream's protobuf frames.
+    pub phone: bool,
+    /// The provider gives a token of the application, so it isn't Amazon Connect.
+    pub generic_telephony: bool = false,
+    pub headers: Vec<pipecat.Header> = [],
+}
+
+/// Where the bot meets the user.
+pub enum Meeting {
+    /// The runner knows no place: `/start` for Daily without a room.
+    Nowhere,
+    /// `/ws` or `/ws-client`
+    Socket { line: Line },
+    Daily { room_url: str, token: str },
+    LiveKit { url: str, room: str, token: str },
+    Sip { account: SipSession },
+    Vonage { account: VonageSession },
+    Moq { settings: MoqSettings },
+}
+
+/// What a bot gets to know of its session. Ports `RunnerArguments`.
+pub struct Session {
+    pub id: str,
+    /// What the client asked for.
+    pub body: std.json.Value,
+    /// The command line, with the options the bot added. Ports `cli_args`.
+    pub options: ParsedOptions = ParsedOptions {},
+    /// Files the user sent for this session. Gone when it ends.
+    pub uploads: Option<pipecat.extensions.LocalFileStorage> = .None,
+    pub idle_timeout_secs: Option<f64> = .Some(300.0),
+    pub meeting: Meeting,
+    /// The environment, with what `.env` adds.
+    pub env: std.sys.EnvMap,
+}
+
+/// What a bot may use. `std.sys.Env` is not among them, as threads cannot share it: see `Session.env`.
+pub layer World = {
+    std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio,
+    tls.Unaudited, http.DnsLookup,
+}
+
+/// Everything a program that calls `run_bot` provides besides its bot.
+pub layer Live = { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup }
+
+/// A bot. Write a layer for it and hand that to `serve`.
+///
+/// ```blood
+/// layer Greeter: pipecat.runner.Bot needs { pipecat.runner.World } {
+///     fn transports() -> Vec<pipecat.runner.Transport> { [] }
+///     fn run(move session: pipecat.runner.Session) fails { pipecat.runner.RunnerError } { .. }
+/// }
+/// ```
+pub shareable service Bot {
+    /// The kinds of session the bot can hold besides telephony and `websocket`: those it brings a transport for.
+    fn transports() -> Vec<Transport>;
+    /// Hold one session, to its end. Sessions run side by side.
+    fn run(move session: Session) fails { RunnerError };
+}
+
+/// The format of a runner's WebSocket: a phone company's, or upstream's protobuf frames.
+pub struct LineCodec { priv phone: pipecat.transports.TelephonySerializer = pipecat.transports.TelephonySerializer {}, priv page: Vec<pipecat.wire.ProtobufCodec> = [] }
+
+impl pipecat.serializers.FrameSerializer for LineCodec {
+    fn setup(mut s: LineCodec, start: pipecat.StartFrame) {
+        s.phone.setup(start)
+        for x in mut s.page { x.setup(start) }
+    }
+    fn serialize(mut s: LineCodec, frame: pipecat.Frame) -> Option<pipecat.serializers.Wire> {
+        for x in mut s.page { return x.serialize(frame) }
+        s.phone.serialize(frame)
+    }
+    fn deserialize(mut s: LineCodec, wire: pipecat.serializers.Wire) -> Option<pipecat.Frame> {
+        for x in mut s.page { return x.deserialize(wire) }
+        s.phone.deserialize(wire)
+    }
+    fn serialize_all(mut s: LineCodec, frame: pipecat.Frame) -> Vec<pipecat.serializers.Wire> {
+        for x in mut s.page { return x.serialize_all(frame) }
+        s.phone.serialize_all(frame)
+    }
+    fn deserialize_all(mut s: LineCodec, wire: pipecat.serializers.Wire) -> Vec<pipecat.Frame> {
+        for x in mut s.page { return x.deserialize_all(wire) }
+        s.phone.deserialize_all(wire)
+    }
+    fn set_time(mut s: LineCodec, mono_ns: u64, unix_ns: u64) {
+        s.phone.set_time(mono_ns, unix_ns)
+        for x in mut s.page { x.set_time(mono_ns, unix_ns) }
+    }
+    fn audio_in_sample_rate(s: LineCodec) -> Option<u64> { if s.page.is_empty() { s.phone.audio_in_sample_rate() } else { .None } }
+    fn audio_out_sample_rate(s: LineCodec) -> Option<u64> { if s.page.is_empty() { s.phone.audio_out_sample_rate() } else { .None } }
+    fn take_request(mut s: LineCodec) -> Option<pipecat.HttpRequest> { if s.page.is_empty() { s.phone.take_request() } else { .None } }
+    fn take_error(mut s: LineCodec) -> Option<str> {
+        for x in mut s.page { return x.take_error() }
+        s.phone.take_error()
+    }
+}
+
+/// A session whose user is there and ready to talk.
+pub struct Talk {
+    pub id: str,
+    /// The session's, or what the phone company passed on from who placed the call.
+    pub body: std.json.Value,
+    pub uploads: Option<pipecat.extensions.LocalFileStorage>,
+    pub options: ParsedOptions,
+    /// Who is calling, on the phone. Ports `call_data`.
+    pub call: Option<pipecat.transports.Call>,
+    /// The user is an eval harness, such as `pipecat eval`, and asks for this.
+    pub eval: Option<pipecat.evals.EvalConnectionFlags> = .None,
+    priv idle_timeout_secs: Option<f64>,
+    priv net: pipecat.live.Net,
+    priv client: u64,
+    priv params: pipecat.transports.TransportParams,
+    priv socket: pipecat.transports.WebsocketOptions,
+    priv codec: LineCodec,
+    pub env: std.sys.EnvMap,
+}
+
+/// How a talk goes.
+pub struct TalkOptions {
+    pub worker: pipecat.flow_control.WorkerConfig = pipecat.flow_control.WorkerConfig {},
+    pub rtvi: pipecat.rtvi.RtviObserverParams = pipecat.rtvi.RtviObserverParams {},
+    /// Frames to start with once the user is connected, such as an `LLMRunFrame` for a greeting.
+    pub opening: Vec<pipecat.Frame> = [],
+    /// Log what both sides say, turn by turn.
+    pub transcript: bool = false,
+    /// Record the talk to a WAV file in this folder.
+    pub recordings: Option<str> = .None,
+}
+
+priv const HANDSHAKE_NS: u64 = 30_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// Audio both ways, as most bots want it.
+pub fn voice_params() -> pipecat.transports.TransportParams { pipecat.transports.TransportParams { audio_in_enabled: true, audio_out_enabled: true } }
+
+priv fn not_ported(kind: str) -> RunnerError { RunnerError { message: "a $kind session needs a transport of the bot's own" } }
+
+/// Do without the session. A WebSocket is closed.
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Process, tls.Tls } {
+    let Session { meeting, env, .. } = move s
+    match move meeting {
+        .Socket { line } => {
+            let Line { net, .. } = move line
+            provide { std.sys.Env.Fixed(env) } { net.close() }
+        },
+        .Nowhere | .Daily { .. } | .LiveKit { .. } | .Sip { .. } | .Vonage { .. } | .Moq { .. } => {},
+    }
+}
+
+/// Meet the user: on the phone, learn who is calling. Ports `create_transport` for WebSockets. A bot with a transport of
+/// its own takes `session.meeting` apart instead.
+pub fn Session.open(move s: Session, params: pipecat.transports.TransportParams) -> Talk
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RunnerError } {
+    let env = s.env.clone()
+    provide { std.sys.Env.Fixed(env) } { meet(move s, params)? }
+}
+
+priv fn meet(move s: Session, params: pipecat.transports.TransportParams) -> Talk
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RunnerError } {
+    let Session { id, body, options, uploads, idle_timeout_secs, meeting, env } = move s
+    let line = match move meeting {
+        .Socket { line } => line,
+        .Nowhere => fail RunnerError { message: "this session has no transport" },
+        .Daily { .. } => fail not_ported("daily"),
+        .LiveKit { .. } => fail not_ported("livekit"),
+        .Sip { .. } => fail not_ported("sip"),
+        .Vonage { .. } => fail not_ported("vonage"),
+        .Moq { .. } => fail not_ported("moq"),
+    }
+    let Line { net, client, phone, generic_telephony, .. } = move line
+    if !phone {
+        return Talk {
+            id, body, uploads, options, call: .None, idle_timeout_secs, net: move net, client, params: params.clone(),
+            socket: pipecat.transports.WebsocketOptions {}, codec: LineCodec { page: [pipecat.wire.ProtobufCodec.new()] }, env,
+        }
+    }
+    let desk = pipecat.live.Reception.over(move net)
+    desk.generic_telephony = generic_telephony
+    let visitor: Option<pipecat.live.Visitor> = .None
+    let give_up = std.sys.Clock.now() + HANDSHAKE_NS
+    let trouble = "the caller did not say who it is"
+    while visitor.is_none() && std.sys.Clock.now() < give_up {
+        let met = try desk.turn(SECOND_NS)
+        match met {
+            .Ok(v) => { visitor = v },
+            .Err(e) => { trouble = e.message.clone() },
+        }
+        if visitor.is_none() && !desk.net.clients().contains(client) {
+            trouble = "the caller left, or made no sense, before it said who it is"
+            break
+        }
+    }
+    let .Some(v) = visitor else {
+        desk.close()
+        fail RunnerError { message: trouble }
+    }
+    if v.call.provider is .Eval {
+        // What the harness asks is no body: a bot under eval has the one that `--runner-body` names.
+        let asked = v.call.data.body
+        return Talk {
+            id, body, uploads, options, call: .None, eval: .Some(pipecat.evals.EvalConnectionFlags.from_json(asked)), idle_timeout_secs, net: desk.hand_over(v.client), client: v.client,
+            params: params.clone(), socket: pipecat.transports.WebsocketOptions {}, codec: LineCodec {}, env,
+        }
+    }
+    let accounts = pipecat.transports.TelephonyAccounts.from_env({ name => env.get(name) })
+    let seed = seed_number() catch { _ => 0 }
+    let planned = try pipecat.transports.plan_telephony(v.call, params, accounts, v.headers, seed)
+    match move planned {
+        .Err(e) => {
+            desk.close()
+            fail RunnerError { message: e.message }
+        },
+        .Ok(plan) => {
+            if plan.refusal is .Some(why) {
+                desk.turn_away(v.client, plan.options.greeting)
+                let until = std.sys.Clock.now() + 2 * SECOND_NS
+                while desk.net.departing() > 0 && std.sys.Clock.now() < until { let _ = desk.turn(SECOND_NS / 4) catch { _ => .None } }
+                desk.close()
+                fail RunnerError { message: why.clone() }
+            }
+            let given = v.call.data.body.clone()
+            let pipecat.transports.TelephonyPlan { params: own, options: socket, serializer, .. } = move plan
+            Talk {
+                id, body: if body.is_null() { given } else { body }, uploads, options, call: .Some(v.call), idle_timeout_secs, net: desk.hand_over(v.client), client: v.client,
+                params: move own, socket: move socket, codec: LineCodec { phone: move serializer }, env,
+            }
+        },
+    }
+}
+
+/// How a talk ended.
+@derive(Eq, Show) pub struct TalkReport {
+    /// The user hung up or closed the page. Otherwise the bot ended it, or time did.
+    pub user_left: bool = false,
+    pub idle: bool = false,
+    /// Errors that processors and the transport reported.
+    pub errors: Vec<str> = [],
+}
+
+
+/// Talk until the user leaves or the bot ends it. `bot` stands between the transport's input and its output: for most bots
+/// speech recognition, the context aggregators around the LLM, and speech synthesis.
+pub fn Talk.run<B: pipecat.Stage>(move t: Talk, move options: TalkOptions, move bot: B) -> TalkReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls, http.HostLookup } fails { RunnerError } {
+    let env = t.env.clone()
+    provide { std.sys.Env.Fixed(env) } { talk_on(move t, move options, move bot)? }
+}
+
+priv fn talk_on<B: pipecat.Stage>(move t: Talk, move options: TalkOptions, move bot: B) -> TalkReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls, http.HostLookup } fails { RunnerError } {
+    let Talk { id, net, client, params, socket, codec, eval, idle_timeout_secs, .. } = move t
+    if eval is .Some(flags) {
+        let made = try pipecat.evals.eval_transport(.Accepted { client }, move socket, params, .Some(flags), move bot)
+        return converse(id, move net, move made, idle_timeout_secs, move options)?
+    }
+    let made = try pipecat.transports.WebsocketTransport.new(.Accepted { client }, move socket, params, move codec, pipecat.transports.plain_media(), move bot)
+    converse(id, move net, move made, idle_timeout_secs, move options)?
+}
+
+/// Run the pipeline of a talk to its end.
+priv fn converse<B: pipecat.Stage, C: pipecat.serializers.FrameSerializer + std.Storable>(
+    id: str, move net: pipecat.live.Net, move made: Result<pipecat.transports.WebsocketTransport<B, C, pipecat.transports.NoFilter, pipecat.transports.NoFilter, pipecat.transports.NoMixer>, pipecat.transports.TransportError>,
+    idle_timeout_secs: Option<f64>, move options: TalkOptions,
+) -> TalkReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls, http.HostLookup } fails { RunnerError } {
+    let transport = match move made {
+        .Ok(x) => x,
+        .Err(e) => {
+            net.close()
+            fail RunnerError { message: e.message }
+        },
+    }
+    let TalkOptions { worker: config, rtvi, opening, transcript, recordings } = move options
+    config.idle_timeout_secs = idle_timeout_secs
+    let stages = pipecat.chain(pipecat.Node.new(pipecat.rtvi.RTVIProcessor.new(pipecat.rtvi.RtviConfig {})), pipecat.chain(move transport, pipecat.Node.new(tape(recordings.is_some()))))
+    let worker = pipecat.flow_control.PipelineWorker.new(move stages, pipecat.flow_control.both(pipecat.rtvi.RTVIObserver.new(move rtvi), Transcript {}), move config)
+    let rt = pipecat.live.WorkerRuntime.adopt(move worker, move net)
+    let dns = pipecat.live.Resolver.in_place()
+    rt.start()
+    let report = TalkReport {}
+    let lost: Option<str> = .None
+    let give_up: Option<u64> = .None
+    while !rt.is_over() {
+        let turned = try rt.turn(dns, SECOND_NS)
+        if turned is .Err(e) {
+            lost = .Some(e.message.clone())
+            break
+        }
+        for e in rt.worker.take_from_stage({ s => s.second.first.take_events() }) {
+            match e {
+                .Connected => for f in move std.mem.take(mut opening) { rt.queue(move f, .Downstream) },
+                .Disconnected => if !rt.worker.has_finished() {
+                    report.user_left = true
+                    rt.queue(pipecat.Frame.new(.Cancel(pipecat.CancelFrame { reason: .Some("client disconnected") })), .Downstream)
+                },
+                .SerializerFailed { message } | .RequestFailed { message } | .Failed { message } => report.errors.push(pipecat.security.redact_secrets(message)),
+                .Answered { status, .. } => if status >= 400 { report.errors.push("the phone company answered a request with status $status") },
+                _ => {},
+            }
+        }
+        if transcript { tell_transcript(mut rt.worker) }
+        for e in rt.worker.take_events() {
+            match e {
+                .IdleTimeout => { report.idle = true },
+                .Error { frame } => match frame.kind {
+                    .Error(x) => report.errors.push(x.error.clone()),
+                    .FatalError(x) => report.errors.push(x.error.clone()),
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+        // The server stops.
+        if std.tasks.scope_cancelled() { break }
+        // A goodbye takes no longer than this.
+        if rt.worker.has_finished() {
+            let now = std.sys.Clock.now()
+            let until = give_up ?? now + 20 * SECOND_NS
+            give_up = .Some(until)
+            if now >= until { break }
+        }
+    }
+    dns.release()
+    let worker = rt.close()
+    if transcript {
+        worker.with_observer { o => o.second.finish() }
+        tell_transcript(mut worker)
+    }
+    if recordings is .Some(folder) {
+        let saved = try save_recordings(worker.take_from_stage({ s => std.mem.take(mut s.second.second.inner.handler.events) }), folder, id)
+        match saved {
+            .Ok(paths) => for p in paths { tell(Note.info("Audio saved to $p")) },
+            .Err(e) => tell(Note.error(e.message)),
+        }
+    }
+    if lost is .Some(message) { fail RunnerError { message } }
+    report
+}
+
+priv fn tell_transcript<S: pipecat.Stage, O: pipecat.flow_control.Observer>(mut w: pipecat.flow_control.PipelineWorker<S, pipecat.flow_control.Both<O, Transcript>>) needs { std.sys.Stdio, std.sys.Clock } {
+    for l in w.take_from_observer({ o => std.mem.take(mut o.second.lines) }) { tell(Note.info("Transcript: $l")) }
+}
+
+priv fn seed_number() -> u64 needs { std.sys.Random } fails { RunnerError } {
+    let n: u64 = 0
+    for b in random_bytes(8)? { n = (n << 8) | b.to_u64() }
+    n
+}
+
+/// Hang up without a word. A bot that can fail between `open` and `run` says `errdefer talk.close()`.
+pub fn Talk.close(move t: Talk) needs { std.sys.Net, std.sys.Poll, std.sys.Process, tls.Tls } {
+    let Talk { net, env, .. } = move t
+    provide { std.sys.Env.Fixed(env) } { net.close() }
+}

@@ -1,0 +1,622 @@
+/// Speech to text over a WebSocket that takes audio as it comes. Ports `WebsocketSTTService`.
+///
+/// `SttStream` does everything but the provider's protocol, which is an `SttDialect`: where to
+/// connect, how to send audio and control messages, and what the provider's messages mean.
+namespace pipecat.stt
+
+/// What a dialect's hooks work on: the shared state, and the connection to send on.
+pub struct SttSession { pub core: SttCore, pub link: WsLink, priv answered: bool = false, priv lost: Option<str> = .None }
+
+/// Give up on the open connection because of `why`, and reconnect once the current hook returns: for
+/// `on_io` and `on_timer`, which have no failure to return.
+pub fn SttSession.drop_connection(mut s: SttSession, why: str) { s.lost = .Some(why.clone()) }
+
+/// The server has answered the goodbye of `SttDialect.on_closing` or `on_stop`, so the connection can close.
+pub fn SttSession.finish_closing(mut s: SttSession) { s.answered = true }
+
+/// A server's answer to a new session, for a link that `greets`.
+pub enum Greeting {
+    /// It has not decided yet.
+    Wait,
+    Accepted,
+    /// It refused, which is reported in these words.
+    Refused { message: str, category: pipecat.ErrorCategory = .Unknown, permanent: bool = false },
+}
+
+/// One provider's protocol.
+///
+/// A new provider needs `label`, `connect` and `on_message`. The rest have defaults that suit a
+/// provider taking raw 16-bit mono PCM in binary messages.
+pub trait SttDialect {
+    /// The service's name, as upstream's class.
+    fn label(d: Self) -> str
+    /// The name in the connection's own errors, for a service that adds something to `name`.
+    fn full_name(d: Self, name: str) -> str { name.clone() }
+    /// Why the provider cannot take the audio the pipeline starts with, with the error's category.
+    /// The service then never connects.
+    fn check_start(d: Self, core: SttCore) -> Option<(str, pipecat.ErrorCategory)> { .None }
+    /// Where to connect with the current settings. Called for every handshake.
+    fn connect(mut d: Self, core: SttCore) -> WsEndpoint
+    /// The same, given the time in milliseconds since 1970, for a provider whose address is signed for a moment.
+    fn connect_at(mut d: Self, core: SttCore, wall_ms: u64) -> WsEndpoint { d.connect(core) }
+    /// Handle a text message: push transcripts through `s.core`, answer through `s.link`. A
+    /// returned failure drops the connection and reconnects.
+    fn on_message(mut d: Self, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<str>
+    fn on_binary(mut d: Self, data: Vec<u8>, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<str> { .None }
+    /// Send audio on an open connection.
+    fn send_audio(mut d: Self, move pcm: Vec<u8>, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        let _ = s.link.send_binary(move pcm, mut ctx)
+    }
+    /// Whether `send_audio` is also given the audio that comes while no connection is open.
+    fn keeps_audio(d: Self) -> bool { false }
+    /// Keep an idle connection open, by default with silence that counts as audio.
+    fn keep_alive(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        let samples = (s.core.send_rate.to_f64() * KEEPALIVE_SILENCE).to_u64()
+        if s.link.send_binary(Vec.filled(samples * 2, 0u8), mut ctx) { s.core.record_usage(samples * 2) }
+    }
+    /// The rate the provider takes audio at.
+    fn send_rate(d: Self, sample_rate: u64) -> u64 { sample_rate }
+    /// The provider's code for a known language.
+    fn language(d: Self, code: str) -> str { code.clone() }
+    /// Called before `connect` with a number that differs per connection, for a request ID.
+    fn new_connection(mut d: Self, nonce: u64) {}
+    /// On a link that `greets`, the handshake succeeded: ask the server for a session.
+    fn on_greeting(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// On a link that `greets`, read a message that came before the session was accepted.
+    fn greeting(mut d: Self, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) -> Greeting { .Accepted }
+    /// The handshake succeeded, and the server accepted the session if it has a say.
+    fn on_open(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// The connection ended without being asked to.
+    fn on_drop(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// The connection is lost and will not be reopened.
+    fn on_give_up(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// The pipeline ends while a connection is open. A dialect that says goodbye here gives the seconds to wait for the
+    /// server's last words: until it closes the connection, or until `SttSession.finish_closing`. Unlike with
+    /// `on_closing`, the connection counts as open meanwhile, and is only then about to close.
+    fn on_stop(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<f64> { .None }
+    /// The pipeline is ending, and the connection is about to close. Not called for a cancelled one.
+    fn on_end(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// The service is about to close an open connection, to stop or to reconnect: say goodbye. Given
+    /// seconds, it waits that long for the server to close or for `finish_closing`, and still takes
+    /// messages. Frames wait too.
+    fn on_closing(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<f64> { .None }
+    /// The service closed the connection, to stop or to reconnect.
+    fn on_close(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// What to report for a failed handshake.
+    fn describe(d: Self, error: ConnectError) -> str { "Unable to connect: ${error.message}" }
+    /// The category to report it with. A permanent one leaves the service unusable.
+    fn connect_category(d: Self, error: ConnectError) -> pipecat.ErrorCategory { error.category }
+    /// Whether a failed handshake leaves the service unusable, whatever its category.
+    fn connect_is_final(d: Self, error: ConnectError) -> bool { false }
+    /// Whether `StartFrame` waits for the first connection.
+    fn starts_connected(d: Self) -> bool { true }
+    fn on_speech_started(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    fn on_speech_stopped(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// The assistant finished a turn, for a provider that takes the conversation as a hint.
+    fn on_assistant_turn(mut d: Self, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// Why a settings delta cannot be applied, with the error's category, or `.None` when it can.
+    fn check_settings(d: Self, delta: std.json.Value, core: SttCore) -> Option<(str, pipecat.ErrorCategory)> { .None }
+    /// A request to make before connecting, as for a session's address.
+    fn prepare(mut d: Self, core: SttCore) -> Option<pipecat.HttpRequest> { .None }
+    /// Take its response, or what went wrong without one. A returned error is reported and the
+    /// service stays unconnected.
+    fn prepared(mut d: Self, response: Result<HttpReply, str>, core: SttCore) -> Option<(str, pipecat.ErrorCategory)> { .None }
+    /// See an I/O event before the service does. The dialect can keep it to itself, or return another.
+    fn on_io(mut d: Self, move event: pipecat.IoEvent, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<pipecat.IoEvent> { .Some(move event) }
+    /// See a frame before the service does. True if it goes no further.
+    fn on_frame(mut d: Self, frame: pipecat.Frame, dir: pipecat.Direction, mut s: SttSession, mut ctx: pipecat.Ctx) -> bool { false }
+    /// The settings delta to apply in place of `delta`. Null applies nothing.
+    fn revise(mut d: Self, delta: std.json.Value, mut s: SttSession, mut ctx: pipecat.Ctx) -> std.json.Value { delta.clone() }
+    /// Settings changed. By default the service reconnects with them.
+    fn on_settings(mut d: Self, changes: Vec<Change>, mut s: SttSession, mut ctx: pipecat.Ctx) { s.core.request_reconnect() }
+    fn deadline(d: Self, s: SttSession) -> Option<u64> { .None }
+    fn on_timer(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+}
+
+/// A complete HTTP response.
+pub struct HttpReply { pub status: u64 = 0, pub body: str = "" }
+
+/// The `op` of a request made before connecting. A link's own count up from 1.
+priv const PREPARE_OP: u64 = 1 << 40
+
+/// What follows once an open connection has closed.
+priv enum AfterClosing { Reconnect, End { frame: pipecat.Frame, dir: pipecat.Direction } }
+
+priv struct Closing { until: u64, then: AfterClosing }
+
+/// An audio frame kept while the service reconnects.
+priv struct Buffered { audio: Vec<u8>, sample_rate: u64, user_id: str }
+
+pub struct SttStream<D> {
+    pub dialect: D,
+    pub session: SttSession,
+    /// Whether a requested reconnect is under way. Audio is kept for replay.
+    priv reconnecting: bool,
+    /// Whether that reconnect is part of handling a settings frame, so that the frames behind it wait.
+    priv holding: bool,
+    priv buffered: Vec<Buffered>,
+    /// When audio last went out.
+    priv last_audio: u64,
+    priv keepalive_at: Option<u64>,
+    priv stopped: bool,
+    /// Connecting began in `setup`, ahead of `StartFrame`.
+    priv early: bool,
+    /// `StartFrame` waits for the first connect.
+    priv starting: bool,
+    /// A connection saying goodbye.
+    priv closing: Option<Closing>,
+    /// The request being made before connecting, if any, and its response so far.
+    priv preparing: Option<u64>,
+    priv prepare_count: u64,
+    priv reply: HttpReply,
+    priv reply_body: Vec<u8>,
+    /// The end frame, held back for the server's last words until the time given.
+    priv ending: Option<(pipecat.Frame, u64)>,
+}
+
+/// A service speaking `dialect`. `ttfs_p99` is the provider's measured latency, used unless the
+/// options give one.
+pub fn SttStream.new<D: SttDialect>(
+    move dialect: D, move options: SttOptions, move settings: SttSettings, move link: WsLinkOptions, ttfs_p99: f64,
+) -> SttStream<D> {
+    let name = dialect.label()
+    if settings.text("language") is .Some(code) && is_language(code) {
+        let _ = settings.set("language", .Str(dialect.language(code)))
+    }
+    let core = SttCore.new(name.clone(), move options, move settings, ttfs_p99)
+    SttStream<D> {
+        dialect: move dialect, session: SttSession { core: move core, link: WsLink.new(move name, move link) },
+        reconnecting: false, holding: false, buffered: [], last_audio: 0, keepalive_at: .None, stopped: false,
+        early: false, starting: false, ending: .None, closing: .None, preparing: .None, prepare_count: 0, reply: HttpReply {}, reply_body: [],
+    }
+}
+
+/// The service with another dialect, before it starts, for one that adds to an existing protocol.
+pub fn SttStream.with_dialect<D: SttDialect, E: SttDialect>(move p: SttStream<D>, wrap: fn(move D) -> E) -> SttStream<E> {
+    let SttStream { dialect, session, .. } = move p
+    let own = wrap(move dialect)
+    session.core.name = own.label()
+    SttStream<E> {
+        dialect: move own, session: move session,
+        reconnecting: false, holding: false, buffered: [], last_audio: 0, keepalive_at: .None, stopped: false,
+        early: false, starting: false, ending: .None, closing: .None, preparing: .None, prepare_count: 0, reply: HttpReply {}, reply_body: [],
+    }
+}
+
+/// Whether a connection is open.
+pub fn SttStream.is_connected<D: SttDialect>(p: SttStream<D>) -> bool { p.session.link.is_open() }
+
+/// Act on the link's events, and on those that follow from them.
+priv fn SttStream.handle<D: SttDialect>(mut p: SttStream<D>, move events: Vec<LinkEvent>, mut ctx: pipecat.Ctx) {
+    let queue = std.VecDeque.new<LinkEvent>()
+    for e in move events { queue.push_back(move e) }
+    while queue.pop_front() is .Some(event) {
+        let more: Vec<LinkEvent> = []
+        let greeting = p.session.link.is_greeting()
+        match move event {
+            // A failure reported since may have ended the retries.
+            .Dial => if p.session.link.is_retrying() && !p.session.core.usable {
+                p.session.link.abandon()
+                more = [.Stopped]
+            } else {
+                p.dialect.new_connection(std.rand.splitmix_mix(ctx.now() ^ p.session.link.op()) ^ ctx.wall_time_ms())
+                let endpoint = p.dialect.connect_at(p.session.core, ctx.wall_time_ms())
+                p.session.link.name = p.dialect.full_name(p.session.core.name)
+                p.session.link.dial(move endpoint, mut ctx)
+            }
+            .Greeting => p.dialect.on_greeting(mut p.session, mut ctx),
+            .Text(text) if greeting => match p.dialect.greeting(text, mut p.session, mut ctx) {
+                .Wait => {}
+                .Accepted => { more = p.session.link.accept(ctx) }
+                .Refused { message, category, permanent } => {
+                    p.start_keepalive(ctx)
+                    p.session.core.error(message, category, permanent, mut ctx)
+                    more = p.session.link.refuse(p.session.core.usable, mut ctx)
+                    p.connect_failed(mut ctx)
+                }
+            },
+            .Opened { .. } => {
+                p.start_keepalive(ctx)
+                p.dialect.on_open(mut p.session, mut ctx)
+                p.finish_reconnect(mut ctx)
+            }
+            .ConnectFailed(error) => {
+                p.start_keepalive(ctx)
+                p.session.core.error(p.dialect.describe(error), p.dialect.connect_category(error), p.dialect.connect_is_final(error), mut ctx)
+                p.connect_failed(mut ctx)
+            }
+            .Text(text) => if p.dialect.on_message(text, mut p.session, mut ctx) is .Some(why) {
+                more = p.session.link.fail(why, p.session.core.usable, mut ctx)
+            },
+            .Binary(data) => if p.dialect.on_binary(data, mut p.session, mut ctx) is .Some(why) {
+                more = p.session.link.fail(why, p.session.core.usable, mut ctx)
+            },
+            .Dropped { .. } => p.dialect.on_drop(mut p.session, mut ctx),
+            .Error { message, category, permanent } => p.session.core.error(message, category, permanent, mut ctx),
+            .Stopped => {
+                p.dialect.on_give_up(mut p.session, mut ctx)
+                p.connect_failed(mut ctx)
+            }
+        }
+        for e in move more { queue.push_back(move e) }
+    }
+}
+
+/// Drop the connection a hook gave up on.
+priv fn SttStream.drop_lost<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    let .Some(why) = std.mem.replace(mut p.session.lost, .None) else { return }
+    let events = p.session.link.fail(why, p.session.core.usable, mut ctx)
+    p.handle(move events, mut ctx)
+}
+
+/// Connect for the first time, unless that cannot work.
+priv fn SttStream.first_connect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    if p.dialect.check_start(p.session.core) is .Some((why, category)) {
+        p.session.core.error(why, category, false, mut ctx)
+        p.finish_reconnect(mut ctx)
+        return
+    }
+    p.connect(mut ctx)
+}
+
+priv fn SttStream.connect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    p.keepalive_at = .None
+    if p.dialect.prepare(p.session.core) is .Some(request) {
+        p.prepare_count += 1
+        let op = PREPARE_OP + p.prepare_count
+        p.preparing = .Some(op)
+        p.reply = HttpReply {}
+        p.reply_body = []
+        ctx.start_io(.Http { op, request: request.clone() })
+        return
+    }
+    p.dial(mut ctx)
+}
+
+priv fn SttStream.dial<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    let events = p.session.link.connect(p.session.core.usable, mut ctx)
+    p.handle(move events, mut ctx)
+}
+
+/// Whether `event` belongs to the request made before connecting.
+priv fn SttStream.take_reply<D: SttDialect>(mut p: SttStream<D>, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> bool {
+    let response: Result<HttpReply, str> = match event {
+        .HttpHead { op, status, .. } => {
+            if p.preparing != .Some(op) { return op > PREPARE_OP }
+            p.reply.status = status
+            return true
+        }
+        .HttpChunk { op, data } => {
+            if p.preparing != .Some(op) { return op > PREPARE_OP }
+            push_bytes(mut p.reply_body, data)
+            return true
+        }
+        .HttpDone(op) => {
+            if p.preparing != .Some(op) { return op > PREPARE_OP }
+            p.reply.body = std.text.from_utf8_lossy(p.reply_body)
+            .Ok(std.mem.replace(mut p.reply, HttpReply {}))
+        }
+        .Failed { op, message, .. } => {
+            if p.preparing != .Some(op) { return op > PREPARE_OP }
+            .Err(message.clone())
+        }
+        _ => return false,
+    }
+    p.preparing = .None
+    if p.dialect.prepared(response, p.session.core) is .Some((message, category)) {
+        p.session.core.error(message, category, false, mut ctx)
+        p.connect_failed(mut ctx)
+    } else {
+        p.dial(mut ctx)
+    }
+    true
+}
+
+/// Close the connection, then do `after`. Frames wait while the server is being given time to answer.
+priv fn SttStream.close<D: SttDialect>(mut p: SttStream<D>, move after: AfterClosing, mut ctx: pipecat.Ctx) {
+    p.keepalive_at = .None
+    if p.session.link.is_open() {
+        p.session.answered = false
+        if p.dialect.on_closing(mut p.session, mut ctx) is .Some(wait) {
+            if after is .End { .. } { ctx.hold_frames() }
+            p.closing = .Some(Closing { until: ctx.now() + nanos(wait), then: move after })
+            return
+        }
+    }
+    p.disconnect(mut ctx)
+    p.after_closing(after, mut ctx)
+}
+
+/// The server answered the goodbye, or ran out of time. `gone` when it closed the connection.
+priv fn SttStream.closed<D: SttDialect>(mut p: SttStream<D>, gone: bool, mut ctx: pipecat.Ctx) {
+    let .Some(c) = std.mem.replace(mut p.closing, .None) else { return }
+    if gone { p.session.link.phase = .Down }
+    p.disconnect(mut ctx)
+    let ended = c.then is .End { .. }
+    p.after_closing(c.then, mut ctx)
+    if ended { ctx.release_frames() }
+}
+
+priv fn SttStream.after_closing<D: SttDialect>(mut p: SttStream<D>, after: AfterClosing, mut ctx: pipecat.Ctx) {
+    match after {
+        .Reconnect => p.connect(mut ctx),
+        .End { frame, dir } => {
+            p.session.core.cancel_ttfb()
+            ctx.push(frame.clone(), dir)
+        }
+    }
+}
+
+/// An event of a connection saying goodbye. The server can still send transcripts.
+priv fn SttStream.hear_goodbye<D: SttDialect>(mut p: SttStream<D>, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    let current = p.session.link.op()
+    match event {
+        .WsText { op, text } => if op == current && p.dialect.on_message(text, mut p.session, mut ctx).is_some() { p.session.answered = true },
+        .WsBinary { op, data } => if op == current && p.dialect.on_binary(data, mut p.session, mut ctx).is_some() { p.session.answered = true },
+        .WsClosed { op, .. } | .Failed { op, .. } => if op == current {
+            p.closed(true, mut ctx)
+            return
+        },
+        _ => {}
+    }
+    if p.session.answered { p.closed(false, mut ctx) }
+}
+
+priv fn SttStream.disconnect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut p.preparing, .None) is .Some(op) { ctx.start_io(.Close(op)) }
+    p.session.link.disconnect(mut ctx)
+    p.keepalive_at = .None
+    p.dialect.on_close(mut p.session, mut ctx)
+}
+
+/// The first connect is over, so idle checks start.
+priv fn SttStream.start_keepalive<D: SttDialect>(mut p: SttStream<D>, ctx: pipecat.Ctx) {
+    if p.session.core.options.keepalive_timeout.is_none() || p.keepalive_at.is_some() { return }
+    p.last_audio = ctx.now()
+    p.next_keepalive(ctx)
+}
+
+/// Set the next idle check, always ahead of now.
+priv fn SttStream.next_keepalive<D: SttDialect>(mut p: SttStream<D>, ctx: pipecat.Ctx) {
+    p.keepalive_at = .Some(ctx.now() + nanos(std.f64.max(p.session.core.options.keepalive_interval, 0.001)))
+}
+
+/// Do a reconnect that was asked for, unless the user is mid-turn.
+priv fn SttStream.maybe_reconnect<D: SttDialect>(mut p: SttStream<D>, hold: bool, mut ctx: pipecat.Ctx) {
+    if p.stopped || p.ending.is_some() { return }
+    if std.mem.replace(mut p.session.core.wants_restart, false) {
+        if hold && !p.holding {
+            p.holding = true
+            ctx.hold_frames()
+        }
+        if p.closing.is_none() { p.close(.Reconnect, mut ctx) }
+    }
+    if p.session.core.reconnect_now() { p.reconnect(hold, mut ctx) }
+}
+
+/// Reconnect with the current settings, keeping the audio that arrives meanwhile. `hold` makes the
+/// frames behind the current one wait for it. Ports `_reconnect`.
+priv fn SttStream.reconnect<D: SttDialect>(mut p: SttStream<D>, hold: bool, mut ctx: pipecat.Ctx) {
+    p.buffered = []
+    p.reconnecting = true
+    if hold {
+        p.holding = true
+        ctx.hold_frames()
+    }
+    // One saying goodbye already goes on to connect with the settings of that time.
+    if p.closing.is_none() { p.close(.Reconnect, mut ctx) }
+}
+
+/// The new connection is open or failed: carry on, starting with the audio kept.
+priv fn SttStream.finish_reconnect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut p.starting, false) { ctx.release_frames() }
+    if std.mem.replace(mut p.holding, false) { ctx.release_frames() }
+    if !p.reconnecting { return }
+    p.reconnecting = false
+    for b in move std.mem.take(mut p.buffered) { p.hear(b.audio, b.sample_rate, b.user_id, mut ctx) }
+}
+
+/// No connection came. A service that connects on demand would try again for each piece of audio
+/// it kept, so it drops them.
+priv fn SttStream.connect_failed<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    if p.session.link.options.on_demand { p.buffered = [] }
+    p.finish_reconnect(mut ctx)
+}
+
+/// Send audio to the provider. Ports `process_audio_frame`.
+priv fn SttStream.hear<D: SttDialect>(mut p: SttStream<D>, audio: Vec<u8>, sample_rate: u64, user_id: str, mut ctx: pipecat.Ctx) {
+    if p.reconnecting {
+        p.buffered.push(Buffered { audio: audio.clone(), sample_rate, user_id: user_id.clone() })
+        return
+    }
+    if p.closing.is_some() { return }
+    let core = p.session.core
+    let link = p.session.link
+    // The audio that asks for a connection waits for it, and counts once it goes out.
+    if link.options.on_demand && link.is_down() && !p.stopped && !core.muted && !audio.is_empty() && !link.held_back(ctx.now(), core.usable) {
+        p.buffered = [Buffered { audio: audio.clone(), sample_rate, user_id: user_id.clone() }]
+        p.reconnecting = true
+        p.connect(mut ctx)
+        return
+    }
+    let .Some(pcm) = p.session.core.take_audio(audio, sample_rate, user_id) else { return }
+    p.last_audio = ctx.now()
+    if audio.is_empty() { return }
+    if p.session.link.is_open() || p.dialect.keeps_audio() { p.dialect.send_audio(move pcm, mut p.session, mut ctx) }
+}
+
+/// Close the connection, then forward the end or cancel frame.
+priv fn SttStream.stop<D: SttDialect>(mut p: SttStream<D>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    p.stopped = true
+    p.starting = false
+    // A cancellation drops an end that was being held back.
+    p.ending = .None
+    p.reconnecting = false
+    p.holding = false
+    p.buffered = []
+    p.session.core.emit_usage(mut ctx)
+    if frame.kind is .End(_) && p.session.link.is_open() { p.dialect.on_end(mut p.session, mut ctx) }
+    if std.mem.replace(mut p.closing, .None) is .Some(c) {
+        // Its goodbye is said, so the rest of its wait is all there is.
+        ctx.hold_frames()
+        p.closing = .Some(Closing { until: c.until, then: .End { frame: move frame, dir } })
+        return
+    }
+    p.close(.End { frame: move frame, dir }, mut ctx)
+}
+
+/// The server has said its last, or taken too long: stop, and let the end frame go.
+priv fn SttStream.finish_ending<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    let .Some(held) = std.mem.replace(mut p.ending, .None) else { return }
+    let (frame, _) = move held
+    ctx.release_frames()
+    p.stop(move frame, .Downstream, mut ctx)
+}
+
+priv fn SttStream.start<D: SttDialect>(mut p: SttStream<D>, frame: pipecat.StartFrame) {
+    p.session.core.start(frame)
+    p.session.core.send_rate = p.dialect.send_rate(p.session.core.sample_rate)
+}
+
+impl<D: SttDialect> pipecat.Processor for SttStream<D> {
+    fn name(p: SttStream<D>) -> str { p.session.core.name.clone() }
+
+    /// Connect before the pipeline starts, and let `StartFrame` wait until that has worked or failed.
+    fn setup(mut p: SttStream<D>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        p.start(setup.start_frame())
+        p.early = true
+        if p.dialect.starts_connected() {
+            p.starting = true
+            ctx.hold_frames()
+        }
+        p.first_connect(mut ctx)
+    }
+
+    fn process(mut p: SttStream<D>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if p.dialect.on_frame(frame, dir, mut p.session, mut ctx) { return }
+        match frame.kind {
+            .Start(f) => {
+                if !p.early { p.start(f) }
+                ctx.push(move frame, dir)
+                p.session.core.push_metadata(mut ctx)
+                if !p.early { p.first_connect(mut ctx) }
+                return
+            }
+            .InputAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, "", mut ctx)
+                if !p.session.core.options.audio_passthrough { return }
+            }
+            .UserAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, f.user_id, mut ctx)
+                if !p.session.core.options.audio_passthrough { return }
+            }
+            .VADUserStartedSpeaking(_) => {
+                p.session.core.speech_started()
+                ctx.push(move frame, dir)
+                p.dialect.on_speech_started(mut p.session, mut ctx)
+                return
+            }
+            .VADUserStoppedSpeaking(f) => {
+                p.session.core.speech_stopped(f, ctx)
+                ctx.push(move frame, dir)
+                p.dialect.on_speech_stopped(mut p.session, mut ctx)
+                return
+            }
+            .End(_) => {
+                p.session.answered = false
+                let wait: Option<f64> = if p.session.link.is_open() && p.closing.is_none() { p.dialect.on_stop(mut p.session, mut ctx) } else { .None }
+                if wait is .Some(secs) {
+                    p.ending = .Some((move frame, ctx.now() + nanos(secs)))
+                    ctx.hold_frames()
+                    return
+                }
+                p.stop(move frame, dir, mut ctx)
+                return
+            }
+            .UserStoppedSpeaking(_) => if p.session.core.turn_ended() && !p.stopped { p.reconnect(false, mut ctx) },
+            .STTUpdateSettings(f) => if p.session.core.delta_of(f) is .Some(given) {
+                if p.dialect.check_settings(given, p.session.core) is .Some((why, category)) {
+                    p.session.core.error(why, category, false, mut ctx)
+                    return
+                }
+                let delta = p.dialect.revise(given, mut p.session, mut ctx)
+                let language: Option<str> = if given_language(delta) is .Some(code) { .Some(p.dialect.language(code)) } else { .None }
+                let changes = p.session.core.update(delta, language)
+                if !changes.is_empty() {
+                    p.dialect.on_settings(changes, mut p.session, mut ctx)
+                    p.maybe_reconnect(true, mut ctx)
+                }
+                return
+            },
+            .STTMute(f) => {
+                p.session.core.mute(f.mute)
+                return
+            }
+            .Interruption(_) => p.session.core.interrupted(mut ctx),
+            .LLMContextAssistantTurn(f) => p.dialect.on_assistant_turn(f.text, mut p.session, mut ctx),
+            .ServiceSwitcherRequestMetadata(_) => p.session.core.push_metadata(mut ctx),
+            .Cancel(_) => {
+                p.stop(move frame, dir, mut ctx)
+                return
+            }
+            _ => {}
+        }
+        ctx.push(move frame, dir)
+    }
+
+    fn on_io(mut p: SttStream<D>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if p.take_reply(event, mut ctx) { return }
+        let passed = p.dialect.on_io(move event, mut p.session, mut ctx)
+        p.drop_lost(mut ctx)
+        let .Some(seen) = passed else { return }
+        if p.closing.is_some() {
+            p.hear_goodbye(seen, mut ctx)
+            return
+        }
+        if p.ending.is_some() && seen is .WsClosed { .. } | .Failed { .. } {
+            let _ = p.session.link.on_io(seen.clone(), false, mut ctx)
+            if !p.session.link.is_open() { p.finish_ending(mut ctx) }
+            return
+        }
+        let events = p.session.link.on_io(seen.clone(), p.session.core.usable, mut ctx)
+        p.handle(move events, mut ctx)
+        if p.session.answered { p.finish_ending(mut ctx) }
+        p.maybe_reconnect(false, mut ctx)
+    }
+
+    fn on_timer(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+        if p.ending is .Some((_, at)) && at <= ctx.now() {
+            p.finish_ending(mut ctx)
+            return
+        }
+        p.session.core.on_timer(mut ctx)
+        if p.closing is .Some(c) {
+            if c.until <= ctx.now() { p.closed(false, mut ctx) }
+            return
+        }
+        let events = p.session.link.on_timer(p.session.core.usable, mut ctx)
+        p.handle(move events, mut ctx)
+        if p.keepalive_at is .Some(at) && at <= ctx.now() {
+            p.next_keepalive(ctx)
+            let idle = seconds(ctx.now() - p.last_audio)
+            if p.session.link.is_open() && idle >= (p.session.core.options.keepalive_timeout ?? 0.0) {
+                p.dialect.keep_alive(mut p.session, mut ctx)
+                p.last_audio = ctx.now()
+            }
+        }
+        if p.dialect.deadline(p.session) is .Some(at) && at <= ctx.now() { p.dialect.on_timer(mut p.session, mut ctx) }
+        p.drop_lost(mut ctx)
+        p.maybe_reconnect(false, mut ctx)
+    }
+
+    fn deadline(p: SttStream<D>) -> Option<u64> {
+        if p.closing is .Some(c) { return pipecat.earlier(p.session.core.ttfb_due, .Some(c.until)) }
+        if p.stopped { return .None }
+        let ending: Option<u64> = if p.ending is .Some((_, at)) { .Some(at) } else { .None }
+        let own = pipecat.earlier(pipecat.earlier(p.session.core.ttfb_due, p.keepalive_at), ending)
+        pipecat.earlier(pipecat.earlier(own, p.session.link.deadline()), p.dialect.deadline(p.session))
+    }
+
+    /// A cancelled service still waits for the server's goodbye.
+    fn draining(p: SttStream<D>) -> bool { p.closing.is_some() }
+}

@@ -84,6 +84,12 @@ All data flows as **Frame** objects through a pipeline of **Processors**:
 | `src/metrics/` | Telemetry data models |
 | `src/utils/` | BaseObject, shared helpers |
 
+## The Blood port
+
+`blood/` is a separate port of upstream Python Pipecat to the Blood language. Nothing in this file applies there, and Cargo does
+not build it. Start with `blood/README.md`; `blood/PORTING.md` is the binding contract for changes. Check with `blood check`,
+`blood test` and `blood lint` from `blood/`.
+
 ## Code Style
 
 - **Formatting**: Use `cargo fmt`

@@ -1,0 +1,186 @@
+/// Workers in different processes: proxies that carry bus messages over a WebSocket. Ports `workers/proxy/websocket/`.
+///
+/// Both ends keep out what isn't for them. Messages that must stay in the process never leave it. What happened to the
+/// connection, for upstream's event handlers, is in `take_events`.
+namespace pipecat.llm_workers
+
+/// What happened to a proxy's connection.
+@derive(Eq, Show) pub enum ProxyEvent {
+    /// Upstream `on_connected` and `on_client_connected`.
+    Connected,
+    /// Upstream `on_disconnected` and `on_client_disconnected`.
+    Disconnected,
+    /// The client could not connect.
+    ConnectFailed { reason: str },
+    /// Something came in that was not a message, or not for the local worker. Upstream logs it.
+    Dropped { reason: str },
+}
+
+/// What both ends need to know of whom they connect.
+pub struct ProxyRoute {
+    /// The worker in this process.
+    pub local_worker: str,
+    /// The worker at the other end.
+    pub remote_worker: str,
+    /// Class names of further messages to pass on, such as `BusFrameMessage`, whomever they are for.
+    pub forward_messages: Vec<str> = [],
+}
+
+/// The WebSocket messages for a bus message, if it can be sent.
+priv fn wire_of(op: u64, message: pipecat.workers.BusMessage) -> Option<pipecat.IoCommand> {
+    let text = pipecat.workers.serialize_message(message)?
+    .Some(.WsSendBinary { op, data: std.bytes.of_str(text) })
+}
+
+/// Put a message from the other end on the bus if it is for the local worker, or else say why not.
+priv fn ProxyRoute.accept(r: ProxyRoute, data: str, registry: bool, mut core: pipecat.workers.WorkerCore) -> Option<str> {
+    let read: Option<pipecat.workers.BusMessage> = .None
+    try { read = pipecat.workers.deserialize_message(data)? } catch { std.json.Bad { .. } => return .Some("failed to deserialize remote message") }
+    let .Some(message) = move read.take() else { return .None }
+    let accepted = registry && message.body is .WorkerRegistry { .. } || r.forward_messages.contains(message.body.class_name())
+    if !accepted && message.target != .Some(r.local_worker.clone()) {
+        return .Some("unexpected target ${pipecat.context.python_repr(message.target ?? "None")}")
+    }
+    core.send_bus_message(move message)
+    .None
+}
+
+priv enum Link { Closed, Opening, Open }
+
+/// The end that connects, when it is activated. Ports `WebSocketProxyClient`.
+///
+/// Run it with `client_proxy_options`: inactive at first, since upstream connects on purpose, such as when the local
+/// client has connected.
+pub struct WebSocketProxyClient {
+    pub url: str,
+    pub route: ProxyRoute,
+    pub headers: Vec<pipecat.Header> = [],
+    priv link: Link = .Closed,
+    priv op: u64 = 0,
+    /// What came while connecting. Upstream's worker reads no messages meanwhile.
+    priv held: Vec<pipecat.workers.BusMessage> = [],
+    priv io: Vec<pipecat.IoCommand> = [],
+    priv events: Vec<ProxyEvent> = [],
+}
+
+pub fn client_proxy_options(name: str) -> pipecat.workers.WorkerOptions { pipecat.workers.WorkerOptions { name: name.clone(), active: false } }
+
+/// What happened since the last call.
+pub fn WebSocketProxyClient.take_events(mut c: WebSocketProxyClient) -> Vec<ProxyEvent> { std.mem.take(mut c.events) }
+
+pub fn WebSocketProxyClient.connected(c: WebSocketProxyClient) -> bool { c.link is .Open }
+
+/// Hang up. The events of the old connection no longer count.
+priv fn WebSocketProxyClient.hang_up(mut c: WebSocketProxyClient) {
+    if !(c.link is .Closed) { c.io.push(.Close { op: c.op }) }
+    c.link = .Closed
+    c.held = []
+}
+
+priv fn WebSocketProxyClient.lost(mut c: WebSocketProxyClient, reason: str) {
+    c.events.push(if c.link is .Open { .Disconnected } else { .ConnectFailed(reason.clone()) })
+    c.link = .Closed
+    c.held = []
+}
+
+impl pipecat.workers.JobHandler for WebSocketProxyClient {
+    fn on_event(mut c: WebSocketProxyClient, move event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) {
+        match event {
+            .Activated(_) => {
+                c.hang_up()
+                c.op += 1
+                c.link = .Opening
+                c.io.push(.WsConnect { op: c.op, url: c.url.clone(), headers: c.headers.clone(), protocol: .None })
+            }
+            .Stopped => c.hang_up(),
+            _ => {}
+        }
+    }
+    fn overhear(mut c: WebSocketProxyClient, message: pipecat.workers.BusMessage, mut core: pipecat.workers.WorkerCore) {
+        if c.link is .Closed || message.is_local() { return }
+        let extra = message.source == c.route.local_worker && c.route.forward_messages.contains(message.body.class_name())
+        if message.target != .Some(c.route.remote_worker.clone()) && !extra { return }
+        if c.link is .Opening { c.held.push(message.clone()) } else if wire_of(c.op, message) is .Some(command) { c.io.push(command) }
+    }
+}
+
+impl WorkerIo for WebSocketProxyClient {
+    fn take_io(mut c: WebSocketProxyClient) -> Vec<pipecat.IoRequest> { [pipecat.IoRequest { node: 0, command: move x } for x in move std.mem.take(mut c.io)] }
+    fn deliver_io(mut c: WebSocketProxyClient, node: u64, move event: pipecat.IoEvent, mut core: pipecat.workers.WorkerCore) {
+        if event.op() != c.op || c.link is .Closed { return }
+        match event {
+            .WsOpen { .. } => {
+                c.link = .Open
+                c.events.push(.Connected)
+                for m in std.mem.take(mut c.held) { if wire_of(c.op, m) is .Some(command) { c.io.push(command) } }
+            }
+            .WsRefused { status, .. } => c.lost("server rejected WebSocket connection: HTTP $status"),
+            .Failed { message, .. } => c.lost(message),
+            .WsClosed { code, .. } => c.lost("closed with code $code"),
+            .WsText { text, .. } => if c.route.accept(text, true, mut core) is .Some(why) { c.events.push(.Dropped(why)) },
+            .WsBinary { data, .. } => if c.route.accept(std.text.from_utf8_lossy(data), true, mut core) is .Some(why) { c.events.push(.Dropped(why)) },
+            _ => {}
+        }
+    }
+}
+
+/// The end that a client connected to, for one connection. Ports `WebSocketProxyServer`.
+///
+/// Add one once the WebSocket is accepted. `op` is what the program that accepted it calls the connection: the proxy's
+/// commands name it, and so must the events delivered to it.
+pub struct WebSocketProxyServer {
+    pub route: ProxyRoute,
+    priv op: u64,
+    priv open: bool = true,
+    priv io: Vec<pipecat.IoCommand> = [],
+    priv events: Vec<ProxyEvent> = [.Connected],
+}
+
+pub fn WebSocketProxyServer.new(op: u64, route: ProxyRoute) -> WebSocketProxyServer {
+    WebSocketProxyServer { op, route: ProxyRoute { local_worker: route.local_worker.clone(), remote_worker: route.remote_worker.clone(), forward_messages: route.forward_messages.clone() } }
+}
+
+/// What happened since the last call.
+pub fn WebSocketProxyServer.take_events(mut s: WebSocketProxyServer) -> Vec<ProxyEvent> { std.mem.take(mut s.events) }
+
+pub fn WebSocketProxyServer.connected(s: WebSocketProxyServer) -> bool { s.open }
+
+impl pipecat.workers.JobHandler for WebSocketProxyServer {
+    /// The client is told when the local worker is ready.
+    fn watched_workers(s: WebSocketProxyServer) -> Vec<str> { [s.route.local_worker.clone()] }
+    fn on_event(mut s: WebSocketProxyServer, move event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) {
+        if !s.open { return }
+        match event {
+            .WorkerReady(data) => if data.worker_name == s.route.local_worker {
+                let entry = pipecat.workers.WorkerRegistryEntry { name: data.worker_name.clone() }
+                let announcement = pipecat.workers.BusMessage.broadcast(core.name, .WorkerRegistry { runner: data.runner.clone(), workers: [entry] })
+                if wire_of(s.op, announcement) is .Some(command) { s.io.push(command) }
+            },
+            .Stopped => {
+                s.open = false
+                s.io.push(.Close { op: s.op })
+            }
+            _ => {}
+        }
+    }
+    fn overhear(mut s: WebSocketProxyServer, message: pipecat.workers.BusMessage, mut core: pipecat.workers.WorkerCore) {
+        if !s.open || message.is_local() || message.source != s.route.local_worker { return }
+        if message.target != .Some(s.route.remote_worker.clone()) && !s.route.forward_messages.contains(message.body.class_name()) { return }
+        if wire_of(s.op, message) is .Some(command) { s.io.push(command) }
+    }
+}
+
+impl WorkerIo for WebSocketProxyServer {
+    fn take_io(mut s: WebSocketProxyServer) -> Vec<pipecat.IoRequest> { [pipecat.IoRequest { node: 0, command: move x } for x in move std.mem.take(mut s.io)] }
+    fn deliver_io(mut s: WebSocketProxyServer, node: u64, move event: pipecat.IoEvent, mut core: pipecat.workers.WorkerCore) {
+        if event.op() != s.op || !s.open { return }
+        match event {
+            .WsBinary { data, .. } => if s.route.accept(std.text.from_utf8_lossy(data), false, mut core) is .Some(why) { s.events.push(.Dropped(why)) },
+            .WsClosed { .. } | .Failed { .. } => {
+                s.open = false
+                s.events.push(.Disconnected)
+            }
+            _ => {}
+        }
+    }
+}

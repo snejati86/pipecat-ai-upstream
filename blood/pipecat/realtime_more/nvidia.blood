@@ -1,0 +1,583 @@
+/// NVIDIA's Nemotron Omni models, which hear the user themselves. Ports `services/nvidia/omni/llm.py`.
+namespace pipecat.realtime_more
+
+pub const NVIDIA_OMNI_MODEL: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+
+/// What the model is told along with the user's speech, unless `audio_response_instruction` says otherwise.
+pub const DEFAULT_AUDIO_RESPONSE_INSTRUCTION: str = "Listen to the user's speech in the attached audio. First write exactly what the user said inside <transcript>...</transcript>, then write your spoken reply inside <response>...</response>."
+
+/// Settings that are the service's own, and no field of a request.
+priv const OWN_SETTINGS: [str; 3] = ["audio_response_instruction", "min_user_audio_secs", "pre_speech_buffer_secs"]
+
+/// What Omni's requests and answers have over other NVIDIA models'.
+pub struct OmniDialect {
+    priv chat: pipecat.llm_providers.ChatDialect,
+    priv request_timeout_secs: f64,
+    /// What the turn being answered adds to its request.
+    priv turn_parts: Vec<std.json.Value> = [],
+    priv splitter: Option<TranscriptSplitter> = .None,
+    priv transcript_told: bool = false,
+    /// A transcript to report.
+    priv transcript: Option<str> = .None,
+    /// The reply so far.
+    priv reply: str = "",
+    /// The request went out.
+    priv began: bool = false,
+    /// The provider refused the request in a way that a file can be the cause of.
+    priv refused: bool = false,
+}
+
+priv fn without_own(settings: pipecat.llm.LLMSettings) -> pipecat.llm.LLMSettings {
+    let s = settings.clone()
+    for name in OWN_SETTINGS { s.unset(name) }
+    s
+}
+
+/// Split the transcript out of the model's text.
+priv fn OmniDialect.split(mut d: OmniDialect, move deltas: Vec<pipecat.llm.LlmDelta>) -> Vec<pipecat.llm.LlmDelta> {
+    let out: Vec<pipecat.llm.LlmDelta> = []
+    for x in move deltas {
+        match move x {
+            .Text { text: t } => {
+                let visible = move t
+                if d.splitter.take() is .Some(s) {
+                    visible = s.feed(visible)
+                    d.note_transcript(s)
+                    d.splitter = .Some(move s)
+                }
+                if !visible.is_empty() {
+                    d.reply.push(visible)
+                    out.push(.Text { text: move visible })
+                }
+            },
+            other => out.push(move other),
+        }
+    }
+    out
+}
+
+priv fn OmniDialect.note_transcript(mut d: OmniDialect, s: TranscriptSplitter) {
+    if d.transcript_told { return }
+    if s.transcript is .Some(t) && !t.is_empty() {
+        d.transcript_told = true
+        d.transcript = .Some(t.clone())
+    }
+}
+
+impl pipecat.llm.Dialect for OmniDialect {
+    fn stream_request(d: OmniDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let own = omni_context(context)
+        // The user's speech is part of the request, and never of the context.
+        if !d.turn_parts.is_empty() { own.messages.push(object([("role", .Str("user")), ("content", list([omni_part(p) for p in d.turn_parts]))])) }
+        d.chat.stream_request(own, tools, without_own(settings))?
+    }
+    fn begin_response(mut d: OmniDialect) {
+        d.began = true
+        d.chat.begin_response()
+    }
+    fn map_event(mut d: OmniDialect, event: pipecat.llm.SseEvent) -> Vec<pipecat.llm.LlmDelta> {
+        let deltas = d.chat.map_event(event)
+        d.split(move deltas)
+    }
+    fn inference_request(d: OmniDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, options: pipecat.llm.InferenceOptions) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        d.chat.inference_request(omni_context(context), without_own(settings), options)?
+    }
+    fn inference_text(d: OmniDialect, body: std.json.Value) -> Option<str> { d.chat.inference_text(body) }
+    fn classify(d: OmniDialect, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> { d.chat.classify(status, body) }
+    fn policy(d: OmniDialect) -> pipecat.llm.ClientPolicy { pipecat.llm.ClientPolicy { read_timeout_secs: .Some(d.request_timeout_secs) } }
+    fn end_stream(mut d: OmniDialect, request: pipecat.HttpRequest, move failure: Option<pipecat.llm.HttpFailure>) -> pipecat.llm.StreamEnd {
+        let .Some(f) = failure else { return .Done }
+        d.refused = f.status is .Some(s) && (s == 400 || s == 413 || s == 422)
+        .Failed(f)
+    }
+    fn end_response(mut d: OmniDialect, completed: bool) -> Vec<pipecat.llm.LlmDelta> {
+        // Text held back because it could have opened a thought goes around the split, as upstream.
+        let out = d.chat.end_response(completed)
+        for x in out { if x is .Text { text: t } { d.reply.push(t) } }
+        let .Some(s) = d.splitter.take() else { return out }
+        if !completed { return out }
+        let rest = s.finalize()
+        d.note_transcript(s)
+        if !rest.is_empty() {
+            d.reply.push(rest)
+            out.push(.Text { text: move rest })
+        }
+        out
+    }
+}
+
+pub struct NvidiaOmniOptions {
+    /// Local deployments need none.
+    pub api_key: str = "",
+    pub base_url: str = "https://integrate.api.nvidia.com/v1",
+    /// Whether the model hears the user, with no STT service in the pipeline. False makes it the text LLM of a cascade.
+    pub audio_input: bool = true,
+    /// What spoken turns are answered against until the first context comes.
+    pub context: Option<pipecat.LLMContext> = .None,
+    /// Seconds without a byte before a request counts as lost.
+    pub request_timeout_secs: f64 = 120.0,
+}
+
+/// A turn to answer.
+priv struct Turn {
+    id: u64,
+    parts: Vec<std.json.Value> = [],
+    /// The speech, until the model has transcribed it.
+    speech: Option<Vec<u8>> = .None,
+    /// When the user stopped speaking.
+    stopped_at: Option<u64> = .None,
+    /// It was asked before there was any context, and is answered without one.
+    is_first: bool = false,
+}
+
+/// An LLM that hears the user, or a text LLM with `audio_input: false`.
+///
+/// With audio input it takes the place of the STT service. It keeps the user's audio between turn boundaries and answers each
+/// spoken turn once it ends, after any that is still being answered, with one request that also asks for a transcript. That
+/// goes upstream as a `TranscriptionFrame`, and the context which the user's aggregator then sends with it counts as answered.
+/// Contexts that hold something new, such as a tool's result or typed text, and `LLMRun` are answered in turn too. Speech
+/// that is interrupted before it was transcribed is answered along with the user's next words.
+///
+/// The user's words are only known once the transcript comes, so read them from the aggregator's `UserTurnMessageAdded` rather
+/// than when the turn stops. Functions are registered with `llm`.
+pub struct NvidiaOmniLLMService<H> {
+    pub llm: pipecat.llm.LLMService<OmniDialect, H>,
+    priv audio_input: bool,
+    priv context: Option<pipecat.LLMContext>,
+    /// Replies that the last context doesn't hold yet. Upstream sees them there, as contexts are shared by reference.
+    priv replies: Vec<str> = [],
+    /// Messages with files that the provider or the conversion refused.
+    priv refused_files: Vec<std.json.Value> = [],
+    priv sample_rate: u64 = 16000,
+    priv channels: u64 = 1,
+    priv speech: Vec<Vec<u8>> = [],
+    priv before_speech: Vec<Vec<u8>> = [],
+    priv user_speaking: bool = false,
+    priv turn_started: bool = false,
+    priv last_turn: u64 = 0,
+    priv running: Option<Turn> = .None,
+    priv queue: Vec<Turn> = [],
+    /// An `End` that waits for the turns up to this one.
+    priv ending: Option<(u64, pipecat.Frame, pipecat.Direction)> = .None,
+    priv last_transcript: str = "",
+    priv tracker: CompletionTracker = CompletionTracker {},
+    priv warnings: Vec<str> = [],
+}
+
+/// `settings` are the common ones of an LLM, any extra field of the request, and:
+/// - `audio_response_instruction`: what to tell the model along with speech. Keep asking for the `<transcript>` and `<response>`
+///   sections: without them the reply is still spoken, but the user's turn is missing from the context.
+/// - `min_user_audio_secs`: the shortest speech to answer, 0.3 at first.
+/// - `pre_speech_buffer_secs`: how much audio from before the user spoke to keep, 0.2 at first.
+pub fn NvidiaOmniLLMService.new<H: pipecat.llm.ToolHandler>(
+    options: NvidiaOmniOptions, settings: pipecat.llm.LLMSettings, move handler: H, move service: pipecat.llm.ServiceOptions,
+) -> NvidiaOmniLLMService<H> fails { pipecat.llm_providers.ConfigError } {
+    let given = pipecat.llm.openai_settings(NVIDIA_OMNI_MODEL).with_f64("temperature", 0.6).with_f64("top_p", 0.95)
+        .with_f64("min_user_audio_secs", 0.3).with_f64("pre_speech_buffer_secs", 0.2)
+    let _ = given.apply_update(settings)
+    let provider = pipecat.llm_providers.ProviderOptions { api_key: options.api_key.clone(), base_url: .Some(options.base_url.clone()) }
+    let (chat, own) = pipecat.llm_providers.connect(.Nvidia, provider, given)?
+    chat.base.supports_developer_role = false
+    if options.audio_input { service.kind = "audio_input" }
+    let dialect = OmniDialect { chat: move chat, request_timeout_secs: options.request_timeout_secs }
+    let warnings: Vec<str> = []
+    if options.api_key.is_empty() && options.base_url.contains("api.nvidia.com") {
+        warnings.push("${service.name}: the cloud endpoint needs an API key, and none was given. Set `base_url` for a local deployment.")
+    }
+    NvidiaOmniLLMService<H> {
+        llm: pipecat.llm.LLMService.new(move dialect, move handler, move own, move service), audio_input: options.audio_input,
+        context: options.context.clone(), warnings: move warnings,
+    }
+}
+
+/// What the application should know, for its log, since the last time.
+pub fn NvidiaOmniLLMService.take_warnings<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>) -> Vec<str> { std.mem.take(mut s.warnings) }
+
+/// Whether the answer in progress is to the user's speech. Ports `current_turn_has_user_audio`.
+pub fn NvidiaOmniLLMService.current_turn_has_user_audio<H: pipecat.llm.ToolHandler>(s: NvidiaOmniLLMService<H>) -> bool {
+    s.running.is_some() && s.llm.dialect.turn_parts.any({ p => str_at(p, "type") == .Some("input_audio") })
+}
+
+/// Report what the user said, for a wrapper that reads it from an answer in a format of its own. Ports
+/// `_emit_user_transcript`.
+pub fn NvidiaOmniLLMService.report_transcript<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, transcript: str, mut ctx: pipecat.Ctx) {
+    s.last_transcript = transcript.clone()
+    s.tracker.transcript_reported(transcript)
+    if s.running.take() is .Some(t) {
+        t.speech = .None
+        s.running = .Some(move t)
+    }
+    ctx.up(.Transcription(pipecat.TranscriptionFrame { text: transcript.clone(), timestamp: pipecat.stt.iso_time(ctx), result: text(transcript) }))
+}
+
+priv fn NvidiaOmniLLMService.secs<H: pipecat.llm.ToolHandler>(s: NvidiaOmniLLMService<H>, name: str) -> f64 {
+    if s.llm.settings().get(name) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+}
+
+/// The size of that much audio.
+priv fn NvidiaOmniLLMService.bytes_of<H: pipecat.llm.ToolHandler>(s: NvidiaOmniLLMService<H>, secs: f64) -> u64 {
+    let size = std.num.max(s.sample_rate * s.channels * 2, 1).to_f64() * secs
+    if size > 0.0 { size.to_u64() } else { 0 }
+}
+
+priv fn NvidiaOmniLLMService.hear<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, audio: Vec<u8>, rate: u64, channels: u64) {
+    s.sample_rate = rate
+    s.channels = channels
+    if s.user_speaking { return s.speech.push(audio.clone()) }
+    s.before_speech.push(audio.clone())
+    let most = s.bytes_of(s.secs("pre_speech_buffer_secs"))
+    let total: u64 = 0
+    for piece in s.before_speech { total += piece.len() }
+    while total > most && pull(mut s.before_speech, { _ => true }) is .Some(oldest) { total -= oldest.len() }
+}
+
+priv fn NvidiaOmniLLMService.start_speech<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>) {
+    if s.user_speaking { return }
+    s.user_speaking = true
+    s.speech = std.mem.take(mut s.before_speech)
+}
+
+/// The user's turn is over: answer it, unless it was too short to be one. Ports `_start_audio_turn`.
+priv fn NvidiaOmniLLMService.end_speech<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, now: u64) {
+    s.turn_started = false
+    if !std.mem.replace(mut s.user_speaking, false) { return }
+    let audio: Vec<u8> = []
+    for piece in move std.mem.take(mut s.speech) { audio.append_move(move piece) }
+    s.before_speech = []
+    if audio.len() < s.bytes_of(s.secs("min_user_audio_secs")) { return }
+    let instruction = if s.llm.settings().text("audio_response_instruction") is .Some(i) && !i.is_empty() { i.to_owned() } else { DEFAULT_AUDIO_RESPONSE_INSTRUCTION.clone() }
+    let wav = std.enc.base64_str(pipecat.audio.pcm_to_wav(audio.view_of(), s.sample_rate, s.channels).view_of(), .Standard)
+    let parts = [
+        object([("type", .Str("input_audio")), ("input_audio", object([("data", .Str(wav)), ("format", .Str("wav"))]))]),
+        object([("type", .Str("text")), ("text", .Str(instruction))]),
+    ]
+    if s.context is .Some(c) { s.tracker.mark_answered(c) }
+    let id = s.next_turn()
+    s.queue.push(Turn { id, parts: [p.clone() for p in parts], speech: .Some(move audio), stopped_at: .Some(now), is_first: s.context.is_none() })
+}
+
+priv fn NvidiaOmniLLMService.next_turn<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>) -> u64 {
+    s.last_turn += 1
+    s.last_turn
+}
+
+/// Answer the context, unless everything in it is answered or `force` asks for it. Ports `_start_text_turn`.
+priv fn NvidiaOmniLLMService.answer_context<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, force: bool) {
+    let .Some(context) = s.context.clone() else { return s.warnings.push("a completion was asked for before any context, and ignored") }
+    let trigger: Option<CompletionTrigger> = .Some(.User)
+    if !force {
+        trigger = s.tracker.trigger(context)
+        if s.tracker.consume_transcript_record(context) && trigger == .Some(.User) { return }
+    }
+    if trigger.is_none() { return }
+    let parts: Vec<std.json.Value> = []
+    // The aggregator can write a spoken turn only after a tool that it called has its result.
+    if trigger == .Some(.Tool) && !s.last_transcript.is_empty() && latest_user_text(context) != s.last_transcript {
+        parts.push(object([("type", .Str("text")), ("text", text(s.last_transcript))]))
+    }
+    s.tracker.mark_answered(context)
+    let id = s.next_turn()
+    s.queue.push(Turn { id, parts: move parts })
+}
+
+/// Go on to the next turn when the last is answered, and to the end of the pipeline after those it waits for.
+priv fn NvidiaOmniLLMService.advance<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, mut ctx: pipecat.Ctx) {
+    while true {
+        if s.llm.dialect.transcript.take() is .Some(t) { s.report_transcript(t, mut ctx) }
+        if s.running.is_some() {
+            if s.llm.is_responding() { break }
+            s.finish_turn()
+        }
+        if s.ending is .Some((last, _, _)) && place(s.queue, { t => t.id <= last }).is_none() && s.ending.take() is .Some((_, frame, dir)) {
+            s.llm.process(move frame, dir, mut ctx)
+        }
+        let .Some(turn) = pull(mut s.queue, { _ => true }) else { break }
+        s.run_turn(move turn, mut ctx)
+    }
+    // The service itself holds back what follows a context. Turns here run beside the other frames.
+    if s.ending.is_some() { ctx.hold_frames() } else { ctx.release_frames() }
+}
+
+priv fn NvidiaOmniLLMService.run_turn<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, move turn: Turn, mut ctx: pipecat.Ctx) {
+    let context = pipecat.LLMContext {}
+    if !turn.is_first {
+        context = s.context.clone() ?? pipecat.LLMContext {}
+        for r in s.replies { context.messages.push(pipecat.context.text_message("assistant", r)) }
+    }
+    let d = OmniDialect { chat: s.llm.dialect.chat.clone(), request_timeout_secs: s.llm.dialect.request_timeout_secs, turn_parts: turn.parts.clone() }
+    if turn.speech.is_some() {
+        d.splitter = .Some(TranscriptSplitter {})
+        s.last_transcript = ""
+    }
+    s.llm.dialect = move d
+    if turn.stopped_at is .Some(at) { s.llm.start_processing_from(at) }
+    s.running = .Some(move turn)
+    s.llm.process(pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { context: move context })), .Downstream, mut ctx)
+    if !s.llm.dialect.began { s.drop_refused_file() }
+}
+
+/// Forget the message with the file that kept a context from being answered: every later one would fail as well. Upstream
+/// takes it out of the context that all share. Here, contexts to come still hold it.
+priv fn NvidiaOmniLLMService.drop_refused_file<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>) {
+    if s.context.take() is .Some(c) {
+        let before = c.messages.clone()
+        if pipecat.context.remove_invalid_file_message(mut c) {
+            let i: u64 = 0
+            while i < c.messages.len() && c.messages[i] == before[i] { i += 1 }
+            s.refused_files.push(before[i].clone())
+        }
+        s.context = .Some(move c)
+    }
+}
+
+priv fn NvidiaOmniLLMService.finish_turn<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>) {
+    s.running = .None
+    if std.mem.replace(mut s.llm.dialect.refused, false) { s.drop_refused_file() }
+    s.llm.dialect.turn_parts = []
+    let reply = std.mem.take(mut s.llm.dialect.reply)
+    if !reply.is_empty() { s.replies.push(move reply) }
+}
+
+/// Answer against this context from now on, and forget the replies it holds. The aggregator writes them one by one, and only the words that
+/// were spoken of one that was cut off, or none.
+priv fn NvidiaOmniLLMService.take_context<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, context: pipecat.LLMContext) {
+    let written = written_replies(context)
+    // What a first context holds can be from before the session.
+    let gone = if s.context is .Some(before) { std.u64.saturating_sub(written.len(), written_replies(before).len()) } else { 0 }
+    if !written.is_empty() {
+        let last = written[written.len() - 1].clone()
+        for i in 0..s.replies.len() { if pipecat.context.python_strip(s.replies[i]).starts_with(last) { gone = std.num.max(gone, i + 1) } }
+    }
+    for _ in 0..gone { if pull(mut s.replies, { _ => true }).is_none() { break } }
+    let own = context.clone()
+    own.messages.retain({ m => !s.refused_files.contains(m) })
+    s.context = .Some(move own)
+}
+
+priv fn written_replies(context: pipecat.LLMContext) -> Vec<str> {
+    let all = [pipecat.context.python_strip(content_text(field(m, "content"))) for m in context.messages if str_at(m, "role") == .Some("assistant")]
+    [t.clone() for t in all if !t.is_empty()]
+}
+
+/// Drop every turn, but keep speech that nobody transcribed if the user is speaking on.
+priv fn NvidiaOmniLLMService.interrupt<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.llm.stop_metrics(mut ctx)
+    let untold: Vec<Vec<u8>> = []
+    if s.running is .Some(t) && t.speech is .Some(audio) { untold.push(audio.clone()) }
+    for t in s.queue { if t.speech is .Some(audio) { untold.push(audio.clone()) } }
+    s.drop_turns(mut ctx)
+    if s.user_speaking {
+        untold.append_move(std.mem.take(mut s.speech))
+        s.speech = move untold
+    } else {
+        s.speech = []
+        s.before_speech = []
+    }
+}
+
+priv fn NvidiaOmniLLMService.drop_turns<H: pipecat.llm.ToolHandler>(mut s: NvidiaOmniLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.queue = []
+    s.llm.cancel_response(mut ctx)
+    if s.running.is_some() { s.finish_turn() }
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for NvidiaOmniLLMService<H> {
+    fn name(s: NvidiaOmniLLMService<H>) -> str { s.llm.name() }
+
+    fn process(mut s: NvidiaOmniLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if !s.audio_input { return s.llm.process(move frame, dir, mut ctx) }
+        match frame.kind {
+            .LLMContext(f) => {
+                s.take_context(f.context)
+                s.answer_context(false)
+                return s.advance(mut ctx)
+            },
+            .LLMRun(_) => {
+                s.answer_context(true)
+                return s.advance(mut ctx)
+            },
+            .Interruption(_) => s.interrupt(mut ctx),
+            .InputAudioRaw(f) => s.hear(f.audio, f.sample_rate, f.num_channels),
+            .UserAudioRaw(f) => s.hear(f.audio, f.sample_rate, f.num_channels),
+            .VADUserStartedSpeaking(_) => s.start_speech(),
+            .UserStartedSpeaking(_) => {
+                s.start_speech()
+                s.turn_started = true
+            },
+            .VADUserStoppedSpeaking(_) => if s.user_speaking && !s.turn_started {
+                // A noise that started no turn.
+                s.user_speaking = false
+                s.speech = []
+            },
+            .UserStoppedSpeaking(_) => s.end_speech(ctx.now()),
+            .Start(_) => {
+                s.speech = []
+                s.before_speech = []
+                s.user_speaking = false
+                s.turn_started = false
+                s.last_transcript = ""
+                s.tracker = CompletionTracker {}
+            },
+            .Cancel(_) => {
+                s.ending = .None
+                s.drop_turns(mut ctx)
+            },
+            .End(_) => if s.running.is_some() || !s.queue.is_empty() {
+                s.ending = .Some((s.last_turn, move frame, dir))
+                return ctx.hold_frames()
+            },
+            _ => {},
+        }
+        s.llm.process(move frame, dir, mut ctx)
+        s.advance(mut ctx)
+    }
+
+    fn on_io(mut s: NvidiaOmniLLMService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        s.llm.on_io(move event, mut ctx)
+        if s.audio_input { s.advance(mut ctx) }
+    }
+
+    fn on_timer(mut s: NvidiaOmniLLMService<H>, mut ctx: pipecat.Ctx) {
+        s.llm.on_timer(mut ctx)
+        if s.audio_input { s.advance(mut ctx) }
+    }
+
+    fn deadline(s: NvidiaOmniLLMService<H>) -> Option<u64> { s.llm.deadline() }
+}
+
+// Inference beside the pipeline
+
+/// How a one-shot inference differs from the service's settings.
+@derive(Copy) pub struct OmniInferenceOptions {
+    pub max_tokens: Option<u64> = .None,
+    /// How many tokens the model may spend on reasoning.
+    pub reasoning_budget: Option<u64> = .None,
+    pub temperature: Option<f64> = .None,
+    /// Give the answer as it comes, rather than whole.
+    pub stream: bool = false,
+}
+
+/// Ports `NvidiaOmniInferenceResult`.
+@derive(Eq, Show) pub struct OmniInferenceResult { pub text: str = "", pub reasoning: str = "", pub finish_reason: str = "" }
+
+pub enum OmniInferenceProgress {
+    /// What came since the last time, both empty for nothing, and always so for one that doesn't stream.
+    Pending { text: str, reasoning: str },
+    Done { result: OmniInferenceResult },
+    Failed { failure: pipecat.llm.HttpFailure },
+}
+
+/// A one-shot inference under way, whose answer comes with the model's reasoning. Hand it every event for `op`, and call
+/// `on_timer` when due. Media goes in the context, for example with `pipecat.context.file_message`.
+pub struct OmniInference {
+    priv exchange: pipecat.llm.Exchange,
+    priv parser: pipecat.llm.SseParser,
+    priv stream: bool,
+    priv so_far: OmniInferenceResult = OmniInferenceResult {},
+}
+
+/// Start one outside of the pipeline's turns. Ports `run_multimodal_inference`.
+pub fn NvidiaOmniLLMService.start_multimodal_inference<H: pipecat.llm.ToolHandler>(
+    s: NvidiaOmniLLMService<H>, context: pipecat.LLMContext, options: OmniInferenceOptions, mut ctx: pipecat.Ctx,
+) -> OmniInference fails { pipecat.llm.ConversionError } {
+    let request = s.multimodal_request(context, options)?
+    let exchange = pipecat.llm.start_exchange(move request, .None, !options.stream, pipecat.llm.ClientPolicy { read_timeout_secs: .Some(s.llm.dialect.request_timeout_secs) }, mut ctx)
+    OmniInference { exchange: move exchange, parser: pipecat.llm.SseParser.new(), stream: options.stream }
+}
+
+/// The request of such an inference.
+pub fn NvidiaOmniLLMService.multimodal_request<H: pipecat.llm.ToolHandler>(
+    s: NvidiaOmniLLMService<H>, context: pipecat.LLMContext, options: OmniInferenceOptions,
+) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+    // Unlike the service's other requests, this holds only the user's own prompt and tools.
+    let settings = without_own(s.llm.settings())
+    let base = s.llm.dialect.chat.base
+    let params = base.params(omni_context(context), context.tools, settings)?
+    if options.max_tokens is .Some(n) {
+        let _ = params.remove("max_completion_tokens")
+        params.insert("max_tokens", std.json.Value.from_u64(n))
+    }
+    if options.reasoning_budget is .Some(n) { params.insert("extra_body", pipecat.context.with_field(params.get("extra_body") ?? object([]), "reasoning_budget", std.json.Value.from_u64(n))) }
+    if options.temperature is .Some(t) { params.insert("temperature", std.json.Value.from_f64(t)) }
+    if !options.stream {
+        params.insert("stream", .Bool(false))
+        let _ = params.remove("stream_options")
+    }
+    base.request(move params)
+}
+
+/// The reasoning in a message or a piece of one, under either name.
+priv fn reasoning_text(v: std.json.Value) -> str {
+    let t = str_at(v, "reasoning_content") ?? ""
+    if t.is_empty() { str_at(v, "reasoning") ?? "" } else { t }
+}
+
+/// The operation in flight, or 0. It changes with each try.
+pub fn OmniInference.op(i: OmniInference) -> u64 { i.exchange.op }
+
+pub fn OmniInference.deadline(i: OmniInference) -> Option<u64> { i.exchange.deadline() }
+
+/// Abandon the request. Nothing more comes of it.
+pub fn OmniInference.close(mut i: OmniInference, mut ctx: pipecat.Ctx) { i.exchange.close(mut ctx) }
+
+pub fn OmniInference.on_event(mut i: OmniInference, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> OmniInferenceProgress {
+    let p = i.exchange.on_event(move event, mut ctx)
+    i.progress(move p, mut ctx)
+}
+
+pub fn OmniInference.on_timer(mut i: OmniInference, mut ctx: pipecat.Ctx) -> OmniInferenceProgress {
+    let p = i.exchange.on_timer(mut ctx)
+    i.progress(move p, mut ctx)
+}
+
+/// Read a choice of an answer, whose content is under `key`. Returns what is new in it.
+priv fn OmniInference.read(mut i: OmniInference, answer: std.json.Value, key: str) -> (str, str) {
+    let choice = at_first(field(answer, "choices"))
+    let why = field(choice, "finish_reason")
+    if pipecat.context.python_truth(why) { i.so_far.finish_reason = pipecat.context.python_str(why) }
+    let message = field(choice, key)
+    let (t, reasoning) = (content_text(field(message, "content")), reasoning_text(message))
+    i.so_far.text.push(t)
+    i.so_far.reasoning.push(reasoning)
+    (move t, move reasoning)
+}
+
+priv fn at_first(v: std.json.Value) -> std.json.Value { if v.at_view(0) is .Some(x) { x.to_owned() } else { .Null } }
+
+priv fn OmniInference.finish(mut i: OmniInference) -> OmniInferenceProgress {
+    let r = std.mem.replace(mut i.so_far, OmniInferenceResult {})
+    .Done(OmniInferenceResult { text: pipecat.context.python_strip(r.text), reasoning: pipecat.context.python_strip(r.reasoning), finish_reason: r.finish_reason.clone() })
+}
+
+priv fn OmniInference.progress(mut i: OmniInference, move p: pipecat.llm.Progress, mut ctx: pipecat.Ctx) -> OmniInferenceProgress {
+    match move p {
+        .Nothing => .Pending { text: "", reasoning: "" },
+        .Failed { failure } => .Failed(move failure),
+        .Finished => {
+            if !i.stream {
+                let _ = i.read(parse(std.text.from_utf8_lossy(i.exchange.body.view_of())), "message")
+            }
+            i.finish()
+        },
+        .Data { chunk } => {
+            let (t, reasoning) = ("", "")
+            for e in i.parser.feed(chunk) {
+                if e.data.starts_with("[DONE]") {
+                    i.exchange.close(mut ctx)
+                    return i.finish()
+                }
+                let answer = parse(e.data)
+                let error = field(answer, "error")
+                if pipecat.context.python_truth(error) {
+                    i.exchange.close(mut ctx)
+                    let why = str_at(error, "message") ?? ""
+                    return .Failed(pipecat.llm.HttpFailure { message: if why.is_empty() { "An error occurred during streaming" } else { why }, body: move error, in_stream: true })
+                }
+                let (more, thought) = i.read(answer, "delta")
+                t.push(more)
+                reasoning.push(thought)
+            }
+            .Pending { text: move t, reasoning: move reasoning }
+        },
+    }
+}

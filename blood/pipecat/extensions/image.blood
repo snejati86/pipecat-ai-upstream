@@ -1,0 +1,413 @@
+/// Images from text, and text from images, over HTTP. Ports `services/image_service.py`, `services/openai/image.py`,
+/// `services/fal/image.py` and `services/vision_service.py`.
+namespace pipecat.extensions
+
+/// Seconds a download, or a request that is not tried again, may take.
+const MEDIA_TIMEOUT: f64 = 300.0
+
+/// What an image generator made of a prompt.
+pub enum GeneratedImage {
+    /// An image file.
+    File { bytes: Vec<u8> },
+    /// Where to download it.
+    Hosted { url: str },
+    /// Nothing yet: `request`, or the last one of these again, may tell more after a wait.
+    Later { request: Option<pipecat.HttpRequest>, secs: f64 },
+    Failed { message: str },
+    /// The response is not what the service should send.
+    Unreadable { message: str },
+}
+
+/// Turns prompts into images with one HTTP request each.
+pub trait ImageGenerator {
+    /// Names the service in errors and metrics.
+    fn name(g: Self) -> str
+    fn model(g: Self) -> str
+    fn request(g: Self, prompt: str) -> pipecat.HttpRequest
+    /// Read a whole response of any status.
+    fn read(g: Self, status: u64, body: Vec<u8>) -> GeneratedImage
+    /// The same for a service that needs the headers, or answers `.Later`, which it did `asked` times for this prompt.
+    fn read_answer(g: Self, status: u64, headers: Vec<pipecat.Header>, body: Vec<u8>, asked: u64) -> GeneratedImage { g.read(status, body) }
+    /// Whether a request that fails is tried again as the OpenAI SDK does. `read` then only gets successes.
+    fn retries(g: Self) -> bool { false }
+    /// Whether frames keep the image's own pixel format, grayscale or alpha included. Transports render RGB.
+    fn keeps_format(g: Self) -> bool { false }
+    fn reports_metrics(g: Self) -> bool { false }
+}
+
+priv enum ImagePhase { Idle, Asking { fetch: Fetch }, Trying { exchange: pipecat.llm.Exchange }, Waiting { until: u64 }, Downloading { fetch: Fetch, url: str } }
+
+/// Passes text frames on, and follows each with a `URLImageRawFrame` of the image its text asks for. Later frames wait for it.
+pub struct ImageGenService<G> {
+    pub generator: G,
+    priv phase: ImagePhase = .Idle,
+    /// How often the generator had nothing yet.
+    priv asked: u64 = 0,
+    /// What to ask it again.
+    priv follow_up: Option<pipecat.HttpRequest> = .None,
+    priv started: u64 = 0,
+    priv metrics_enabled: bool = false,
+}
+
+pub fn ImageGenService.new<G: ImageGenerator>(move generator: G) -> ImageGenService<G> { ImageGenService { generator: move generator } }
+
+/// An image file's pixels: RGB, or as the file has them.
+fn decoded_image(bytes: Vec<u8>, own_format: bool) -> pipecat.ImageData fails { image.Error } {
+    let pixels: Vec<u8> = []
+    let header = image.decode_into(bytes, image.Caps.default(), mut pixels)?
+    let count = header.w.to_u64() * header.h.to_u64()
+    let format = if !own_format { "RGB" } else if header.channels == 1 { "L" } else if header.channels == 2 { "LA" } else if header.has_alpha { "RGBA" } else { "RGB" }
+    let out = Vec.with_capacity<u8>(count * format.len())
+    for i in 0..count {
+        let at = i * 4
+        out.push(pixels[at])
+        if format.starts_with("RGB") {
+            out.push(pixels[at + 1])
+            out.push(pixels[at + 2])
+        }
+        if format.ends_with("A") { out.push(pixels[at + 3]) }
+    }
+    pipecat.ImageData { image: move out, size: pipecat.ImageSize { width: header.w.to_u64(), height: header.h.to_u64() }, format: .Some(format) }
+}
+
+/// Start a request that `finish` ends.
+priv fn ImageGenService.generate<G: ImageGenerator>(mut s: ImageGenService<G>, prompt: str, mut ctx: pipecat.Ctx) {
+    ctx.hold_frames()
+    s.started = ctx.now()
+    s.asked = 0
+    let request = s.generator.request(prompt)
+    s.phase = if s.generator.retries() { .Trying(pipecat.llm.start_exchange(move request, .None, true, pipecat.llm.ClientPolicy {}, mut ctx)) } else { .Asking(start_fetch(move request, MEDIA_TIMEOUT, mut ctx)) }
+}
+
+/// The prompt is dealt with. Metrics count only work that did not break off.
+priv fn ImageGenService.finish<G: ImageGenerator>(mut s: ImageGenService<G>, completed: bool, mut ctx: pipecat.Ctx) {
+    s.phase = .Idle
+    if completed && s.metrics_enabled && s.generator.reports_metrics() { ctx.down(processing_metrics(s.generator.name(), s.generator.model(), s.started, ctx.now())) }
+    ctx.release_frames()
+}
+
+fn processing_metrics(processor: str, model: str, started: u64, now: u64) -> pipecat.FrameKind {
+    let secs = (now - started).to_f64() / 1e9
+    .Metrics(pipecat.MetricsFrame { data: [pipecat.MetricsData { processor: processor.clone(), model: .Some(model.clone()), value: .Processing { secs } }] })
+}
+
+/// An exception upstream, rather than an error the service reports.
+priv fn ImageGenService.break_off<G: ImageGenerator>(mut s: ImageGenService<G>, message: str, mut ctx: pipecat.Ctx) {
+    ctx.push_error("Error processing frame: $message", .Unknown)
+    s.finish(false, mut ctx)
+}
+
+priv fn ImageGenService.show<G: ImageGenerator>(mut s: ImageGenService<G>, bytes: Vec<u8>, url: Option<str>, mut ctx: pipecat.Ctx) {
+    let decoded: Result<pipecat.ImageData, image.Error> = try decoded_image(bytes, s.generator.keeps_format())
+    match decoded {
+        .Ok(i) => {
+            ctx.down(.URLImageRaw(pipecat.URLImageRawFrame { image: i.image.clone(), size: i.size, format: i.format.clone(), url: url.clone() }))
+            s.finish(true, mut ctx)
+        },
+        .Err(_) => s.break_off("cannot identify image file", mut ctx),
+    }
+}
+
+priv fn ImageGenService.take_in<G: ImageGenerator>(mut s: ImageGenService<G>, status: u64, headers: Vec<pipecat.Header>, body: Vec<u8>, mut ctx: pipecat.Ctx) {
+    match s.generator.read_answer(status, headers, body, s.asked) {
+        .File { bytes } => s.show(bytes, .None, mut ctx),
+        .Hosted { url } => {
+            let fetch = start_fetch(pipecat.HttpRequest { method: "GET", url: url.clone() }, MEDIA_TIMEOUT, mut ctx)
+            s.phase = .Downloading { fetch: move fetch, url: url.clone() }
+        },
+        .Later { request, secs } => {
+            s.asked += 1
+            if request is .Some(r) { s.follow_up = .Some(r.clone()) }
+            s.phase = .Waiting { until: seconds_after(ctx.now(), secs) }
+        },
+        .Failed { message } => {
+            ctx.push_error(message, .Unknown)
+            s.finish(true, mut ctx)
+        },
+        .Unreadable { message } => s.break_off(message, mut ctx),
+    }
+}
+
+priv fn ImageGenService.fetched<G: ImageGenerator>(mut s: ImageGenService<G>, answer: Fetched, headers: Vec<pipecat.Header>, url: Option<str>, mut ctx: pipecat.Ctx) {
+    match answer {
+        .Lost { message } => s.break_off(message, mut ctx),
+        // Upstream does not look at the status of a download.
+        .Response { status, body } => if url.is_some() { s.show(body, url, mut ctx) } else { s.take_in(status, headers, body, mut ctx) },
+    }
+}
+
+priv fn ImageGenService.progress<G: ImageGenerator>(mut s: ImageGenService<G>, progress: pipecat.llm.Progress, body: Vec<u8>, mut ctx: pipecat.Ctx) {
+    match progress {
+        .Finished => s.take_in(200, [], body, mut ctx),
+        .Failed { failure } => s.break_off(failure.message, mut ctx),
+        _ => {},
+    }
+}
+
+priv fn ImagePhase.close(move p: ImagePhase, mut ctx: pipecat.Ctx) {
+    match move p {
+        .Asking { fetch } => fetch.close(mut ctx),
+        .Downloading { fetch, .. } => fetch.close(mut ctx),
+        .Trying { exchange } => {
+            let x = move exchange
+            x.close(mut ctx)
+        },
+        .Waiting { .. } | .Idle => {},
+    }
+}
+
+impl<G: ImageGenerator + std.Storable> pipecat.Processor for ImageGenService<G> {
+    fn name(s: ImageGenService<G>) -> str { s.generator.name() }
+    fn process(mut s: ImageGenService<G>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let prompt: Option<str> = .None
+        let abandons = false
+        match frame.kind {
+            .Start(f) => { s.metrics_enabled = f.enable_metrics },
+            .Interruption(_) => { abandons = !ctx.keeps_frame() },
+            .Cancel(_) => { abandons = true },
+            _ => if frame.is_a(.Text) && frame.text_of() is .Some(t) { prompt = .Some(t.to_owned()) },
+        }
+        if abandons {
+            let phase = std.mem.replace(mut s.phase, .Idle)
+            phase.close(mut ctx)
+        }
+        ctx.push(move frame, dir)
+        if prompt is .Some(p) { s.generate(p, mut ctx) }
+    }
+    fn on_io(mut s: ImageGenService<G>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let op = request_of(event)
+        match move std.mem.replace(mut s.phase, .Idle) {
+            .Asking { fetch } => {
+                let f = move fetch
+                let done: Option<Fetched> = if f.op == op { f.on_io(move event) } else { .None }
+                let headers = f.headers.clone()
+                s.phase = .Asking(move f)
+                if done is .Some(answer) { s.fetched(answer, headers, .None, mut ctx) }
+            },
+            .Downloading { fetch, url } => {
+                let f = move fetch
+                let done: Option<Fetched> = if f.op == op { f.on_io(move event) } else { .None }
+                s.phase = .Downloading { fetch: move f, url: url.clone() }
+                if done is .Some(answer) { s.fetched(answer, [], .Some(url), mut ctx) }
+            },
+            .Trying { exchange } => {
+                let x = move exchange
+                let progress: pipecat.llm.Progress = if x.op == op { x.on_event(move event, mut ctx) } else { .Nothing }
+                let body = x.body.clone()
+                s.phase = .Trying(move x)
+                s.progress(progress, body, mut ctx)
+            },
+            .Waiting { until } => { s.phase = .Waiting { until } },
+            .Idle => {},
+        }
+    }
+    fn on_timer(mut s: ImageGenService<G>, mut ctx: pipecat.Ctx) {
+        match move std.mem.replace(mut s.phase, .Idle) {
+            .Asking { fetch } => {
+                let done = fetch.on_timer(mut ctx)
+                s.phase = .Asking(move fetch)
+                if done is .Some(answer) { s.fetched(answer, [], .None, mut ctx) }
+            },
+            .Downloading { fetch, url } => {
+                let done = fetch.on_timer(mut ctx)
+                s.phase = .Downloading { fetch: move fetch, url: url.clone() }
+                if done is .Some(answer) { s.fetched(answer, [], .Some(url), mut ctx) }
+            },
+            .Trying { exchange } => {
+                let x = move exchange
+                let progress = x.on_timer(mut ctx)
+                s.phase = .Trying(move x)
+                s.progress(progress, [], mut ctx)
+            },
+            .Waiting { until } => {
+                s.phase = .Waiting { until }
+                if ctx.now() >= until && s.follow_up is .Some(r) { s.phase = .Asking(start_fetch(r.clone(), MEDIA_TIMEOUT, mut ctx)) }
+            },
+            .Idle => {},
+        }
+    }
+    fn deadline(s: ImageGenService<G>) -> Option<u64> {
+        match s.phase {
+            .Asking { fetch } => .Some(fetch.give_up_at),
+            .Downloading { fetch, .. } => .Some(fetch.give_up_at),
+            .Trying { exchange } => exchange.deadline(),
+            .Waiting { until } => .Some(until),
+            .Idle => .None,
+        }
+    }
+}
+
+/// OpenAI's GPT Image models. A setting left out is OpenAI's choice. Ports `OpenAIImageGenService`; wrap it in `ImageGenService`.
+pub struct OpenAIImages {
+    pub api_key: str = "",
+    pub base_url: str = "https://api.openai.com/v1",
+    pub model: str = "gpt-image-2.6-flare",
+    /// As "1024x1024", "1536x1024", "1024x1536" or "auto".
+    pub image_size: Option<str> = .None,
+    /// "low" to "max", or "auto". Lower is faster.
+    pub quality: Option<str> = .None,
+    /// How strictly images are filtered: "low" or "auto".
+    pub moderation: Option<str> = .None,
+    /// How much the model plans: "low", "medium" or "high". Only the GPT Image 2.6 models take it.
+    pub complexity: Option<str> = .None,
+}
+
+priv fn str_or_null(s: Option<str>) -> std.json.Value { if s is .Some(x) { pipecat.context.str_value(x) } else { .Null } }
+
+/// Element `i` of a list under `key`.
+priv fn listed_at(v: std.json.Value, key: str, i: u64) -> Option<std.json.Value> {
+    let list = v.get_view(key)?
+    let x = list.at_view(i)?
+    .Some(x.to_owned())
+}
+
+priv fn full_text(v: std.json.Value, key: str) -> Option<str> {
+    if pipecat.context.str_field(v, key) is .Some(s) && !s.is_empty() { .Some(s.to_owned()) } else { .None }
+}
+
+impl ImageGenerator for OpenAIImages {
+    fn name(g: OpenAIImages) -> str { "OpenAIImageGenService" }
+    fn model(g: OpenAIImages) -> str { g.model.clone() }
+    fn retries(g: OpenAIImages) -> bool { true }
+    fn request(g: OpenAIImages, prompt: str) -> pipecat.HttpRequest {
+        let fields: Vec<(str, std.json.Value)> = [
+            ("prompt", pipecat.context.str_value(prompt)), ("model", pipecat.context.str_value(g.model)), ("moderation", str_or_null(g.moderation)),
+            ("n", std.json.Value.from_u64(1)), ("quality", str_or_null(g.quality)), ("size", str_or_null(g.image_size)),
+        ]
+        if g.complexity is .Some(c) { fields.push(("complexity", pipecat.context.str_value(c))) }
+        json_request("${g.base_url.trim_bytes { b => b == 47 }}/images/generations", "Bearer ${g.api_key}", pipecat.context.object_value(move fields))
+    }
+    fn read(g: OpenAIImages, status: u64, body: Vec<u8>) -> GeneratedImage {
+        let v: std.json.Value = std.json.Value.parse(std.text.from_utf8_lossy(body)) catch { std.json.Bad { .. } => .Null }
+        let .Some(first) = listed_at(v, "data", 0) else { return .Failed("Image generation failed: no data returned") }
+        if full_text(first, "url") is .Some(url) { return .Hosted(move url) }
+        let .Some(data) = full_text(first, "b64_json") else { return .Failed("Image generation failed") }
+        // What is not base64 is no image either.
+        .File(pipecat.context.base64_decode_loose(data) ?? [])
+    }
+}
+
+/// The size of Fal's images: a preset such as "square_hd", or pixels.
+pub enum FalImageSize { Preset { name: str }, Pixels { width: u64, height: u64 } }
+
+/// Fal's image models. Ports `FalImageGenService`; wrap it in `ImageGenService`.
+pub struct FalImages {
+    pub api_key: str = "",
+    pub model: str = "fal-ai/fast-sdxl",
+    /// Random if left out.
+    pub seed: Option<i64> = .None,
+    pub num_inference_steps: u64 = 8,
+    /// Only the first image is shown.
+    pub num_images: u64 = 1,
+    pub image_size: FalImageSize = .Preset("square_hd"),
+    pub expand_prompt: bool = false,
+    pub enable_safety_checker: bool = true,
+    pub format: str = "png",
+    /// What to keep out of the image.
+    pub negative_prompt: Option<str> = .None,
+    /// How closely to follow the prompt.
+    pub guidance_scale: Option<f64> = .None,
+}
+
+impl ImageGenerator for FalImages {
+    fn name(g: FalImages) -> str { "FalImageGenService" }
+    fn model(g: FalImages) -> str { g.model.clone() }
+    fn keeps_format(g: FalImages) -> bool { true }
+    fn request(g: FalImages, prompt: str) -> pipecat.HttpRequest {
+        let fields: Vec<(str, std.json.Value)> = [("prompt", pipecat.context.str_value(prompt))]
+        if g.seed is .Some(n) { fields.push(("seed", std.json.Value.from_i64(n))) }
+        fields.push(("num_inference_steps", std.json.Value.from_u64(g.num_inference_steps)))
+        fields.push(("num_images", std.json.Value.from_u64(g.num_images)))
+        fields.push(("image_size", match g.image_size {
+            .Preset { name } => pipecat.context.str_value(name),
+            .Pixels { width, height } => pipecat.context.object_value([("width", std.json.Value.from_u64(width)), ("height", std.json.Value.from_u64(height))]),
+        }))
+        fields.push(("expand_prompt", .Bool(g.expand_prompt)))
+        fields.push(("enable_safety_checker", .Bool(g.enable_safety_checker)))
+        fields.push(("format", pipecat.context.str_value(g.format)))
+        if g.negative_prompt is .Some(p) { fields.push(("negative_prompt", pipecat.context.str_value(p))) }
+        if g.guidance_scale is .Some(x) { fields.push(("guidance_scale", std.json.Value.from_f64(x))) }
+        json_request("https://fal.run/${g.model}", "Key ${g.api_key}", pipecat.context.object_value(move fields))
+    }
+    fn read(g: FalImages, status: u64, body: Vec<u8>) -> GeneratedImage {
+        let text = std.text.from_utf8_lossy(body)
+        if status != 200 { return .Failed("Fal API error ($status): $text") }
+        let v: std.json.Value = std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+        if !v.is_object() || v.len() == 0 { return .Failed("Image generation failed") }
+        if v.get_view("images").is_none() { return .Unreadable("'images'") }
+        let .Some(first) = listed_at(v, "images", 0) else { return .Unreadable("list index out of range") }
+        if first.get_view("url").is_none() { return .Unreadable("'url'") }
+        if full_text(first, "url") is .Some(url) { .Hosted(move url) } else { .Failed("Image generation failed") }
+    }
+}
+
+/// Answers questions about images with one HTTP request each.
+pub trait VisionModel {
+    /// Names the service in errors and metrics.
+    fn name(v: Self) -> str
+    fn model(v: Self) -> str
+    fn request(v: Self, frame: pipecat.UserImageRawFrame) -> pipecat.HttpRequest
+    /// The frames a whole response of any status leads to, or an error to report.
+    fn read(v: Self, status: u64, body: Vec<u8>) -> Result<Vec<pipecat.FrameKind>, str>
+    fn reports_metrics(v: Self) -> bool { false }
+}
+
+/// Replaces each `UserImageRawFrame` that asks something with what a model says to it. Later frames wait for the answer.
+/// Ports `VisionService`.
+pub struct VisionService<V> {
+    pub model: V,
+    priv looking: Option<Fetch> = .None,
+    priv started: u64 = 0,
+    priv metrics_enabled: bool = false,
+}
+
+pub fn VisionService.new<V: VisionModel>(move model: V) -> VisionService<V> { VisionService { model: move model } }
+
+priv fn VisionService.seen<V: VisionModel>(mut s: VisionService<V>, answer: Fetched, mut ctx: pipecat.Ctx) {
+    s.looking = .None
+    match answer {
+        .Lost { message } => ctx.push_error("Error processing frame: $message", .Unknown),
+        .Response { status, body } => {
+            match move s.model.read(status, body) {
+                .Ok(kinds) => { for kind in move kinds { ctx.down(move kind) } },
+                .Err(message) => ctx.push_error(message, .Unknown),
+            }
+            if s.metrics_enabled && s.model.reports_metrics() { ctx.down(processing_metrics(s.model.name(), s.model.model(), s.started, ctx.now())) }
+        },
+    }
+    ctx.release_frames()
+}
+
+impl<V: VisionModel + std.Storable> pipecat.Processor for VisionService<V> {
+    fn name(s: VisionService<V>) -> str { s.model.name() }
+    fn process(mut s: VisionService<V>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let abandons = false
+        match frame.kind {
+            .Start(f) => { s.metrics_enabled = f.enable_metrics },
+            .Interruption(_) => { abandons = !ctx.keeps_frame() },
+            .Cancel(_) => { abandons = true },
+            .UserImageRaw(f) => if (f.text ?? "") != "" {
+                ctx.hold_frames()
+                s.started = ctx.now()
+                s.looking = .Some(start_fetch(s.model.request(f), MEDIA_TIMEOUT, mut ctx))
+                return
+            },
+            _ => {},
+        }
+        if abandons && s.looking.take() is .Some(f) { f.close(mut ctx) }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut s: VisionService<V>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let op = request_of(event)
+        if s.looking.take() is .Some(f) {
+            let done: Option<Fetched> = if f.op == op { f.on_io(move event) } else { .None }
+            s.looking = .Some(move f)
+            if done is .Some(answer) { s.seen(answer, mut ctx) }
+        }
+    }
+    fn on_timer(mut s: VisionService<V>, mut ctx: pipecat.Ctx) {
+        let done: Option<Fetched> = if s.looking is .Some(f) { f.on_timer(mut ctx) } else { .None }
+        if done is .Some(answer) { s.seen(answer, mut ctx) }
+    }
+    fn deadline(s: VisionService<V>) -> Option<u64> { if s.looking is .Some(f) { .Some(f.give_up_at) } else { .None } }
+}

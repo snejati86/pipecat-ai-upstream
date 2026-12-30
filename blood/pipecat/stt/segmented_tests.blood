@@ -1,0 +1,373 @@
+/// Ports the behaviour in upstream's test_segmented_stt.py, test_speech_segment_buffer.py,
+/// test_openai_stt.py and test_deepgram_segmented_stt.py.
+namespace pipecat.stt
+
+/// A provider whose request body is the segment, and whose response is the transcript.
+@derive(Copy) priv struct Raw { wav: bool = false, rate: Option<u64> = .None }
+
+impl SegmentDialect for Raw {
+    fn label(d: Raw) -> str { "RawSTT" }
+    fn request(mut d: Raw, audio: Vec<u8>, nonce: u64, core: SttCore) -> pipecat.HttpRequest {
+        pipecat.HttpRequest { method: "POST", url: "http://raw", headers: [], body: audio.clone() }
+    }
+    fn parse(mut d: Raw, body: str, language: Option<str>, core: SttCore) -> SegmentOutcome {
+        if body == "" { .Empty } else { .Transcript(Heard { text: body.clone() }) }
+    }
+    fn wants_wav(d: Raw) -> bool { d.wav }
+    fn segment_rate(d: Raw, sample_rate: u64) -> u64 { d.rate ?? sample_rate }
+}
+
+priv fn raw(move d: Raw, trailing: f64) -> pipecat.Pipeline<pipecat.Node<SegmentedStt<Raw>>> {
+    let s = SegmentedStt.new(move d, SttOptions {}, SttSettings.new([("model", .Null), ("language", .Null)]), 1.0)
+    s.trailing_silence = trailing
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move s))
+    p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    let _ = p.take_down()
+    let _ = p.take_up()
+    p
+}
+
+/// 160 samples of the value `n`, to tell pieces of audio apart.
+priv fn marked(n: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..160 {
+        out.push(n)
+        out.push(0)
+    }
+    out
+}
+
+/// The bodies of the requests sent.
+priv fn bodies(requests: Vec<pipecat.IoRequest>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for r in requests { if r.command is .Http { op, request } { out.push(request.body.clone()) } }
+    out
+}
+
+priv fn utter<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, n: u8) {
+    p.send_kind(started())
+    p.send_kind(input_audio(marked(n)))
+    p.send_kind(stopped())
+}
+
+priv fn answer<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, op: u64, status: u64, body: str) {
+    p.deliver(1, .HttpHead { op, status, headers: [] })
+    p.deliver(1, .HttpChunk { op, data: std.bytes.of_str(body) })
+    p.deliver(1, .HttpDone(op))
+}
+
+test "segments are transcribed in order while other frames flow, and flushed at the end" {
+    let p = raw(Raw {}, 0.0)
+    utter(mut p, 1)
+    utter(mut p, 2)
+    p.send_kind(.Text(pipecat.TextFrame { text: "t" }))
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert p.take_io().len() == 1
+    let before = pipecat.class_names(p.take_down())
+    assert std.text.ends_with(before, "TextFrame")
+    answer(mut p, 1, 200, "one")
+    assert io_lines(p.take_io()) == ["http 2 http://raw"]
+    answer(mut p, 2, 200, "two")
+    let down = p.take_down()
+    // The user had spoken past the first segment.
+    assert heard_lines(down) == ["final|one||-|False|-", "final|two||-|True|-"]
+    assert down[down.len() - 1].kind is .End(_)
+}
+
+test "it tells how many segments are not transcribed yet" {
+    let p = raw(Raw {}, 0.0)
+    assert p.stage.inner.unsettled() == 0
+    utter(mut p, 1)
+    utter(mut p, 2)
+    assert p.stage.inner.unsettled() == 2
+    answer(mut p, 1, 200, "one")
+    assert p.stage.inner.unsettled() == 1
+    answer(mut p, 2, 200, "two")
+    assert p.stage.inner.unsettled() == 0
+}
+
+test "a transcript landing while the user speaks again is not final" {
+    let p = raw(Raw {}, 0.0)
+    utter(mut p, 1)
+    p.send_kind(started())
+    answer(mut p, 1, 200, "one")
+    assert heard_lines(p.take_down()) == ["final|one||-|False|-"]
+}
+
+test "cancelling closes the request and drops the queue" {
+    let p = raw(Raw {}, 0.0)
+    utter(mut p, 1)
+    utter(mut p, 2)
+    let _ = p.take_io()
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    assert io_lines(p.take_io()) == ["close 1"]
+}
+
+test "a segment starts with the last second before speech" {
+    let p = raw(Raw {}, 0.0)
+    for _ in 0..200 { p.send_kind(input_audio(marked(1))) }
+    utter(mut p, 2)
+    let sent = bodies(p.take_io())
+    // The second is what fits when speech starts, so the first audio of speech comes on top.
+    assert sent[0].len() == 32000 + 320 && sent[0][31999 - 1] == 1 && sent[0][32000] == 2
+}
+
+test "segments are padded with silence, wrapped as WAV and counted with the padding" {
+    let p = raw(Raw { wav: true }, 0.5)
+    utter(mut p, 3)
+    let body = bodies(p.take_io())[0].clone()
+    let pcm = marked(3)
+    push_bytes(mut pcm, silence(8000))
+    assert body == pipecat.audio.pcm_to_wav(pcm, 16000, 1)
+    assert p.stage.inner.core.usage_reported == 16320.0 / 32000.0
+}
+
+test "segments are resampled to the rate the provider takes, and counted as submitted" {
+    let p = raw(Raw { wav: true, rate: .Some(8000) }, 0.0)
+    utter(mut p, 3)
+    let body = bodies(p.take_io())[0].clone()
+    assert body == pipecat.audio.pcm_to_wav(resample_clip(marked(3), 16000, 8000), 8000, 1)
+    assert p.stage.inner.core.usage_reported == 320.0 / 32000.0
+}
+
+test "audio received while muted is not transcribed" {
+    // Spoken while muted, with audio before it.
+    let p = raw(Raw {}, 0.0)
+    p.send_kind(input_audio(marked(1)))
+    p.send_kind(mute(true))
+    utter(mut p, 3)
+    assert p.take_io().is_empty()
+    // Muted in the middle of a segment.
+    let q = raw(Raw {}, 0.0)
+    q.send_kind(started())
+    q.send_kind(input_audio(marked(2)))
+    q.send_kind(mute(true))
+    q.send_kind(input_audio(marked(3)))
+    q.send_kind(mute(false))
+    q.send_kind(input_audio(marked(4)))
+    q.send_kind(stopped())
+    let want = marked(2)
+    push_bytes(mut want, marked(4))
+    assert bodies(q.take_io()) == [want.clone()]
+    // Unmuted before speech.
+    let r = raw(Raw {}, 0.0)
+    r.send_kind(input_audio(marked(1)))
+    r.send_kind(mute(true))
+    r.send_kind(input_audio(marked(3)))
+    r.send_kind(mute(false))
+    r.send_kind(input_audio(marked(4)))
+    utter(mut r, 2)
+    let kept = marked(4)
+    push_bytes(mut kept, marked(2))
+    assert bodies(r.take_io()) == [kept.clone()]
+}
+
+test "a muted turn sends no trailing silence and leaves the transcript before it final" {
+    let p = raw(Raw {}, 0.5)
+    utter(mut p, 1)
+    p.send_kind(mute(true))
+    utter(mut p, 3)
+    assert p.take_io().len() == 1
+    answer(mut p, 1, 200, "one")
+    assert heard_lines(p.take_down()) == ["final|one||-|True|-"]
+}
+
+test "a request that takes too long is closed and reported" {
+    let p = raw(Raw {}, 0.0)
+    utter(mut p, 1)
+    p.advance(300 * SEC)
+    assert io_lines(p.take_io()) == ["http 1 http://raw", "close 1"]
+    assert error_lines(p.take_up()) == ["RawSTT transcription error: TimeoutError"]
+    answer(mut p, 1, 200, "late")
+    assert heard_lines(p.take_down()).is_empty()
+}
+
+// OpenAI and Groq
+
+priv fn json_of(s: str) -> std.json.Value { std.json.Value.parse(s) catch { std.json.Bad { .. } => .Null } }
+
+priv fn openai(settings: str) -> pipecat.Pipeline<pipecat.Node<SegmentedStt<WhisperDialect>>> {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(openai_stt(WhisperOptions { api_key: "k", settings: json_of(settings) })))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    utter(mut p, 1)
+    p
+}
+
+test "OpenAI gets a form with the WAV file, and its transcript is pushed with the language asked for" {
+    let p = openai("{}")
+    let sent = bodies(p.take_io())
+    let text = std.text.from_utf8_lossy(sent[0])
+    assert std.text.contains(text, "Content-Disposition: form-data; name=\"model\"\r\n\r\ngpt-transcribe\r\n--")
+    assert std.text.contains(text, "name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF")
+    assert std.text.ends_with(text, "--\r\n")
+    // An update while the request runs does not change what it asked for.
+    p.send_kind(delta("{\"language\":\"fr-CA\"}"))
+    answer(mut p, 1, 200, "{\"text\":\" hi \"}")
+    assert heard_lines(p.take_down()) == ["final|hi||en|True|-"]
+    assert p.stage.inner.core.settings.text("language") == .Some("fr")
+}
+
+test "a diarized response gives a transcript per speaker" {
+    let p = openai("{\"model\":\"gpt-4o-transcribe-diarize\",\"speaker_format\":\"{speaker}: {text}\"}")
+    answer(mut p, 1, 200, "{\"text\":\"Hi. Hello there.\",\"segments\":[{\"speaker\":\"A\",\"text\":\" Hi.\"},{\"speaker\":\"B\",\"text\":\" Hello\"},{\"speaker\":\"B\",\"text\":\"there.\"}]}")
+    assert heard_lines(p.take_down()) == ["final|A: Hi.||en|False|A#1", "final|B: Hello there.||en|True|B#2"]
+    let q = openai("{}")
+    answer(mut q, 1, 200, "{\"text\":\"Hi. Hello.\",\"segments\":[{\"text\":\" Hi.\"},{\"text\":\" Hello.\"}]}")
+    assert heard_lines(q.take_down()) == ["final|Hi. Hello.||en|True|-"]
+}
+
+test "an empty transcript is pushed only when asked for" {
+    let p = openai("{}")
+    answer(mut p, 1, 200, "{\"text\":\" \"}")
+    assert heard_lines(p.take_down()).is_empty()
+    p.stage.inner.dialect.options.push_empty_transcripts = true
+    utter(mut p, 1)
+    answer(mut p, 2, 200, "{\"text\":\"\"}")
+    assert heard_lines(p.take_down()) == ["final|||en|True|-"]
+}
+
+test "OpenAI's client retries twice, then the error leaves the service usable" {
+    let p = openai("{}")
+    answer(mut p, 1, 503, "busy")
+    p.advance(500 * MS)
+    p.deliver(1, .Failed { op: 2, message: "reset" })
+    p.advance(SEC)
+    answer(mut p, 3, 500, "{\"error\":{\"message\":\"no\",\"code\":null}}")
+    let url = "https://api.openai.com/v1/audio/transcriptions"
+    assert io_lines(p.take_io()) == ["http 1 $url", "http 2 $url", "http 3 $url"]
+    let up = p.take_up()
+    assert error_lines(up) == ["Unknown error occurred: Error code: 500 - no"] && error_categories(up) == [.Unknown]
+    // A rejected key is not retried.
+    utter(mut p, 1)
+    answer(mut p, 4, 401, "{}")
+    assert error_lines(p.take_up()) == ["Unknown error occurred: Error code: 401"]
+    assert p.stage.inner.core.usable
+}
+
+/// The wait before the first retry of a response with one header.
+priv fn first_wait(name: str, value: str, status: u64) -> Option<f64> {
+    let headers = [pipecat.Header { name: name.clone(), value: value.clone() }]
+    openai_retry(SegmentFailure { status: .Some(status), headers: headers.to_vec() }, 1, 0.0)
+}
+
+test "retries wait as long as the server asks" {
+    assert first_wait("retry-after", "7", 429) == .Some(7.0)
+    assert first_wait("Retry-After-Ms", "250", 429) == .Some(0.25)
+    assert first_wait("retry-after", "121", 503).is_none()
+    assert first_wait("x-should-retry", "false", 503).is_none()
+    assert first_wait("x-should-retry", "true", 400) == .Some(0.5)
+    assert openai_retry(SegmentFailure { timed_out: true }, 2, 1.0) == .Some(0.75)
+    assert openai_retry(SegmentFailure {}, 3, 0.0).is_none()
+}
+
+test "Groq needs a key" {
+    let refused = ""
+    let _ = groq_stt(WhisperOptions {}) catch { SttConfigError.Bad(m) => {
+        refused = m.clone()
+        groq_stt(WhisperOptions { api_key: "k" })?
+    } }
+    assert refused == "GroqSTTService requires an api_key."
+}
+
+// Deepgram's pre-recorded API
+
+priv fn prerecorded(settings: str) -> pipecat.Pipeline<pipecat.Node<SegmentedStt<DeepgramSegmentedDialect>>> {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(deepgram_segmented_stt(DeepgramSegmentedOptions { api_key: "k", settings: json_of(settings) })))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    utter(mut p, 1)
+    p
+}
+
+priv fn result(alternative: str, channel: str) -> str {
+    "{\"results\":{\"channels\":[{\"alternatives\":[$alternative]$channel}]}}"
+}
+
+test "a pre-recorded request carries the key and the WAV file" {
+    let p = prerecorded("{}")
+    let sent = p.take_io()
+    assert sent[0].command is .Http { op, request }
+        && header_value(request.headers, "Authorization") == .Some("Token k")
+        && header_value(request.headers, "Content-Type") == .Some("audio/wav")
+        && std.text.starts_with(request.url, "https://api.deepgram.com/v1/listen?model=nova-3-general&language=en&")
+}
+
+test "a pre-recorded result reports the language detected, or the one set" {
+    for (alternative, channel, want) in [
+        ("{\"transcript\":\"hi\"}", "", ["final|hi||en|True|-"]),
+        ("{\"transcript\":\"hi\"}", ",\"detected_language\":\"es\"", ["final|hi||es|True|-"]),
+        ("{\"transcript\":\"hi\",\"languages\":[\"fr\",\"en\"]}", "", ["final|hi||fr|True|-"]),
+        ("{\"transcript\":\"hi\"}", ",\"detected_language\":\"xx\"", ["final|hi||xx|True|-"]),
+    ] {
+        let p = prerecorded("{}")
+        answer(mut p, 1, 200, result(alternative, channel))
+        assert heard_lines(p.take_down()) == want
+    }
+    for nothing in ["{\"results\":{\"channels\":[]}}", "{}", result("{\"transcript\":\" \"}", "")] {
+        let p = prerecorded("{}")
+        answer(mut p, 1, 200, nothing)
+        assert heard_lines(p.take_down()).is_empty() && error_lines(p.take_up()).is_empty()
+    }
+}
+
+test "a diarized pre-recorded result gives a transcript per speaker" {
+    let words = "[{\"word\":\"hi\",\"speaker\":0},{\"word\":\"yes\",\"speaker\":1}]"
+    let body = result("{\"transcript\":\"hi yes\",\"words\":$words}", "")
+    let p = prerecorded("{\"diarize\":true}")
+    answer(mut p, 1, 200, body)
+    assert heard_lines(p.take_down()) == ["final|hi||en|False|0#1", "final|yes||en|True|1#2"]
+    let q = prerecorded("{}")
+    answer(mut q, 1, 200, body)
+    assert heard_lines(q.take_down()) == ["final|hi yes||en|True|-"]
+}
+
+test "a pre-recorded error names its code, message and request, and a rejection ends the service" {
+    for (status, category, usable) in [
+        (400u64, pipecat.ErrorCategory.InvalidRequest, false), (401, .Authentication, false), (403, .Authorization, false),
+        (429, .RateLimit, true), (500, .Server, true),
+    ] {
+        let p = prerecorded("{}")
+        answer(mut p, 1, status, "{\"err_code\":\"CODE\",\"err_msg\":\"why\",\"request_id\":\"r\"}")
+        let up = p.take_up()
+        assert error_lines(up) == ["DeepgramSegmentedSTTService transcription error: $status CODE - why (request_id: r)"]
+        assert error_categories(up) == [category]
+        assert p.stage.inner.core.usable == usable
+        let _ = p.take_io()
+        utter(mut p, 1)
+        assert p.take_io().len() == (if usable { 1u64 } else { 0 })
+        // A settings change gives a rejected service another chance.
+        p.send_kind(delta("{\"language\":\"es\"}"))
+        assert p.stage.inner.core.usable
+    }
+}
+
+test "a pre-recorded request on a dropped connection is sent once more" {
+    let p = prerecorded("{}")
+    p.deliver(1, .Failed { op: 1, message: "Server disconnected", why: .Dropped })
+    assert p.take_io().len() == 2 && error_lines(p.take_up()).is_empty()
+    p.deliver(1, .Failed { op: 2, message: "Server disconnected", why: .Dropped })
+    assert p.take_io().is_empty()
+    assert error_lines(p.take_up()) == ["DeepgramSegmentedSTTService transcription error: Server disconnected"]
+}
+
+test "a pre-recorded request that never connected, or broke off in its answer, is not sent again" {
+    let refused = prerecorded("{}")
+    refused.deliver(1, .Failed { op: 1, message: "refused" })
+    assert refused.take_io().len() == 1 && error_lines(refused.take_up()).len() == 1
+    let cut = prerecorded("{}")
+    cut.deliver(1, .HttpHead { op: 1, status: 200, headers: [] })
+    cut.deliver(1, .Failed { op: 1, message: "cut", why: .Dropped })
+    assert cut.take_io().len() == 1 && error_lines(cut.take_up()).len() == 1
+}
+
+priv fn with_result(json: str) -> pipecat.TranscriptionFrame { pipecat.TranscriptionFrame { result: json_of(json) } }
+
+test "probabilities come from the results" {
+    assert whisper_probability(with_result("{\"segments\":[{\"avg_logprob\":0.0}]}")) == .Some(1.0)
+    assert whisper_probability(with_result("{\"segments\":[]}")).is_none()
+    assert openai_probability(with_result("{\"logprobs\":[{\"logprob\":0.0},{\"logprob\":0.0}]}")) == .Some(1.0)
+    assert openai_probability(with_result("{\"logprobs\":null}")).is_none()
+    assert deepgram_probability(with_result("{\"channel\":{\"alternatives\":[{\"confidence\":0.75}]}}")) == .Some(0.75)
+    assert deepgram_probability(with_result(result("{\"words\":[{\"confidence\":0.5},{\"confidence\":1.0}]}", ""))) == .Some(0.75)
+    assert deepgram_probability(with_result("{\"type\":\"TurnInfo\",\"words\":[{\"confidence\":0.25}]}")) == .Some(0.25)
+    assert deepgram_probability(with_result("null")).is_none()
+}

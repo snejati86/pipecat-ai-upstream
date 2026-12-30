@@ -1,0 +1,515 @@
+/// What every speech-to-text service shares. Ports `STTService`.
+///
+/// `SttCore` holds the state and rules that do not depend on how audio reaches the provider: muting,
+/// speakers, finalization, time to final transcript (TTFB), usage, text transforms and settings.
+/// `SttStream` drives it for a provider reached over a WebSocket, `SegmentedStt` for one that
+/// takes a request per utterance.
+namespace pipecat.stt
+
+/// The latency assumed for a service that was not measured, in seconds.
+pub const DEFAULT_TTFS_P99: f64 = 1.0
+
+/// Seconds of silence sent to keep a connection alive.
+pub const KEEPALIVE_SILENCE: f64 = 0.1
+
+/// What the text transforms see a transcript as. An eager transcript is `Final`, as it predicts one.
+@derive(Copy, Eq, Show) pub enum TranscriptionType { Final, Interim }
+
+/// Rewrites transcripts before they are pushed, so that nothing after the service sees the text as
+/// heard. It is given the text, its type and its language.
+pub struct TextTransform {
+    /// Identifies it for `remove_transform`.
+    pub name: str,
+    /// The type it applies to, or `.None` for both.
+    pub on: Option<TranscriptionType> = .None,
+    pub apply: fn(str, TranscriptionType, Option<str>) -> str,
+}
+
+pub struct SttOptions {
+    /// Whether audio frames are forwarded after they are processed.
+    pub audio_passthrough: bool = true,
+    /// The input sample rate. `.None` takes the pipeline's.
+    pub sample_rate: Option<u64> = .None,
+    /// Seconds after the user stops to wait for the last transcript before reporting TTFB.
+    pub ttfb_timeout: f64 = 2.0,
+    /// Seconds from the end of speech to the final transcript, at the 99th percentile. `.None`
+    /// takes the provider's measured value.
+    pub ttfs_p99: Option<f64> = .None,
+    /// Seconds without audio after which the connection is kept alive. `.None` never does.
+    pub keepalive_timeout: Option<f64> = .None,
+    /// Seconds between checks for that.
+    pub keepalive_interval: f64 = 5.0,
+    pub transforms: Vec<TextTransform> = [],
+}
+
+/// One contiguous stretch of a transcript by one speaker.
+pub struct SpeakerRun { pub speaker: Option<pipecat.Speaker>, pub text: str }
+
+/// A recognized piece of a transcript and its speaker's label, if it has one.
+pub struct Word { pub text: str, pub speaker: Option<str> }
+
+pub struct SttCore {
+    pub name: str,
+    pub options: SttOptions,
+    pub settings: SttSettings,
+    /// The participant whose audio came last, or empty.
+    pub user_id: str,
+    /// Whether the service can still be given work. A permanent failure ends that, and a settings
+    /// change restores it.
+    pub usable: bool,
+    pub muted: bool,
+    /// The input sample rate, once started.
+    pub sample_rate: u64,
+    /// The rate audio is sent to the provider at.
+    pub send_rate: u64,
+    pub ttfs_p99: f64,
+    /// The turn strategies recommended in the metadata frame.
+    pub turn_strategies: Option<pipecat.RecommendedTurnStrategies>,
+    /// Audio seconds reported as used so far, and in how many metrics frames.
+    pub usage_reported: f64,
+    pub usage_reports: u64,
+    priv pending_bytes: u64,
+    priv metrics: bool,
+    priv usage_metrics: bool,
+    priv only_initial_ttfb: bool,
+    priv report_ttfb: bool,
+    /// Wall-clock seconds the TTFB is measured from.
+    priv ttfb_from: Option<f64>,
+    priv ttfb_due: Option<u64>,
+    priv processing_from: Option<f64>,
+    /// Wall-clock seconds of the last transcript of this utterance.
+    priv last_transcript: Option<f64>,
+    priv finalize_requested: bool,
+    priv finalize_pending: bool,
+    /// Labels in the order they first appeared.
+    priv speakers: Vec<str>,
+    /// Whether the user is not mid-turn, so that a reconnect loses nothing.
+    priv can_reconnect: bool,
+    priv need_reconnect: bool,
+    priv wants_reconnect: bool,
+    /// Whether to reconnect whatever the user is doing.
+    priv wants_reconnect_now: bool,
+    /// The same, without keeping the audio that arrives meanwhile.
+    priv wants_restart: bool,
+    priv resampler: StreamResampler,
+}
+
+pub fn SttCore.new(move name: str, move options: SttOptions, move settings: SttSettings, ttfs_p99: f64) -> SttCore {
+    let ttfs = options.ttfs_p99 ?? ttfs_p99
+    SttCore {
+        name: move name, options: move options, settings: move settings, user_id: "", usable: true, muted: false,
+        sample_rate: 0, send_rate: 0, ttfs_p99: ttfs, turn_strategies: .None, usage_reported: 0.0, usage_reports: 0, pending_bytes: 0,
+        metrics: false, usage_metrics: false, only_initial_ttfb: false, report_ttfb: true, ttfb_from: .None,
+        ttfb_due: .None, processing_from: .None, last_transcript: .None, finalize_requested: false,
+        finalize_pending: false, speakers: [], can_reconnect: true, need_reconnect: false, wants_reconnect: false, wants_reconnect_now: false,
+        wants_restart: false,
+        resampler: StreamResampler {},
+    }
+}
+
+/// Take the pipeline's sample rate and metrics switches.
+pub fn SttCore.start(mut c: SttCore, frame: pipecat.StartFrame) {
+    c.sample_rate = c.options.sample_rate ?? frame.audio_in_sample_rate
+    c.send_rate = c.sample_rate
+    c.metrics = frame.enable_metrics
+    c.usage_metrics = frame.enable_usage_metrics
+    c.only_initial_ttfb = frame.report_only_initial_ttfb
+}
+
+/// Wall-clock seconds.
+priv fn wall_secs(ctx: pipecat.Ctx) -> f64 { ctx.wall_time_ms().to_f64() / 1000.0 }
+
+/// The wall clock as `2026-01-31T09:30:00.125+00:00`. Ports `time_now_iso8601`.
+pub fn iso_time(ctx: pipecat.Ctx) -> str {
+    let ms = ctx.wall_time_ms()
+    let at = std.time.utc(std.time.Timestamp { ns: (ms * 1_000_000).to_i64() })
+    let whole = std.time.format_civil(at, "%Y-%m-%dT%H:%M:%S")
+    let padded = "${1000 + ms % 1000}"
+    "$whole.${padded[1..]}+00:00"
+}
+
+/// Report a failure upstream. A permanent one, by its category or by `permanent`, leaves the
+/// service unusable. Ports `push_error`.
+pub fn SttCore.error(mut c: SttCore, message: str, category: pipecat.ErrorCategory, permanent: bool, mut ctx: pipecat.Ctx) {
+    if permanent || category.is_permanent() { c.usable = false }
+    if permanent { ctx.push_permanent_error(message, category) } else { ctx.push_error(message, category) }
+}
+
+/// Tell the rest of the pipeline who this is and how long its transcripts take.
+pub fn SttCore.push_metadata(c: SttCore, mut ctx: pipecat.Ctx) {
+    ctx.broadcast(.STTMetadata(pipecat.STTMetadataFrame {
+        service_name: c.name.clone(), ttfs_p99_latency: c.ttfs_p99, user_turn_strategies: c.turn_strategies,
+    }))
+}
+
+// Metrics
+
+priv fn SttCore.push_metric(c: SttCore, move value: pipecat.MetricsValue, mut ctx: pipecat.Ctx) {
+    let data = pipecat.MetricsData { processor: c.name.clone(), model: .Some(c.settings.text("model") ?? ""), value: move value }
+    ctx.down(.Metrics(pipecat.MetricsFrame { data: [move data] }))
+}
+
+/// Measure TTFB from the wall-clock second `from`.
+priv fn SttCore.start_ttfb(mut c: SttCore, from: f64) {
+    if !c.metrics || !c.report_ttfb { return }
+    c.ttfb_from = .Some(from)
+    c.report_ttfb = !c.only_initial_ttfb
+}
+
+/// Report TTFB up to the wall-clock second `to`, if it is being measured.
+priv fn SttCore.stop_ttfb(mut c: SttCore, to: f64, mut ctx: pipecat.Ctx) {
+    let .Some(from) = c.ttfb_from else { return }
+    c.ttfb_from = .None
+    // A transcript that predates the end of speech belongs to an earlier segment.
+    if to >= from { c.push_metric(.Ttfb(to - from), mut ctx) }
+}
+
+/// Abandon the TTFB measurement.
+pub fn SttCore.cancel_ttfb(mut c: SttCore) {
+    c.ttfb_due = .None
+    c.ttfb_from = .None
+}
+
+/// Start timing a request.
+pub fn SttCore.start_processing(mut c: SttCore, ctx: pipecat.Ctx) {
+    if c.metrics { c.processing_from = .Some(wall_secs(ctx)) }
+}
+
+/// Report how long the request took.
+pub fn SttCore.stop_processing(mut c: SttCore, mut ctx: pipecat.Ctx) {
+    let .Some(from) = c.processing_from else { return }
+    c.processing_from = .None
+    c.push_metric(.Processing(wall_secs(ctx) - from), mut ctx)
+}
+
+/// Report what is being measured as of now. Ports `stop_all_metrics`.
+pub fn SttCore.stop_all_metrics(mut c: SttCore, mut ctx: pipecat.Ctx) {
+    c.stop_ttfb(wall_secs(ctx), mut ctx)
+    c.stop_processing(mut ctx)
+}
+
+/// The bot was interrupted: what is being measured ends, and no transcript is waited for.
+pub fn SttCore.interrupted(mut c: SttCore, mut ctx: pipecat.Ctx) {
+    c.stop_all_metrics(mut ctx)
+    c.cancel_ttfb()
+}
+
+/// Count 16-bit mono audio of `bytes` bytes as submitted, at the send rate.
+pub fn SttCore.record_usage(mut c: SttCore, bytes: u64) { c.pending_bytes += bytes }
+
+/// Report the audio submitted since the last report, if any. Ports `emit_stt_usage_metrics`.
+pub fn SttCore.emit_usage(mut c: SttCore, mut ctx: pipecat.Ctx) {
+    let bytes = c.pending_bytes
+    c.pending_bytes = 0
+    if bytes == 0 || c.send_rate == 0 || !c.usage_metrics { return }
+    let secs = bytes.to_f64() / (c.send_rate * 2).to_f64()
+    c.usage_reported += secs
+    c.usage_reports += 1
+    c.push_metric(.SttUsage(secs), mut ctx)
+}
+
+// Finalization
+
+/// A request to finalize was sent, and the server will confirm it.
+pub fn SttCore.request_finalize(mut c: SttCore) { c.finalize_requested = true }
+
+/// The server confirmed it: the next transcript is final. Nothing happens unless it was requested.
+pub fn SttCore.confirm_finalize(mut c: SttCore) {
+    if c.finalize_requested {
+        c.finalize_pending = true
+        c.finalize_requested = false
+    }
+}
+
+/// Push a confirmation that had no transcript to carry it.
+pub fn SttCore.push_finalized(mut c: SttCore, mut ctx: pipecat.Ctx) {
+    if !c.finalize_pending { return }
+    c.finalize_pending = false
+    c.stop_ttfb(wall_secs(ctx), mut ctx)
+    c.ttfb_due = .None
+    ctx.down(.TranscriptionFinalized(pipecat.TranscriptionFinalizedFrame { user_id: c.user_id.clone(), timestamp: iso_time(ctx) }))
+}
+
+// Transcripts
+
+pub fn SttCore.add_transform(mut c: SttCore, move t: TextTransform) { c.options.transforms.push(move t) }
+
+/// Remove the transforms of that name and type.
+pub fn SttCore.remove_transform(mut c: SttCore, name: str, on: Option<TranscriptionType>) {
+    c.options.transforms.retain({ t => t.name != name || t.on != on })
+}
+
+/// What the transforms make of `text`, or `.None` when they leave it alone.
+priv fn SttCore.rewritten(c: SttCore, text: str, kind: TranscriptionType, language: Option<str>) -> Option<str> {
+    let new = text.clone()
+    for i in 0..c.options.transforms.len() {
+        let on = c.options.transforms[i].on
+        if on.is_none() || on == .Some(kind) {
+            let f = c.options.transforms[i].apply
+            new = f(new, kind, language).clone()
+        }
+    }
+    if new == text { .None } else { .Some(new.clone()) }
+}
+
+/// Push a transcript, marking it final when a confirmation is pending. A final one reports TTFB.
+pub fn SttCore.push_transcript(mut c: SttCore, move frame: pipecat.TranscriptionFrame, mut ctx: pipecat.Ctx) {
+    let f = move frame
+    if c.rewritten(f.text, .Final, f.language) is .Some(new) {
+        f.text = new.clone()
+        // The result holds the text as heard.
+        f.result = .Null
+    }
+    let now = wall_secs(ctx)
+    c.last_transcript = .Some(now)
+    if c.finalize_pending {
+        f.finalized = true
+        c.finalize_pending = false
+    }
+    if f.finalized {
+        c.stop_ttfb(now, mut ctx)
+        c.ttfb_due = .None
+    }
+    ctx.down(.Transcription(move f))
+}
+
+pub fn SttCore.push_interim(c: SttCore, move text: str, move language: Option<str>, move result: std.json.Value, mut ctx: pipecat.Ctx) {
+    c.push_interim_frame(pipecat.InterimTranscriptionFrame {
+        text: move text, user_id: c.user_id.clone(), timestamp: iso_time(ctx), language: move language, result: move result,
+    }, mut ctx)
+}
+
+/// Push an interim transcript that says more, such as who spoke.
+pub fn SttCore.push_interim_frame(c: SttCore, move frame: pipecat.InterimTranscriptionFrame, mut ctx: pipecat.Ctx) {
+    let f = move frame
+    if c.rewritten(f.text, .Interim, f.language) is .Some(new) {
+        f.text = new.clone()
+        // The result holds the text as heard.
+        f.result = .Null
+    }
+    ctx.down(.InterimTranscription(move f))
+}
+
+/// Push the transcript of a turn the provider predicts has ended.
+pub fn SttCore.push_eager(c: SttCore, move text: str, move language: Option<str>, move result: std.json.Value, mut ctx: pipecat.Ctx) {
+    let f = pipecat.EagerTranscriptionFrame {
+        text: move text, user_id: c.user_id.clone(), timestamp: iso_time(ctx), language: move language, result: move result,
+    }
+    if c.rewritten(f.text, .Final, f.language) is .Some(new) {
+        f.text = new.clone()
+        // The result holds the text as heard.
+        f.result = .Null
+    }
+    ctx.down(.EagerTranscription(move f))
+}
+
+/// Push a transcript per run of a final result. Only the last can be finalized, as a finalized
+/// transcript ends the user's turn. Ports `_push_transcription_runs`.
+pub fn SttCore.push_runs(
+    mut c: SttCore, runs: Vec<SpeakerRun>, language: Option<str>, result: std.json.Value, finalized: bool, mut ctx: pipecat.Ctx,
+) {
+    let last_final = finalized || c.finalize_pending
+    c.finalize_pending = false
+    let timestamp = iso_time(ctx)
+    for i in 0..runs.len() {
+        c.push_transcript(pipecat.TranscriptionFrame {
+            text: runs[i].text.clone(), user_id: c.user_id.clone(), timestamp: timestamp.clone(),
+            language: language.clone(), result: result.clone(), finalized: last_final && i + 1 == runs.len(),
+            speaker: runs[i].speaker.clone(),
+        }, mut ctx)
+    }
+}
+
+// Speakers
+
+/// Split a transcript into contiguous runs by speaker label, keeping the provider's punctuation.
+/// Empty when a word has no speaker or is not found in the transcript. Ports `_speaker_runs`.
+pub fn speaker_runs(transcript: str, words: Vec<Word>) -> Vec<(str, str)> {
+    let runs: Vec<(str, str)> = []
+    if transcript == "" { return runs }
+    // Where each run starts. The first starts at 0, so text before the first word stays in it.
+    let starts: Vec<(str, u64)> = []
+    let cursor: u64 = 0
+    for w in words {
+        let .Some(label) = w.speaker else { return runs }
+        if w.text == "" { return runs }
+        let at = std.text.find_from(transcript, w.text, cursor) catch { NotFound => return runs }
+        if starts.is_empty() {
+            starts.push((label.clone(), 0))
+        } else if starts[starts.len() - 1].0 != label {
+            starts.push((label.clone(), at))
+        }
+        cursor = at + w.text.len()
+    }
+    for i in 0..starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1].1 } else { transcript.len() }
+        let text = strip(transcript[starts[i].1..end].clone())
+        if text != "" { runs.push((starts[i].0.clone(), move text)) }
+    }
+    runs
+}
+
+/// The speaker for a provider's label, numbered from 1 in order of first appearance.
+pub fn SttCore.speaker(mut c: SttCore, label: str) -> pipecat.Speaker {
+    for i in 0..c.speakers.len() {
+        if c.speakers[i] == label { return pipecat.Speaker { label: label.clone(), number: i.to_i64() + 1 } }
+    }
+    c.speakers.push(label.clone())
+    pipecat.Speaker { label: label.clone(), number: c.speakers.len().to_i64() }
+}
+
+/// Fill in `{speaker}`, `{speaker_number}` and `{text}`. `{{` and `}}` are braces, and any other
+/// field stays as written, where Python's `str.format` raises.
+pub fn format_speaker(format: str, speaker: pipecat.Speaker, text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < format.len() {
+        let rest = format[at..]
+        let (piece, used): (str, u64) = if std.text.starts_with(rest, "{{") {
+            ("{", 2)
+        } else if std.text.starts_with(rest, "}}") {
+            ("}", 2)
+        } else if std.text.starts_with(rest, "{speaker}") {
+            (speaker.label.clone(), 9)
+        } else if std.text.starts_with(rest, "{speaker_number}") {
+            ("${speaker.number}", 16)
+        } else if std.text.starts_with(rest, "{text}") {
+            (text.clone(), 6)
+        } else {
+            // Up to the next brace.
+            let next = std.text.find_byte_from(format, at + 1, { b => b == 123 || b == 125 }) ?? format.len()
+            (format[at..next].clone(), next - at)
+        }
+        out.push(piece)
+        at += used
+    }
+    out
+}
+
+/// Split a result by speaker and apply the `speaker_format` setting. A result without words, or
+/// whose words do not match it, is one run with no speaker. Ports `_diarized_runs`.
+pub fn SttCore.diarized_runs(mut c: SttCore, transcript: str, words: Option<Vec<Word>>) -> Vec<SpeakerRun> {
+    let runs: Vec<SpeakerRun> = []
+    if words is .Some(ws) {
+        let format = c.settings.text("speaker_format") ?? ""
+        for run in speaker_runs(transcript, ws) {
+            let speaker = c.speaker(run.0)
+            let text = if format == "" { run.1.clone() } else { format_speaker(format, speaker, run.1) }
+            runs.push(SpeakerRun { speaker: .Some(move speaker), text: move text })
+        }
+    }
+    if runs.is_empty() { runs.push(SpeakerRun { speaker: .None, text: transcript.clone() }) }
+    runs
+}
+
+// Speech and settings
+
+/// Take the participant an audio frame came from.
+pub fn SttCore.set_user(mut c: SttCore, user_id: str) { c.user_id = user_id.clone() }
+
+/// The audio to send for an incoming frame, resampled and counted as used, or `.None` while the
+/// service hears nothing. Ports the start of `process_audio_frame`.
+pub fn SttCore.take_audio(mut c: SttCore, audio: Vec<u8>, sample_rate: u64, user_id: str) -> Option<Vec<u8>> {
+    if c.muted || !c.usable { return .None }
+    c.set_user(user_id)
+    if audio.is_empty() { return .Some([]) }
+    let pcm = resample_stream(mut c.resampler, audio, sample_rate, c.send_rate)
+    // Upstream counts audio that a closed connection then drops, too.
+    c.record_usage(pcm.len())
+    .Some(move pcm)
+}
+
+/// The user started speaking.
+pub fn SttCore.speech_started(mut c: SttCore) {
+    c.cancel_ttfb()
+    c.can_reconnect = false
+    c.finalize_requested = false
+    c.finalize_pending = false
+    c.last_transcript = .None
+}
+
+/// The user stopped: measure TTFB from the real end of speech, which came `stop_secs` earlier.
+pub fn SttCore.speech_stopped(mut c: SttCore, frame: pipecat.VADUserStoppedSpeakingFrame, ctx: pipecat.Ctx) {
+    if frame.stop_secs == 0.0 { return }
+    // Upstream stamps the frame when it is made, where the kernel leaves it at zero.
+    let at = if frame.timestamp == 0.0 { wall_secs(ctx) } else { frame.timestamp }
+    c.start_ttfb(at - frame.stop_secs)
+    c.ttfb_due = .Some(ctx.now() + nanos(c.options.ttfb_timeout))
+}
+
+/// The user's turn is over. Whether a reconnect was waiting for that.
+pub fn SttCore.turn_ended(mut c: SttCore) -> bool {
+    c.can_reconnect = true
+    std.mem.replace(mut c.need_reconnect, false)
+}
+
+/// Mute or unmute transcription.
+pub fn SttCore.mute(mut c: SttCore, on: bool) {
+    c.muted = on
+    // Audio is dropped while muted, so what comes after must not start with the end of what came before.
+    if on { reset_stream(mut c.resampler) }
+}
+
+/// Reconnect with the current settings, at once or when the user's turn ends.
+pub fn SttCore.request_reconnect(mut c: SttCore) { c.wants_reconnect = true }
+
+/// Reconnect with the current settings at once, even in the middle of the user's turn. The audio that arrives
+/// meanwhile is sent afterwards, as with upstream services that call `_reconnect`.
+pub fn SttCore.request_immediate_reconnect(mut c: SttCore) { c.wants_reconnect_now = true }
+/// Reconnect with the current settings at once, even while the user speaks. Audio that arrives
+/// meanwhile is lost, as with upstream services that disconnect and connect on a settings change.
+pub fn SttCore.reconnect_at_once(mut c: SttCore) { c.wants_restart = true }
+
+/// Hold back requested reconnects while a turn the provider detected is under way, or allow them
+/// again. One that was waiting is left to `turn_ended`.
+pub fn SttCore.hold_reconnects(mut c: SttCore, on: bool) { c.can_reconnect = !on }
+
+/// Whether a requested reconnect should happen now. One that must wait is remembered.
+pub fn SttCore.reconnect_now(mut c: SttCore) -> bool {
+    if std.mem.replace(mut c.wants_reconnect_now, false) {
+        c.wants_reconnect = false
+        return true
+    }
+    if !std.mem.replace(mut c.wants_reconnect, false) { return false }
+    if !c.can_reconnect { c.need_reconnect = true }
+    c.can_reconnect
+}
+
+/// When `on_timer` has something to do.
+pub fn SttCore.deadline(c: SttCore) -> Option<u64> { c.ttfb_due }
+
+/// The wait for a last transcript is over: report TTFB up to the last one, or drop the measurement.
+pub fn SttCore.on_timer(mut c: SttCore, mut ctx: pipecat.Ctx) {
+    let .Some(at) = c.ttfb_due else { return }
+    if at > ctx.now() { return }
+    c.ttfb_due = .None
+    if c.last_transcript is .Some(t) { c.stop_ttfb(t, mut ctx) } else { c.ttfb_from = .None }
+}
+
+/// The language a delta gives, if upstream's `Language` has it.
+/// Also for a service that is not a `SttDialect`.
+pub fn given_language(delta: std.json.Value) -> Option<str> {
+    let .Some(v) = delta.get_view("language") else { return .None }
+    frame_language(v.as_str())
+}
+
+/// Apply a settings delta, with `language` in place of its known language: the provider's code for
+/// it. A change gives an unusable service another chance.
+pub fn SttCore.update(mut c: SttCore, delta: std.json.Value, language: Option<str>) -> Vec<Change> {
+    let o = std.json.object()
+    if delta is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "language" && language.is_some() { o.push(keys[i], json_str(language)) } else { o.push(keys[i], values[i]) }
+        }
+    }
+    let changes = c.settings.apply(std.json.ObjectBuilder.finish(move o))
+    if !changes.is_empty() { c.usable = true }
+    changes
+}
+
+/// The delta of a settings frame meant for this service, or `.None` if it is another's.
+pub fn SttCore.delta_of(c: SttCore, frame: pipecat.STTUpdateSettingsFrame) -> Option<std.json.Value> {
+    if frame.service is .Some(s) && s != c.name { return .None }
+    .Some(if frame.delta.is_null() { frame.settings.clone() } else { frame.delta.clone() })
+}
+

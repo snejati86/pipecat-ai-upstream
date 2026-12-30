@@ -1,0 +1,251 @@
+/// What the recorded scenarios in `oracle_tests.blood` do not reach: driver hooks, span contexts, filters,
+/// and observers fed by a real pipeline.
+namespace pipecat.observers
+
+priv fn pushed(source: str, move kind: pipecat.FrameKind, id: u64, at_ms: u64) -> pipecat.FrameEvent {
+    let frame = pipecat.Frame.new(move kind)
+    frame.meta.id = id
+    pipecat.FrameEvent {
+        source: source.clone(), destination: .Some("next"), frame: move frame, direction: .Downstream, at_ns: at_ms * 1_000_000,
+    }
+}
+
+priv fn start() -> pipecat.FrameKind { .Start(pipecat.StartFrame {}) }
+priv fn user_starts() -> pipecat.FrameKind { .UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {}) }
+priv fn bot_starts() -> pipecat.FrameKind { .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}) }
+priv fn bot_stops() -> pipecat.FrameKind { .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}) }
+
+test "a turn ends when the driver ticks past its deadline" {
+    let o = TurnTrackingObserver.new()
+    o.on_event(pushed("t", start(), 1, 0))
+    o.on_event(pushed("t", bot_starts(), 2, 1000))
+    assert o.deadline() is .None
+    o.on_event(pushed("t", bot_stops(), 3, 2000))
+    assert o.deadline() == .Some(4_500_000_000)
+    let _ = o.take_events()
+    o.tick(4_499_999_999)
+    assert o.take_events().len() == 0
+    o.tick(4_500_000_000)
+    assert o.take_events()[0] == .Ended { number: 1, duration_secs: 2.0, was_interrupted: false }
+    assert o.deadline() is .None
+}
+
+test "an endless timeout leaves the turn open" {
+    let o = TurnTrackingObserver { turn_end_timeout_secs: 1.0 / 0.0 }
+    for e in [pushed("t", start(), 1, 0), pushed("t", bot_starts(), 2, 1), pushed("t", bot_stops(), 3, 2)] { o.on_event(e) }
+    o.tick(1_000_000_000_000)
+    assert o.take_events().len() == 1
+}
+
+test "absurd audio formats do not trap" {
+    for rate in [0u64, 1, 3, std.u64.MAX] {
+        for channels in [0u64, 1, 7, std.u64.MAX] {
+            let m = FrameProcessorMetrics.new("TTS#0")
+            m.start_ttfb(1.0, false)
+            let _ = m.stop_ttfb(2.0)
+            assert m.process_ttfa([1u8, 2, 3], rate, channels) is .None
+            assert m.process_ttfa([], rate, channels) is .None
+        }
+    }
+}
+
+test "cleanup drops a pending turn end" {
+    let o = TurnTrackingObserver.new()
+    for e in [pushed("t", start(), 1, 0), pushed("t", bot_starts(), 2, 1), pushed("t", bot_stops(), 3, 2)] { o.on_event(e) }
+    let _ = o.take_events()
+    o.cleanup()
+    o.tick(9_000_000_000)
+    assert o.take_events().len() == 0
+}
+
+test "a wall clock is synced to the pipeline's times" {
+    let c = WallClock.synced(2_000_000_000, 1_700_000_005_500)
+    assert c.at(2_000_000_000) == 1_700_000_005.5
+    assert c.at(0) == 1_700_000_003.5
+}
+
+test "first push is remembered per id, and id 0 is always first" {
+    let f = FirstPush.new()
+    for id in [1u64, 63, 64, 1_000_000] {
+        assert f.mark(id)
+        assert !f.mark(id)
+    }
+    assert f.mark(0)
+    assert f.mark(0)
+}
+
+test "spans nest: turns under the conversation, in one trace" {
+    let o = TurnTraceObserver.new(WallClock {}, 1)
+    o.on_event(pushed("a", start(), 1, 0))
+    let first = o.current_turn()
+    assert first.is_some()
+    assert o.tracing_context().turn == first
+    assert o.tracing_context().conversation.is_some()
+    // Given no id, the conversation gets a version 4 UUID.
+    let id = o.conversation_id.clone() ?? ""
+    assert id.len() == 36 && id[14..15] == "4"
+    o.on_event(pushed("a", bot_starts(), 2, 100))
+    o.on_event(pushed("a", user_starts(), 3, 300))
+    assert o.current_turn() != first
+    assert o.turn_context(1) == first
+    assert o.turn_context(2) == o.current_turn()
+    assert o.turn_context(3) is .None
+    o.end_conversation(400_000_000)
+    assert o.current_turn() is .None
+    let c = o.tracing_context()
+    assert c.turn is .None && c.conversation is .None && c.conversation_id is .None && o.conversation_id is .None
+    let spans = o.take_spans()
+    assert spans.len() == 3
+    let root = spans[2].context.clone()
+    assert spans[2].name == "conversation" && spans[2].parent is .None
+    assert spans[2].attribute("conversation.id") == .Some(.Text(id))
+    assert root.trace_id.len() == 32 && root.span_id.len() == 16
+    for i in 0..2 {
+        assert spans[i].parent == .Some(root.clone())
+        assert spans[i].context.trace_id == root.trace_id
+    }
+    assert spans[0].context.span_id != spans[1].context.span_id
+    assert spans[0].attribute("turn.was_interrupted") == .Some(.Bool(true))
+    assert spans[0].attribute("turn.ended_by_conversation_end") is .None
+    assert spans[1].attribute("turn.ended_by_conversation_end") == .Some(.Bool(true))
+    assert o.take_turn_events().len() == 3
+}
+
+test "conversations have contexts of their own" {
+    let a = TurnTraceObserver.new(WallClock {}, 1)
+    let b = TurnTraceObserver.new(WallClock {}, 2)
+    a.on_event(pushed("a", start(), 1, 0))
+    b.on_event(pushed("b", start(), 1, 0))
+    assert a.tracing_context().conversation != b.tracing_context().conversation
+    assert a.conversation_id != b.conversation_id
+    a.end_conversation(1)
+    assert b.current_turn().is_some()
+}
+
+test "a permanent error leaves a processor unusable until it is said to be usable" {
+    let o = ErrorObserver.new(WallClock {})
+    let error = pipecat.FrameKind.Error(pipecat.ErrorFrame { error: "no key", category: .Some(.Authentication) })
+    let later = pipecat.FrameKind.Error(pipecat.ErrorFrame { error: "timeout", exception: .Some("TimeoutError") })
+    o.on_event(pushed("stt", move error, 1, 0))
+    o.on_event(pushed("stt", later.clone(), 2, 0))
+    o.set_usable("stt", true)
+    o.on_event(pushed("stt", later.clone(), 3, 0))
+    o.set_usable("stt", false)
+    o.on_event(pushed("stt", move later, 4, 0))
+    let usable = [e.processor_usable for e in o.take_events()]
+    assert usable == [false, false, true, false].to_vec()
+}
+
+test "startup timing measures only the processors asked for" {
+    let o = StartupTimingObserver { processors: .Some([ProcessorMatch.Contains("STT")].to_vec()) }
+    o.setup_started(1_000_000_000)
+    o.processor_set_up("STT#0", 1_000_000_000, 1_500_000_000)
+    // Not measured, but it still ends the setup phase.
+    o.processor_set_up("TTS#0", 1_000_000_000, 2_000_000_000)
+    for name in ["STT#0", "TTS#0"] {
+        let arrival = pushed(name, start(), 1, 2100)
+        arrival.destination = .None
+        o.on_event(arrival)
+        o.on_event(pushed(name, start(), 1, 2200))
+    }
+    o.pipeline_started(3_000_000_000)
+    let .Some(r) = o.take_startup_report() else {
+        assert false
+        return
+    }
+    assert r.start_time == 1.0 && r.total_duration_secs == 2.0 && r.setup_phase_secs == 1.0 && r.start_phase_secs == 1.0
+    assert r.processor_timings.len() == 1
+    let t = r.processor_timings[0]
+    assert t.processor_name == "STT#0" && t.setup_duration_secs == 0.5
+    assert std.f64.abs(t.duration_secs - 0.6) < 0.000001
+    assert o.take_startup_report() is .None
+}
+
+test "text aggregation and the running TTFB" {
+    let m = FrameProcessorMetrics.new("TTS#0")
+    assert m.stop_text_aggregation(1.0) is .None
+    m.start_text_aggregation(1.0)
+    assert m.stop_text_aggregation(1.25) is .Some(x) && x.value is .TextAggregation(s) && s == 0.25
+    assert m.stop_text_aggregation(2.0) is .None
+    assert m.ttfb(5.0) is .None
+    m.start_ttfb(5.0, false)
+    assert m.ttfb(5.5) == .Some(0.5)
+    let _ = m.stop_ttfb(6.0)
+    assert m.ttfb(9.0) == .Some(1.0)
+}
+
+/// Speaks whenever it gets text.
+@derive(Copy) priv struct Speaker {}
+
+impl pipecat.Processor for Speaker {
+    fn name(p: Speaker) -> str { "FakeOutputTransport#0" }
+    fn process(mut p: Speaker, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let speak = frame.kind is .Text(_)
+        ctx.push(move frame, dir)
+        if speak { ctx.broadcast(bot_starts()) }
+    }
+    fn on_io(mut p: Speaker, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Speaker, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: Speaker) -> Option<u64> { .None }
+}
+
+test "observers read what a pipeline records" {
+    let p = pipecat.Pipeline.new(pipecat.chain(
+        pipecat.Node.new(pipecat.Passthrough { label: "in" }),
+        pipecat.chain(pipecat.Node.new(Speaker {}), pipecat.Node.new(pipecat.Passthrough { label: "out" }))))
+    p.observe(true)
+    p.set_time(1_000_000_000, 1_700_000_000_000)
+    let o = both(TurnTrackingObserver.new(), SpeakingObserver.new(WallClock.synced(1_000_000_000, 1_700_000_000_000)))
+    p.send_kind(start())
+    p.send_kind(.Text(pipecat.TextFrame { text: "hi" }))
+    p.advance(500_000_000)
+    p.send_kind(user_starts())
+    feed(mut o, p.take_events())
+    let turns = o.first.take_events()
+    assert turns[0] == .Started { number: 1 }
+    assert turns[1] == .Ended { number: 1, duration_secs: 0.5, was_interrupted: true }
+    assert turns[2] == .Started { number: 2 }
+    let speech = o.second.take_events()
+    // The bot's broadcast is one moment, though it leaves in both directions.
+    assert speech.len() == 2
+    assert speech[0].timestamp == 1_700_000_000.0 && speech[1].timestamp == 1_700_000_000.5
+}
+
+// The values are what upstream's `DebugLogObserver` gives for the same frames. It leaves out what is None.
+test "the fields of the frames defined beside their own area are printed as upstream prints them" {
+    let job = pipecat.rtvi.UIJobGroup.Started { job_id: "j", workers: .Some(["w"]), label: .Some("L"), at: 3 }
+    let update = pipecat.rtvi.UIJobGroup.Update { job_id: "j", worker_name: "w", data: pipecat.context.object_value([("x", std.json.Value.Null)]), at: 4 }
+    let done = pipecat.rtvi.UIJobGroup.Completed { job_id: "j", worker_name: "w", status: "completed", response: pipecat.context.list_value([std.json.Value.from_u64(1)]), at: 5 }
+    let cases: Vec<(pipecat.FrameKind, str)> = [
+        (.RTVIFlowNodeEntered(pipecat.RTVIFlowNodeEnteredFrame { data: pipecat.rtvi.FlowNodeEntered {
+            node: "n", function: .Some("go"), metadata: pipecat.context.object_value([("a", std.json.Value.from_u64(1))]),
+        } }), "data: node='n' previous_node=None function='go' metadata={'a': 1} function_metadata=None parent=None"),
+        (.RTVIUIJobGroup(pipecat.RTVIUIJobGroupFrame { data: .Some(job) }), "data: kind='group_started' job_id='j' workers=['w'] label='L' cancellable=True at=3"),
+        (.RTVIUIJobGroup(pipecat.RTVIUIJobGroupFrame { data: .Some(update) }), "data: kind='job_update' job_id='j' worker_name='w' data={'x': None} at=4"),
+        (.RTVIUIJobGroup(pipecat.RTVIUIJobGroupFrame { data: .Some(done) }), "data: kind='job_completed' job_id='j' worker_name='w' status='completed' response=[1] at=5"),
+        (.RTVIUIJobGroup(pipecat.RTVIUIJobGroupFrame { data: .Some(.GroupCompleted { job_id: "j", at: 6 }) }), "data: kind='group_completed' job_id='j' at=6"),
+        (.RTVIConfigureObserver(pipecat.RTVIConfigureObserverFrame { function_call_report_level: .Some([("*", .NoDetails), ("f", .Full)]) }),
+            "function_call_report_level: {'*': <RTVIFunctionCallReportLevel.NONE: 'none'>, 'f': <RTVIFunctionCallReportLevel.FULL: 'full'>}"),
+        (.LLMSearchResponse(pipecat.LLMSearchResponseFrame { search_result: .Some("r"), origins: [pipecat.LLMSearchOrigin {
+            site_uri: .Some("u"), results: [pipecat.LLMSearchResult { text: "x", confidence: [0.5, 1.0] }],
+        }] }), "search_result: 'r', origins: [LLMSearchOrigin(site_uri='u', site_title=None, results=[LLMSearchResult(text='x', confidence=[0.5, 1.0])])]"),
+    ]
+    for c in cases {
+        let shown = ["${f.name}: ${f.value}" for f in frame_fields(c.0, [])]
+        std.test.assert_eq_str(c.0.class_name(), std.text.join(shown, ", "), c.1)
+    }
+}
+
+test "samples are counted for any number of channels a client can claim" {
+    assert audio_frames([0; 12], 0) == 0 && audio_frames([0; 12], 2) == 3 && audio_frames([0; 15], 2) == 3 && audio_frames([0; 12], std.u64.MAX) == 0
+}
+
+test "a call is logged on its way up, not on its way down" {
+    let o = LLMLogObserver.new()
+    let call = pushed("OpenAILLMService#0", .FunctionCallInProgress(pipecat.FunctionCallInProgressFrame { function_name: "look", tool_call_id: "c1", arguments: .Null }), 1, 1000)
+    o.on_event(call)
+    assert o.take_lines().is_empty()
+    call.direction = .Upstream
+    o.on_event(call)
+    assert o.take_lines().len() == 1
+}

@@ -1,0 +1,298 @@
+/// HeyGen, Tavus and LemonSlice as the links of an `AvatarTransport`.
+namespace pipecat.avatars
+
+/// The parameters upstream's avatar transports start from. Ports `HeyGenParams`, `TavusParams` and `LemonSliceParams`,
+/// of which only Tavus's sends audio on as fast as it comes.
+pub fn avatar_params(skip_pacing: bool = false) -> pipecat.transports.TransportParams {
+    pipecat.transports.TransportParams { audio_in_enabled: true, audio_out_enabled: true, audio_out_skip_pacing: skip_pacing }
+}
+
+priv fn room_format(format: pipecat.transports.OutputFormat, in_sample_rate: u64) -> RoomFormat {
+    RoomFormat { in_sample_rate, out_sample_rate: format.sample_rate, out_channels: format.channels }
+}
+
+/// The message of a frame that carries one for whoever is in the room.
+priv fn transport_message(frame: pipecat.Frame) -> Option<std.json.Value> {
+    match frame.kind {
+        .OutputTransportMessage(m) => .Some(m.message.clone()),
+        .OutputTransportMessageUrgent(m) => .Some(m.message.clone()),
+        _ => .None,
+    }
+}
+
+/// HeyGen's own participant.
+priv const HEYGEN_IDENTITY: str = "heygen"
+
+/// An avatar of HeyGen's in a LiveKit room. Ports `transports/heygen/transport.py`.
+pub struct HeyGenLink<R> {
+    pub client: HeyGenClient<R>,
+    priv takes_audio: bool,
+    priv captured: bool,
+    priv resampler: pipecat.audio.SincStreamAudioResampler,
+    /// The utterance under way, named after the frame that announced it.
+    priv event_id: Option<str>,
+}
+
+pub fn HeyGenLink.new<R: MediaRoom>(
+    api_key: str, move room: R, params: pipecat.transports.TransportParams, move request: Option<HeyGenRequest> = .None, service: Option<HeyGenService> = .None,
+) -> HeyGenLink<R> {
+    HeyGenLink<R> {
+        client: HeyGenClient.new(api_key, move room, move request, service), takes_audio: params.audio_in_enabled, captured: false,
+        resampler: pipecat.audio.SincStreamAudioResampler.new(), event_id: .None,
+    }
+}
+
+impl<R: MediaRoom> AvatarLink for HeyGenLink<R> {
+    fn connect(mut l: HeyGenLink<R>, setup: pipecat.Setup, format: pipecat.transports.OutputFormat, in_sample_rate: u64, mut ctx: pipecat.Ctx) {
+        l.client.transport_ready()
+        l.client.connect(room_format(format, in_sample_rate), mut ctx)
+    }
+    fn write(mut l: HeyGenLink<R>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> pipecat.transports.Written {
+        match frame.kind {
+            .BotStartedSpeaking(_) => { l.event_id = .Some("${frame.meta.id}") },
+            .BotStoppedSpeaking(_) => if std.mem.replace(mut l.event_id, .None) is .Some(id) {
+                let tail = l.resampler.flush()
+                if !tail.is_empty() { let _ = l.client.speak(tail, id, mut ctx) }
+                l.client.speak_end(id, mut ctx)
+            },
+            .UserStartedSpeaking(_) => l.client.start_listening(mut ctx),
+            .UserStoppedSpeaking(_) => l.client.stop_listening(mut ctx),
+            _ => if frame.is_a(.OutputAudioRaw) {
+                let .Some(audio) = frame.audio_of() else { return .Refused }
+                let (rate, _) = frame.audio_format() ?? (HEYGEN_SAMPLE_RATE, 1)
+                let resampled = restream(mut l.resampler, audio.view_of(), rate, HEYGEN_SAMPLE_RATE)
+                // HeyGen rejects audio that belongs to no utterance.
+                let .Some(id) = l.event_id else { return .Refused }
+                return .Until { at_ns: l.client.speak(resampled, id, mut ctx) }
+            },
+        }
+        .Refused
+    }
+    fn interrupted(mut l: HeyGenLink<R>, mut ctx: pipecat.Ctx) {
+        if l.event_id is .Some(id) { l.client.interrupt(.Some(id.clone()), mut ctx) }
+        l.resampler.reset()
+    }
+    // Upstream closes the session as soon as either end stops, so what the output has yet to write is lost.
+    fn input_done(mut l: HeyGenLink<R>, mut ctx: pipecat.Ctx) { l.client.stop(mut ctx) }
+    fn stop(mut l: HeyGenLink<R>, mut ctx: pipecat.Ctx) { l.client.stop(mut ctx) }
+    fn on_io(mut l: HeyGenLink<R>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) { l.client.on_io(move event, mut ctx) }
+    fn on_timer(mut l: HeyGenLink<R>, mut ctx: pipecat.Ctx) { l.client.on_timer(mut ctx) }
+    fn deadline(l: HeyGenLink<R>) -> Option<u64> { l.client.deadline() }
+    fn draining(l: HeyGenLink<R>) -> bool { l.client.draining() }
+    fn take_news(mut l: HeyGenLink<R>, mut ctx: pipecat.Ctx) -> Vec<LinkNews> {
+        let out: Vec<LinkNews> = []
+        for n in move l.client.take_news() {
+            match move n {
+                .Settled { failure } => out.push(.Settled { failure: move failure }),
+                .Connected => out.push(.Event { event: .Connected }),
+                .ParticipantJoined { participant } => {
+                    if participant.id == HEYGEN_IDENTITY { continue }
+                    if l.takes_audio && !l.captured {
+                        l.captured = true
+                        l.client.room.capture_audio(participant.id, "microphone", l.client.format.in_sample_rate, mut ctx)
+                    }
+                    out.push(.Event { event: .ClientConnected { participant: move participant } })
+                },
+                .ParticipantLeft { participant, .. } => if participant.id != HEYGEN_IDENTITY { out.push(.Event { event: .ClientDisconnected { participant: move participant } }) },
+                .Audio(a) => {
+                    a.source = ""
+                    out.push(.Audio(move a))
+                },
+                .Video(_) => {},
+                .Written { end } => out.push(.Written { end }),
+            }
+        }
+        out
+    }
+}
+
+/// A Tavus replica in a Daily room. Ports the transports in `transports/tavus/transport.py`.
+pub struct TavusLink<R> {
+    pub client: TavusClient<R>,
+    /// What upstream logs as warnings.
+    pub warnings: Vec<str>,
+    priv takes_audio: bool,
+    /// Send audio as it comes instead of as it plays.
+    priv skip_pacing: bool,
+    priv pacer: pipecat.live.Pacer,
+    priv expressive: bool,
+    priv initial_receive_bitrate: Option<u64>,
+    /// The bot has fallen silent, which ends the utterance unless an interruption was the cause.
+    priv ending: bool,
+    /// The replica's participant.
+    priv replica: Option<str>,
+}
+
+pub fn TavusLink.new<R: MediaRoom>(
+    move api: TavusApi, move room: R, params: pipecat.transports.TransportParams, bot_name: str, replica_id: str, persona_id: str = TAVUS_PERSONA,
+    initial_receive_bitrate: Option<u64> = .None,
+) -> TavusLink<R> {
+    TavusLink<R> {
+        client: TavusClient.new(move api, move room, bot_name, replica_id, persona_id), warnings: [], takes_audio: params.audio_in_enabled,
+        skip_pacing: params.audio_out_skip_pacing, pacer: pipecat.live.Pacer.new(0), expressive: false, initial_receive_bitrate, ending: false, replica: .None,
+    }
+}
+
+/// Ports the `TTSStoppedFrame` that waits in the queue of the send task, which an interruption empties.
+priv fn TavusLink.end_if_silent<R: MediaRoom>(mut l: TavusLink<R>, mut ctx: pipecat.Ctx) { if std.mem.replace(mut l.ending, false) { l.client.end_utterance(mut ctx) } }
+
+impl<R: MediaRoom> AvatarLink for TavusLink<R> {
+    fn connect(mut l: TavusLink<R>, setup: pipecat.Setup, format: pipecat.transports.OutputFormat, in_sample_rate: u64, mut ctx: pipecat.Ctx) {
+        if tavus_policy_warning(setup.expression_policy) is .Some(text) { l.warnings.push(text.clone()) }
+        l.expressive = setup.enable_expressive_conversation
+        let bytes_a_second = format.sample_rate * format.channels * 2
+        l.pacer = pipecat.live.Pacer.new(if bytes_a_second == 0 { 0 } else { format.chunk_size * 1_000_000_000 / bytes_a_second })
+        if l.skip_pacing { l.client.start_sending() }
+        let room = room_format(format, in_sample_rate)
+        room.initial_receive_bitrate = l.initial_receive_bitrate
+        l.client.connect(room, mut ctx)
+    }
+    fn write(mut l: TavusLink<R>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> pipecat.transports.Written {
+        if transport_message(frame) is .Some(m) {
+            l.client.send_message(m, mut ctx)
+            return .Done
+        }
+        match frame.kind {
+            .TTSText(t) => if l.expressive || !t.delivery.is_empty() { l.client.update_emotion(t.delivery, mut ctx) },
+            // By now all of the utterance's audio has been written.
+            .BotStoppedSpeaking(_) => if l.skip_pacing { l.ending = true } else { l.client.end_realtime(mut ctx) },
+            _ => if frame.is_a(.OutputAudioRaw) {
+                l.end_if_silent(mut ctx)
+                if l.skip_pacing { return if l.client.queue_audio(frame, mut ctx) { .Done } else { .Refused } }
+                l.client.send_realtime(frame, mut ctx)
+                return .Until { at_ns: l.pacer.write(ctx.now()) }
+            },
+        }
+        .Refused
+    }
+    fn interrupted(mut l: TavusLink<R>, mut ctx: pipecat.Ctx) {
+        l.ending = false
+        if l.skip_pacing {
+            l.client.stop_sending()
+            l.client.interrupt(mut ctx)
+            l.client.start_sending()
+        } else {
+            l.client.reset_realtime()
+            l.pacer.reset()
+            l.client.interrupt(mut ctx)
+        }
+    }
+    fn stop(mut l: TavusLink<R>, mut ctx: pipecat.Ctx) {
+        l.end_if_silent(mut ctx)
+        l.client.stop_sending()
+        l.client.stop(mut ctx)
+    }
+    fn on_io(mut l: TavusLink<R>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) { l.client.on_io(move event, mut ctx) }
+    fn on_timer(mut l: TavusLink<R>, mut ctx: pipecat.Ctx) {
+        l.end_if_silent(mut ctx)
+        l.client.on_timer(mut ctx)
+    }
+    fn deadline(l: TavusLink<R>) -> Option<u64> { if l.ending { .Some(0) } else { l.client.deadline() } }
+    fn draining(l: TavusLink<R>) -> bool { l.client.draining() }
+    fn take_news(mut l: TavusLink<R>, mut ctx: pipecat.Ctx) -> Vec<LinkNews> {
+        let out: Vec<LinkNews> = []
+        for n in move l.client.take_news() {
+            match move n {
+                .Settled { failure } => out.push(.Settled { failure: move failure }),
+                .Connected => out.push(.Event { event: .Connected }),
+                .ParticipantJoined { participant } => l.client.sort(.ParticipantJoined { participant: move participant }, mut ctx),
+                .ParticipantLeft { participant, reason } => l.client.sort(.ParticipantLeft { participant: move participant, reason: move reason }, mut ctx),
+                .Audio(a) => out.push(.Audio(move a)),
+                .Video(_) => {},
+                .Written { end } => out.push(.Written { end }),
+            }
+        }
+        let (sorted, persona) = l.client.sorted()
+        for n in move sorted {
+            match move n {
+                .ParticipantJoined { participant } => {
+                    if participant.name == persona {
+                        l.replica = .Some(participant.id.clone())
+                        continue
+                    }
+                    // Users must not hear themselves through the replica.
+                    if l.replica is .Some(id) { l.client.session.room.subscribe(id, "microphone", false, mut ctx) }
+                    if l.takes_audio { l.client.session.room.capture_audio(participant.id, "microphone", l.client.session.format.in_sample_rate, mut ctx) }
+                    out.push(.Event { event: .ClientConnected { participant: move participant } })
+                },
+                .ParticipantLeft { participant, .. } => if participant.name != persona { out.push(.Event { event: .ClientDisconnected { participant: move participant } }) },
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+/// A LemonSlice avatar in a Daily room, which takes its audio from a track of ours. Ports the transports in
+/// `transports/lemonslice/transport.py`.
+pub struct LemonSliceLink<R> {
+    pub client: LemonSliceClient<R>,
+    priv takes_audio: bool,
+    /// The avatar's participant.
+    priv avatar: Option<str>,
+}
+
+pub fn LemonSliceLink.new<R: MediaRoom>(
+    api_key: str, move room: R, params: pipecat.transports.TransportParams, bot_name: str, move request: LemonSliceRequest,
+) -> LemonSliceLink<R> fails { ApiError } {
+    LemonSliceLink<R> { client: LemonSliceClient.new(api_key, move room, bot_name, move request)?, takes_audio: params.audio_in_enabled, avatar: .None }
+}
+
+impl<R: MediaRoom> AvatarLink for LemonSliceLink<R> {
+    fn connect(mut l: LemonSliceLink<R>, setup: pipecat.Setup, format: pipecat.transports.OutputFormat, in_sample_rate: u64, mut ctx: pipecat.Ctx) {
+        l.client.connect(room_format(format, in_sample_rate), mut ctx)
+    }
+    fn write(mut l: LemonSliceLink<R>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> pipecat.transports.Written {
+        if transport_message(frame) is .Some(m) {
+            l.client.send_message(m, mut ctx)
+            return .Done
+        }
+        match frame.kind {
+            .BotStartedSpeaking(_) => l.client.tell("response_started", mut ctx),
+            .BotStoppedSpeaking(_) => l.client.tell("response_finished", mut ctx),
+            _ => if frame.is_a(.OutputAudioRaw) {
+                if !l.client.session.has_room() { return .Refused }
+                let audio = frame.clone()
+                audio.meta.transport_destination = .Some(LEMONSLICE_TRACK)
+                return l.client.session.room.write_audio(audio, mut ctx)
+            },
+        }
+        .Refused
+    }
+    fn interrupted(mut l: LemonSliceLink<R>, mut ctx: pipecat.Ctx) { l.client.tell("interrupt", mut ctx) }
+    fn stop(mut l: LemonSliceLink<R>, mut ctx: pipecat.Ctx) { l.client.stop(mut ctx) }
+    fn on_io(mut l: LemonSliceLink<R>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) { l.client.on_io(move event, mut ctx) }
+    fn on_timer(mut l: LemonSliceLink<R>, mut ctx: pipecat.Ctx) { l.client.on_timer(mut ctx) }
+    fn deadline(l: LemonSliceLink<R>) -> Option<u64> { l.client.deadline() }
+    fn draining(l: LemonSliceLink<R>) -> bool { l.client.draining() }
+    fn take_news(mut l: LemonSliceLink<R>, mut ctx: pipecat.Ctx) -> Vec<LinkNews> {
+        let out: Vec<LinkNews> = []
+        for n in move l.client.take_news() {
+            match move n {
+                .Settled { failure } => out.push(.Settled { failure: move failure }),
+                // Upstream has no handler for this, and pushes no `BotConnectedFrame`.
+                .Connected => {},
+                .ParticipantJoined { participant } => {
+                    if participant.name == LEMONSLICE_BOT_NAME {
+                        l.avatar = .Some(participant.id.clone())
+                        out.push(.Event { event: .AvatarConnected { participant: move participant } })
+                        continue
+                    }
+                    // Users must not hear themselves through the avatar.
+                    if l.avatar is .Some(id) { l.client.session.room.subscribe(id, "microphone", false, mut ctx) }
+                    if l.takes_audio { l.client.session.room.capture_audio(participant.id, "microphone", l.client.session.format.in_sample_rate, mut ctx) }
+                    out.push(.Event { event: .ClientConnected { participant: move participant } })
+                },
+                .ParticipantLeft { participant, reason } => out.push(.Event { event: if participant.name == LEMONSLICE_BOT_NAME {
+                    .AvatarDisconnected { participant: move participant, reason: move reason }
+                } else {
+                    .ClientDisconnected { participant: move participant }
+                } }),
+                .Audio(a) => out.push(.Audio(move a)),
+                .Video(_) => {},
+                .Written { end } => out.push(.Written { end }),
+            }
+        }
+        out
+    }
+}

@@ -1,0 +1,617 @@
+/// Behaviour that the recorded conversations do not reach. Ports parts of `tests/test_llm_service.py`,
+/// `tests/test_client_function_calls.py`, `tests/test_openai_llm_timeout.py` and `tests/test_settings.py`.
+namespace pipecat.llm
+
+/// Answers every call at once, by its name.
+priv struct Immediate { seen: Vec<str> = [], cancelled: Vec<str> = [], frames: Vec<(pipecat.FrameKind, pipecat.Direction)> = [] }
+
+impl ToolHandler for Immediate {
+    fn call(mut h: Immediate, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> ToolOutcome {
+        h.seen.push("${call.tool_call_id}/${context.messages.len()}")
+        match call.function_name {
+            "sum" => .Result(std.json.Value.from_i64(3)),
+            "quiet" => .ResultWith { value: json_str("ok"), properties: pipecat.FunctionCallResultProperties { run_llm: .Some(false) } },
+            "broken" => .Failed("boom"),
+            "gone" => .Detached,
+            "bye" => {
+                h.frames.push((.TTSSpeak(pipecat.TTSSpeakFrame { text: "Goodbye." }), .Downstream))
+                h.frames.push((.EndWorker(pipecat.EndWorkerFrame {}), .Upstream))
+                .Result(json_str("bye"))
+            },
+            _ => .Pending,
+        }
+    }
+    fn client_result(mut h: Immediate, call: pipecat.FunctionCall, result: std.json.Value) -> ToolOutcome {
+        if result.is_null() { .Failed("no answer") } else { .ResultWith { value: json_list([result.clone()]), properties: pipecat.FunctionCallResultProperties {} } }
+    }
+    fn cancelled(mut h: Immediate, call: pipecat.FunctionCall) { h.cancelled.push(call.tool_call_id.clone()) }
+    fn take_frames(mut h: Immediate) -> Vec<(pipecat.FrameKind, pipecat.Direction)> { std.mem.take(mut h.frames) }
+}
+
+priv fn service_with(move options: ServiceOptions) -> LLMService<OpenAIDialect, Immediate> {
+    LLMService.new(OpenAIDialect { api_key: "k" }, Immediate {}, openai_settings("m"), move options)
+}
+
+priv fn running<P: pipecat.Processor>(move service: P) -> pipecat.Pipeline<pipecat.Node<P>> {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, report_only_initial_ttfb: true }))
+    let _ = p.take_down()
+    let _ = p.take_up()
+    p
+}
+
+priv fn hello() -> pipecat.FrameKind {
+    let m = json_object([("role", json_str("user")), ("content", json_str("Hi"))])
+    .LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: [move m] } })
+}
+
+/// The number of the last request made, 0 when there is none, and whether a request was closed.
+priv fn last_request<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) -> (u64, bool) {
+    let op: u64 = 0
+    let closed = false
+    for r in p.take_io() {
+        match r.command {
+            .Http { op: o, .. } => { op = o },
+            .Close { .. } => { closed = true },
+            _ => {},
+        }
+    }
+    (op, closed)
+}
+
+/// Answer a request with `events`, each the JSON of one, and the end marker.
+priv fn answer<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, op: u64, events: Vec<str>) {
+    p.deliver(1, .HttpHead { op, status: 200, headers: [] })
+    for e in events { p.deliver(1, .HttpChunk { op, data: std.bytes.of_str("data: $e\n\n") }) }
+    p.deliver(1, .HttpChunk { op, data: std.bytes.of_str("data: [DONE]\n\n") })
+}
+
+priv fn call_event(index: u64, name: str) -> str {
+    let function = json_object([("name", json_str(name)), ("arguments", json_str("{}"))])
+    let call = json_object([("index", std.json.Value.from_u64(index)), ("id", json_str("id-$name")), ("function", move function)])
+    let delta = json_object([("tool_calls", json_list([move call]))])
+    json_object([("choices", json_list([json_object([("delta", move delta)])]))]).encode()
+}
+
+/// Send a context, and answer it with calls of `names`. Returns what came out downstream.
+priv fn ask_for<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, names: Vec<str>) -> Vec<pipecat.Frame> {
+    p.send_kind(hello())
+    let (op, _) = last_request(mut p)
+    let events: Vec<str> = []
+    for i in 0..names.len() { events.push(call_event(i, names[i])) }
+    answer(mut p, op, events)
+    p.take_down()
+}
+
+/// Each function call's outcome: `id=result`, `id!error` or `id cancelled`.
+priv fn outcomes(frames: Vec<pipecat.Frame>) -> str {
+    let out: Vec<str> = []
+    for f in frames {
+        match f.kind {
+            .FunctionCallResult(r) => out.push(if r.error is .Some(e) { "${r.tool_call_id}!$e" } else { "${r.tool_call_id}=${r.result.encode()}" }),
+            .FunctionCallCancel(c) => out.push("${c.tool_call_id} cancelled"),
+            _ => {},
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "handlers answer at once, in order" {
+    let s = service_with(ServiceOptions {})
+    for name in ["sum", "quiet", "broken"] { s.register_function(name, FunctionOptions {})? }
+    let p = running(move s)
+    let down = ask_for(mut p, ["sum", "broken", "quiet"])
+    assert outcomes(down) == "id-sum=3 id-broken!boom id-quiet=\"ok\""
+    let quiet = false
+    for f in down { if f.kind is .FunctionCallResult(r) && r.properties is .Some(q) { quiet = q.run_llm == .Some(false) } }
+    assert quiet
+    assert p.stage.inner.handler.seen.len() == 3 && p.stage.inner.handler.seen[0] == "id-sum/1"
+    assert p.stage.inner.running_calls().is_empty()
+    // The application's error does not make the service unusable.
+    assert p.stage.inner.is_usable()
+}
+
+test "what a handler pushes goes out before its result" {
+    let s = service_with(ServiceOptions {})
+    s.register_function("bye", FunctionOptions {})?
+    let p = running(move s)
+    let order: Vec<str> = []
+    for f in ask_for(mut p, ["bye"]) {
+        if f.kind is .TTSSpeak(t) { order.push(t.text.clone()) } else if f.kind is .FunctionCallResult(_) { order.push("result") }
+    }
+    assert order == ["Goodbye.", "result"]
+    let ended: u64 = 0
+    for f in p.take_up() { if f.kind is .EndWorker(_) { ended += 1 } }
+    assert ended == 1
+}
+
+test "a pending call takes its result from a frame, and only once" {
+    let s = service_with(ServiceOptions {})
+    s.register_function("slow", FunctionOptions {})?
+    let p = running(move s)
+    assert outcomes(ask_for(mut p, ["slow"])) == ""
+    assert p.stage.inner.running_calls().len() == 1
+    let report: pipecat.FrameKind = .FunctionCallResult(pipecat.FunctionCallResultFrame { tool_call_id: "id-slow", result: json_str("done") })
+    p.send(pipecat.Frame.new(report.clone()), .Upstream)
+    assert outcomes(p.take_down()) == "id-slow=\"done\""
+    assert outcomes(p.take_up()) == "id-slow=\"done\""
+    p.send_kind(move report)
+    assert p.take_down().is_empty()
+}
+
+test "a result frame of another service is forwarded" {
+    let p = running(service_with(ServiceOptions {}))
+    p.send_kind(.FunctionCallResult(pipecat.FunctionCallResultFrame { tool_call_id: "x" }))
+    assert outcomes(p.take_down()) == "x=null"
+}
+
+test "a result is reported while a response streams" {
+    let s = service_with(ServiceOptions {})
+    s.register_function("slow", FunctionOptions { cancel_on_interruption: false })?
+    let p = running(move s)
+    let _ = ask_for(mut p, ["slow"])
+    p.send_kind(hello())
+    p.stage.inner.resolve_call("id-slow", json_str("late"), .None)
+    p.advance(0)
+    assert outcomes(p.take_down()) == "id-slow=\"late\""
+}
+
+test "a frame can bring a pending call's result or failure" {
+    for error in [Option<str>.None, .Some("lost")] {
+        let s = service_with(ServiceOptions {})
+        s.register_function("slow", FunctionOptions { cancel_on_interruption: false })?
+        let p = running(move s)
+        let _ = ask_for(mut p, ["slow"])
+        // At once, even while a response streams.
+        p.send_kind(hello())
+        let f = pipecat.DeferredFunctionCallResultFrame { tool_call_id: "id-slow", result: json_str("late"), error: error.clone() }
+        p.send_kind(.DeferredFunctionCallResult(f.clone()))
+        assert outcomes(p.take_down()) == if error.is_none() { "id-slow=\"late\"" } else { "id-slow!lost" }
+        // It ends here, unless no call of this service has the id.
+        p.send_kind(.DeferredFunctionCallResult(move f))
+        assert p.take_down().is_empty()
+        p.send_kind(.DeferredFunctionCallResult(pipecat.DeferredFunctionCallResultFrame { tool_call_id: "other" }))
+        assert pipecat.class_names(p.take_down()) == "DeferredFunctionCallResultFrame"
+    }
+}
+
+test "the handler hears of a cancellation" {
+    let s = service_with(ServiceOptions { function_call_timeout_secs: .Some(2.0) })
+    s.register_function("slow", FunctionOptions {})?
+    let p = running(move s)
+    let _ = ask_for(mut p, ["slow"])
+    p.advance(1_999_999_999)
+    assert p.take_down().is_empty()
+    p.advance(1)
+    assert outcomes(p.take_down()) == "id-slow cancelled"
+    assert p.stage.inner.handler.cancelled.len() == 1
+    p.stage.inner.resolve_call("id-slow", .Null, .None)
+    p.advance(0)
+    assert p.take_down().is_empty()
+}
+
+test "a sequential service moves on after a detached call" {
+    let s = service_with(ServiceOptions { run_in_parallel: false })
+    for name in ["gone", "sum"] { s.register_function(name, FunctionOptions {})? }
+    let p = running(move s)
+    assert outcomes(ask_for(mut p, ["gone", "sum"])) == "id-sum=3"
+    p.stage.inner.resolve_call("id-gone", .Bool(true), .None)
+    p.advance(0)
+    assert outcomes(p.take_down()) == "id-gone=true"
+}
+
+test "a client's answer can go through the handler" {
+    let s = service_with(ServiceOptions {})
+    s.register_function("locate", FunctionOptions { client: true, client_result_handler: true })?
+    let p = running(move s)
+    let _ = ask_for(mut p, ["locate"])
+    // The application cannot answer for the client.
+    p.stage.inner.resolve_call("id-locate", .Null, .None)
+    p.advance(0)
+    assert p.take_down().is_empty()
+    p.send_kind(.ClientFunctionCallResult(pipecat.ClientFunctionCallResultFrame { tool_call_id: "id-locate", result: json_str("Rome") }))
+    assert outcomes(p.take_down()) == "id-locate=[\"Rome\"]"
+    let _ = ask_for(mut p, ["locate"])
+    p.send_kind(.ClientFunctionCallResult(pipecat.ClientFunctionCallResultFrame { tool_call_id: "id-locate" }))
+    assert outcomes(p.take_down()) == "id-locate!no answer"
+}
+
+test "registration rules" {
+    let s = service_with(ServiceOptions {})
+    s.register_function("slow", FunctionOptions { cancel_on_interruption: false, cancellable_by_llm: true })?
+    s.register_function("sync", FunctionOptions { cancellable_by_llm: true })?
+    let names = [t.name.clone() for t in s.tools_for(pipecat.LLMContext {})]
+    assert std.text.join(names, " ") == "cancel_slow"
+    let refused = false
+    s.register_function("cancel_slow", FunctionOptions {}) catch { RegisterError {..} => { refused = true } }
+    assert refused
+    refused = false
+    s.register_function("c", FunctionOptions { client: true, run_llm: .Some(true), client_result_handler: true }) catch { RegisterError {..} => { refused = true } }
+    assert refused
+    s.unregister_function("slow")
+    assert s.tools_for(pipecat.LLMContext {}).is_empty()
+    // The name is free again, and a function of the user's keeps it.
+    s.register_function("cancel_slow", FunctionOptions {})?
+    s.register_function("slow", FunctionOptions { cancel_on_interruption: false, cancellable_by_llm: true })?
+    assert s.tools_for(pipecat.LLMContext {}).is_empty()
+    assert !s.has_function("other")
+    s.register_catch_all(FunctionOptions {})?
+    assert s.has_function("other")
+}
+
+test "the system instruction keeps what was appended" {
+    let s = service_with(ServiceOptions {})
+    assert s.system_instruction().is_none()
+    s.append_system_instruction("Guide.")
+    assert s.system_instruction() == .Some("Guide.")
+    s.set_system_instruction("Base.")
+    s.append_system_instruction("More.")
+    assert s.system_instruction() == .Some("Base.\n\nGuide.\n\nMore.")
+    let p = running(move s)
+    p.send_kind(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: json_object([("system_instruction", json_str("New."))]) }))
+    assert p.stage.inner.system_instruction() == .Some("New.\n\nGuide.\n\nMore.")
+}
+
+test "settings addressed to another service are only forwarded" {
+    let p = running(service_with(ServiceOptions {}))
+    let delta = json_object([("model", json_str("other"))])
+    p.send_kind(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: delta.clone(), service: .Some("another") }))
+    assert p.stage.inner.settings().model() == "m"
+    assert pipecat.class_names(p.take_down()) == "LLMUpdateSettingsFrame"
+    // `settings` is the older name of the same update.
+    p.send_kind(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { settings: move delta, service: .Some("LLMService") }))
+    assert p.stage.inner.settings().model() == "other"
+}
+
+test "an update changes only what it gives" {
+    let s = openai_settings("m").with_f64("temperature", 0.5).with_i64("seed", 1)
+    let delta = LLMSettings.from_json(std.json.Value.parse("{\"temperature\": 0.5, \"seed\": null, \"extra\": {\"custom\": 1}, \"model\": \"n\"}")?)
+    let changed = s.apply_update(delta)
+    assert std.text.join(changed, " ") == "seed custom model"
+    assert s.model() == "n"
+    assert s.get("seed") is .Some(v) && v.is_null()
+    assert s.get("top_p").is_none()
+    assert s.extra().len() == 1
+    assert s.apply_update(delta).is_empty()
+}
+
+test "an interruption leaves an uninterruptible response running" {
+    let p = running(service_with(ServiceOptions {}))
+    let f = pipecat.Frame.new(hello())
+    f.meta.interruptible = false
+    p.send(move f, .Downstream)
+    let (op, _) = last_request(mut p)
+    p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    p.send_kind(.Text(pipecat.TextFrame { text: "after" }))
+    let (_, closed) = last_request(mut p)
+    assert !closed
+    let _ = p.take_down()
+    answer(mut p, op, ["{\"choices\": [{\"delta\": {\"content\": \"a\"}}]}"])
+    assert pipecat.class_names(p.take_down()) == "MetricsFrame LLMTextFrame LLMFullResponseEndFrame TextFrame"
+}
+
+test "an interruption closes the request" {
+    let p = running(service_with(ServiceOptions {}))
+    p.send_kind(hello())
+    let _ = last_request(mut p)
+    p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    let (op, closed) = last_request(mut p)
+    assert op == 0 && closed
+    assert p.deadline().is_none()
+}
+
+test "only the first response reports its time to first byte when asked to" {
+    let p = running(service_with(ServiceOptions {}))
+    let reports: u64 = 0
+    for _ in 0..2 {
+        p.send_kind(hello())
+        let (op, _) = last_request(mut p)
+        p.advance(250_000_000)
+        answer(mut p, op, ["{\"choices\": [{\"delta\": {\"content\": \"a\"}}]}"])
+        for f in p.take_down() {
+            if f.kind is .Metrics(m) && m.data[0].value is .Ttfb { secs } {
+                assert secs == 0.25
+                reports += 1
+            }
+        }
+    }
+    assert reports == 1
+}
+
+test "the transcript of spoken output is text" {
+    let p = running(service_with(ServiceOptions {}))
+    p.send_kind(hello())
+    let (op, _) = last_request(mut p)
+    answer(mut p, op, ["{\"choices\": [{\"delta\": {\"audio\": {\"transcript\": \"spoken\"}}}]}"])
+    let text = ""
+    for f in p.take_down() { if f.kind is .LLMText(t) { text = t.text.clone() } }
+    assert text == "spoken"
+}
+
+test "an event that is not JSON fails the response and closes the request" {
+    let p = running(service_with(ServiceOptions {}))
+    p.send_kind(hello())
+    let (op, _) = last_request(mut p)
+    answer(mut p, op, ["{"])
+    assert pipecat.class_names(p.take_up()) == "ErrorFrame"
+    let (_, closed) = last_request(mut p)
+    assert closed
+    // The queue moves again.
+    let _ = p.take_down()
+    p.send_kind(.Text(pipecat.TextFrame { text: "after" }))
+    assert pipecat.class_names(p.take_down()) == "TextFrame"
+}
+
+test "a switcher's request repeats the metadata" {
+    let p = running(service_with(ServiceOptions {}))
+    p.send_kind(.ServiceSwitcherRequestMetadata(pipecat.ServiceSwitcherRequestMetadataFrame { service: .Some("LLMService") }))
+    assert pipecat.class_names(p.take_up()) == "LLMServiceMetadataFrame"
+}
+
+test "a compatible provider's own fields and limits" {
+    let d = OpenAIDialect {
+        base_url: "https://p.test/v1", unsupported_params: ["seed", "stream_options"],
+        extra_body: json_object([("top_k", std.json.Value.from_i64(4)), ("unset", .Null), ("think", .Bool(true))]),
+    }
+    let settings = openai_settings("m").with_i64("seed", 5)
+    settings.set("extra_body", json_object([("think", .Bool(false))]))
+    settings.set("extra_query", json_object([("api version", json_str("a&b"))]))
+    let r = d.stream_request(pipecat.LLMContext {}, [], settings)?
+    assert r.url == "https://p.test/v1/chat/completions?api+version=a%26b"
+    assert header(r.headers, "authorization").is_none()
+    let want = std.json.Value.parse("{\"model\": \"m\", \"messages\": [], \"stream\": true, \"top_k\": 4, \"think\": false}")?
+    assert json_equal(std.json.Value.parse(std.text.from_utf8_lossy(r.body))?, want)
+}
+
+test "which OpenAI models enforce a schema" {
+    for old in ["gpt-4", "gpt-4-turbo", "gpt-3.5-turbo", "gpt-4o-2024-05-13", "chatgpt-4o-latest", "o1-mini"] { assert !openai_enforces_schema(old) }
+    for new in ["gpt-4o", "gpt-4.1", "gpt-4o-mini", "o1", "gpt-5"] { assert openai_enforces_schema(new) }
+}
+
+test "an accepted file is not to blame for a rejection" {
+    let image = json_object([("type", json_str("image_url"))])
+    let user = json_object([("role", json_str("user")), ("content", json_list([move image]))])
+    let reply = json_object([("role", json_str("assistant")), ("content", json_str("ok"))])
+    assert has_unaccepted_file(pipecat.LLMContext { messages: [reply.clone(), user.clone()] })
+    assert !has_unaccepted_file(pipecat.LLMContext { messages: [move user, move reply] })
+}
+
+test "limits without end never fall due" {
+    let inf = std.num.parse_f64("1e999")?
+    let s = service_with(ServiceOptions { retry_on_timeout: true, retry_timeout_secs: inf, function_call_timeout_secs: .Some(inf) })
+    s.register_function("slow", FunctionOptions {})?
+    s.register_function("slower", FunctionOptions { timeout_secs: .Some(1e300) })?
+    let p = running(move s)
+    p.advance(1_000_000_000)
+    assert outcomes(ask_for(mut p, ["slow", "slower"])) == ""
+    p.advance(3_600_000_000_000)
+    assert outcomes(p.take_down()) == ""
+    assert p.stage.inner.running_calls().len() == 2
+    let m = json_object([("role", json_str("user")), ("content", json_str("Hi"))])
+    p.send_kind(.LLMContextSummaryRequest(pipecat.LLMContextSummaryRequestFrame {
+        request_id: "r", context: pipecat.LLMContext { messages: [move m] }, min_messages_to_keep: 0,
+        target_context_tokens: 9, summarization_prompt: "p", summarization_timeout: .Some(inf),
+    }))
+    let (op, _) = last_request(mut p)
+    assert op != 0
+}
+
+test "a call cancelled before it starts never reaches the handler" {
+    let s = service_with(ServiceOptions {})
+    s.register_function("slow", FunctionOptions { cancel_on_interruption: false, cancellable_by_llm: true })?
+    let p = running(move s)
+    let down = ask_for(mut p, ["cancel_slow", "slow"])
+    assert outcomes(down) == "id-slow cancelled id-cancel_slow={\"cancelled\":\"id-slow\",\"function_name\":\"slow\"}"
+    assert p.stage.inner.handler.seen.is_empty() && p.stage.inner.handler.cancelled.is_empty()
+    assert p.stage.inner.running_calls().is_empty()
+}
+
+test "usage without its counts is not reported" {
+    for usage in ["{}", "5", "{\"prompt_tokens\":1,\"completion_tokens\":2}", "{\"prompt_tokens\":null,\"completion_tokens\":2,\"total_tokens\":3}"] {
+        assert chat_deltas("{\"usage\":$usage}").is_empty()
+    }
+}
+
+test "damaged streams never trap" {
+    let whole = "id: 1\r\nevent: x\r\ndata: ${call_event(0, "é😀")}\n\ndata: {\"usage\":{\"prompt_tokens\":-1e999},\"error\":[{}]}\r\rdata: {\"choices\":[{\"delta\":{\"content\":\"\\ud83d\"}}]}\n\n"
+    let bytes = std.bytes.of_str(whole)
+    let seed: u64 = 7
+    let events: u64 = 0
+    for round in 0..400 {
+        let damaged = bytes.clone()
+        for _ in 0..(round % 6) {
+            seed = (seed * 48271) % 2147483647
+            damaged[seed % damaged.len()] = (seed / 1000 % 256).to_u8()
+        }
+        let parser = SseParser {}
+        let from: u64 = 0
+        while from < damaged.len() {
+            let to = std.num.min(from + 1 + (round * 7) % 50, damaged.len())
+            for event in parser.feed(damaged[from..to].to_vec()) {
+                events += 1
+                let _ = chat_deltas(event.data)
+            }
+            from = to
+        }
+    }
+    assert events > 400
+}
+
+test "query parameters are written as the SDKs write them" {
+    let source = "{\"n\":null,\"t\":true,\"x\":1e5,\"l\":[1,null,[\"b c\"]],\"o\":{\"k\":{\"z\":\"~*\"}},\"e\":\"\"}"
+    // The output of `Querystring(array_format="brackets").stringify`.
+    std.test.assert_eq_str("all kinds", query_string(parse_json(source)?), "?t=true&x=100000.0&l%5B%5D=1&l%5B%5D%5B%5D=b+c&o%5Bk%5D%5Bz%5D=~%2A&e=")
+    for empty in ["{}", "{\"n\":null,\"l\":[]}", "null"] { std.test.assert_eq_str(empty, query_string(parse_json(empty)?), "") }
+}
+
+/// A wire format that uses everything a `Dialect` may override. Its requests leave by a channel of the owner's.
+priv struct Odd { base: OpenAIDialect = OpenAIDialect {}, sent: Vec<u64> = [], abandoned: Vec<u64> = [], ends: Vec<bool> = [] }
+
+impl Dialect for Odd {
+    fn stream_request(d: Odd, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: LLMSettings) -> pipecat.HttpRequest fails { ConversionError } {
+        if settings.model() == "refused" { fail ConversionError { cause: "It would say no", refused: true } }
+        d.base.stream_request(context, tools, settings)?
+    }
+    fn begin_response(mut d: Odd) {}
+    fn map_event(mut d: Odd, event: SseEvent) -> Vec<LlmDelta> {
+        match event.data {
+            "billed" => [.Billed { usage: pipecat.TokenUsage { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } }],
+            "calls" => [
+                .Answer, .Call { call: pipecat.FunctionCall { function_name: "sum", tool_call_id: "a", arguments: json_object([]) } },
+                .Call { call: pipecat.FunctionCall { function_name: "hidden", tool_call_id: "b", arguments: json_object([]) } },
+            ],
+            "trouble" => [.Error { message: "Trouble", category: .Unknown }],
+            _ => [.Text { text: event.data.clone() }],
+        }
+    }
+    fn inference_request(d: Odd, context: pipecat.LLMContext, settings: LLMSettings, options: InferenceOptions) -> pipecat.HttpRequest fails { ConversionError } {
+        d.base.inference_request(context, settings, options)?
+    }
+    fn inference_text(d: Odd, body: std.json.Value) -> Option<str> { d.base.inference_text(body) }
+    fn classify(d: Odd, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> { .None }
+    fn end_response(mut d: Odd, completed: bool) -> Vec<LlmDelta> {
+        d.ends.push(completed)
+        [.Text { text: "tail" }]
+    }
+    fn keeps_call(d: Odd, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> bool { call.function_name != "hidden" }
+    fn check_settings(d: Odd, settings: LLMSettings) -> Option<str> { if settings.model().is_empty() { .Some("No model") } else { .None } }
+    fn error_prefix(d: Odd) -> str { "Odd: " }
+    fn send(mut d: Odd, op: u64, move request: pipecat.HttpRequest, mut ctx: pipecat.Ctx) -> Option<pipecat.HttpRequest> {
+        d.sent.push(op)
+        .None
+    }
+    fn abandon(mut d: Odd, op: u64, mut ctx: pipecat.Ctx) { d.abandoned.push(op) }
+}
+
+priv fn odd() -> pipecat.Pipeline<pipecat.Node<LLMService<Odd, Immediate>>> {
+    let service = LLMService.new(Odd {}, Immediate {}, openai_settings("m"), ServiceOptions {})
+    service.register_function("sum", FunctionOptions {}) catch { RegisterError {..} => assert false }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    let _ = p.take_down()
+    let _ = p.take_up()
+    p
+}
+
+/// Text, usage and errors among `frames`.
+priv fn heard(frames: Vec<pipecat.Frame>) -> str {
+    let out: Vec<str> = []
+    for f in frames {
+        match f.kind {
+            .LLMText(t) => out.push(t.text.clone()),
+            .Error(e) => out.push("error ${e.error}"),
+            .Metrics(m) => for d in m.data { if d.value is .LlmUsage { usage } { out.push("tokens ${usage.total_tokens}") } },
+            _ => {},
+        }
+    }
+    std.text.join(out, " | ")
+}
+
+test "a dialect can send a request itself, and hold things back" {
+    let p = odd()
+    p.send_kind(hello())
+    // No request of the service's own, and no limit on the dialect's.
+    assert p.take_io().is_empty() && p.stage.inner.dialect.sent.len() == 1
+    let op = p.stage.inner.dialect.sent[0]
+    for e in ["a", "billed", "calls", "trouble"] { p.deliver(1, .HttpChunk { op, data: std.bytes.of_str("data: $e\n\n") }) }
+    // The usage did not wait for the end.
+    let first = p.take_down()
+    std.test.assert_eq_str("before the end", heard(first), "a | tokens 3")
+    std.test.assert_eq_str("error", heard(p.take_up()), "error Trouble")
+    p.deliver(1, .HttpDone { op })
+    let rest = p.take_down()
+    std.test.assert_eq_str("after the end", heard(rest), "tail")
+    // The call that the dialect does not keep never ran.
+    std.test.assert_eq_str("calls", outcomes(rest), "a=3")
+    assert p.stage.inner.dialect.ends == [true] && p.stage.inner.dialect.abandoned.is_empty()
+}
+
+test "a dialect hears that a response it sent for is not wanted" {
+    let p = odd()
+    p.send_kind(hello())
+    p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    let d = p.stage.inner.dialect
+    assert d.sent.len() == 1 && d.abandoned == d.sent && d.ends == [false]
+    assert p.take_io().is_empty()
+}
+
+test "a dialect words its failures and refusals, and checks settings" {
+    let p = odd()
+    p.send_kind(hello())
+    p.deliver(1, .Failed { op: p.stage.inner.dialect.sent[0], message: "gone" })
+    assert heard(p.take_up()).starts_with("error Odd: ")
+    for (model, want) in [("refused", ""), ("", "error No model")] {
+        let delta = json_object([("model", json_str(model))])
+        p.send_kind(frame_of(json_object([("frame", json_str("settings")), ("delta", move delta)])))
+        assert heard(p.take_up()).ends_with(want)
+        if model == "refused" {
+            p.send_kind(hello())
+            std.test.assert_eq_str("refusal", heard(p.take_up()), "error It would say no")
+        }
+    }
+}
+
+test "a setting can be forgotten" {
+    let s = openai_settings("m").with_i64("seed", 5)
+    s.unset("seed")
+    s.unset("never there")
+    assert s.get("seed").is_none() && s.model() == "m"
+}
+
+test "an inference of another processor keeps the retries and the read timeout" {
+    let ctx = pipecat.Ctx.new()
+    let i = Inference.start(pipecat.HttpRequest { url: "https://x/y" }, mut ctx)
+    let first = i.op()
+    assert first != 0 && ctx.take_io().len() == 1
+    assert i.on_event(.HttpHead { op: first, status: 503, headers: [] }, mut ctx) is .Pending
+    assert i.on_event(.HttpDone(first), mut ctx) is .Pending
+    let .Some(at) = i.deadline() else { return }
+    ctx.set_time(at, at / 1_000_000)
+    assert i.on_timer(mut ctx) is .Pending
+    let second = i.op()
+    assert second != 0 && second != first
+    let _ = ctx.take_io()
+    let _ = i.on_event(.HttpHead { op: second, status: 200, headers: [] }, mut ctx)
+    let _ = i.on_event(.HttpChunk { op: second, data: std.bytes.of_str("{\"a\":").clone() }, mut ctx)
+    let _ = i.on_event(.HttpChunk { op: second, data: std.bytes.of_str("1}").clone() }, mut ctx)
+    let done = i.on_event(.HttpDone(second), mut ctx)
+    assert done is .Answered(body) && std.text.from_utf8_lossy(body) == "{\"a\":1}"
+}
+
+test "an inference that fails for good says why, and one given up is closed" {
+    let ctx = pipecat.Ctx.new()
+    let i = Inference.start(pipecat.HttpRequest { url: "https://x/y" }, mut ctx)
+    let op = i.op()
+    let _ = i.on_event(.HttpHead { op, status: 401, headers: [] }, mut ctx)
+    let _ = i.on_event(.HttpChunk { op, data: std.bytes.of_str("{\"error\":{\"message\":\"bad key\"}}").clone() }, mut ctx)
+    let end = i.on_event(.HttpDone(op), mut ctx)
+    assert end is .Failed(f) && f.message.contains("bad key")
+    let j = Inference.start(pipecat.HttpRequest { url: "https://x/y" }, mut ctx)
+    let _ = ctx.take_io()
+    j.close(mut ctx)
+    assert ctx.take_io().len() == 1 && j.deadline() == .None
+}
+
+test "settings can be changed before the pipeline runs" {
+    let s = service_with(ServiceOptions {})
+    s.apply_settings(LLMSettings.from_json(json_object([("model", json_str("other"))])))
+    let p = running(move s)
+    p.send_kind(hello())
+    let body = ""
+    for r in p.take_io() { if r.command is .Http { request, .. } { body = std.text.from_utf8_lossy(request.body) } }
+    assert body.contains("\"model\":\"other\"")
+}
+
+/// Upstream's `stop` drops the calls of a sequential service only, and `cancel` is followed by `cleanup`, which drops all.
+test "a cancelled pipeline drops its calls, and one that ends only those that run in turn" {
+    for (parallel, cancels, left) in [(true, false, 1u64), (true, true, 0), (false, false, 0), (false, true, 0)] {
+        let s = service_with(ServiceOptions { run_in_parallel: parallel })
+        s.register_function("slow", FunctionOptions {})?
+        let p = running(move s)
+        let _ = ask_for(mut p, ["slow"])
+        assert p.stage.inner.running_calls().len() == 1
+        p.send_kind(if cancels { .Cancel(pipecat.CancelFrame {}) } else { .End(pipecat.EndFrame {}) })
+        std.test.assert_eq_str("parallel $parallel, cancels $cancels", "${p.stage.inner.running_calls().len()} ${p.stage.inner.handler.cancelled.len()}", "$left ${1 - left}")
+        assert outcomes(p.take_down()) == ""
+    }
+}

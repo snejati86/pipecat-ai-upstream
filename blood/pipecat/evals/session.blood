@@ -1,0 +1,226 @@
+/// One conversation with a bot, driven to a result. Ports `evals/session.py` and `evals/script_session.py`.
+namespace pipecat.evals
+
+/// How long the bot may take to say goodbye.
+priv const TEARDOWN_NS: u64 = 5_000_000_000
+priv const RETRY_NS: u64 = 250_000_000
+
+/// Why a script cannot be run at all. Loading one turns `response` into `llm_response` where no audio is heard.
+pub fn EvalScriptScenario.skip_reason(s: EvalScriptScenario) -> Option<str> {
+    if s.wants_response() && !s.media.bot_audio { return .Some("asserts 'response' transcription but judge modality is text (no audio)") }
+    .None
+}
+
+/// The trace of a run up to its connection.
+pub fn begin_trace(kind: EvalKind, name: str, url: str, media: EvalMedia, now: u64) -> EvalTrace {
+    let trace = EvalTrace.new()
+    trace.start(now)
+    trace.log(now, "run: ${if kind == .Script { "script" } else { "simulation" }} ${repr_str(name)} -> $url")
+    for line in describe_config(media, false).split("\n") { if !line.is_empty() { trace.log(now, line.clone()) } }
+    trace
+}
+
+/// What Python calls a failure to connect.
+priv fn error_class(e: std.sys.IoError) -> str {
+    if e.kind == std.sys.io_of(std.os.ECONNREFUSED, "").kind { return "ConnectionRefusedError" }
+    if e.kind is .TimedOut { "TimeoutError" } else { "OSError" }
+}
+
+/// Wait until something listens at the bot's address. Gives the last error's name when nothing does within `limit_ns`.
+///
+/// It connects and hangs up at once: a WebSocket would have the bot greet a client that is about to leave.
+pub fn wait_for_bot(url: str, limit_ns: u64) needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { EvalError } {
+    let to = http.ws_parse_url(url) catch { _ => fail EvalError { message: "ValueError" } }
+    let give_up = std.u64.saturating_add(std.sys.Clock.now(), limit_ns)
+    let error = "TimeoutError"
+    while std.sys.Clock.now() < give_up {
+        let left = give_up - std.sys.Clock.now()
+        let wait = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let host = if to.host.starts_with("[") && to.host.ends_with("]") { to.host[1..to.host.len() - 1].clone() } else { to.host.clone() }
+        let hosts = http.HostLookup.resolve(host) catch { _ => [] }
+        if hosts.is_empty() { error = "gaierror" }
+        for h in hosts {
+            let address = std.sys.SocketAddr.parse_ip(h, to.port) catch { _ => continue }
+            match try std.sys.Net.connect(address, .Some(wait)) {
+                .Ok(fd) => {
+                    std.sys.Net.close_quiet(move fd)
+                    return
+                },
+                .Err(e) => error = error_class(e),
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(RETRY_NS))
+    }
+    fail EvalError { message: error }
+}
+
+/// The texts a script has spoken.
+pub fn EvalScriptScenario.spoken_texts(s: EvalScriptScenario) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.turns {
+        if t.audio.is_some() { continue }
+        if t.parts.is_empty() {
+            if t.user is .Some(text) { out.push(text.clone()) }
+            continue
+        }
+        for p in t.parts { if p is .Text { text } { out.push(text.clone()) } }
+    }
+    out
+}
+
+/// What a script's player adds to `EvalPlayer` for the session around it.
+pub trait EvalScripted {
+    fn scenario(p: Self) -> EvalScriptScenario
+    fn result(p: Self, failures: Vec<EvalAssertionFailure>, duration_ms: u64, stream: EvalEventStream, skipped: Option<str>) -> EvalScriptResult
+}
+
+impl<B: pipecat.classifiers.Backend, E: Explainer> EvalScripted for EvalScriptPlayer<B, E> {
+    fn scenario(p: EvalScriptPlayer<B, E>) -> EvalScriptScenario { p.driver.scenario.clone() }
+    fn result(p: EvalScriptPlayer<B, E>, failures: Vec<EvalAssertionFailure>, duration_ms: u64, stream: EvalEventStream, skipped: Option<str>) -> EvalScriptResult {
+        p.driver.result(failures, duration_ms, stream, skipped)
+    }
+}
+
+/// A conversation with a bot under way. `P` plays the user: usually an `EvalScriptPlayer`, or the player of a simulation. `L`
+/// hears the bot, if it is to speak, and `V` is the user's voice, if the user speaks; `eval_silent()` is neither.
+///
+/// Call `turn` until it says that the conversation is over, showing `take_progress` on the way, and then `finish`.
+/// `run_script` does all of it for a script. Ports `EvalSession`.
+pub struct EvalSession<P, L, V> {
+    pub runtime: pipecat.live.Runtime<EvalCall<P, L, V>>,
+    priv dns: pipecat.live.Resolver,
+    priv params: EvalSessionParams,
+    /// Where the user's voice is kept, and under which key.
+    priv cache: Option<(str, str)>,
+    priv started: u64,
+}
+
+/// A conversation that is over, with the connection gone.
+pub struct EvalFinished<P, L, V> { pub call: EvalCall<P, L, V>, pub duration_ms: u64, pub at: u64 }
+
+/// The result of a script that was not played.
+priv fn unplayed<P: EvalScripted>(player: P, move trace: EvalTrace, failures: Vec<EvalAssertionFailure>, skipped: Option<str>, started: u64, now: u64) -> EvalScriptResult {
+    let stream = EvalEventStream.new(player.scenario().media.bot_audio, move trace, now)
+    player.result(failures, (now - started) / 1_000_000, stream, skipped)
+}
+
+/// The failure of a run whose bot no one could reach.
+pub fn unreachable_bot(url: str, why: EvalError) -> EvalAssertionFailure {
+    EvalAssertionFailure { turn_index: -1, expectation_index: -1, event_name: "<connect>", reason: "failed to connect to $url: ${why.message}", kind: "connect_failed" }
+}
+
+/// Run a script against the bot at `url`, a WebSocket of its eval transport. `watch` is told of each turn and
+/// expectation as it resolves. Ports `EvalScriptSession`.
+pub fn run_script<P: EvalPlayer + EvalScripted, L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(
+    move player: P, url: str, params: EvalSessionParams, move listener: L, move speaker: V, watch: EvalProgress -> (),
+) -> EvalScriptResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Fs }
+    fails { EvalError } {
+    let started = std.sys.Clock.now()
+    let scenario = player.scenario()
+    let trace = begin_trace(.Script, scenario.name, url, scenario.media, started)
+    if scenario.skip_reason() is .Some(why) { return unplayed(player, move trace, [], .Some(why.clone()), started, std.sys.Clock.now()) }
+    if (try wait_for_bot(url, nanos_of(params.connect_timeout_s))) is .Err(e) {
+        return unplayed(player, move trace, [unreachable_bot(url, e)], .None, started, std.sys.Clock.now())
+    }
+    let texts = scenario.spoken_texts()
+    let s = EvalSession.start(move player, url, scenario.client_params(params), params, scenario.load_files(), texts, move listener, move speaker, move trace, started)?
+    let over = s.run(watch)?
+    over.call.scored(over.duration_ms, over.at)
+}
+
+/// Connect, with `trace` begun. See `begin_trace`. What is kept of `texts`, said by the voice of the user, is not
+/// synthesized again.
+pub fn EvalSession.start<P: EvalPlayer, L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(
+    move player: P, url: str, move client: EvalClientParams, params: EvalSessionParams, move files: Map<str, EvalFile>, texts: Vec<str>, move listener: L, move speaker: V, move trace: EvalTrace, started: u64,
+) -> EvalSession<P, L, V>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs } fails { EvalError } {
+    let cache: Option<(str, str)> = .None
+    if speaker.speaks() && params.use_cache && client.user_speech is .Some(voice) {
+        let (dir, key) = (tts_cache_dir(params.cache_dir), tts_cache_key(voice))
+        for text in texts { if load_utterance(dir, key, text) is .Some(pcm) { speaker.learn(text, pcm) } }
+        cache = .Some((dir, key))
+    }
+    let call = EvalCall.new(url, move client, params, move files, move player, move listener, move speaker, move trace, std.sys.Clock.now()) catch { e => fail EvalError { message: e.message } }
+    let setup = call.setup_of()
+    let runtime = pipecat.live.Runtime.new(pipecat.Pipeline.new(move call), pipecat.live.NetConfig {}) catch { e => fail EvalError { message: e.message } }
+    runtime.start(setup)
+    EvalSession<P, L, V> { runtime: move runtime, dns: pipecat.live.Resolver.in_place(), params: params.clone(), cache: move cache, started }
+}
+
+/// Hold the whole conversation, and end it. `watch` is told of the progress.
+pub fn EvalSession.run<P: EvalPlayer, L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(move s: EvalSession<P, L, V>, watch: EvalProgress -> ()) -> EvalFinished<P, L, V>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Fs }
+    fails { EvalError } {
+    let failed: Option<EvalError> = .None
+    while failed.is_none() {
+        match try s.turn(1_000_000_000) {
+            .Ok(over) => {
+                for p in s.take_progress() { watch(p) }
+                if over { break }
+            },
+            .Err(e) => failed = .Some(e.clone()),
+        }
+    }
+    let result = s.finish()
+    if failed is .Some(e) { fail e.clone() }
+    result
+}
+
+pub fn EvalSession.take_progress<P: EvalPlayer, L, V>(mut s: EvalSession<P, L, V>) -> Vec<EvalProgress> { s.runtime.pipeline.stage.take_progress() }
+
+/// Wait up to `max_wait_ns` for something to happen, and handle it. True once the conversation is over.
+pub fn EvalSession.turn<P: EvalPlayer, L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut s: EvalSession<P, L, V>, max_wait_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { EvalError } {
+    if s.runtime.pipeline.stage.conductor().is_over() { return true }
+    let _ = s.runtime.turn(s.dns, max_wait_ns) catch { e => fail EvalError { message: e.message } }
+    let _ = s.runtime.pipeline.take_up()
+    s.runtime.pipeline.stage.conductor().is_over()
+}
+
+/// Save the recording, and end the bot's session.
+pub fn EvalSession.finish<P: EvalPlayer, L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(move s: EvalSession<P, L, V>) -> EvalFinished<P, L, V>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Fs } {
+    let EvalSession { runtime, dns, params, cache, started } = move s
+    // First of all, so that nothing below can lose it.
+    if params.record_path is .Some(path) {
+        let wav: Option<Vec<u8>> = runtime.pipeline.stage.recording() catch { _ => .None }
+        if wav is .Some(bytes) {
+            let said = if (try write_file(path, bytes)) is .Err(e) { "recording not saved: $path: ${e.kind}" } else { "recording saved: $path" }
+            runtime.pipeline.stage.log(std.sys.Clock.now(), said)
+        }
+    }
+    runtime.send(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream)
+    let _ = runtime.finish(dns, TEARDOWN_NS) catch { _ => false }
+    if cache is .Some(c) {
+        for u in runtime.pipeline.stage.take_fresh() {
+            if (try save_utterance(c.0, c.1, u.0, u.1)) is .Err(e) { runtime.pipeline.stage.log(std.sys.Clock.now(), "speech not kept: ${e.path}: ${e.kind}") }
+        }
+    }
+    let now = std.sys.Clock.now()
+    let pipeline = runtime.close()
+    dns.release()
+    EvalFinished<P, L, V> { call: (move pipeline).into_stage(), duration_ms: (now - started) / 1_000_000, at: now }
+}
+
+/// The failures of a run that is over, those of the harness's own included, with the last lines of its trace.
+pub fn EvalCall.settle<P: EvalPlayer, L, V>(mut c: EvalCall<P, L, V>, now: u64) -> Vec<EvalAssertionFailure> {
+    let failures = c.conductor().failures.clone()
+    if failures.is_empty() && c.conductor().stream.harness_error is .Some(error) {
+        // Nothing was waiting when a service of the harness's failed. That the run passed is then no evidence.
+        let failure = EvalAssertionFailure { turn_index: c.conductor().stream.trace.turn, expectation_index: -1, event_name: "<harness>", reason: error.clone(), kind: "error" }
+        c.log(now, "FAIL: harness: $error")
+        c.transport.nodes.second.first.second.first.conductor.inner.player.record_failure(failure)
+        failures.push(move failure)
+    }
+    c.log(now, "done: ${if failures.is_empty() { "PASS" } else { "FAIL" }} (${failures.len()} failure(s))")
+    failures
+}
+
+/// The result of a script that was played.
+pub fn EvalCall.scored<P: EvalPlayer + EvalScripted, L, V>(mut c: EvalCall<P, L, V>, duration_ms: u64, now: u64) -> EvalScriptResult {
+    let failures = c.settle(now)
+    c.conductor().result(failures, duration_ms)
+}
+
+priv fn EvalConductor.result<P: EvalScripted>(c: EvalConductor<P>, failures: Vec<EvalAssertionFailure>, duration_ms: u64) -> EvalScriptResult { c.player.result(failures, duration_ms, c.stream, .None) }

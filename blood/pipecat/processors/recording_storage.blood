@@ -1,0 +1,201 @@
+/// Ports the queue of `audio/recording/base_recording_storage.py`: storing recordings as they are made.
+namespace pipecat.processors
+
+/// How far a storage operation got.
+@derive(Eq, Show) pub enum StorageStep {
+    /// It waits for an I/O event.
+    Pending,
+    Done,
+    /// The recording is complete, and stored at `location`, such as a URL. Only for `finish`.
+    Stored { location: str },
+    Failed { message: str },
+}
+
+/// Ports the methods a `BaseRecordingStorage` subclass writes. Only one operation runs at a time; one
+/// that needs the network issues its I/O through `ctx`, returns `.Pending`, and ends in `on_io`.
+pub trait StorageBackend {
+    /// Begin a new recording.
+    fn start(mut b: Self, sample_rate: u64, num_channels: u64, mut ctx: pipecat.Ctx) -> StorageStep
+    /// Add the next chunk of 16-bit PCM audio, interleaved.
+    fn write(mut b: Self, audio: [u8], mut ctx: pipecat.Ctx) -> StorageStep
+    /// Complete the recording and make it available.
+    fn finish(mut b: Self, mut ctx: pipecat.Ctx) -> StorageStep
+    /// Discard the recording and release anything held for it.
+    fn abort(mut b: Self, mut ctx: pipecat.Ctx)
+    /// Handle an event for I/O of the operation under way.
+    fn on_io(mut b: Self, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> StorageStep
+}
+
+/// What became of a recording.
+@derive(Eq, Show) pub enum StorageOutcome { Stored { location: str }, Failed { message: str } }
+
+/// Where an `AudioBufferProcessor` sends its recordings: `QueuedStorage`, or `NoStorage`.
+pub trait RecordingStorage {
+    fn is_enabled(s: Self) -> bool
+    /// Whether queued work is not done yet.
+    fn is_busy(s: Self) -> bool
+    /// Queue the start of a new recording.
+    fn start_recording(mut s: Self, sample_rate: u64, num_channels: u64)
+    /// Queue the next chunk of its audio.
+    fn write_audio(mut s: Self, move audio: Vec<u8>)
+    /// Queue its end, after which it is stored.
+    fn stop_recording(mut s: Self)
+    /// The pipeline ends: give up on whatever is not stored in time.
+    fn finish_by_timeout(mut s: Self, now: u64)
+    /// Do the queued work that can be done now.
+    fn run(mut s: Self, mut ctx: pipecat.Ctx) -> Vec<StorageOutcome>
+    fn on_io(mut s: Self, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Vec<StorageOutcome>
+    fn on_timer(mut s: Self, mut ctx: pipecat.Ctx)
+    fn deadline(s: Self) -> Option<u64>
+}
+
+/// Stores nothing.
+@derive(Copy) pub struct NoStorage {}
+
+impl RecordingStorage for NoStorage {
+    fn is_enabled(s: NoStorage) -> bool { false }
+    fn is_busy(s: NoStorage) -> bool { false }
+    fn start_recording(mut s: NoStorage, sample_rate: u64, num_channels: u64) {}
+    fn write_audio(mut s: NoStorage, move audio: Vec<u8>) {}
+    fn stop_recording(mut s: NoStorage) {}
+    fn finish_by_timeout(mut s: NoStorage, now: u64) {}
+    fn run(mut s: NoStorage, mut ctx: pipecat.Ctx) -> Vec<StorageOutcome> { [] }
+    fn on_io(mut s: NoStorage, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Vec<StorageOutcome> { [] }
+    fn on_timer(mut s: NoStorage, mut ctx: pipecat.Ctx) {}
+    fn deadline(s: NoStorage) -> Option<u64> { .None }
+}
+
+priv enum StorageItem { Start { sample_rate: u64, num_channels: u64 }, Audio { audio: Vec<u8> }, Stop }
+
+@derive(Copy, Eq) priv enum StorageOp { Start, Write, Finish }
+
+@derive(Copy) priv struct RecordingFormat { sample_rate: u64, num_channels: u64 }
+
+/// Ports `BaseRecordingStorage`: runs the work for `backend` in order, one operation at a time.
+///
+/// A recording starts with its first audio, so one without audio stores nothing. When an operation
+/// fails the recording is aborted and the rest of its audio dropped; the next one is stored as usual.
+pub struct QueuedStorage<B> {
+    pub backend: B,
+    priv queue: std.VecDeque<StorageItem>,
+    priv busy: Option<StorageOp>,
+    /// The audio that started the recording, until the backend has started it.
+    priv first_audio: Vec<u8>,
+    priv format: Option<RecordingFormat>,
+    priv recording: bool,
+    priv failed: bool,
+    priv cleanup_timeout_ns: u64,
+    priv give_up_at: Option<u64>,
+}
+
+/// Upstream waits `cleanup_timeout_secs`, 60 by default, at the end of the pipeline.
+pub fn QueuedStorage.new<B: StorageBackend>(move backend: B, cleanup_timeout_secs: f64) -> QueuedStorage<B> {
+    QueuedStorage<B> {
+        backend: move backend, queue: std.VecDeque.new<StorageItem>(), busy: .None, first_audio: [], format: .None,
+        recording: false, failed: false, cleanup_timeout_ns: secs_to_ns(cleanup_timeout_secs), give_up_at: .None,
+    }
+}
+
+priv fn QueuedStorage.begin<B: StorageBackend>(mut s: QueuedStorage<B>, move item: StorageItem, mut ctx: pipecat.Ctx, mut out: Vec<StorageOutcome>) {
+    match item {
+        .Start { sample_rate, num_channels } => {
+            s.format = .Some(RecordingFormat { sample_rate, num_channels })
+            s.failed = false
+        }
+        .Stop => {
+            s.format = .None
+            if s.recording {
+                let step = s.backend.finish(mut ctx)
+                s.settle(.Finish, step, mut ctx, mut out)
+            }
+        }
+        .Audio(audio) => {
+            if s.failed { return }
+            if s.recording {
+                let step = s.backend.write(audio, mut ctx)
+                s.settle(.Write, step, mut ctx, mut out)
+            } else if s.format is .Some(f) {
+                s.recording = true
+                s.first_audio = audio.clone()
+                let step = s.backend.start(f.sample_rate, f.num_channels, mut ctx)
+                s.settle(.Start, step, mut ctx, mut out)
+            }
+        }
+    }
+}
+
+/// Record how the operation went.
+priv fn QueuedStorage.settle<B: StorageBackend>(
+    mut s: QueuedStorage<B>, op: StorageOp, step: StorageStep, mut ctx: pipecat.Ctx, mut out: Vec<StorageOutcome>,
+) {
+    s.busy = .None
+    match step {
+        .Pending => { s.busy = .Some(op) }
+        .Failed(message) => {
+            s.failed = op != .Finish
+            s.recording = false
+            s.first_audio = []
+            s.backend.abort(mut ctx)
+            out.push(.Failed(message.clone()))
+        }
+        .Done => s.succeed(op, "", mut ctx, mut out),
+        .Stored(location) => s.succeed(op, location, mut ctx, mut out),
+    }
+}
+
+priv fn QueuedStorage.succeed<B: StorageBackend>(
+    mut s: QueuedStorage<B>, op: StorageOp, location: str, mut ctx: pipecat.Ctx, mut out: Vec<StorageOutcome>,
+) {
+    match op {
+        .Start => {
+            let audio = std.mem.take(mut s.first_audio)
+            let step = s.backend.write(audio, mut ctx)
+            s.settle(.Write, step, mut ctx, mut out)
+        }
+        .Write => {}
+        .Finish => {
+            s.recording = false
+            out.push(.Stored(location.clone()))
+        }
+    }
+}
+
+impl<B: StorageBackend> RecordingStorage for QueuedStorage<B> {
+    fn is_enabled(s: QueuedStorage<B>) -> bool { true }
+    fn is_busy(s: QueuedStorage<B>) -> bool { s.busy.is_some() || !s.queue.is_empty() }
+    fn start_recording(mut s: QueuedStorage<B>, sample_rate: u64, num_channels: u64) {
+        s.queue.push_back(.Start { sample_rate, num_channels })
+    }
+    fn write_audio(mut s: QueuedStorage<B>, move audio: Vec<u8>) { s.queue.push_back(.Audio(move audio)) }
+    fn stop_recording(mut s: QueuedStorage<B>) { s.queue.push_back(.Stop) }
+    fn finish_by_timeout(mut s: QueuedStorage<B>, now: u64) { s.give_up_at = .Some(now + s.cleanup_timeout_ns) }
+    fn run(mut s: QueuedStorage<B>, mut ctx: pipecat.Ctx) -> Vec<StorageOutcome> {
+        let out: Vec<StorageOutcome> = []
+        while s.busy.is_none() {
+            let .Some(item) = s.queue.pop_front() else {
+                s.give_up_at = .None
+                break
+            }
+            s.begin(item, mut ctx, mut out)
+        }
+        out
+    }
+    fn on_io(mut s: QueuedStorage<B>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Vec<StorageOutcome> {
+        let out: Vec<StorageOutcome> = []
+        let .Some(op) = s.busy else { return move out }
+        let step = s.backend.on_io(move event, mut ctx)
+        s.settle(op, step, mut ctx, mut out)
+        let more = s.run(mut ctx)
+        out.append_move(move more)
+        out
+    }
+    fn on_timer(mut s: QueuedStorage<B>, mut ctx: pipecat.Ctx) {
+        s.give_up_at = .None
+        s.busy = .None
+        s.queue.clear()
+        s.first_audio = []
+        if s.recording { s.backend.abort(mut ctx) }
+        s.recording = false
+    }
+    fn deadline(s: QueuedStorage<B>) -> Option<u64> { s.give_up_at }
+}

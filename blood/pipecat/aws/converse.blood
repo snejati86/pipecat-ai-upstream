@@ -1,0 +1,161 @@
+/// What the events of a streamed answer from Bedrock mean. Ports the loop of `AWSBedrockLLMService._process_context`.
+namespace pipecat.aws
+
+/// A call whose arguments still arrive.
+priv struct OpenCall { index: u64, id: str, name: str, arguments: str = "" }
+
+/// A streamed answer so far.
+struct ConverseReply {
+    decoder: EventDecoder = EventDecoder.new(),
+    /// Finds the thoughts that some models put before their text, in tags.
+    parser: pipecat.text.TaggedLLMTextParser = pipecat.text.TaggedLLMTextParser.new("<thinking>", "</thinking>"),
+    calls: Vec<OpenCall> = [],
+    text_index: Option<u64> = .None,
+    thought_index: Option<u64> = .None,
+    signature: std.json.Value = .Null,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    /// A guess for an answer that is cut off, and so never gets its count.
+    estimated_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_write_tokens: u64 = 0,
+}
+
+/// The usage to report, or `.None` when nothing was used. Ports `_report_usage_metrics`.
+fn ConverseReply.usage(r: ConverseReply, cut: bool) -> Option<pipecat.TokenUsage> {
+    let completion_tokens = if cut { r.estimated_tokens } else { r.output_tokens }
+    let total_tokens: u64 = 0
+    // Bedrock counts cached tokens apart from the input.
+    for n in [r.input_tokens, r.cache_write_tokens, r.cache_read_tokens, completion_tokens] { total_tokens = std.u64.saturating_add(total_tokens, n) }
+    if total_tokens == 0 { return .None }
+    .Some(pipecat.TokenUsage {
+        prompt_tokens: r.input_tokens, completion_tokens, total_tokens,
+        cache_read_input_tokens: .Some(r.cache_read_tokens), cache_creation_input_tokens: .Some(r.cache_write_tokens),
+    })
+}
+
+fn ConverseReply.take_chunk(mut r: ConverseReply, chunk: Vec<u8>, mut warnings: Vec<str>) -> Vec<pipecat.llm.LlmDelta> {
+    let out: Vec<pipecat.llm.LlmDelta> = []
+    r.decoder.feed(chunk)
+    while true {
+        let next = r.decoder.next() catch {
+            e => {
+                out.push(.Failed("The response stream is damaged: ${e.message}"))
+                return out
+            },
+        }
+        let .Some(m) = next else { return out }
+        let kind = m.text(":message-type")
+        if kind != "event" {
+            out.push(.Broken(stream_error(m, kind)))
+            return out
+        }
+        out.append_move(r.take_event(m.text(":event-type"), body_json(m.payload), mut warnings))
+    }
+    out
+}
+
+/// An error in the middle of a stream, as a failed request.
+priv fn stream_error(m: EventMessage, kind: str) -> pipecat.llm.HttpFailure {
+    let (name, body) = if kind == "exception" { (m.text(":exception-type"), body_json(m.payload)) } else {
+        (m.text(":error-code"), wrapped("message", text(m.text(":error-message"))))
+    }
+    pipecat.llm.HttpFailure { status: .Some(400), body: move body, in_stream: true, headers: [pipecat.Header { name: "x-amzn-ErrorType", value: move name }] }
+}
+
+fn ConverseReply.take_event(mut r: ConverseReply, name: str, event: std.json.Value, mut warnings: Vec<str>) -> Vec<pipecat.llm.LlmDelta> {
+    let index = field(event, "contentBlockIndex").as_u64() ?? 0
+    match name {
+        "contentBlockStart" => {
+            let call = field(field(event, "start"), "toolUse")
+            if call.is_null() { return [.Output] }
+            r.calls.retain { c => c.index != index }
+            r.calls.push(OpenCall { index, id: field_text(call, "toolUseId"), name: field_text(call, "name") })
+            [.Output, .Answer]
+        },
+        "contentBlockDelta" => r.extend_block(index, field(event, "delta")),
+        "contentBlockStop" => r.stop_block(index, mut warnings),
+        "metadata" => {
+            let usage = field(event, "usage")
+            r.input_tokens = std.u64.saturating_add(r.input_tokens, field(usage, "inputTokens").as_u64() ?? 0)
+            r.output_tokens = std.u64.saturating_add(r.output_tokens, field(usage, "outputTokens").as_u64() ?? 0)
+            r.cache_read_tokens = std.u64.saturating_add(r.cache_read_tokens, field(usage, "cacheReadInputTokens").as_u64() ?? 0)
+            r.cache_write_tokens = std.u64.saturating_add(r.cache_write_tokens, field(usage, "cacheWriteInputTokens").as_u64() ?? 0)
+            []
+        },
+        _ => [],
+    }
+}
+
+priv fn ConverseReply.extend_block(mut r: ConverseReply, index: u64, delta: std.json.Value) -> Vec<pipecat.llm.LlmDelta> {
+    let out: Vec<pipecat.llm.LlmDelta> = [.Output]
+    if field(delta, "text").as_str() is .Some(own) {
+        r.text_index = .Some(index)
+        r.estimated_tokens += pipecat.anthropic.estimate_tokens(own)
+        for c in r.parser.parse_next_chunk(own) { out.push(tagged(c)) }
+        return out
+    }
+    if field(field(delta, "toolUse"), "input").as_str() is .Some(part) {
+        r.estimated_tokens += pipecat.anthropic.estimate_tokens(part)
+        for c in mut r.calls { if c.index == index { c.arguments.push(part) } }
+        return out
+    }
+    let thought = field(delta, "reasoningContent")
+    let said = field(thought, "text").as_str()
+    let signature = field(thought, "signature")
+    if r.thought_index.is_none() && (said.is_some() || !signature.is_null()) {
+        r.thought_index = .Some(index)
+        out.push(.Frame(.LLMThoughtStart(pipecat.LLMThoughtStartFrame { append_to_context: true, llm: .Some("aws") })))
+    }
+    if said is .Some(t) {
+        r.estimated_tokens += pipecat.anthropic.estimate_tokens(t)
+        out.push(.Frame(.LLMThoughtText(pipecat.LLMThoughtTextFrame { text: t.clone() })))
+    } else if !signature.is_null() { r.signature = move signature }
+    out
+}
+
+priv fn ConverseReply.stop_block(mut r: ConverseReply, index: u64, mut warnings: Vec<str>) -> Vec<pipecat.llm.LlmDelta> {
+    let out: Vec<pipecat.llm.LlmDelta> = []
+    if r.text_index == .Some(index) {
+        out.append_move(r.flush_text())
+        r.text_index = .None
+    }
+    if r.thought_index == .Some(index) { out.push(.Frame(r.end_thought(true))) }
+    let .Some(at) = r.calls.find_index({ c => c.index == index }) else { return out }
+    let call = r.calls.remove(at) catch { std.NotFound { .. } => return out }
+    let arguments = pipecat.llm.parse_json(if call.arguments.is_empty() { "{}" } else { call.arguments }) catch {
+        std.json.Bad {..} => {
+            warnings.push("Failed to parse tool arguments: ${call.arguments}")
+            return out
+        },
+    }
+    out.push(.Call(pipecat.FunctionCall { function_name: call.name, tool_call_id: call.id, arguments: move arguments }))
+    out
+}
+
+/// The end of the thought under way, with its signature unless it broke off.
+priv fn ConverseReply.end_thought(mut r: ConverseReply, whole: bool) -> pipecat.FrameKind {
+    r.thought_index = .None
+    let signature = std.mem.replace(mut r.signature, .Null)
+    .LLMThoughtEnd(pipecat.LLMThoughtEndFrame { signature: if whole { move signature } else { .Null } })
+}
+
+/// The text that might still have become a tag.
+fn ConverseReply.flush_text(mut r: ConverseReply) -> Vec<pipecat.llm.LlmDelta> { [tagged(c) for c in r.parser.flush()] }
+
+/// The ends of thoughts that broke off.
+fn ConverseReply.close(mut r: ConverseReply) -> Vec<pipecat.FrameKind> {
+    let out: Vec<pipecat.FrameKind> = []
+    for c in r.parser.reset() { if tagged(c) is .Frame { kind } { out.push(kind.clone()) } }
+    if r.thought_index.is_some() { out.push(r.end_thought(false)) }
+    out
+}
+
+priv fn tagged(c: pipecat.text.TaggedTextChunk) -> pipecat.llm.LlmDelta {
+    match c {
+        .Text(t) => .Text(t.clone()),
+        .ThoughtStart => .Frame(.LLMThoughtStart(pipecat.LLMThoughtStartFrame {})),
+        .ThoughtText(t) => .Frame(.LLMThoughtText(pipecat.LLMThoughtTextFrame { text: t.clone() })),
+        .ThoughtEnd => .Frame(.LLMThoughtEnd(pipecat.LLMThoughtEndFrame {})),
+    }
+}

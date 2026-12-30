@@ -1,0 +1,561 @@
+/// Ports the behaviour in `tests/test_fastapi_websocket.py`, `test_websocket_server_transport.py`,
+/// `test_websocket_client_transport.py`, `test_websocket_pacing.py`, `test_websocket_send_interval.py` and
+/// `test_rtvi_client_transport.py`. The peer is played by hand, in virtual time.
+namespace pipecat.transports
+
+/// Speaks in words: each word of a message is a frame, and each frame but audio is a word.
+priv struct Words {
+    /// Messages for one chunk of audio.
+    pieces: u64 = 1,
+    /// Raises on the next frame.
+    broken: bool = false,
+    raised: Option<str> = .None,
+    request: Option<pipecat.HttpRequest> = .None,
+    rate: u64 = 0,
+}
+
+impl pipecat.serializers.FrameSerializer for Words {
+    fn setup(mut s: Words, start: pipecat.StartFrame) { s.rate = start.audio_out_sample_rate }
+    fn serialize(mut s: Words, frame: pipecat.Frame) -> Option<pipecat.serializers.Wire> { .None }
+    fn deserialize(mut s: Words, wire: pipecat.serializers.Wire) -> Option<pipecat.Frame> { .None }
+    fn serialize_all(mut s: Words, frame: pipecat.Frame) -> Vec<pipecat.serializers.Wire> {
+        if s.broken {
+            s.raised = .Some("cannot say that")
+            return []
+        }
+        match frame.kind {
+            .OutputAudioRaw(v) => {
+                let size = v.audio.len() / s.pieces
+                return [.Binary { data: v.audio[i * size..(i + 1) * size].to_vec() } for i in 0..s.pieces]
+            },
+            .Text(v) => return [.Text { text: v.text.clone() }],
+            .Interruption(_) => return [.Text { text: "interrupted" }],
+            .End(_) => return [.Text { text: "end" }],
+            .Cancel(_) => {
+                s.request = .Some(pipecat.HttpRequest { url: "https://hang.up/" })
+                return [.Text { text: "cancel" }]
+            },
+            _ => {},
+        }
+        []
+    }
+    fn deserialize_all(mut s: Words, wire: pipecat.serializers.Wire) -> Vec<pipecat.Frame> {
+        let .Text { text } = wire else { return [] }
+        let out: Vec<pipecat.Frame> = []
+        for word in text.split(" ") {
+            if word == "bad" { s.raised = .Some("cannot read that") }
+            if word == "bad" { continue }
+            out.push(pipecat.Frame.new(if word == "audio" { voice(1) } else if word == "message" {
+                .InputTransportMessage(pipecat.InputTransportMessageFrame { message: .Bool(true) })
+            } else { .Text(pipecat.TextFrame { text: word.clone() }) }))
+        }
+        out
+    }
+    fn take_request(mut s: Words) -> Option<pipecat.HttpRequest> { std.mem.replace(mut s.request, .None) }
+    fn take_error(mut s: Words) -> Option<str> { std.mem.replace(mut s.raised, .None) }
+}
+
+/// Node numbers: the input end is 1, the relay 2 and the output end 3.
+priv const OUT: u64 = 3
+
+priv struct Line<C> { p: pipecat.Pipeline<WebsocketTransport<pipecat.Node<pipecat.processors.IdentityFilter>, C, NoFilter, NoFilter, NoMixer>> }
+
+priv fn both_ways() -> TransportParams { TransportParams { audio_in_enabled: true, audio_out_enabled: true, audio_out_end_silence_secs: 0 } }
+
+priv fn line_of<C: pipecat.serializers.FrameSerializer>(move end: WebsocketEnd, move options: WebsocketOptions, params: TransportParams, move serializer: C) -> Line<C> fails { TransportError } {
+    let t = WebsocketTransport.new(move end, move options, params, move serializer, plain_media(), pipecat.Node.new(pipecat.processors.IdentityFilter {}))?
+    let p = pipecat.Pipeline.new(move t)
+    p.set_time(1_000_000_000, 0)
+    Line<C> { p: move p }
+}
+
+priv fn Line.start<C: pipecat.serializers.FrameSerializer>(mut l: Line<C>) {
+    l.p.setup(pipecat.Setup {})
+    l.p.send_kind(.Start(pipecat.StartFrame {}))
+}
+
+/// The commands issued since the last call, text as it is and binary as its length.
+priv fn Line.sent<C: pipecat.serializers.FrameSerializer>(mut l: Line<C>) -> str {
+    let out: Vec<str> = []
+    for r in move l.p.take_io() {
+        assert r.node == OUT
+        out.push(match r.command {
+            .WsConnect { op, url, headers, .. } => {
+                let more = [" ${h.name}=${h.value}" for h in headers]
+                "connect $op $url${std.text.join(more, "")}"
+            },
+            .WsSendText { text, .. } => text.clone(),
+            .WsSendBinary { data, .. } => "${data.len()}",
+            .Close { op } => "close $op",
+            .Http { op, request } => "http $op ${request.url}",
+            _ => "other",
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn Line.hear<C: pipecat.serializers.FrameSerializer>(mut l: Line<C>, move event: pipecat.IoEvent) { l.p.deliver(OUT, move event) }
+
+priv fn Line.events<C: pipecat.serializers.FrameSerializer>(mut l: Line<C>) -> str {
+    let out: Vec<str> = []
+    for e in move l.p.stage.take_events() { out.push(match e {
+        .Ready { port } => "ready $port", .Connected => "connected", .Disconnected => "disconnected", .SessionTimeout => "timeout",
+        .BotReady => "bot ready", .SerializerFailed { message } => "serializer: $message", .Answered { status, body } => "answered $status ${body.len()}",
+        .RequestFailed { message } => "request: $message", .Failed { message } => "failed: $message",
+    }) }
+    std.text.join(out, ", ")
+}
+
+/// Frames that came out at the far end, but for those that say how the bot is doing.
+priv fn Line.out<C: pipecat.serializers.FrameSerializer>(mut l: Line<C>) -> str {
+    let out: Vec<str> = []
+    for f in move l.p.take_down() { out.push(match f.kind {
+        .Text(v) => v.text.clone(),
+        .BotStartedSpeaking(_) | .BotSpeaking(_) | .BotStoppedSpeaking(_) => continue,
+        _ => f.kind.class_name(),
+    }) }
+    std.text.join(out, " ")
+}
+
+priv fn accepted(params: TransportParams, move options: WebsocketOptions, move words: Words) -> Line<Words> fails { TransportError } {
+    line_of(.Accepted { client: 7 }, move options, params, move words)?
+}
+
+priv fn speech_of(bytes: u64) -> pipecat.FrameKind {
+    .TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: Vec.filled(bytes, 1u8), sample_rate: 24_000, num_channels: 1 })
+}
+
+test "an accepted client is taken over, and heard from the start on" {
+    let l = accepted(both_ways(), WebsocketOptions { greeting: .Some("hi") }, Words {})?
+    l.p.setup(pipecat.Setup {})
+    assert l.sent() == "connect 1 accepted://7, hi"
+    // Read only once the pipeline runs.
+    l.hear(.WsText { op: 1, text: "early" })
+    assert l.events() == ""
+    l.p.send_kind(.Start(pipecat.StartFrame {}))
+    l.hear(.WsOpen { op: 1 })
+    l.hear(.WsText { op: 1, text: "audio a b message c" })
+    assert l.events() == "connected"
+    assert l.out() == "StartFrame ClientConnectedFrame early InputAudioRawFrame InputTransportMessageFrame a b c"
+    let ups = [f.kind.class_name() for f in l.p.take_up() if f.kind is .InputTransportMessage(_)]
+    assert ups == ["InputTransportMessageFrame"]
+}
+
+test "every frame of a message is pushed in order" {
+    let l = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    l.start()
+    let _ = l.out()
+    l.hear(.WsText { op: 1, text: "a message b audio c" })
+    // System frames overtake at the next processor, as upstream.
+    assert l.out() == "InputTransportMessageFrame InputAudioRawFrame a b c"
+}
+
+test "a client that leaves is reported, and nothing more is sent" {
+    let l = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    l.start()
+    let _ = l.sent()
+    l.hear(.WsClosed { op: 1, code: 1000, reason: "" })
+    assert l.events() == "connected, disconnected"
+    assert !l.p.stage.is_connected()
+    l.p.send_kind(.Text(pipecat.TextFrame { text: "x" }))
+    l.p.send_kind(speech_of(1920))
+    assert l.sent() == ""
+    // No frame says so.
+    assert l.out() == "StartFrame ClientConnectedFrame x"
+    let gone = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    gone.start()
+    gone.hear(.Failed { op: 1, message: "there is no client 7" })
+    assert gone.events() == "connected, failed: there is no client 7, disconnected"
+}
+
+test "a message that cannot be read ends the reading, not the connection" {
+    let l = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    l.start()
+    let _ = (l.sent(), l.out())
+    l.hear(.WsText { op: 1, text: "a bad" })
+    l.hear(.WsText { op: 1, text: "b" })
+    l.p.send_kind(.Text(pipecat.TextFrame { text: "x" }))
+    assert l.events() == "connected, serializer: cannot read that, disconnected"
+    // `a` passes the output end too.
+    assert l.sent() == "a, x"
+    // Its end is no news then.
+    l.hear(.WsClosed { op: 1, code: 1006, reason: "" })
+    assert l.events() == ""
+}
+
+test "a frame is not written when serializing fails" {
+    let l = accepted(both_ways(), WebsocketOptions {}, Words { broken: true })?
+    l.start()
+    let _ = l.out()
+    l.p.send_kind(speech_of(1920))
+    assert l.sent() == "connect 1 accepted://7"
+    assert !l.out().contains("TTSAudioRawFrame")
+    assert l.events().contains("serializer: cannot say that")
+}
+
+test "the connection closes when both ends are done with it" {
+    let l = accepted(TransportParams { audio_in_enabled: true, audio_out_enabled: true, audio_out_end_silence_secs: 1 }, WebsocketOptions {}, Words {})?
+    l.start()
+    let _ = l.sent()
+    l.p.send_kind(.End(pipecat.EndFrame {}))
+    // A second of silence is on its way, in one piece.
+    l.hear(.WsText { op: 1, text: "late" })
+    assert l.sent() == "48000, end, close 1"
+    assert l.out() == "StartFrame ClientConnectedFrame EndFrame"
+    assert l.events() == "connected"
+    let c = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    c.start()
+    let _ = c.sent()
+    c.p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    assert c.sent() == "http 1001 https://hang.up/, cancel, close 1"
+    assert c.p.draining()
+    c.hear(.HttpHead { op: 1001, status: 204, headers: [] })
+    c.hear(.HttpDone { op: 1001 })
+    assert !c.p.draining()
+    assert c.events() == "connected, answered 204 0"
+}
+
+test "an end that starts between the two ends closes the connection too" {
+    let l = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    l.start()
+    let _ = l.sent()
+    l.p.stage.nodes.second.feed(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream)
+    l.p.settle()
+    assert l.sent() == "end, close 1"
+    assert l.events() == "connected"
+}
+
+test "every chunk is paced for its duration, however many messages it takes" {
+    for (chunks, bytes, pieces) in [(4u64, 1920u64, 1u64), (2, 960, 4), (10, 4800, 1)] {
+        let l = accepted(TransportParams { audio_out_enabled: true, audio_out_10ms_chunks: chunks }, WebsocketOptions {}, Words { pieces })?
+        l.start()
+        let _ = l.sent()
+        l.p.send_kind(speech_of(bytes * 5))
+        let one = std.text.join(["${bytes / pieces}" for _ in 0..pieces], ", ")
+        // The first write is over at once.
+        assert l.sent() == "$one, $one"
+        l.p.advance(chunks * 10 * MS - 1)
+        assert l.sent() == ""
+        l.p.advance(1)
+        assert l.sent() == one
+        l.p.advance(chunks * 20 * MS)
+        assert l.sent() == "$one, $one"
+    }
+    let fast = accepted(TransportParams { audio_out_enabled: true, audio_out_skip_pacing: true }, WebsocketOptions {}, Words {})?
+    fast.start()
+    let _ = fast.sent()
+    fast.p.send_kind(speech_of(1920 * 3))
+    assert fast.sent() == "1920, 1920, 1920"
+}
+
+test "other frames go out unpaced" {
+    let l = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    l.start()
+    let _ = l.sent()
+    for w in ["a", "b", "c"] { l.p.send_kind(.Text(pipecat.TextFrame { text: w.clone() })) }
+    assert l.sent() == "a, b, c"
+}
+
+test "an interruption is told to the peer, and starts the pace and the packets over" {
+    let l = accepted(both_ways(), WebsocketOptions { fixed_audio_packet_size: .Some(800) }, Words {})?
+    l.start()
+    let _ = l.sent()
+    l.p.send_kind(speech_of(1920 * 4))
+    // 3840 bytes make four packets and leave 640.
+    assert l.sent() == "800, 800, 800, 800"
+    l.p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    assert l.sent() == "interrupted"
+    l.p.send_kind(speech_of(1920 * 2))
+    // The write under way still takes its time.
+    assert l.sent() == ""
+    l.p.advance(40 * MS)
+    assert l.sent() == "800, 800, 800, 800"
+}
+
+test "a session timeout is reported once and closes nothing" {
+    let l = accepted(both_ways(), WebsocketOptions { session_timeout_secs: .Some(2) }, Words {})?
+    l.start()
+    l.p.advance(1_999 * MS)
+    assert l.events() == "connected"
+    l.p.advance(5_000 * MS)
+    assert l.events() == "timeout"
+    assert l.p.stage.is_connected()
+    let ended = accepted(both_ways(), WebsocketOptions { session_timeout_secs: .Some(2) }, Words {})?
+    ended.start()
+    ended.p.send_kind(.End(pipecat.EndFrame {}))
+    ended.p.advance(5_000 * MS)
+    assert ended.events() == "connected"
+}
+
+priv fn serving(move options: WebsocketOptions, move words: Words) -> Line<Words> fails { TransportError } {
+    let l = line_of(.Server { host: "localhost", port: 8765 }, move options, both_ways(), move words)?
+    l.start()
+    l
+}
+
+test "a server listens with the pipeline and serves its clients in turn" {
+    let l = serving(WebsocketOptions { allowed_origins: ["https://a"], session_timeout_secs: .Some(1) }, Words {})?
+    assert l.sent() == "connect 1 listen://localhost:8765 Origin=https://a"
+    l.hear(.WsOpen { op: 1, headers: [pipecat.Header { name: "Port", value: "8765" }] })
+    // Nobody is there to hear audio, but other frames count as written.
+    l.p.send_kind(speech_of(1920))
+    l.p.send_kind(.Text(pipecat.TextFrame { text: "x" }))
+    assert l.sent() == ""
+    assert l.out() == "StartFrame x"
+    l.hear(.WsOpen { op: 50 })
+    l.hear(.WsText { op: 50, text: "a" })
+    assert l.sent() == "a"
+    l.hear(.WsClosed { op: 50, code: 1000, reason: "" })
+    assert l.out() == "ClientConnectedFrame a ClientDisconnectedFrame"
+    assert [f.kind.class_name() for f in l.p.take_up() if f.kind is .ClientDisconnected(_)].len() == 1
+    l.p.advance(3_000 * MS)
+    l.hear(.WsOpen { op: 51 })
+    l.hear(.WsText { op: 51, text: "bad" })
+    l.p.advance(3_000 * MS)
+    assert l.events() == "ready 8765, connected, disconnected, connected, serializer: cannot read that, disconnected"
+    assert l.sent() == "close 51"
+}
+
+test "a server sends what is queued before it stops" {
+    let l = serving(WebsocketOptions {}, Words {})?
+    l.hear(.WsOpen { op: 50 })
+    let _ = (l.sent(), l.out())
+    l.p.send_kind(speech_of(1920 * 3))
+    l.p.send_kind(.Text(pipecat.TextFrame { text: "bye" }))
+    l.p.send_kind(.End(pipecat.EndFrame {}))
+    assert l.sent() == "1920, 1920"
+    l.p.advance(40 * MS)
+    assert l.sent() == "1920"
+    l.p.advance(40 * MS)
+    assert l.sent() == "bye, end, close 1"
+    assert l.events() == "connected, disconnected"
+}
+
+test "a server that is cancelled lets its client go at once" {
+    let l = serving(WebsocketOptions {}, Words {})?
+    l.hear(.WsOpen { op: 50 })
+    let _ = l.sent()
+    l.p.send_kind(speech_of(1920 * 3))
+    let _ = l.sent()
+    l.p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    // The serializer still sees the frame, and hangs up.
+    assert l.sent() == "close 1, http 1001 https://hang.up/"
+    let broke = serving(WebsocketOptions {}, Words {})?
+    broke.hear(.Failed { op: 1, message: "address in use" })
+    assert broke.events() == "failed: address in use"
+    assert complaints(broke.p.take_up()) == ["WebSocket connection failed: address in use"]
+}
+
+test "a client connects before the pipeline starts" {
+    let l = line_of(.Client { uri: "ws://x/" }, WebsocketOptions { additional_headers: [pipecat.Header { name: "A", value: "b" }] }, both_ways(), Words {})?
+    l.start()
+    assert l.sent() == "connect 1 ws://x/ A=b"
+    assert l.out() == ""
+    l.hear(.WsOpen { op: 1 })
+    assert l.out() == "StartFrame"
+    assert l.events() == "connected"
+    l.p.send_kind(speech_of(1920))
+    // A WAV header comes first.
+    assert l.sent() == "1964"
+    // It is not told of interruptions, nor of the end.
+    l.p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    l.p.send_kind(.End(pipecat.EndFrame {}))
+    assert l.sent() == "close 1"
+    assert l.events() == ""
+}
+
+test "a client without a setup holds the start instead" {
+    let l = line_of(.Client { uri: "ws://x/" }, WebsocketOptions { add_wav_header: .Some(false) }, both_ways(), Words {})?
+    l.p.send_kind(.Start(pipecat.StartFrame {}))
+    l.p.send_kind(speech_of(1920))
+    assert l.sent() == "connect 1 ws://x/"
+    assert l.out() == ""
+    l.hear(.WsOpen { op: 1 })
+    assert l.sent() == "1920"
+    assert l.out() == "StartFrame TTSAudioRawFrame"
+}
+
+test "a client that cannot connect says so" {
+    for (why, errors) in [(pipecat.IoFailure.NotOpened, 1u64), (.TimedOut, 0)] {
+        let l = line_of(.Client { uri: "ws://x/" }, WebsocketOptions {}, both_ways(), Words {})?
+        l.start()
+        l.hear(.Failed { op: 1, message: "no", why })
+        assert l.events() == "failed: no"
+        assert l.out() == "StartFrame"
+        assert complaints(l.p.take_up()).len() == errors
+        let _ = l.sent()
+        l.p.send_kind(speech_of(1920))
+        l.p.send_kind(.End(pipecat.EndFrame {}))
+        assert l.sent() == "close 1"
+    }
+}
+
+test "a client's audio passes as it is when audio input is off" {
+    let l = line_of(.Client { uri: "ws://x/" }, WebsocketOptions {}, TransportParams {}, Words {})?
+    l.start()
+    l.hear(.WsOpen { op: 1 })
+    l.hear(.WsText { op: 1, text: "audio" })
+    assert l.out() == "StartFrame InputAudioRawFrame"
+    let s = accepted(TransportParams {}, WebsocketOptions {}, Words {})?
+    s.start()
+    s.hear(.WsText { op: 1, text: "audio" })
+    assert s.out() == "StartFrame ClientConnectedFrame"
+}
+
+test "an RTVI client greets the bot and learns what it can do" {
+    let l = line_of(.RtviClient { uri: "ws://x/" }, WebsocketOptions { add_wav_header: .Some(true) }, both_ways(), pipecat.wire.RtviClientCodec.new())?
+    l.start()
+    l.hear(.WsOpen { op: 1 })
+    assert l.sent() == "connect 1 ws://x/, $CLIENT_READY"
+    let _ = l.out()
+    l.hear(.WsText { op: 1, text: "{\"type\":\"bot-ready\"}" })
+    l.hear(.WsText { op: 1, text: "nonsense" })
+    assert !l.p.stage.is_bot_ready() && l.p.stage.bot_capabilities() is .None
+    l.hear(.WsText { op: 1, text: "{\"label\":\"rtvi-ai\",\"type\":\"bot-ready\",\"data\":{\"capabilities\":{\"audio_in\":true}}}" })
+    assert l.p.stage.is_bot_ready()
+    assert l.p.stage.bot_capabilities() == .Some(BotCapabilities { audio_in: .Some(true) })
+    l.hear(.WsText { op: 1, text: "{\"label\":\"rtvi-ai\",\"type\":\"bot-ready\"}" })
+    assert l.events() == "connected, bot ready"
+    // The messages themselves go down the pipeline, and only down.
+    for f in move l.p.take_up() { assert !(f.kind is .InputTransportMessage(_)) }
+    // Audio goes without a WAV header.
+    l.p.send_kind(speech_of(1920))
+    for r in move l.p.take_io() {
+        if r.command is .WsSendText { text, .. } { assert !text.contains("UklGR") } else { assert r.command is .WsSendBinary { data, .. } && data.len() == 1920 }
+    }
+}
+
+test "protobuf is read on after a malformed message" {
+    let l = line_of(.Accepted { client: 1 }, WebsocketOptions {}, both_ways(), pipecat.wire.ProtobufCodec.new())?
+    l.start()
+    let _ = l.out()
+    l.hear(.WsBinary { op: 1, data: [255, 255, 255] })
+    l.p.send_kind(.Text(pipecat.TextFrame { text: "x" }))
+    let sent = l.p.take_io()
+    for r in move sent { if move r.command is .WsSendBinary { data, .. } { l.hear(.WsBinary { op: 1, data: move data }) } }
+    assert l.out() == "x x"
+    assert l.events() == "connected"
+}
+
+test "what a transport can do is read off its parameters" {
+    let l = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    assert l.p.stage.capabilities() == BotCapabilities { audio_in: .Some(true), audio_out: .Some(true), video_in: .Some(false), video_out: .Some(false), screen_in: .Some(false) }
+    assert l.p.stage.serializer().rate == 0
+}
+
+/// Writes down each frame it is given: class, audio length, and sum of the audio's bytes.
+priv struct Ledger { rate: u64 = 0 }
+
+impl pipecat.serializers.FrameSerializer for Ledger {
+    fn setup(mut s: Ledger, start: pipecat.StartFrame) { s.rate = start.audio_out_sample_rate }
+    fn serialize(mut s: Ledger, frame: pipecat.Frame) -> Option<pipecat.serializers.Wire> { .None }
+    fn deserialize(mut s: Ledger, wire: pipecat.serializers.Wire) -> Option<pipecat.Frame> { .None }
+    fn deserialize_all(mut s: Ledger, wire: pipecat.serializers.Wire) -> Vec<pipecat.Frame> { [] }
+    fn serialize_all(mut s: Ledger, frame: pipecat.Frame) -> Vec<pipecat.serializers.Wire> {
+        let (size, sum) = (0u64, 0u64)
+        if frame.audio_of() is .Some(a) {
+            size = a.len()
+            for b in a { sum += b.to_u64() }
+        }
+        [.Text { text: "${frame.kind.class_name()} $size $sum" }]
+    }
+}
+
+/// One step of a script in `testdata/live/playout*.json`.
+priv fn scripted(step: std.json.Value, zero: u64) -> pipecat.Frame {
+    let name = word_at(step, 1)
+    let kind = name.replace("!", "")
+    let audio: Vec<u8> = if kind == "plain" || kind == "tts" || kind == "speech" { Vec.filled(whole(step, 2), whole(step, 3).to_u8()) } else { [] }
+    let (sample_rate, num_channels) = (16_000u64, 1u64)
+    let f = pipecat.Frame.new(match kind {
+        "plain" => .OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: move audio, sample_rate, num_channels }),
+        "tts" => .TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate, num_channels }),
+        "speech" => .SpeechOutputAudioRaw(pipecat.SpeechOutputAudioRawFrame { audio: move audio, sample_rate, num_channels }),
+        "stopped" => .TTSStopped(pipecat.TTSStoppedFrame {}),
+        "interrupt" => .Interruption(pipecat.InterruptionFrame {}),
+        "end" => .End(pipecat.EndFrame {}),
+        _ => .Text(pipecat.TextFrame { text: "t" }),
+    })
+    if kind == "timed" { f.meta.pts = .Some(zero + whole(step, 2) * MS) }
+    if name.ends_with("!") { f.meta.interruptible = false }
+    f
+}
+
+priv fn word_at(v: std.json.Value, i: u64) -> str { if v.at_view(i) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// Note what is sent up to `until`, with the time since `zero` in ms.
+priv fn roll(mut l: Line<Ledger>, zero: u64, until: u64, mut log: Vec<str>) {
+    while true {
+        let sent = l.sent()
+        if sent != "" { for line in sent.split(", ") { log.push("${(l.p.now() - zero) / MS} $line") } }
+        let now = l.p.now()
+        if now >= until { return }
+        let next = std.num.min(std.num.max(l.p.deadline() ?? until, now), until)
+        l.p.advance(next - now)
+        if next == now && l.p.deadline() == .Some(now) { return }
+    }
+}
+
+test "the whole transport writes frames when upstream's does" {
+    provide { std.sys.Host } {
+        for (name, count) in [("playout", 16u64), ("playout_fuzz", 200)] {
+            let cases = items_of(field(std.json.decode<std.json.Value>(std.sys.Fs.read_text("testdata/live/$name.json")?)?, "cases"))
+            assert cases.len() == count
+            for c in cases {
+                let steps = items_of(field(c, "script"))
+                let first = word_at(steps[0], 0)
+                let params = TransportParams { audio_out_enabled: true, audio_out_skip_pacing: first == "skip_pacing" }
+                let l = line_of(.Server { host: "localhost", port: 1 }, WebsocketOptions {}, params, Ledger {})?
+                l.p.setup(pipecat.Setup { audio_out_sample_rate: 16_000 })
+                l.p.send_kind(.Start(pipecat.StartFrame { audio_out_sample_rate: 16_000 }))
+                l.hear(.WsOpen { op: 1, headers: [pipecat.Header { name: "Port", value: "1" }] })
+                if first != "disconnect" { l.hear(.WsOpen { op: 50 }) }
+                l.p.advance(100 * MS)
+                let _ = l.sent()
+                let zero = l.p.now()
+                let log: Vec<str> = []
+                for s in steps {
+                    if s.len() == 1 { continue }
+                    roll(mut l, zero, zero + whole(s, 0) * MS, mut log)
+                    l.p.send(scripted(s, zero), .Downstream)
+                }
+                roll(mut l, zero, zero + 60_000 * MS, mut log)
+                log.retain { x => !x.ends_with("close 1") }
+                // Upstream words these frames too, but sends them to nobody.
+                if first == "disconnect" {
+                    assert log.is_empty()
+                    continue
+                }
+                let want = ["${whole(w, 0)} ${word_at(w, 1)} ${whole(w, 2)} ${whole(w, 3)}" for w in items_of(field(c, "log"))]
+                assert "${field(c, "name").as_str() ?? ""}: ${std.text.join(log, "|")}" == "${field(c, "name").as_str() ?? ""}: ${std.text.join(want, "|")}"
+            }
+        }
+    }
+}
+
+test "a peer that goes before the pipeline starts is told about all the same" {
+    // Upstream's receive loop finds the end once it runs, after what came before it.
+    let l = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    l.p.setup(pipecat.Setup {})
+    l.hear(.WsText { op: 1, text: "early" })
+    l.hear(.WsClosed { op: 1, code: 1000, reason: "" })
+    assert l.events() == ""
+    l.p.send_kind(.Start(pipecat.StartFrame {}))
+    assert l.events() == "connected, disconnected"
+    assert l.out() == "StartFrame ClientConnectedFrame early"
+    // What a serializer raised has ended the loop already.
+    let m = accepted(both_ways(), WebsocketOptions {}, Words {})?
+    m.p.setup(pipecat.Setup {})
+    m.hear(.WsText { op: 1, text: "bad" })
+    m.hear(.WsClosed { op: 1, code: 1000, reason: "" })
+    m.p.send_kind(.Start(pipecat.StartFrame {}))
+    assert m.events() == "connected, serializer: cannot read that, disconnected"
+    // A client reads from when it has connected.
+    let c = line_of(.Client { uri: "ws://x" }, WebsocketOptions {}, both_ways(), Words {})?
+    c.p.setup(pipecat.Setup {})
+    c.hear(.WsOpen { op: 1 })
+    c.hear(.WsClosed { op: 1, code: 1000, reason: "" })
+    assert c.events() == "connected, disconnected"
+    c.p.send_kind(.Start(pipecat.StartFrame {}))
+    assert c.events() == ""
+}

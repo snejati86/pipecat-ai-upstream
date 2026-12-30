@@ -1,0 +1,256 @@
+/// Sessions with SageMaker endpoints: their framing, their errors and further tries. Ports test_sagemaker_bidi_client.py.
+namespace pipecat.aws
+
+priv const TOP: u64 = 1_000_000_000
+
+/// A service on an endpoint that refuses each session as `answer` says, until it is changed.
+priv struct Endpoint<P> {
+    p: pipecat.Pipeline<pipecat.Node<SageMaker<P>>>,
+    /// The status, name and body of a refusal, or `.None` to open the stream.
+    answer: Option<(u64, str, str)> = .None,
+    op: u64 = 0,
+    connects: u64 = 0,
+    sent: Vec<str> = [],
+}
+
+priv fn endpoint_options(attempts: u64) -> SageMakerOptions {
+    SageMakerOptions { endpoint_name: "endpoint", credentials: example_credentials("us-east-2", ""), max_connect_attempts: attempts, jitter: .Some(1.0) }
+}
+
+priv fn throttled_answer() -> Option<(u64, str, str)> { .Some((400, "ThrottlingException", "{}")) }
+
+priv fn Endpoint.start<P: pipecat.Processor>(move service: SageMaker<P>, move answer: Option<(u64, str, str)>) -> Endpoint<P> {
+    let e = Endpoint<P> { p: pipecat.Pipeline.new(pipecat.Node.new(move service)), answer: move answer }
+    e.p.set_time(TOP, EXAMPLE_TIME)
+    e.p.send_kind(.Start(pipecat.StartFrame { audio_in_sample_rate: 16000, audio_out_sample_rate: 16000 }))
+    e.settle()
+    e
+}
+
+/// Answer connects, and note what was sent, by its data type.
+priv fn Endpoint.settle<P: pipecat.Processor>(mut e: Endpoint<P>) {
+    while true {
+        let asked = e.p.take_io()
+        if asked.is_empty() { return }
+        for r in move asked {
+            match move r.command {
+                .WsConnect { op, url, headers, .. } => {
+                    e.connects += 1
+                    e.sent.push("connect $url ${pipecat.stt.header_value(headers, "x-amzn-sagemaker-model-invocation-path") ?? "-"}")
+                    if e.answer is .Some((status, id, body)) {
+                        let named = [pipecat.Header { name: "x-amzn-errortype", value: "${id}:http://internal" }]
+                        e.p.deliver(1, .WsRefused { op, status, headers: named.to_vec(), body: std.bytes.of_str(body) })
+                    } else {
+                        e.op = op
+                        e.p.deliver(1, .WsOpen { op, headers: [] })
+                    }
+                },
+                .WsSendBinary { data, .. } => {
+                    let outer = decode_message(data) catch { _ => EventMessage.new([], []) }
+                    if outer.payload.is_empty() { e.sent.push("last") } else {
+                        let m = decode_message(outer.payload) catch { _ => EventMessage.new([], []) }
+                        e.sent.push("${m.text("DataType")} ${if m.text("DataType") == "UTF8" { std.text.from_utf8_lossy(m.payload) } else { "${m.payload.len()}" }}")
+                    }
+                },
+                .Close(op) => e.sent.push(if op == e.op { "close" } else { "close another" }),
+                _ => e.sent.push("something else"),
+            }
+        }
+    }
+}
+
+priv fn Endpoint.after<P: pipecat.Processor>(mut e: Endpoint<P>, ms: u64) {
+    let left = ms
+    while left > 0 {
+        let step = std.num.min(left, 100)
+        e.p.advance(step * 1_000_000)
+        e.settle()
+        left -= step
+    }
+}
+
+priv fn Endpoint.hear<P: pipecat.Processor>(mut e: Endpoint<P>, move data: Vec<u8>) {
+    e.p.deliver(1, .WsBinary { op: e.op, data: move data })
+    e.settle()
+}
+
+priv fn Endpoint.errors<P: pipecat.Processor>(mut e: Endpoint<P>) -> Vec<str> { ["${x.category ?? .Unknown} ${x.error}".replace("ErrorCategory.", "") for f in e.p.take_up() if f.kind is .Error(x)] }
+
+priv fn from_container(data: str) -> Vec<u8> { payload_part(std.bytes.of_str(data), "").encode() }
+
+test "a failure is classified as upstream's" {
+    let cases: Vec<(u64, str, str)> = [
+        (400, "ThrottlingException", "RateLimit"), (429, "TooManyRequests", "RateLimit"), (503, "SomethingUnmodeled", "Server"), (0, "ServiceUnavailableError", "Server"),
+        (400, "ValidationError", "InvalidRequest"), (403, "InvalidSignatureException", "Connectivity"), (403, "UnrecognizedClientException", "Connectivity"),
+        (0, "InputValidationError", "InvalidRequest"), (424, "ModelError", "Server"), (400, "ModelError", "InvalidRequest"), (503, "ModelError", "Server"),
+        (0, "ThrottlingException", "RateLimit"), (0, "", "Unknown"),
+    ]
+    for (status, id, want) in cases {
+        let f = AwsFailure { id: id.clone(), status: if status == 0 { .None } else { .Some(status) } }
+        assert "$status $id ${sagemaker_category(f)}".replace("ErrorCategory.", "") == "$status $id $want"
+    }
+    assert sagemaker_category(AwsFailure { unreachable: true }) == .Connectivity
+}
+
+test "a throttled session is tried again" {
+    let e = Endpoint.start(nvidia_sagemaker_stt(endpoint_options(4)), throttled_answer())
+    e.after(499)
+    assert e.connects == 1
+    e.after(1)
+    assert e.connects == 2
+    e.after(999)
+    assert e.connects == 2
+    e.answer = .None
+    e.after(1)
+    assert e.connects == 3 && e.errors().is_empty() && e.p.stage.inner.service.session.core.usable
+    e.after(60_000)
+    assert e.connects == 3
+}
+
+test "the wait between tries is capped" {
+    let e = Endpoint.start(nvidia_sagemaker_stt(endpoint_options(5)), throttled_answer())
+    for ms in [500u64, 1000, 2000, 2000] {
+        let before = e.connects
+        e.after(ms - 1)
+        assert e.connects == before && e.errors().is_empty()
+        e.after(1)
+        assert e.connects == before + 1
+    }
+    assert e.errors() == [
+        "RateLimit Unknown error occurred: Failed to start SageMaker BiDi session: Unknown error for operation com.amazonaws.sagemakerruntimehttp2#InvokeEndpointWithBidirectionalStream - status: 400 - id: com.amazonaws.sagemakerruntimehttp2#ThrottlingException",
+    ]
+    e.after(60_000)
+    assert e.connects == 5
+}
+
+test "rejected credentials and requests are not tried again" {
+    let e = Endpoint.start(nvidia_sagemaker_stt(endpoint_options(4)), .Some((403, "InvalidSignatureException", "{}")))
+    e.after(10_000)
+    assert e.connects == 1
+    assert e.errors()[0][0..12] == "Connectivity"
+    let f = Endpoint.start(nvidia_sagemaker_stt(endpoint_options(4)), .Some((400, "InputValidationError", "{\"message\":\"bad input\"}")))
+    f.after(10_000)
+    assert f.connects == 1
+    assert f.errors() == ["InvalidRequest Unknown error occurred: Failed to start SageMaker BiDi session: bad input"]
+}
+
+test "recognition is unusable when its session never starts" {
+    let nova = Endpoint.start(deepgram_sagemaker_stt(DeepgramSageMakerOptions { sagemaker: endpoint_options(4) }), throttled_answer())
+    nova.after(3500)
+    assert nova.connects == 4 && nova.errors().len() == 1 && !nova.p.stage.inner.service.session.core.usable
+    let flux = Endpoint.start(deepgram_flux_sagemaker_stt(endpoint_options(4))?, throttled_answer())
+    flux.after(3500)
+    assert flux.connects == 4 && flux.errors().len() == 1 && !flux.p.stage.inner.service.session.core.usable
+    let nim = Endpoint.start(nvidia_sagemaker_stt(endpoint_options(4)), throttled_answer())
+    nim.after(3500)
+    assert nim.connects == 4 && nim.errors().len() == 1 && !nim.p.stage.inner.service.session.core.usable
+}
+
+test "speech is unusable when Aura's session never starts, and stays usable with the others" {
+    let aura = Endpoint.start(deepgram_sagemaker_tts(DeepgramSageMakerTtsOptions { sagemaker: endpoint_options(4) }), throttled_answer())
+    aura.after(3500)
+    assert aura.connects == 4 && aura.errors().len() == 1 && !aura.p.stage.inner.service.core.usable
+    let nim = Endpoint.start(nvidia_sagemaker_tts(NvidiaSageMakerTtsOptions { sagemaker: endpoint_options(4) }), throttled_answer())
+    nim.after(3500)
+    assert nim.connects == 4
+    assert nim.errors()[0][0..9] == "RateLimit"
+    nim.p.send_kind(.TTSSpeak(pipecat.TTSSpeakFrame { text: "hello" }))
+    nim.settle()
+    nim.after(3500)
+    assert nim.connects == 8 && nim.p.stage.inner.service.core.usable
+    let flux = Endpoint.start(deepgram_flux_sagemaker_tts(FluxSageMakerTtsOptions { sagemaker: endpoint_options(4) }), throttled_answer())
+    flux.after(3500)
+    flux.p.send_kind(.TTSSpeak(pipecat.TTSSpeakFrame { text: "hello" }))
+    flux.settle()
+    flux.after(3500)
+    assert flux.connects == 8 && flux.p.stage.inner.service.core.usable
+    let denied = Endpoint.start(nvidia_sagemaker_tts(NvidiaSageMakerTtsOptions { sagemaker: endpoint_options(4) }), .Some((403, "UnrecognizedClientException", "{}")))
+    assert denied.connects == 1
+    assert denied.errors()[0][0..12] == "Connectivity"
+    assert denied.p.stage.inner.service.core.usable
+}
+
+test "a session carries text and audio, and ends with a goodbye" {
+    let e = Endpoint.start(deepgram_sagemaker_stt(DeepgramSageMakerOptions { sagemaker: endpoint_options(4) }), .None)
+    assert e.sent == ["connect h2://runtime.sagemaker.us-east-2.amazonaws.com:8443/endpoints/endpoint/invocations-bidirectional-stream v1/listen"]
+    e.sent = []
+    e.p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: Vec.filled(320, 0u8), sample_rate: 16000, num_channels: 1 }))
+    let _ = e.p.take_down()
+    e.settle()
+    // Messages come cut anywhere.
+    let whole = from_container("{\"type\":\"Results\",\"is_final\":true,\"channel\":{\"alternatives\":[{\"transcript\":\"Hi.\"}]}}")
+    e.hear(whole.view_of()[0..50].to_vec())
+    assert e.p.take_down().is_empty()
+    e.hear(whole.view_of()[50..].to_vec())
+    assert [t.text.clone() for f in e.p.take_down() if f.kind is .Transcription(t)] == ["Hi."]
+    e.after(5000)
+    e.p.send_kind(.End(pipecat.EndFrame {}))
+    e.settle()
+    assert e.sent == ["BINARY 320", "UTF8 {\"type\":\"KeepAlive\"}", "UTF8 {\"type\":\"CloseStream\"}", "last", "close"]
+}
+
+test "audio from the container is told from its messages" {
+    let e = Endpoint.start(deepgram_sagemaker_tts(DeepgramSageMakerTtsOptions { sagemaker: endpoint_options(4) }), .None)
+    e.p.send_kind(.TTSSpeak(pipecat.TTSSpeakFrame { text: "hello" }))
+    e.settle()
+    // A brace alone does not make a message.
+    e.hear(from_container("{\u{0}"))
+    e.hear(from_container("{\"type\":\"Flushed\"}"))
+    assert [a.audio.len() for f in e.p.take_down() if f.kind is .TTSAudioRaw(a)] == [2]
+    assert e.sent[1..] == ["UTF8 {\"type\":\"Speak\",\"text\":\"hello \"}", "UTF8 {\"type\":\"Flush\"}"]
+}
+
+test "parts that name their type are taken by it" {
+    let e = Endpoint.start(deepgram_flux_sagemaker_tts(FluxSageMakerTtsOptions { sagemaker: endpoint_options(4) }), .None)
+    e.p.send_kind(.TTSSpeak(pipecat.TTSSpeakFrame { text: "hello" }))
+    e.settle()
+    e.hear(payload_part(std.bytes.of_str("{}"), "BINARY").encode())
+    e.hear(payload_part(std.bytes.of_str("oops"), "UTF8").encode())
+    e.hear(payload_part(std.bytes.of_str("{\"type\":\"SpeechMetadata\"}"), "UTF8").encode())
+    let down = e.p.take_down()
+    assert [a.audio.len() for f in down if f.kind is .TTSAudioRaw(a)] == [2]
+    assert down.any({ f => f.kind is .TTSStopped(_) }) && e.errors().is_empty()
+}
+
+test "a session that breaks says why" {
+    let model_error = EventMessage.new([(":message-type", "exception"), (":exception-type", "modelError"), (":content-type", "application/json")], std.bytes.of_str("{\"message\":\"overloaded\",\"OriginalStatusCode\":503}"))
+    let e = Endpoint.start(nvidia_sagemaker_stt(endpoint_options(4)), .None)
+    e.hear(model_error.encode())
+    assert e.errors() == ["Server Unknown error occurred: overloaded"]
+    // A damaged message, a connection that is lost, and an end within a message.
+    let ends: Vec<pipecat.IoEvent> = [
+        .WsBinary { op: 0, data: Vec.filled(32, 7u8) }, .WsClosed { op: 0, code: 1006, reason: "reset" }, .WsClosed { op: 0, code: 1000, reason: "" },
+    ]
+    let found: Vec<str> = []
+    for i in 0..ends.len() {
+        let f = Endpoint.start(nvidia_sagemaker_stt(endpoint_options(4)), .None)
+        let op = f.op
+        f.hear(from_container("{}").view_of()[0..20].to_vec())
+        match ends[i] {
+            .WsBinary { data, .. } => {
+                f.hear(from_container("{}").view_of()[20..].to_vec())
+                f.hear(data.clone())
+            },
+            .WsClosed { code, reason, .. } => f.p.deliver(1, .WsClosed { op, code, reason: reason.clone() }),
+            _ => {},
+        }
+        f.settle()
+        found.append_move(f.errors())
+    }
+    assert found.len() == 3
+    assert found[1] == "Connectivity Unknown error occurred: reset"
+    assert found[2] == "Unknown Unknown error occurred: Failed to read from stream."
+}
+
+test "a session is not started without keys" {
+    let e = Endpoint.start(nvidia_sagemaker_stt(SageMakerOptions { endpoint_name: "endpoint" }), .None)
+    assert e.connects == 0
+    assert e.errors() == ["Unknown Unknown error occurred: Failed to start SageMaker BiDi session: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required"]
+}
+
+test "a session that is given up while it waits is not tried again" {
+    let e = Endpoint.start(nvidia_sagemaker_tts(NvidiaSageMakerTtsOptions { sagemaker: endpoint_options(4) }), throttled_answer())
+    e.p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    e.after(10_000)
+    assert e.connects == 1 && e.errors().is_empty()
+}

@@ -1,0 +1,177 @@
+/// The WebSocket protocol of Azure's speech services, which upstream leaves to Microsoft's Speech SDK. Nothing of upstream's
+/// is ported here. Two sources say what goes over the wire: Microsoft's own JavaScript SDK, which is open
+/// (`microsoft-cognitiveservices-speech-sdk` 1.53, `common.speech/`), and the Python SDK upstream uses
+/// (`azure-cognitiveservices-speech` 1.53.2), recorded against a server of our own by `tools/oracle/azure_wire.py`.
+///
+/// A message is a few headers and a body. Text messages divide them by an empty line, binary ones start with
+/// the headers' length in two bytes.
+namespace pipecat.azure
+
+/// Where a speech resource is, and its key.
+pub struct AzureSpeechResource {
+    pub api_key: str = "",
+    /// As "eastus". Not used if there is a `private_endpoint`.
+    pub azure_region: Option<str> = .None,
+    /// The resource's own address, as "https://my-resource.cognitiveservices.azure.com/".
+    pub private_endpoint: Option<str> = .None,
+}
+
+/// Why a service cannot reach any resource. Ports the check in upstream's constructors.
+fn AzureSpeechResource.fault(r: AzureSpeechResource) -> Option<str> {
+    if (r.azure_region ?? "") == "" && (r.private_endpoint ?? "") == "" { .Some("Either 'region' or 'private_endpoint' must be provided.") } else { .None }
+}
+
+/// The domain a region's services are in. As the SDK's `getHostSuffix`.
+priv fn region_domain(place: str) -> str {
+    let r = place.lower()
+    if r.starts_with("china") { "azure.cn" } else if r.starts_with("usgov") { "azure.us" } else { "microsoft.com" }
+}
+
+/// The address of `service`, "stt" or "tts": a private endpoint that names a path is taken as it is, any other gets `path`.
+fn AzureSpeechResource.url(r: AzureSpeechResource, secure: str, plain: str, service: str, path: str) -> str {
+    let endpoint = r.private_endpoint ?? ""
+    if endpoint == "" {
+        let place = r.azure_region ?? ""
+        return "$secure://$place.$service.speech.${region_domain(place)}$path"
+    }
+    let cut = std.text.find(endpoint, "://") catch { NotFound => return "$secure://$endpoint" }
+    let scheme = endpoint[0..cut].lower()
+    let rest = endpoint[cut + 3..]
+    let start = if scheme == "http" || scheme == "ws" { plain } else { secure }
+    let slash = std.text.find(rest, "/") catch { NotFound => rest.len() }
+    if slash + 1 >= rest.len() { "$start://${rest[0..slash]}/$service$path" } else { "$start://$rest" }
+}
+
+/// Where the services take text or audio over a WebSocket.
+fn AzureSpeechResource.socket_url(r: AzureSpeechResource, service: str) -> str {
+    let path = if service == "stt" { "/speech/universal/v2" } else { "/cognitiveservices/websocket/v1" }
+    r.url("wss", "ws", service, if (r.private_endpoint ?? "") == "" { "/$service$path" } else { path })
+}
+
+/// An id for a connection or a request: 32 hexadecimal digits.
+priv fn hex_id(mut rng: std.rand.Rng) -> str { "${std.text.fmt_hex_u64(rng.next(), 16)}${std.text.fmt_hex_u64(rng.next(), 16)}" }
+
+/// Numbers to make ids of, different for each processor.
+priv fn id_source(mut ctx: pipecat.Ctx) -> std.rand.Rng {
+    std.rand.seeded(std.rand.splitmix_mix(ctx.now()) ^ std.rand.splitmix_mix(ctx.wall_time_ms()) ^ ctx.next_id())
+}
+
+priv fn socket_headers(r: AzureSpeechResource, mut ids: std.rand.Rng) -> Vec<pipecat.Header> {
+    [
+        pipecat.Header { name: "Ocp-Apim-Subscription-Key", value: r.api_key.clone() },
+        pipecat.Header { name: "X-ConnectionId", value: hex_id(mut ids) },
+    ]
+}
+
+priv fn timestamp(ctx: pipecat.Ctx) -> str { pipecat.stt.iso_time(ctx).replace("+00:00", "Z") }
+
+/// A text message. Without a request id it is about the connection.
+priv fn speech_text(path: str, content_type: str, request_id: str, body: str, ctx: pipecat.Ctx) -> str {
+    let head = "X-Timestamp:${timestamp(ctx)}\r\nPath:$path\r\n"
+    if content_type != "" { head.push("Content-Type:$content_type\r\n") }
+    if request_id != "" { head.push("X-RequestId:$request_id\r\n") }
+    "$head\r\n$body"
+}
+
+/// A binary message with audio. An empty body ends the audio.
+priv fn speech_audio(content_type: str, request_id: str, stream_id: u64, body: [u8], ctx: pipecat.Ctx) -> Vec<u8> {
+    let head = "X-Timestamp:${timestamp(ctx)}\r\nPath:audio\r\n"
+    if content_type != "" { head.push("Content-Type:$content_type\r\n") }
+    head.push("X-RequestId:$request_id\r\nX-StreamId:$stream_id\r\n")
+    let out: Vec<u8> = [(head.len() >> 8).to_u8(), (head.len() & 255).to_u8()]
+    out.append_move(std.bytes.of_str(head))
+    out.push_bytes(body)
+    out
+}
+
+/// What describes the client to the server. The service knows its clients by `name`, so it is the SDK's.
+priv fn speech_config(audio_rate: Option<u64>) -> str {
+    let context: Vec<(str, std.json.Value)> = [("system", pipecat.context.object_value([
+        ("name", .Str("SpeechSDK")), ("version", .Str("1.53.2")), ("build", .Str("Blood")), ("lang", .Str("Blood")),
+    ]))]
+    if audio_rate is .Some(rate) {
+        let source = pipecat.context.object_value([
+            ("type", .Str("Stream")), ("model", .Str("")), ("samplerate", .Str("$rate")), ("bitspersample", .Str("16")), ("channelcount", .Str("1")),
+        ])
+        context.push(("audio", pipecat.context.object_value([("source", move source)])))
+    }
+    pipecat.context.object_value([("context", pipecat.context.object_value(move context))]).encode()
+}
+
+/// A message from the server.
+struct SpeechMessage {
+    /// In lower case.
+    path: str = "",
+    request_id: str = "",
+    body: Vec<u8> = [],
+}
+
+priv fn SpeechMessage.read_head(mut m: SpeechMessage, head: str) {
+    for line in std.text.split(head, "\r\n") {
+        let colon = std.text.find(line, ":") catch { NotFound => continue }
+        let value = pipecat.text.strip(line[colon + 1..]).to_owned()
+        match line[0..colon].lower() {
+            "path" => m.path = value.lower(),
+            "x-requestid" => m.request_id = move value,
+            _ => {}
+        }
+    }
+}
+
+priv fn read_speech_text(text: str) -> SpeechMessage {
+    let m = SpeechMessage {}
+    let cut = std.text.find(text, "\r\n\r\n") catch { NotFound => text.len() }
+    m.read_head(text[0..cut])
+    if cut < text.len() { m.body = std.bytes.of_str(text[cut + 4..]) }
+    m
+}
+
+priv fn read_speech_binary(data: Vec<u8>) -> SpeechMessage {
+    let m = SpeechMessage {}
+    if data.len() < 2 { return m }
+    let end = std.num.min(data.len(), 2 + data[0].to_u64() * 256 + data[1].to_u64())
+    m.read_head(std.text.from_utf8_lossy(data[2..end]))
+    m.body.push_bytes(data[end..])
+    m
+}
+
+fn SpeechMessage.content(m: SpeechMessage) -> std.json.Value {
+    std.json.Value.parse(std.text.from_utf8_lossy(m.body)) catch { std.json.Bad { .. } => .Null }
+}
+
+/// The SDK's units of time: 100 ns.
+priv const TICKS_PER_SEC: f64 = 10_000_000.0
+
+/// What the SDK says of a refused handshake to `url` with the connection id `session`.
+priv fn refusal_text(status: u64, headers: Vec<pipecat.Header>, body: Vec<u8>, url: str, session: str) -> str {
+    let kind = ""
+    for h in headers { if h.name.lower() == "content-type" { kind = "Content-Type: ${h.value}\n" } }
+    let reason = match status { 400 => " Bad Request", 404 => " Not Found", 500 => " Internal Server Error", 502 => " Bad Gateway", 504 => " Gateway Timeout", _ => "" }
+    let detail = "Failed with HTTP $status$reason\n$url\nX-ConnectionId: $session\n$kind${std.text.from_utf8_lossy(body)}"
+    match status {
+        400 => "WebSocket upgrade failed: Bad request (400). Error details: $detail Please verify the provided subscription details and language information.",
+        401 | 403 => "WebSocket upgrade failed: Authentication error ($status). Please check subscription information and region name.",
+        404 => "WebSocket upgrade failed: Internal service error (404). Error Details: $detail Please check request details.",
+        429 => "WebSocket upgrade failed: Too many requests (429). Please check subscription information and region name.",
+        503 => "WebSocket upgrade failed: Service unavailable (503). Please try the request again.",
+        _ => if status >= 500 {
+            "WebSocket upgrade failed: Internal service error ($status). Error Details: $detail Please check request details."
+        } else { "WebSocket upgrade failed: Unspecified connection error ($status)." },
+    }
+}
+
+/// Whether the SDK gives up at once on a refusal rather than trying again.
+priv fn is_final_refusal(status: u64) -> bool { status == 400 || status == 401 || status == 403 }
+
+/// Whether the SDK gives up at once when the service closes a connection: the request was wrong, and stays so.
+priv fn is_final_close(code: u64) -> bool { code == 1002 || code == 1007 }
+
+/// What the SDK says of a connection that ended.
+priv fn closed_text(code: u64, reason: str) -> str {
+    if code == 1006 { "WebSocket operation failed. Internal error: 3. Error details: WS_ERROR_UNDERLYING_IO_ERROR" } else {
+        "Connection was closed by the remote host. Error code: $code. Error details: $reason"
+    }
+}
+
+/// What the SDK says of a connection that was not made.
+priv fn unreachable_text(message: str) -> str { "Connection failed (no connection to the remote host). Internal error: 1. Error details: $message" }

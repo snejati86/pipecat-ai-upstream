@@ -1,0 +1,673 @@
+/// A WebSocket that reconnects itself. Ports `WebsocketService` as a state machine over
+/// `IoCommand.Ws*`, so any service holding one connection to a provider can use it.
+///
+/// The owner feeds it `on_io` and `on_timer`, and acts on the `LinkEvent`s they return in order.
+/// The link never builds a request itself: it answers `Dial` whenever it wants a connection, and
+/// the owner calls `dial` with the endpoint for its current settings.
+///
+/// The live driver limits how long closing and sending may take, and reports a server that stopped
+/// reading as `WsClosed`. The link itself limits the handshake.
+namespace pipecat.stt
+
+/// Where to connect.
+pub struct WsEndpoint {
+    pub url: str = "",
+    pub headers: Vec<pipecat.Header> = [],
+    pub protocol: Option<str> = .None,
+    /// See `pipecat.IoCommand.WsConnect`.
+    pub max_message: Option<u64> = .None,
+}
+
+/// Upstream's defaults.
+pub struct WsLinkOptions {
+    /// Seconds to wait after the first failed reconnection attempt. It doubles after each later one.
+    pub backoff_min: f64 = 0.5,
+    pub backoff_max: f64 = 10.0,
+    /// Whether a connection that ends is reopened. If not, it is reported and the link goes down.
+    pub reconnect_on_error: bool = true,
+    /// Whether a failed first connect goes on to the reconnect attempts. A service that connects on
+    /// demand turns it off, and calls `connect` again when it next has work.
+    pub retry_first: bool = true,
+    /// Whether a server's normal close ends the link rather than reopening it.
+    pub normal_close_ends: bool = false,
+    /// What comes before the reason when a lost connection is reported. `.None` says it as
+    /// `WebsocketService` does.
+    pub lost_prefix: Option<str> = .None,
+    /// Whether close codes come from `loss_code`, for a transport that knows the error of a lost connection. The loss is
+    /// then reported with that category, in the words of the close reason alone, after `lost_prefix`.
+    pub coded_losses: bool = false,
+    /// The error a failed handshake raises, for a service that connects through a provider's SDK.
+    /// Reconnecting then reports each failed attempt in these words, and failed handshakes hold
+    /// nothing back, as only upstream's own connecting counts them.
+    pub sdk_error: Option<SdkRefusal> = .None,
+    /// Whether a failed reconnection is reported with its reason, for a service whose own connecting raises it. The others
+    /// only find that there is no connection.
+    pub tells_reason: bool = false,
+    /// Seconds to wait for `confirm` after the handshake, for a server that confirms a connection.
+    pub confirm_timeout: Option<f64> = .None,
+    /// Whether the server has to accept the session before the connection counts as open. Until then
+    /// the link is greeting: messages pass both ways, and the owner calls `accept` or `refuse`.
+    pub greets: bool = false,
+    /// Seconds the server has for that. `.None` waits for as long as it takes.
+    pub greeting_timeout: Option<f64> = .None,
+    /// Whether a service that lost its connection connects when it next has audio to send.
+    pub on_demand: bool = false,
+    /// Text messages sent before the link closes an open connection.
+    pub farewell: Vec<str> = [],
+    /// Seconds the first handshake may take. Its server may still be starting up.
+    pub open_timeout: f64 = 10.0,
+    /// Seconds a handshake may take while reconnecting.
+    pub reconnect_open_timeout: f64 = 5.0,
+    pub max_retries: u64 = 5,
+    /// A 401 or a 403 can pass, as for an address that is signed for a moment. The service then stays usable.
+    pub forbidden_can_pass: bool = false,
+    /// Failed handshakes in a row after which the link gives up: a first connect, then the retries.
+    pub max_connect_failures: u64 = 6,
+    /// Whether they are counted at all, and hold back the next one. Not for a transport that spaces out tries itself.
+    pub holds_back: bool = true,
+    /// The longest wait a refused handshake's `Retry-After` gets.
+    pub max_retry_after: f64 = 30.0,
+    /// How long a connection must last to count as stable.
+    pub min_stable: f64 = 5.0,
+    pub max_quick_failures: u64 = 3,
+    /// How far into its range each jitter falls, from 0 to 1. `.None` draws it at random.
+    pub jitter: Option<f64> = .None,
+    /// The number the connections' `op`s come after, for an owner that starts other I/O too and must tell it apart.
+    pub ops_after: u64 = 0,
+}
+
+/// Close codes that name the category of a lost connection: this, and its place in `LOSSES`.
+priv const LOST: u64 = 4000
+priv const LOSSES: [pipecat.ErrorCategory; 5] = [.Unknown, .RateLimit, .Server, .Connectivity, .InvalidRequest]
+
+fn loss_category(code: u64) -> pipecat.ErrorCategory { if code >= LOST && code - LOST < LOSSES.len() { LOSSES[code - LOST] } else { .Unknown } }
+
+/// The close code for a connection lost to an error of category `c`. One that is not in `LOSSES` counts as unknown.
+fn loss_code(c: pipecat.ErrorCategory) -> u64 {
+    for i in 0..LOSSES.len() { if LOSSES[i] == c { return LOST + i } }
+    LOST
+}
+
+/// What a provider's SDK says when the server refuses the handshake, with `{status}` for its status.
+pub struct SdkRefusal {
+    /// For status 401.
+    pub unauthorized: str,
+    pub other: str,
+}
+
+priv fn SdkRefusal.text(r: SdkRefusal, status: u64) -> str {
+    (if status == 401 { r.unauthorized.clone() } else { r.other.clone() }).replace("{status}", "$status")
+}
+
+/// The answer to a refused handshake.
+priv struct Refusal { status: u64, headers: Vec<pipecat.Header>, body: str }
+
+/// A handshake that did not succeed.
+pub struct ConnectError {
+    pub message: str = "",
+    /// The HTTP status of a refusal.
+    pub status: Option<u64> = .None,
+    /// The headers of a refusal.
+    pub headers: Vec<pipecat.Header> = [],
+    /// The body of a refusal.
+    pub body: str = "",
+    pub category: pipecat.ErrorCategory = .Connectivity,
+    /// No handshake was made: earlier failures still hold it back.
+    pub deferred: bool = false,
+    /// The handshake itself succeeded, but the server then did not accept the session.
+    pub ungreeted: bool = false,
+}
+
+/// What the owner acts on.
+pub enum LinkEvent {
+    /// Call `dial` now.
+    Dial,
+    /// The handshake succeeded, and the server has yet to accept the session.
+    Greeting,
+    /// The handshake succeeded, with these response headers.
+    Opened { headers: Vec<pipecat.Header> },
+    Text { text: str },
+    Binary { data: Vec<u8> },
+    ConnectFailed { error: ConnectError },
+    /// The open connection ended without the owner asking. It comes before any error about it.
+    Dropped { message: str },
+    /// Something to report. A permanent error leaves the service unusable.
+    Error { message: str, category: pipecat.ErrorCategory, permanent: bool },
+    /// The link went down and stays down until the next `connect`.
+    Stopped,
+}
+
+/// Nanoseconds in `secs`, which must not be negative.
+pub fn nanos(secs: f64) -> u64 { std.f64.round_ties_even(secs * 1.0e9).to_u64() }
+
+/// Seconds in `ns`.
+pub fn seconds(ns: u64) -> f64 { ns.to_f64() / 1.0e9 }
+
+/// The wait after `attempt` failures, from 1. Ports `exponential_backoff_time`.
+pub fn exponential_backoff(attempt: u64, min_wait: f64, max_wait: f64, multiplier: f64) -> f64 {
+    let grown = std.f64.exp2(attempt.to_f64() - 1.0) * multiplier
+    std.f64.max(min_wait, std.f64.min(grown, max_wait))
+}
+
+/// Spots a server that accepts connections and ends each at once. Ports `QuickFailureTracker`.
+@derive(Copy) pub struct QuickFailureTracker { pub min_stable: f64 = 5.0, pub max_failures: u64 = 3, pub count: u64 = 0 }
+
+/// Record a connection that lasted `duration` seconds. True when it is time to give up.
+pub fn QuickFailureTracker.record(mut t: QuickFailureTracker, duration: f64) -> bool {
+    if duration >= t.min_stable {
+        t.count = 0
+        return false
+    }
+    t.count += 1
+    t.count >= t.max_failures
+}
+
+/// A number from 0 to 1 that differs between sessions.
+fn random_unit(ctx: pipecat.Ctx, salt: u64) -> f64 {
+    let rng = std.rand.seeded(std.rand.splitmix_mix(ctx.now() ^ salt) ^ ctx.wall_time_ms())
+    rng.unit()
+}
+
+/// Ports `classify_http_status_code`.
+pub fn classify_http_status(status: u64) -> pipecat.ErrorCategory {
+    match status {
+        400 | 404 | 422 => .InvalidRequest,
+        401 => .Authentication,
+        402 => .Quota,
+        403 => .Authorization,
+        429 => .RateLimit,
+        _ => if status >= 500 && status < 600 { .Server } else { .Unknown },
+    }
+}
+
+/// The value of the first header called `name`, in any case.
+pub fn header_value(headers: Vec<pipecat.Header>, name: str) -> Option<str> {
+    let want = std.text.lower(name)
+    for h in headers {
+        if std.text.lower(h.name) == want { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// The seconds a `Retry-After` header asks for. A date is ignored, as upstream ignores it.
+pub fn retry_after(headers: Vec<pipecat.Header>) -> Option<f64> {
+    let .Some(raw) = header_value(headers, "retry-after") else { return .None }
+    let text = std.text.trim(raw)
+    if text == "" || std.text.find_byte_from(text, 0, { b => b < 48 || b > 57 }).is_some() { return .None }
+    .Some(std.num.parse_f64(text) catch { std.Malformed { .. } => return .None })
+}
+
+/// A close code as the `websockets` library describes it.
+pub fn close_text(code: u64, reason: str) -> str {
+    let explanation = match code {
+        1000 => "OK",
+        1001 => "going away",
+        1002 => "protocol error",
+        1003 => "unsupported data",
+        1005 => "no status received [internal]",
+        1006 => "abnormal closure [internal]",
+        1007 => "invalid frame payload data",
+        1008 => "policy violation",
+        1009 => "message too big",
+        1010 => "mandatory extension",
+        1011 => "internal error",
+        1012 => "service restart",
+        1013 => "try again later",
+        1014 => "bad gateway",
+        1015 => "TLS handshake failure [internal]",
+        _ => if code >= 3000 && code < 4000 { "registered" } else if code >= 4000 && code < 5000 { "private use" } else { "unknown" },
+    }
+    if reason == "" { "$code ($explanation)" } else { "$code ($explanation) $reason" }
+}
+
+@derive(Copy) priv enum LinkPhase {
+    Down,
+    /// Waiting to reconnect.
+    Waiting { until: u64 },
+    /// A `Dial` is out, or its handshake is.
+    Dialing { until: u64 },
+    /// The socket is open, and the server has yet to accept the session.
+    Greeting { until: Option<u64> },
+    Open,
+}
+
+pub struct WsLink {
+    /// Names the service in messages.
+    pub name: str,
+    pub options: WsLinkOptions,
+    /// The headers of the server's answer to the latest handshake of a link that `greets`.
+    pub opening: Vec<pipecat.Header>,
+    /// How long the server asked to wait before connecting again.
+    priv pause: u64,
+    priv phase: LinkPhase,
+    priv op: u64,
+    /// The reconnection attempt under way, or 0 for a first connect.
+    priv attempt: u64,
+    priv quick: QuickFailureTracker,
+    /// When the latest connection was made.
+    priv connected_at: u64,
+    priv confirm_by: Option<u64>,
+    /// How the server closed the latest connection, if it did.
+    priv closed: Option<(u64, str)>,
+    /// The category of the latest loss.
+    priv loss: pipecat.ErrorCategory,
+    /// Failed handshakes in a row, and the time before which no other starts.
+    priv handshake_failures: u64,
+    priv not_before: u64,
+}
+
+pub fn WsLink.new(move name: str, move options: WsLinkOptions) -> WsLink {
+    let quick = QuickFailureTracker { min_stable: options.min_stable, max_failures: options.max_quick_failures }
+    let first = options.ops_after
+    WsLink {
+        opening: [], pause: 0,
+        name: move name, options: move options, phase: .Down, op: first, attempt: 0, quick: move quick,
+        connected_at: 0, confirm_by: .None, closed: .None, loss: .Unknown, handshake_failures: 0, not_before: 0,
+    }
+}
+
+/// Whether messages can be sent.
+pub fn WsLink.is_open(l: WsLink) -> bool { l.phase is .Open }
+
+/// Whether the server has yet to accept the session of an open socket.
+pub fn WsLink.is_greeting(l: WsLink) -> bool { l.phase is .Greeting { .. } }
+
+/// Whether the link is restoring a lost connection.
+pub fn WsLink.is_retrying(l: WsLink) -> bool { l.attempt > 0 }
+
+/// The code and reason the server closed the latest connection with, or `.None` when it is open or
+/// was lost some other way.
+pub fn WsLink.close_code(l: WsLink) -> Option<(u64, str)> { l.closed.clone() }
+
+/// Whether the link is neither open nor trying to be.
+pub fn WsLink.is_down(l: WsLink) -> bool { l.phase is .Down }
+
+/// The connection's `op` in I/O commands and events. It changes with every dial.
+pub fn WsLink.op(l: WsLink) -> u64 { l.op }
+
+/// Give the open connection a new `op`, for an owner that replaces its socket without the link
+/// noticing. The owner dials that `op` itself, and the link goes on as if nothing happened.
+pub fn WsLink.replace_socket(mut l: WsLink) -> u64 {
+    l.op += 1
+    l.op
+}
+
+/// Whether failed handshakes hold back a new one. A service that connects on demand can check
+/// this to skip connecting quietly. Ports `_connect_held_back`.
+pub fn WsLink.held_back(l: WsLink, now: u64, usable: bool) -> bool {
+    if l.handshake_failures >= l.options.max_connect_failures { !usable } else { l.not_before > now }
+}
+
+/// Open the connection, unless it is open or on its way. Ports `_connect`.
+pub fn WsLink.connect(mut l: WsLink, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    if !l.is_down() { return [] }
+    l.quick.count = 0
+    l.attempt = 0
+    l.pause = 0
+    let refused = ""
+    if l.handshake_failures >= l.options.max_connect_failures {
+        if usable {
+            // Made usable again since giving up, so the attempts start over.
+            l.handshake_failures = 0
+            l.not_before = 0
+        } else {
+            refused = "${l.name} not connecting: gave up after ${l.handshake_failures} failed attempts"
+        }
+    } else if l.not_before > ctx.now() {
+        let remaining = std.text.fmt_f64_fixed(seconds(l.not_before - ctx.now()), 1)
+        refused = "${l.name} not connecting for another ${remaining}s after ${l.handshake_failures} failed attempts"
+    }
+    if refused == "" {
+        l.phase = .Dialing(ctx.now() + nanos(l.options.open_timeout))
+        return [.Dial]
+    }
+    let out: Vec<LinkEvent> = [.ConnectFailed(ConnectError { message: move refused, deferred: true })]
+    l.first_failed(usable, mut out, mut ctx)
+    out
+}
+
+/// Replace the connection, if there is one, starting with the first reconnection attempt. For a service that
+/// reconnects when it next has work. An unusable service gets `Stopped`, and keeps what it has. Ports `_try_reconnect`.
+pub fn WsLink.reconnect(mut l: WsLink, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    if !usable { return [.Stopped] }
+    l.hang_up(mut ctx)
+    if l.handshake_failures >= l.options.max_connect_failures {
+        // Made usable again since giving up, so the attempts start over.
+        l.handshake_failures = 0
+        l.not_before = 0
+    }
+    let out: Vec<LinkEvent> = []
+    l.attempt = 1
+    l.redial(ctx.now(), mut out, mut ctx)
+    out
+}
+
+/// Answer a `Dial`.
+pub fn WsLink.dial(mut l: WsLink, move endpoint: WsEndpoint, mut ctx: pipecat.Ctx) {
+    let wait = if l.attempt == 0 { l.options.open_timeout } else { l.options.reconnect_open_timeout }
+    l.op += 1
+    l.phase = .Dialing(ctx.now() + nanos(wait))
+    let WsEndpoint { url, headers, protocol, max_message } = move endpoint
+    ctx.start_io(.WsConnect { op: l.op, url: move url, headers: move headers, protocol: move protocol, max_message })
+}
+
+/// Close the connection and stop trying. The owner asked, so no event reports it.
+pub fn WsLink.disconnect(mut l: WsLink, mut ctx: pipecat.Ctx) {
+    l.hang_up(mut ctx)
+    l.phase = .Down
+    l.attempt = 0
+}
+
+/// Close the socket, saying goodbye on an open one.
+priv fn WsLink.hang_up(mut l: WsLink, mut ctx: pipecat.Ctx) {
+    if l.phase is .Open {
+        for text in l.options.farewell { ctx.start_io(.WsSendText { op: l.op, text: text.clone() }) }
+        ctx.start_io(.Close(l.op))
+    } else if l.phase is .Dialing { .. } | .Greeting { .. } {
+        ctx.start_io(.Close(l.op))
+    }
+    l.confirm_by = .None
+}
+
+/// Send a text message. False, and nothing sent, unless the connection is open or greeting.
+pub fn WsLink.send_text(l: WsLink, move text: str, mut ctx: pipecat.Ctx) -> bool {
+    if !l.is_open() && !l.is_greeting() { return false }
+    ctx.start_io(.WsSendText { op: l.op, text: move text })
+    true
+}
+
+/// Send a binary message. False, and nothing sent, unless the connection is open.
+pub fn WsLink.send_binary(l: WsLink, move data: Vec<u8>, mut ctx: pipecat.Ctx) -> bool {
+    if !l.is_open() { return false }
+    ctx.start_io(.WsSendBinary { op: l.op, data: move data })
+    true
+}
+
+/// The server confirmed the connection, for a link with a `confirm_timeout`.
+pub fn WsLink.confirm(mut l: WsLink) { l.confirm_by = .None }
+
+/// Once this connection is lost, wait `secs` seconds before the first attempt to restore it, as its server asked.
+/// It waits `max_retry_after` at most.
+pub fn WsLink.pause_reconnect(mut l: WsLink, secs: f64) { l.pause = nanos(std.f64.min(std.f64.max(secs, 0.0), l.options.max_retry_after)) }
+
+/// Whether the open connection still awaits `confirm`.
+pub fn WsLink.is_unconfirmed(l: WsLink) -> bool { l.confirm_by.is_some() }
+
+/// The server accepted the session of a greeting link.
+pub fn WsLink.accept(mut l: WsLink, ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    if !l.is_greeting() { return [] }
+    l.phase = .Open
+    l.attempt = 0
+    l.connected_at = ctx.now()
+    if l.options.confirm_timeout is .Some(t) { l.confirm_by = .Some(ctx.now() + nanos(t)) }
+    [.Opened([])]
+}
+
+/// The server refused the session of a greeting link. The owner has reported that.
+pub fn WsLink.refuse(mut l: WsLink, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    if !l.is_greeting() { return [] }
+    l.hang_up(mut ctx)
+    let out: Vec<LinkEvent> = []
+    l.unverified(usable, mut out, mut ctx)
+    out
+}
+
+/// A greeting link got no answer. The handshake itself succeeded, so it does not count as failed.
+priv fn WsLink.ungreeted(mut l: WsLink, move text: str, usable: bool, mut ctx: pipecat.Ctx, category: pipecat.ErrorCategory = .Unknown) -> Vec<LinkEvent> {
+    let out: Vec<LinkEvent> = [.ConnectFailed(ConnectError { message: move text, category, ungreeted: true })]
+    l.unverified(usable, mut out, mut ctx)
+    out
+}
+
+/// Stop trying to restore the connection, as the service can no longer be given work.
+pub fn WsLink.abandon(mut l: WsLink) {
+    l.phase = .Down
+    l.attempt = 0
+}
+
+/// Drop the open connection because handling one of its messages failed, and reconnect.
+pub fn WsLink.fail(mut l: WsLink, message: str, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    if !l.is_open() { return [] }
+    let out: Vec<LinkEvent> = []
+    l.hang_up(mut ctx)
+    l.dropped("${l.name} error receiving messages: $message", usable, mut out, mut ctx)
+    out
+}
+
+/// Report that the open connection ended, then reconnect.
+priv fn WsLink.dropped(mut l: WsLink, message: str, usable: bool, mut out: Vec<LinkEvent>, mut ctx: pipecat.Ctx) {
+    l.confirm_by = .None
+    out.push(.Dropped(message.clone()))
+    l.lost(message, usable, mut out, mut ctx)
+}
+
+/// Decide what follows a connection that ended or never came. Ports `_maybe_try_reconnect`.
+priv fn WsLink.lost(mut l: WsLink, message: str, usable: bool, mut out: Vec<LinkEvent>, mut ctx: pipecat.Ctx) {
+    l.phase = .Down
+    l.attempt = 0
+    if l.quick.record(seconds(ctx.now() - l.connected_at)) {
+        out.push(.Error {
+            message: "${l.name} connection failed ${l.quick.max_failures} times immediately after connecting",
+            category: .Unknown, permanent: true,
+        })
+        out.push(.Stopped)
+        return
+    }
+    if !l.options.reconnect_on_error {
+        out.push(.Error { message: message.clone(), category: l.loss, permanent: false })
+        out.push(.Stopped)
+        return
+    }
+    if !usable {
+        out.push(.Stopped)
+        return
+    }
+    l.attempt = 1
+    l.redial(ctx.now() + std.mem.replace(mut l.pause, 0), mut out, mut ctx)
+}
+
+/// Dial at `at`, or once a refused handshake's wait has passed.
+priv fn WsLink.redial(mut l: WsLink, at: u64, mut out: Vec<LinkEvent>, mut ctx: pipecat.Ctx) {
+    let until = std.num.max(at, l.not_before)
+    if until > ctx.now() {
+        l.phase = .Waiting(until)
+        return
+    }
+    l.phase = .Dialing(ctx.now() + nanos(l.options.reconnect_open_timeout))
+    out.push(.Dial)
+}
+
+/// A first connect failed. Its receive loop finds no connection, which counts as one that ended at once.
+priv fn WsLink.first_failed(mut l: WsLink, usable: bool, mut out: Vec<LinkEvent>, mut ctx: pipecat.Ctx) {
+    if l.options.retry_first {
+        l.connected_at = ctx.now()
+        l.lost("${l.name} error receiving messages: Websocket not connected", usable, mut out, mut ctx)
+    } else {
+        l.phase = .Down
+        out.push(.Stopped)
+    }
+}
+
+priv fn WsLink.backoff(l: WsLink, failures: u64) -> f64 {
+    exponential_backoff(failures, l.options.backoff_min, l.options.backoff_max, l.options.backoff_min)
+}
+
+/// Count a failed handshake, report it, and decide what follows. Ports `_record_connect_failure`
+/// and the failure path of `_try_reconnect`. `refusal` is the server's status and headers, if it answered.
+priv fn WsLink.handshake_failed(
+    mut l: WsLink, move text: str, move refusal: Option<Refusal>, usable: bool, mut ctx: pipecat.Ctx,
+) -> Vec<LinkEvent> {
+    let out: Vec<LinkEvent> = []
+    let status: Option<u64> = if refusal is .Some(r) { .Some(r.status) } else { .None }
+    let (headers, body): (Vec<pipecat.Header>, str) = if refusal is .Some(r) { (r.headers.clone(), r.body.clone()) } else { ([], "") }
+    let category = if status is .Some(s) { classify_http_status(s) } else { pipecat.ErrorCategory.Connectivity }
+    if l.options.forbidden_can_pass && (category == .Authentication || category == .Authorization) { category = .Connectivity }
+    let still = usable && !category.is_permanent()
+    if l.options.sdk_error is .Some(explain) {
+        let why = if status is .Some(s) { explain.text(s) } else { text }
+        let error = ConnectError { message: why.clone(), status, headers: move headers, body: move body, category }
+        if l.attempt == 0 { out.push(.ConnectFailed(move error)) }
+        l.connect_failed(still, why, category, mut out, mut ctx)
+        return out
+    }
+    if l.options.holds_back { l.handshake_failures += 1 }
+    if l.handshake_failures >= l.options.max_connect_failures {
+        out.push(.Error {
+            message: "${l.name} failed to connect ${l.handshake_failures} times in a row: $text",
+            category, permanent: true,
+        })
+        still = false
+    } else {
+        let wait = if l.handshake_failures <= 1 { 0.0f64 } else { l.backoff(l.handshake_failures - 1) }
+        if l.options.holds_back && status.is_some() && retry_after(headers) is .Some(asked) {
+            wait = std.f64.max(wait, std.f64.min(asked, l.options.max_retry_after))
+        }
+        l.not_before = ctx.now() + nanos(wait)
+    }
+    out.push(.ConnectFailed(ConnectError { message: text.clone(), status, headers: move headers, body: move body, category }))
+    if l.options.tells_reason { l.connect_failed(still, text, category, mut out, mut ctx) } else { l.unverified(still, mut out, mut ctx) }
+    out
+}
+
+/// Decide what follows an attempt to connect that was reported as failed.
+priv fn WsLink.unverified(mut l: WsLink, usable: bool, mut out: Vec<LinkEvent>, mut ctx: pipecat.Ctx) {
+    l.connect_failed(usable, "${l.name} websocket reconnection failed verification", .Connectivity, mut out, mut ctx)
+}
+
+/// Decide what follows a failed attempt to connect. While reconnecting, `failed` says why.
+priv fn WsLink.connect_failed(
+    mut l: WsLink, usable: bool, failed: str, category: pipecat.ErrorCategory, mut out: Vec<LinkEvent>, mut ctx: pipecat.Ctx,
+) {
+    if l.attempt == 0 {
+        l.first_failed(usable, mut out, mut ctx)
+        return
+    }
+    out.push(.Error {
+        message: "${l.name} reconnection attempt ${l.attempt} failed: $failed",
+        category, permanent: false,
+    })
+    if !usable {
+        l.phase = .Down
+        out.push(.Stopped)
+        return
+    }
+    if l.attempt >= l.options.max_retries {
+        l.phase = .Down
+        out.push(.Error {
+            message: "${l.name} failed to reconnect after ${l.options.max_retries} attempts: $failed",
+            category, permanent: true,
+        })
+        out.push(.Stopped)
+        return
+    }
+    // Sessions dropped by the same outage spread out their attempts.
+    let spread = l.options.jitter ?? random_unit(ctx, l.op)
+    let wait = std.f64.min(l.backoff(l.attempt) * (1.0 + 0.5 * spread), l.options.backoff_max)
+    l.attempt += 1
+    l.redial(ctx.now() + nanos(wait), mut out, mut ctx)
+}
+
+priv fn WsLink.lost_text(l: WsLink, reason: str) -> str {
+    "${l.options.lost_prefix ?? "${l.name} connection closed, but with an error"}: $reason"
+}
+
+/// Take an event of this link's connection. One for any other `op` gives nothing.
+pub fn WsLink.on_io(mut l: WsLink, move event: pipecat.IoEvent, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    let dialing = l.phase is .Dialing { .. }
+    let greeting = l.is_greeting()
+    if !dialing && !greeting && !l.is_open() { return [] }
+    let out: Vec<LinkEvent> = []
+    match move event {
+        .WsRefused { op, status, headers, body } => if op == l.op && dialing {
+            let message = "server rejected WebSocket connection: HTTP $status"
+            return l.handshake_failed(move message, .Some(Refusal { status, headers: move headers, body: std.text.from_utf8_lossy(body) }), usable, mut ctx)
+        },
+        .WsOpen { op, headers, .. } => if op == l.op && dialing {
+            l.handshake_failures = 0
+            l.not_before = 0
+            l.closed = .None
+            if l.options.greets {
+                l.opening = move headers
+                l.phase = .Greeting(if l.options.greeting_timeout is .Some(t) { .Some(ctx.now() + nanos(t)) } else { .None })
+                return [.Greeting]
+            }
+            l.phase = .Open
+            l.attempt = 0
+            l.connected_at = ctx.now()
+            if l.options.confirm_timeout is .Some(t) { l.confirm_by = .Some(ctx.now() + nanos(t)) }
+            out.push(.Opened(move headers))
+        },
+        .WsText { op, text } => if op == l.op && !dialing { out.push(.Text(move text)) },
+        .WsBinary { op, data } => if op == l.op && !dialing { out.push(.Binary(move data)) },
+        .WsClosed { op, code, reason } => if op == l.op {
+            if dialing { return l.handshake_failed("connection closed during opening handshake", .None, usable, mut ctx) }
+            if greeting {
+                let c = close_text(code, reason)
+                return l.ungreeted(if code == 1006 { "no close frame received or sent" } else { "received $c; then sent $c" }, usable, mut ctx)
+            }
+            l.closed = .Some((code, reason.clone()))
+            let normal = code == 1000 || code == 1001 || code == 1005
+            if normal && l.options.normal_close_ends {
+                l.phase = .Down
+                l.confirm_by = .None
+                return [.Stopped]
+            }
+            l.loss = if l.options.coded_losses { loss_category(code) } else { .Unknown }
+            let how = if l.options.coded_losses {
+                l.lost_text(reason)
+            } else if normal {
+                "${l.name} connection closed by server"
+            } else if code == 0 || code == 1006 {
+                l.lost_text("no close frame received or sent")
+            } else {
+                let c = close_text(code, reason)
+                l.lost_text("received $c; then sent $c")
+            }
+            l.dropped(how, usable, mut out, mut ctx)
+        },
+        .Failed { op, message, .. } => if op == l.op {
+            if dialing { return l.handshake_failed(move message, .None, usable, mut ctx) }
+            if greeting { return l.ungreeted(move message, usable, mut ctx) }
+            l.dropped(l.lost_text(message), usable, mut out, mut ctx)
+        },
+        _ => {}
+    }
+    out
+}
+
+/// When `on_timer` is wanted next.
+pub fn WsLink.deadline(l: WsLink) -> Option<u64> {
+    match l.phase {
+        .Down => .None,
+        .Waiting(until) | .Dialing(until) => .Some(until),
+        .Greeting(until) => until,
+        .Open => l.confirm_by,
+    }
+}
+
+/// Run what is due.
+pub fn WsLink.on_timer(mut l: WsLink, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    let .Some(at) = l.deadline() else { return [] }
+    if at > ctx.now() { return [] }
+    let out: Vec<LinkEvent> = []
+    match l.phase {
+        .Down => {}
+        .Waiting { .. } => l.redial(ctx.now(), mut out, mut ctx),
+        .Dialing { .. } => {
+            l.hang_up(mut ctx)
+            return l.handshake_failed("timed out during opening handshake", .None, usable, mut ctx)
+        }
+        .Greeting { .. } => {
+            l.hang_up(mut ctx)
+            return l.ungreeted("timed out waiting for the server to accept the session", usable, mut ctx, .Connectivity)
+        }
+        .Open => {
+            l.hang_up(mut ctx)
+            // The connection never carried a session, so it counts as failing right after connecting.
+            l.connected_at = ctx.now()
+            let waited = l.options.confirm_timeout ?? 0.0
+            l.dropped("${l.name} error receiving messages: ${l.name} did not confirm the connection within ${waited}s", usable, mut out, mut ctx)
+        }
+    }
+    out
+}

@@ -1,0 +1,240 @@
+/// Azure's voices, streamed over a WebSocket with the times of the words. Ports `AzureTTSService` of `services/azure/tts.py`,
+/// and as much of Microsoft's Speech SDK as it uses; see `speech_protocol.blood`.
+namespace pipecat.azure
+
+/// Seconds a connection may take to open.
+priv const OPEN_SECS: f64 = 10.0
+/// Seconds the SDK waits for the first audio of a text, and then for more.
+priv const FIRST_AUDIO_SECS: f64 = 40.0
+priv const MORE_AUDIO_SECS: f64 = 3.0
+
+/// The format of the audio for a rate: raw 16-bit mono. A rate Azure does not have gets 24 kHz.
+/// Ports `sample_rate_to_output_format`.
+pub fn azure_output_format(sample_rate: u64) -> str {
+    let rate = match sample_rate {
+        8000 => "8khz", 16000 => "16khz", 22050 => "22050hz", 44100 => "44100hz", 48000 => "48khz", _ => "24khz",
+    }
+    "raw-$rate-16bit-mono-pcm"
+}
+
+/// Where Azure is, and the voice.
+pub struct AzureTtsOptions {
+    pub resource: AzureSpeechResource = AzureSpeechResource {},
+    /// An object with the names of upstream's `AzureTTSSettings`: `voice`, `language`, `rate`, `pitch`, `volume`, `style`,
+    /// `style_degree`, `role`, `emphasis`, `effect`, `voice_parameters`, `force_locale`.
+    pub settings: std.json.Value = .Null,
+}
+
+/// The settings a service starts with.
+fn AzureTtsOptions.start_settings(o: AzureTtsOptions) -> pipecat.stt.SttSettings {
+    let settings = azure_tts_settings()
+    let _ = settings.apply(o.settings)
+    settings
+}
+
+/// A text being spoken. It is asked for again, once, if the connection ends before any audio.
+priv struct Synthesis {
+    context_id: str,
+    ssml: str,
+    request_id: str = "",
+    retried: bool = false,
+    /// The service sent something of it: a word, or audio.
+    begun: bool = false,
+    audio_bytes: u64 = 0,
+    asked_at: u64 = 0,
+    /// When the SDK gives up on more.
+    until: u64 = 0,
+}
+
+priv enum SocketPhase { Down, Dialing, Open }
+
+pub struct AzureTts {
+    pub resource: AzureSpeechResource,
+    priv phase: SocketPhase = .Down,
+    priv op: u64 = 0,
+    priv url: str = "",
+    priv session: str = "",
+    priv running: Option<Synthesis> = .None,
+    priv words: WordBoundaries = WordBoundaries {},
+    priv ids: Option<std.rand.Rng> = .None,
+}
+
+/// Azure's text-to-speech service. Ports `AzureTTSService`.
+pub fn azure_tts(move options: AzureTtsOptions, move tts: pipecat.tts.TtsOptions = pipecat.tts.TtsOptions {}) -> pipecat.tts.TtsService<AzureTts> {
+    let settings = options.start_settings()
+    pipecat.tts.TtsService.new(AzureTts { resource: options.resource }, move tts, move settings)
+}
+
+priv fn AzureTts.dial(mut a: AzureTts, mut ctx: pipecat.Ctx) {
+    let ids = a.ids.take() ?? id_source(mut ctx)
+    a.op = ctx.next_id()
+    a.phase = .Dialing
+    a.url = a.resource.socket_url("tts")
+    let headers = socket_headers(a.resource, mut ids)
+    a.session = headers[1].value.clone()
+    ctx.start_io(.WsConnect { op: a.op, url: a.url.clone(), headers: move headers, protocol: .None })
+    a.ids = .Some(ids)
+}
+
+priv fn AzureTts.hang_up(mut a: AzureTts, mut ctx: pipecat.Ctx) {
+    if !(a.phase is .Down) { ctx.start_io(.Close(a.op)) }
+    a.phase = .Down
+}
+
+/// Ask for the running text, over a new connection if there is none.
+priv fn AzureTts.ask(mut a: AzureTts, core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let .Some(s) = a.running.take() else { return }
+    s.asked_at = ctx.now()
+    s.begun = false
+    s.until = ctx.now() + pipecat.stt.nanos(if a.phase is .Open { FIRST_AUDIO_SECS } else { OPEN_SECS })
+    if a.phase is .Open {
+        let ids = a.ids.take() ?? id_source(mut ctx)
+        s.request_id = hex_id(mut ids)
+        a.ids = .Some(ids)
+        ctx.start_io(.WsSendText { op: a.op, text: speech_text("synthesis.context", "", s.request_id, synthesis_context(core.sample_rate), ctx) })
+        ctx.start_io(.WsSendText { op: a.op, text: speech_text("ssml", "application/ssml+xml", s.request_id, s.ssml, ctx) })
+    }
+    a.running = .Some(move s)
+    if a.phase is .Down { a.dial(mut ctx) }
+}
+
+priv fn synthesis_context(sample_rate: u64) -> str {
+    let metadata = pipecat.context.object_value([
+        ("visemeEnabled", .Bool(false)), ("bookmarkEnabled", .Bool(false)), ("wordBoundaryEnabled", .Bool(true)),
+        ("punctuationBoundaryEnabled", .Bool(true)), ("sentenceBoundaryEnabled", .Bool(false)), ("sessionEndEnabled", .Bool(true)),
+    ])
+    let audio = pipecat.context.object_value([("outputFormat", .Str(azure_output_format(sample_rate))), ("metadataOptions", move metadata)])
+    let language = pipecat.context.object_value([("autoDetection", .Bool(false))])
+    pipecat.context.object_value([("synthesis", pipecat.context.object_value([("audio", move audio), ("language", move language)]))]).encode()
+}
+
+/// The connection ended, or is of no use. Try once more if that is allowed and nothing was heard yet, or report it as the
+/// SDK does.
+priv fn AzureTts.fail(mut a: AzureTts, why: str, again: bool, ended: bool, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let state = if a.phase is .Dialing { "Sending" } else { "TurnStarted" }
+    if ended { a.phase = .Down } else { a.hang_up(mut ctx) }
+    let .Some(s) = a.running.take() else { return }
+    if again && !s.retried && s.audio_bytes == 0 {
+        s.retried = true
+        a.running = .Some(move s)
+        a.ask(core, mut ctx)
+        return
+    }
+    if s.begun { state = "ReceivingData" }
+    let usp = "USP state: $state. Received audio size: ${s.audio_bytes} bytes."
+    core.append_error(s.context_id, "Azure TTS synthesis canceled: CancellationReason.Error - $why $usp", .Unknown, mut ctx)
+    a.words.end(core.sample_rate)
+}
+
+/// The running text is spoken. Ports `_handle_completed` and the end of `run_tts`.
+priv fn AzureTts.complete(mut a: AzureTts, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let .Some(s) = a.running.take() else { return }
+    if a.words.duration == 0.0 { a.words.duration = s.audio_bytes.to_f64() / (core.sample_rate * 2).to_f64() }
+    let last: Vec<pipecat.text.WordTime> = []
+    a.words.flush(mut last)
+    core.add_words(last, .Some(s.context_id), false, mut ctx)
+    a.words.end(core.sample_rate)
+}
+
+/// Word times, and how long all the audio is.
+priv fn AzureTts.metadata(mut a: AzureTts, body: std.json.Value, context_id: str, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let .Some(list) = body.get_view("Metadata") else { return }
+    for item in pipecat.stt.json_items(list) {
+        let .Some(data) = item.get_view("Data") else { continue }
+        let offset = (if data.get_view("Offset") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }) / TICKS_PER_SEC
+        match pipecat.context.str_field(item, "Type") ?? "" {
+            "SessionEnd" => a.words.duration = offset,
+            "WordBoundary" => {
+                let .Some(text) = data.get_view("text") else { continue }
+                let word = (pipecat.context.str_field(text, "Text") ?? "").to_owned()
+                let words = a.words.boundary(word, offset, takes_markers(core.settings.text("voice") ?? ""), is_cjk(core.settings.text("language") ?? ""))
+                core.add_words(words, .Some(context_id.clone()), false, mut ctx)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn AzureTts.receive(mut a: AzureTts, move m: SpeechMessage, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let context_id = ""
+    // What is left of a text that was given up on is not heard.
+    if a.running is .Some(s) && s.request_id == m.request_id { context_id = s.context_id.clone() } else { return }
+    match m.path {
+        "audio.metadata" => {
+            if a.running.take() is .Some(s) { a.running = .Some(Synthesis { begun: true, ..move s }) }
+            a.metadata(m.content(), context_id, mut core, mut ctx)
+        },
+        "audio" => if !m.body.is_empty() {
+            if a.running.take() is .Some(s) {
+                s.begun = true
+                s.audio_bytes += m.body.len()
+                s.until = ctx.now() + pipecat.stt.nanos(MORE_AUDIO_SECS)
+                a.running = .Some(move s)
+            }
+            core.append_audio(context_id, m.body, core.sample_rate, mut ctx)
+        },
+        "turn.end" => a.complete(mut core, mut ctx),
+        _ => {}
+    }
+}
+
+impl pipecat.tts.TtsBackend for AzureTts {
+    fn label(a: AzureTts) -> str { "AzureTTSService" }
+    fn behavior(a: AzureTts) -> pipecat.tts.TtsBehavior {
+        pipecat.tts.TtsBehavior { push_text_frames: false, push_stop_frames: true, push_start_frame: true, pause_frame_processing: true, processing_metrics: true }
+    }
+    fn adapter(a: AzureTts, settings: pipecat.stt.SttSettings) -> pipecat.tts.ExpressionAdapter { voice_adapter(settings) }
+    fn connect(mut a: AzureTts, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        // Upstream raises this when the service is made. The SDK only connects for the first text.
+        if a.resource.fault() is .Some(why) { core.error(why, .Application, true, mut ctx) }
+    }
+    fn disconnect(mut a: AzureTts, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        a.running = .None
+        a.hang_up(mut ctx)
+    }
+    fn speak(mut a: AzureTts, text: str, context_id: str, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        a.words.begin()
+        a.running = .Some(Synthesis { context_id: context_id.clone(), ssml: construct_ssml(text, core.settings) })
+        a.ask(core, mut ctx)
+        core.report_usage(text, mut ctx)
+    }
+    fn is_busy(a: AzureTts) -> bool { a.running.is_some() }
+    /// The SDK stops a text by closing the connection. Upstream does that to a text that may not be interrupted too, and then
+    /// waits for its end for ever; here it goes on.
+    fn abandon(mut a: AzureTts, mut ctx: pipecat.Ctx) { if a.running.take().is_some() { a.hang_up(mut ctx) } }
+    fn on_pushed(mut a: AzureTts, frame: pipecat.FrameClass) { if frame == .TTSStopped || frame == .Interruption { a.words.reset() } }
+    fn on_io(mut a: AzureTts, move event: pipecat.IoEvent, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        if a.phase is .Down || event.op() != a.op { return }
+        match move event {
+            .WsOpen { .. } => {
+                a.phase = .Open
+                ctx.start_io(.WsSendText { op: a.op, text: speech_text("speech.config", "application/json", "", speech_config(.None), ctx) })
+                a.ask(core, mut ctx)
+            }
+            .WsRefused { status, headers, body, .. } => {
+                let why = refusal_text(status, headers, body, a.url, a.session)
+                a.fail(why, !is_final_refusal(status), true, mut core, mut ctx)
+            }
+            .Failed { message, .. } => a.fail(if a.phase is .Dialing { unreachable_text(message) } else { closed_text(1006, "") }, true, true, mut core, mut ctx),
+            .WsClosed { code, reason, .. } => a.fail(closed_text(code, reason), !is_final_close(code), true, mut core, mut ctx),
+            .WsText { text, .. } => a.receive(read_speech_text(text), mut core, mut ctx),
+            .WsBinary { data, .. } => a.receive(read_speech_binary(data), mut core, mut ctx),
+            _ => {}
+        }
+    }
+    fn deadline(a: AzureTts) -> Option<u64> { if a.running is .Some(s) { .Some(s.until) } else { .None } }
+    fn on_timer(mut a: AzureTts, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        let .Some(s) = a.running else { return }
+        if s.until > ctx.now() { return }
+        if a.phase is .Dialing { return a.fail(unreachable_text("timed out during opening handshake"), true, false, mut core, mut ctx) }
+        if s.audio_bytes == 0 { return a.fail("USP error: timeout waiting for the first audio chunk", true, false, mut core, mut ctx) }
+        // The SDK is content with a pause while it is well ahead.
+        let heard = s.audio_bytes.to_f64() / (core.sample_rate * 2).to_f64()
+        let rtf = pipecat.stt.seconds(ctx.now() - s.asked_at) / heard
+        if rtf <= 2.0 {
+            if a.running.take() is .Some(r) { a.running = .Some(Synthesis { until: ctx.now() + pipecat.stt.nanos(MORE_AUDIO_SECS), ..move r }) }
+            return
+        }
+        a.fail("Timeout while synthesizing. Current RTF: ${std.text.fmt_f64_fixed(rtf, 2)} (threshold 2), frame interval 3000ms (threshold 3000ms).", false, false, mut core, mut ctx)
+    }
+}

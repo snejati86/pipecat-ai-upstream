@@ -1,0 +1,686 @@
+/// Ports `tests/test_base_output_transport.py`, in virtual time.
+namespace pipecat.transports
+
+priv const MS: u64 = 1_000_000
+
+/// How a `Recorder` treats what it is given.
+@derive(Copy, Eq) priv enum Pace { Instant, Refusing, Slow { ns: u64 }, Held, HeldAudio }
+
+/// Keeps every frame written.
+priv struct Recorder {
+    pace: Pace = .Instant,
+    native: bool = false,
+    written: Vec<pipecat.Frame> = [],
+    /// When each was written, in ms.
+    at: Vec<u64> = [],
+    tickets: u64 = 0,
+    ends: Vec<str> = [],
+    /// Index and length in ns of one write slower than the rest.
+    late: Option<(u64, u64)> = .None,
+}
+
+impl FrameWriter for Recorder {
+    fn write(mut w: Recorder, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> Written {
+        if w.pace is .Refusing { return .Refused }
+        w.written.push(frame.clone())
+        w.at.push(ctx.now() / MS)
+        if w.late is .Some((i, ns)) && i + 1 == w.written.len() { return .Until { at_ns: ctx.now() + ns } }
+        match w.pace {
+            .Slow { ns } => .Until { at_ns: ctx.now() + ns },
+            .Held => w.hold(),
+            .HeldAudio => if frame.is_a(.OutputAudioRaw) { w.hold() } else { .Done },
+            _ => .Done,
+        }
+    }
+    fn native_dtmf(w: Recorder) -> bool { w.native }
+    fn finish(mut w: Recorder, frame: pipecat.Frame, mut ctx: pipecat.Ctx) { w.ends.push(frame.kind.class_name()) }
+    fn on_io(mut w: Recorder, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<WriteEnd> {
+        if event is .HttpDone { op } { .Some(WriteEnd { ticket: op, written: true }) } else { .None }
+    }
+}
+
+priv fn Recorder.hold(mut w: Recorder) -> Written {
+    w.tickets += 1
+    .Pending { ticket: w.tickets }
+}
+
+/// Inverts audio, and keeps what it was given.
+priv struct Inverter { calls: Vec<str> = [], rate: u64 = 0, broken: bool = false, unstartable: bool = false, emptying: bool = false }
+
+impl pipecat.audio.AudioFilter for Inverter {
+    fn start(mut f: Inverter, sample_rate: u64) fails { pipecat.audio.AudioError } {
+        f.rate = sample_rate
+        if f.unstartable { fail pipecat.audio.AudioError.BadWav { detail: "license rejected" } }
+    }
+    fn stop(mut f: Inverter) { f.calls.push("stop") }
+    fn process_frame(mut f: Inverter, frame: pipecat.Frame) { f.calls.push(frame.kind.class_name()) }
+    fn filter(mut f: Inverter, audio: [u8]) -> Vec<u8> fails { pipecat.audio.AudioError } {
+        f.calls.push("${audio[0]}")
+        if f.broken { fail pipecat.audio.AudioError.BadWav { detail: "license rejected" } }
+        if f.emptying { return [] }
+        [b ^ 0xff for b in audio]
+    }
+}
+
+/// Passes audio on, and keeps what it was given.
+priv struct Tape { calls: Vec<str> = [] }
+
+impl pipecat.audio.AudioMixer for Tape {
+    fn start(mut m: Tape, sample_rate: u64) {}
+    fn stop(mut m: Tape) {}
+    fn process_frame(mut m: Tape, frame: pipecat.Frame) { m.calls.push(frame.kind.class_name()) }
+    fn mix(mut m: Tape, audio: [u8]) -> Vec<u8> {
+        if audio.len() > 0 && audio[0] != 0 { m.calls.push("${audio[0]}") }
+        audio.to_vec()
+    }
+}
+
+priv fn audio_params() -> TransportParams { TransportParams { audio_out_enabled: true } }
+
+/// A started pipeline of one output at 16 kHz.
+priv fn rig(params: TransportParams, move writer: Recorder, move filter: Option<Inverter>, mixed: bool) -> pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>> fails { TransportError } {
+    let mixers: Vec<DestinationMixer<Tape>> = if mixed { [DestinationMixer<Tape> { mixer: Tape {} }] } else { [] }
+    let media = Media<Inverter, Inverter, Tape> { out_filter: move filter, mixers: move mixers }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(OutputTransport.new(params, move writer, move media)?))
+    let setup = pipecat.Setup { audio_out_sample_rate: 16_000 }
+    p.setup(setup)
+    p.send(pipecat.Frame.new(.Start(setup.start_frame())), .Downstream)
+    p
+}
+
+priv fn plain_rig() -> pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>> fails { TransportError } { rig(audio_params(), Recorder {}, .None, false)? }
+
+priv fn tts(fill: u8, bytes: u64) -> pipecat.Frame {
+    pipecat.Frame.new(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: Vec.filled(bytes, fill), sample_rate: 16_000, num_channels: 1 }))
+}
+
+/// Audio that is no speech.
+priv fn sound(fill: u8) -> pipecat.Frame {
+    pipecat.Frame.new(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: Vec.filled(CHUNK, fill), sample_rate: 16_000, num_channels: 1 }))
+}
+
+/// 40 ms at 16 kHz.
+priv const CHUNK: u64 = 1280
+
+priv fn stopped() -> pipecat.Frame { pipecat.Frame.new(.TTSStopped(pipecat.TTSStoppedFrame {})) }
+
+priv fn give(mut p: pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>>, move frame: pipecat.Frame) { p.send(move frame, .Downstream) }
+
+priv fn firm(move frame: pipecat.Frame) -> pipecat.Frame {
+    frame.meta.interruptible = false
+    frame
+}
+
+priv fn interrupt(mut p: pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>>) { p.send_kind(.Interruption(pipecat.InterruptionFrame {})) }
+
+priv fn written(p: pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>>) -> [pipecat.Frame] from { p } { p.stage.inner.bench.writer.written.view_of() }
+
+/// The audio written, end to end.
+priv fn heard(p: pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in written(p) { if f.audio_of() is .Some(a) { out.push_bytes(a.view_of()) } }
+    out
+}
+
+/// The first byte of each chunk written.
+priv fn firsts(p: pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>>) -> Vec<u8> { [a[0] for f in written(p) if f.audio_of() is .Some(a)] }
+
+priv fn names(frames: [pipecat.Frame]) -> str {
+    let out = ""
+    for f in frames { out = "$out${f.kind.class_name()} " }
+    out
+}
+
+/// The text of the frames in `frames` that have any.
+priv fn texts(frames: [pipecat.Frame]) -> str {
+    let out = ""
+    for f in frames { if f.text_of() is .Some(t) { out = "$out$t " } }
+    out
+}
+
+priv fn speech(text: str, at_ns: u64) -> pipecat.Frame {
+    let f = pipecat.Frame.new(.TTSText(pipecat.TTSTextFrame { text: text.clone() }))
+    f.meta.pts = .Some(at_ns)
+    f
+}
+
+/// Let the writes held so far go.
+priv fn release(mut p: pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>>) {
+    p.stage.inner.bench.writer.pace = .Instant
+    for t in 1..=p.stage.inner.bench.writer.tickets { p.deliver(1, .HttpDone { op: t }) }
+}
+
+priv fn control(kind: str) -> pipecat.Frame {
+    pipecat.Frame.new(match kind {
+        "filter" => .FilterEnable(pipecat.FilterEnableFrame { enable: false }),
+        "filter settings" => .FilterUpdateSettings(pipecat.FilterUpdateSettingsFrame {}),
+        "mixer" => .MixerEnable(pipecat.MixerEnableFrame { enable: false }),
+        "mixer settings" => .MixerUpdateSettings(pipecat.MixerUpdateSettingsFrame {}),
+        "volume" => .Volume(pipecat.VolumeFrame { volume: 0.5 }),
+        _ => .VolumeGain(pipecat.VolumeGainFrame { gain: 0.5 }),
+    })
+}
+
+test "an uninterruptible write finishes after an interruption" {
+    let p = rig(audio_params(), Recorder { pace: .HeldAudio }, .None, false)?
+    give(mut p, firm(tts(1, CHUNK)))
+    interrupt(mut p)
+    assert !names(p.take_down()).contains("TTSAudioRawFrame")
+    release(mut p)
+    assert names(p.take_down()) == "TTSAudioRawFrame "
+}
+
+test "an interruption keeps uninterruptible timed text, waiting or queued" {
+    for soft in [true, false] {
+        let p = plain_rig()?
+        let first = speech("first", 100 * MS)
+        first.meta.interruptible = soft
+        give(mut p, move first)
+        give(mut p, firm(speech("kept", 120 * MS)))
+        give(mut p, speech("dropped", 130 * MS))
+        p.advance(10 * MS)
+        assert texts(p.take_down()) == ""
+        interrupt(mut p)
+        p.advance(150 * MS)
+        assert texts(p.take_down()) == (if soft { "kept " } else { "first kept " })
+    }
+}
+
+test "an interruption keeps uninterruptible leftover audio and the bot speaking" {
+    let p = plain_rig()?
+    give(mut p, firm(tts(1, CHUNK * 3 / 2)))
+    give(mut p, tts(2, CHUNK / 4))
+    p.advance(50 * MS)
+    assert names(p.take_down()).contains("BotStartedSpeakingFrame")
+    interrupt(mut p)
+    assert !names(p.take_down()).contains("BotStoppedSpeakingFrame")
+    give(mut p, stopped())
+    p.advance(50 * MS)
+    let want = Vec.filled(CHUNK * 3 / 2, 1u8)
+    want.append_move(Vec.filled(CHUNK / 2, 0u8))
+    assert heard(p) == want
+    assert names(p.take_down()).contains("BotStoppedSpeakingFrame")
+}
+
+test "an interruption ends the bot's turn when only control frames stay" {
+    let p = rig(audio_params(), Recorder { pace: .HeldAudio }, .None, false)?
+    give(mut p, tts(1, CHUNK * 2))
+    give(mut p, pipecat.Frame.new(.FunctionCallInProgress(pipecat.FunctionCallInProgressFrame { function_name: "get_weather" })))
+    assert names(p.take_down()).contains("BotStartedSpeakingFrame")
+    interrupt(mut p)
+    assert names(p.take_down()).contains("BotStoppedSpeakingFrame")
+    release(mut p)
+    assert names(p.take_down()).contains("FunctionCallInProgressFrame")
+    assert firsts(p) == [1]
+}
+
+test "the mixer plays on through an interruption, which still drops the bot's audio" {
+    let p = rig(audio_params(), Recorder {}, .None, true)?
+    p.advance(100 * MS)
+    let before = written(p).len()
+    assert before == 3
+    interrupt(mut p)
+    p.advance(100 * MS)
+    assert written(p).len() > before
+    let q = rig(audio_params(), Recorder { pace: .Held }, .None, true)?
+    give(mut q, sound(9))
+    interrupt(mut q)
+    release(mut q)
+    q.advance(100 * MS)
+    assert written(q).len() > 1
+    assert !firsts(q).contains(9)
+}
+
+test "chunks carry the flag of their audio" {
+    let p = plain_rig()?
+    give(mut p, firm(tts(1, CHUNK)))
+    give(mut p, firm(tts(2, CHUNK / 2)))
+    give(mut p, tts(3, CHUNK / 2))
+    give(mut p, tts(4, CHUNK))
+    assert [f.meta.interruptible for f in written(p) if f.audio_of().is_some()] == [false, false, true]
+}
+
+test "the end of speech pads a partial chunk" {
+    let p = plain_rig()?
+    give(mut p, tts(1, CHUNK))
+    give(mut p, tts(3, CHUNK / 2))
+    p.advance(100 * MS)
+    assert heard(p) == Vec.filled(CHUNK, 1u8)
+    give(mut p, stopped())
+    let want = Vec.filled(CHUNK, 1u8)
+    want.append_move(Vec.filled(CHUNK / 2, 3u8))
+    want.append_move(Vec.filled(CHUNK / 2, 0u8))
+    assert heard(p) == want
+    give(mut p, tts(1, CHUNK))
+    want.append_move(Vec.filled(CHUNK, 1u8))
+    assert heard(p) == want
+}
+
+test "a padded chunk keeps the channels of its audio" {
+    let p = rig(TransportParams { audio_out_enabled: true, audio_out_channels: 2 }, Recorder {}, .None, false)?
+    give(mut p, tts(1, CHUNK * 3))
+    give(mut p, stopped())
+    let chunks: Vec<(u64, u64)> = []
+    for f in written(p) { if f.audio_of() is .Some(a) && f.audio_format() is .Some((_, channels)) { chunks.push((a.len(), channels)) } }
+    assert chunks == [(CHUNK * 2, 1), (CHUNK * 2, 1)]
+}
+
+test "speech shorter than a chunk still makes a turn" {
+    let p = plain_rig()?
+    give(mut p, tts(3, CHUNK / 2))
+    p.advance(100 * MS)
+    assert written(p).is_empty()
+    give(mut p, stopped())
+    assert names(written(p)) == "BotStartedSpeakingFrame BotSpeakingFrame TTSAudioRawFrame TTSStoppedFrame BotStoppedSpeakingFrame "
+    assert names(p.take_down()) == "StartFrame BotStartedSpeakingFrame BotSpeakingFrame TTSAudioRawFrame BotStoppedSpeakingFrame TTSStoppedFrame "
+    assert names(p.take_up()) == "OutputTransportReadyFrame BotStartedSpeakingFrame BotSpeakingFrame BotStoppedSpeakingFrame "
+}
+
+priv fn errors(frames: [pipecat.Frame]) -> Vec<str> { [e.error.clone() for f in frames if f.kind is .Error(e)] }
+
+test "a stalled write costs the transport its use, once" {
+    let params = TransportParams { audio_out_enabled: true, audio_out_end_silence_secs: 0, write_timeout_secs: 0.5 }
+    let p = rig(params, Recorder { pace: .HeldAudio }, .None, false)?
+    give(mut p, sound(1))
+    give(mut p, sound(2))
+    give(mut p, sound(3))
+    p.advance(499 * MS)
+    assert p.stage.inner.is_usable()
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert !names(p.take_down()).contains("EndFrame")
+    p.advance(MS)
+    assert !p.stage.inner.is_usable()
+    assert firsts(p) == [1]
+    assert names(p.take_down()) == "EndFrame "
+    let up = p.take_up()
+    assert errors(up) == ["OutputTransport timed out after 0.5s writing OutputAudioRawFrame#4 to the transport; the peer has stopped reading"]
+    assert [f.leaves_unusable() for f in up if f.kind is .Error(_)] == [true]
+}
+
+test "a slow write within the limit is not cut short" {
+    let params = TransportParams { audio_out_enabled: true, audio_out_end_silence_secs: 0, write_timeout_secs: 1.0 }
+    let p = rig(params, Recorder { pace: .Slow { ns: 50 * MS } }, .None, false)?
+    give(mut p, tts(1, 32_000))
+    p.send_kind(.End(pipecat.EndFrame {}))
+    p.advance(3_000 * MS)
+    assert names(p.take_down()).ends_with("EndFrame ")
+    assert firsts(p).len() == 25
+    assert p.stage.inner.is_usable()
+}
+
+test "a stalled message gives the peer up and holds frames back until then" {
+    let p = rig(TransportParams { audio_out_enabled: true, write_timeout_secs: 0.3 }, Recorder { pace: .Held }, .None, false)?
+    p.send_kind(.OutputTransportMessageUrgent(pipecat.OutputTransportMessageUrgentFrame {}))
+    p.send_kind(.Text(pipecat.TextFrame { text: "after" }))
+    assert texts(p.take_down()) == ""
+    p.advance(300 * MS)
+    assert texts(p.take_down()) == "after "
+    give(mut p, sound(1))
+    p.advance(300 * MS)
+    assert names(written(p)) == "OutputTransportMessageUrgentFrame "
+    assert !p.stage.inner.is_usable()
+}
+
+/// Speech at 16 kHz of one level, in 40 ms frames.
+priv fn say(mut p: pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>>, level: i16, samples: u64) {
+    for _ in 0..samples / 640 {
+        let audio: Vec<u8> = []
+        for _ in 0..640u64 { pipecat.audio.push_sample(mut audio, level) }
+        give(mut p, pipecat.Frame.new(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate: 16_000, num_channels: 1 })))
+    }
+}
+
+priv fn half_rate() -> TransportParams { TransportParams { audio_out_enabled: true, audio_out_sample_rate: .Some(8_000) } }
+
+test "a pause in delivery costs no audio when resampling" {
+    let p = rig(half_rate(), Recorder {}, .None, false)?
+    say(mut p, 500, 7_680)
+    p.advance(300 * MS)
+    say(mut p, 500, 8_320)
+    give(mut p, stopped())
+    let samples = heard(p).len() / 2
+    assert samples >= 8_000 && samples <= 8_000 + 320
+}
+
+test "speech cut short does not come back after an interruption" {
+    let p = rig(half_rate(), Recorder {}, .None, false)?
+    say(mut p, 8_000, 8_000)
+    interrupt(mut p)
+    let before = heard(p).len()
+    say(mut p, -8_000, 8_000)
+    give(mut p, stopped())
+    let after = heard(p)
+    assert after.len() > before
+    let loudest: i16 = -32_768
+    for i in before / 2..after.len() / 2 { loudest = std.num.max(loudest, pipecat.audio.sample_at(after, i)) }
+    assert loudest < 2_000
+}
+
+test "a turn without audio writes nothing" {
+    let p = rig(half_rate(), Recorder {}, .None, false)?
+    say(mut p, 500, 3_200)
+    give(mut p, stopped())
+    let before = heard(p).len()
+    let _ = p.take_down()
+    p.send_kind(.TTSStarted(pipecat.TTSStartedFrame {}))
+    give(mut p, stopped())
+    assert heard(p).len() == before
+    assert names(p.take_down()) == "TTSStartedFrame TTSStoppedFrame "
+}
+
+test "the filter runs on what the pipeline sends, before the mixer" {
+    let p = rig(audio_params(), Recorder {}, .Some(Inverter {}), true)?
+    give(mut p, sound(1))
+    p.advance(100 * MS)
+    assert firsts(p).contains(254)
+    let filter: view Inverter = p.stage.inner.filter.filter[0]
+    assert filter.rate == 16_000
+    assert filter.calls == ["1"]
+    assert p.stage.inner.senders[0].mixer[0].calls == ["254"]
+    let q = rig(audio_params(), Recorder {}, .Some(Inverter { emptying: true }), false)?
+    give(mut q, sound(1))
+    assert written(q).is_empty()
+}
+
+test "control frames reach the filter and the mixer in turn, also after an interruption" {
+    for what in ["filter", "mixer"] {
+        for interrupted in [false, true] {
+            let mixed = what == "mixer"
+            let p = rig(audio_params(), Recorder { pace: .HeldAudio }, if mixed { .None } else { .Some(Inverter {}) }, mixed)?
+            // The mixer's own sound is held; without one, this is.
+            if !mixed { give(mut p, sound(1)) }
+            give(mut p, sound(2))
+            give(mut p, control(what))
+            give(mut p, sound(3))
+            give(mut p, control("$what settings"))
+            if interrupted { interrupt(mut p) }
+            release(mut p)
+            let calls = if mixed { p.stage.inner.senders[0].mixer[0].calls.clone() } else { p.stage.inner.filter.filter[0].calls.clone() }
+            let got = ""
+            for c in calls { got = "$got$c " }
+            let (enable, settings) = if mixed { ("MixerEnableFrame", "MixerUpdateSettingsFrame") } else { ("FilterEnableFrame", "FilterUpdateSettingsFrame") }
+            let first = if mixed { "" } else { "1 " }
+            assert got == (if interrupted { "$first$enable $settings " } else { "${first}2 $enable 3 $settings " })
+            assert names(p.take_down()).contains("$enable ")
+            assert !names(written(p)).contains("Enable")
+        }
+    }
+}
+
+test "a filter that fails is reported once and left out" {
+    let p = rig(audio_params(), Recorder {}, .Some(Inverter { broken: true }), false)?
+    give(mut p, sound(1))
+    give(mut p, sound(2))
+    assert firsts(p) == [1, 2]
+    assert p.stage.inner.filter.filter[0].calls == ["1"]
+    let up = p.take_up()
+    assert errors(up) == ["Audio output filter failed: license rejected"]
+    assert p.stage.inner.is_usable()
+    let q = rig(audio_params(), Recorder {}, .Some(Inverter { unstartable: true }), false)?
+    give(mut q, sound(1))
+    assert firsts(q) == [1]
+    assert q.stage.inner.filter.filter[0].calls.is_empty()
+    assert errors(q.take_up()) == ["Audio output filter failed to start: license rejected"]
+}
+
+/// One chunk of samples at one level.
+priv fn level(sample: i16) -> pipecat.Frame {
+    let audio: Vec<u8> = []
+    for _ in 0..CHUNK / 2 { pipecat.audio.push_sample(mut audio, sample) }
+    pipecat.Frame.new(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: move audio, sample_rate: 16_000, num_channels: 1 }))
+}
+
+priv fn levels(p: pipecat.Pipeline<pipecat.Node<OutputTransport<Recorder, Inverter, Tape>>>) -> Vec<i16> { [pipecat.audio.sample_at(a.view_of(), 0) for f in written(p) if f.audio_of() is .Some(a)] }
+
+test "volume and gain scale the audio after them, also when interrupted" {
+    let p = rig(TransportParams { audio_out_enabled: true, audio_out_volume: 0.5 }, Recorder {}, .None, false)?
+    give(mut p, level(1000))
+    give(mut p, pipecat.Frame.new(.Volume(pipecat.VolumeFrame { volume: 0.8 })))
+    give(mut p, level(1000))
+    give(mut p, control("gain"))
+    give(mut p, level(1000))
+    give(mut p, pipecat.Frame.new(.VolumeGain(pipecat.VolumeGainFrame { gain: 1000.0 })))
+    give(mut p, level(1000))
+    give(mut p, level(-1000))
+    assert levels(p) == [500, 800, 400, 32_767, -32_768]
+    let q = rig(audio_params(), Recorder { pace: .HeldAudio }, .None, false)?
+    give(mut q, level(1000))
+    give(mut q, control("gain"))
+    interrupt(mut q)
+    release(mut q)
+    give(mut q, level(1000))
+    assert levels(q) == [1000, 500]
+}
+
+test "system frames and heartbeats overtake the queue, and other frames do not" {
+    let p = rig(TransportParams { audio_out_enabled: true, audio_out_end_silence_secs: 0 }, Recorder { pace: .HeldAudio }, .None, false)?
+    give(mut p, tts(1, 32_000))
+    p.send_kind(.TTSStarted(pipecat.TTSStartedFrame {}))
+    p.send_kind(.Heartbeat(pipecat.HeartbeatFrame {}))
+    p.send_kind(.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {}))
+    assert names(written(p)) == "BotStartedSpeakingFrame BotSpeakingFrame TTSAudioRawFrame HeartbeatFrame UserStartedSpeakingFrame "
+    assert names(p.take_down()) == "StartFrame BotStartedSpeakingFrame BotSpeakingFrame HeartbeatFrame UserStartedSpeakingFrame "
+    release(mut p)
+    p.send_kind(.End(pipecat.EndFrame {}))
+    let down = names(p.take_down())
+    assert down.ends_with("TTSStartedFrame EndFrame ")
+    assert !names(written(p)).contains("EndFrame")
+    assert p.stage.inner.bench.writer.ends == ["EndFrame"]
+}
+
+test "what is not for the peer is not written" {
+    let p = rig(audio_params(), Recorder {}, .Some(Inverter {}), false)?
+    p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: [0, 0], sample_rate: 16_000, num_channels: 1 }))
+    interrupt(mut p)
+    for what in ["filter", "mixer", "volume", "gain"] { give(mut p, control(what)) }
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    assert written(p).is_empty()
+    assert names(p.take_down()) == "StartFrame InputAudioRawFrame InterruptionFrame FilterEnableFrame MixerEnableFrame VolumeFrame VolumeGainFrame CancelFrame "
+}
+
+test "upstream frames are written and passed on, but not output going the wrong way" {
+    let p = rig(TransportParams { audio_out_enabled: true, video_out_enabled: true }, Recorder {}, .Some(Inverter {}), false)?
+    let _ = p.take_up()
+    p.send(pipecat.Frame.new(.Error(pipecat.ErrorFrame { error: "e" })), .Upstream)
+    p.send(pipecat.Frame.new(.Text(pipecat.TextFrame { text: "hello" })), .Upstream)
+    assert names(written(p)) == "ErrorFrame TextFrame "
+    assert names(p.take_up()) == "ErrorFrame TextFrame "
+    let image = pipecat.OutputImageRawFrame { image: Vec.filled(12, 0u8), size: pipecat.ImageSize { width: 2, height: 2 }, format: .Some("RGB") }
+    p.send(tts(1, CHUNK), .Upstream)
+    p.send(pipecat.Frame.new(.OutputImageRaw(move image)), .Upstream)
+    p.send(pipecat.Frame.new(.Sprite(pipecat.SpriteFrame {})), .Upstream)
+    p.send(pipecat.Frame.new(.OutputTransportMessage(pipecat.OutputTransportMessageFrame {})), .Upstream)
+    p.send(pipecat.Frame.new(.OutputDTMF(pipecat.OutputDTMFFrame { button: .Some("1") })), .Upstream)
+    for what in ["filter", "mixer", "volume", "gain"] { p.send(control(what), .Upstream) }
+    p.advance(100 * MS)
+    assert written(p).len() == 2
+    assert p.take_up().len() == 9
+}
+
+test "timed frames are written when due" {
+    let p = plain_rig()?
+    give(mut p, speech("hello", 100 * MS))
+    p.advance(99 * MS)
+    assert texts(written(p)) == ""
+    p.advance(MS)
+    assert texts(written(p)) == "hello "
+    assert p.stage.inner.bench.writer.at == [100]
+}
+
+test "urgent messages and DTMF are written from either direction and go no further" {
+    for native in [true, false] {
+        let p = rig(audio_params(), Recorder { native }, .None, false)?
+        let _ = p.take_down()
+        let _ = p.take_up()
+        for dir in [pipecat.Direction.Downstream, .Upstream] {
+            p.send(pipecat.Frame.new(.OutputTransportMessageUrgent(pipecat.OutputTransportMessageUrgentFrame {})), dir)
+            p.send(pipecat.Frame.new(.OutputDTMFUrgent(pipecat.OutputDTMFUrgentFrame { button: .Some("2") })), dir)
+        }
+        let dtmf = if native { "OutputDTMFUrgentFrame" } else { "OutputAudioRawFrame" }
+        assert names(written(p)) == "OutputTransportMessageUrgentFrame $dtmf OutputTransportMessageUrgentFrame $dtmf "
+        assert p.take_down().is_empty() && p.take_up().is_empty()
+        // In the queue it keeps its place and goes on.
+        give(mut p, pipecat.Frame.new(.OutputDTMF(pipecat.OutputDTMFFrame { buttons: ["1", "#"] })))
+        assert names(p.take_down()) == "OutputDTMFFrame "
+        assert written(p).len() == (if native { 5 } else { 6 })
+    }
+}
+
+test "chunks are the same whether paced or not" {
+    for skip in [false, true] {
+        let p = rig(TransportParams { audio_out_enabled: true, audio_out_skip_pacing: skip, audio_out_end_silence_secs: 0 }, Recorder {}, .None, false)?
+        give(mut p, tts(1, 32_000))
+        assert firsts(p).len() == 25
+    }
+    let refused = try rig(TransportParams { audio_out_enabled: true, audio_out_skip_pacing: true }, Recorder {}, .None, true)
+    assert refused is .Err(e) && e.message == "`audio_out_skip_pacing` can't be combined with `audio_out_mixer`"
+}
+
+priv fn image(fill: u8) -> pipecat.Frame {
+    pipecat.Frame.new(.OutputImageRaw(pipecat.OutputImageRawFrame { image: Vec.filled(12, fill), size: pipecat.ImageSize { width: 2, height: 2 }, format: .Some("RGB") }))
+}
+
+priv fn video_params(live: bool) -> TransportParams {
+    TransportParams { video_out_enabled: true, video_out_is_live: live, video_out_width: 2, video_out_height: 2, video_out_framerate: 20 }
+}
+
+test "live images after a late one keep the frame rate" {
+    let p = rig(video_params(true), Recorder { late: .Some((3, 80 * MS)) }, .None, false)?
+    for i in 0..10u8 { give(mut p, image(i)) }
+    p.advance(2_000 * MS)
+    let at: view Vec<u64> = p.stage.inner.bench.writer.at
+    assert at == [50, 100, 150, 200, 280, 300, 350, 400, 450, 500]
+}
+
+test "an image is written again and again until another comes" {
+    let p = rig(video_params(false), Recorder {}, .None, false)?
+    p.advance(120 * MS)
+    give(mut p, image(1))
+    p.advance(110 * MS)
+    let sprite = pipecat.SpriteFrame { images: [
+        pipecat.ImageData { image: Vec.filled(12, 7), size: pipecat.ImageSize { width: 2, height: 2 }, format: .Some("RGB") },
+        pipecat.ImageData { image: Vec.filled(48, 8), size: pipecat.ImageSize { width: 4, height: 4 }, format: .Some("RGB") },
+    ] }
+    give(mut p, pipecat.Frame.new(.Sprite(move sprite)))
+    p.advance(120 * MS)
+    let shown: Vec<(u64, u8, u64)> = []
+    let writer: view Recorder = p.stage.inner.bench.writer
+    for i in 0..writer.written.len() {
+        if writer.written[i].kind is .OutputImageRaw(v) { shown.push((writer.at[i], v.image[0], v.image.len())) }
+    }
+    assert shown == [(150, 1, 12), (200, 1, 12), (250, 7, 12), (300, 8, 12), (350, 7, 12)]
+    // Neither goes on down the pipeline.
+    assert names(p.take_down()) == "StartFrame "
+}
+
+test "an image in time with the audio waits its turn and goes on" {
+    let p = rig(TransportParams { audio_out_enabled: true, video_out_enabled: true, video_out_width: 2, video_out_height: 2 }, Recorder { pace: .HeldAudio }, .None, false)?
+    give(mut p, sound(1))
+    let synced = pipecat.OutputImageRawFrame { image: Vec.filled(12, 4), size: pipecat.ImageSize { width: 2, height: 2 }, sync_with_audio: true }
+    give(mut p, pipecat.Frame.new(.OutputImageRaw(move synced)))
+    p.advance(100 * MS)
+    assert !names(written(p)).contains("Image")
+    release(mut p)
+    p.advance(100 * MS)
+    assert names(written(p)).contains("Image")
+    assert names(p.take_down()).contains("OutputImageRawFrame")
+}
+
+priv fn to(move f: pipecat.Frame, name: str) -> pipecat.Frame {
+    f.meta.transport_destination = .Some(name.clone())
+    f
+}
+
+test "each destination has its own queue, and an unknown one none" {
+    let params = TransportParams { audio_out_enabled: true, audio_out_end_silence_secs: 1, audio_out_destinations: ["es", "fr"], video_out_destinations: ["es"] }
+    let p = rig(params, Recorder { pace: .HeldAudio }, .None, false)?
+    give(mut p, sound(1))
+    give(mut p, to(sound(2), "es"))
+    give(mut p, to(sound(3), "de"))
+    assert firsts(p) == [1, 2]
+    assert [f.meta.transport_destination.clone() ?? "" for f in written(p)] == ["", "es"]
+    release(mut p)
+    let _ = p.take_down()
+    p.send_kind(.End(pipecat.EndFrame {}))
+    // A second of silence for every destination.
+    assert firsts(p) == [1, 2, 0, 0, 0]
+    assert names(p.take_down()) == "EndFrame "
+}
+
+test "the bot falls silent after three seconds without audio" {
+    for mixed in [false, true] {
+        let p = rig(audio_params(), Recorder {}, .None, mixed)?
+        give(mut p, tts(1, CHUNK))
+        let _ = p.take_up()
+        p.advance(2_990 * MS)
+        assert names(p.take_up()) == ""
+        p.advance(100 * MS)
+        assert names(p.take_up()) == "BotStoppedSpeakingFrame "
+    }
+}
+
+test "without a peer audio goes no further, and other frames do" {
+    let p = rig(audio_params(), Recorder { pace: .Refusing }, .None, false)?
+    give(mut p, sound(1))
+    p.send_kind(.Text(pipecat.TextFrame { text: "on" }))
+    assert names(p.take_down()) == "StartFrame TextFrame "
+}
+
+test "a mixer with nothing to fill a chunk with stays quiet" {
+    // Below 100 Hz, or with chunks of no length, a chunk holds no audio.
+    for (rate, chunk) in [(50u64, 4u64), (16_000, 0)] {
+        let p = rig(TransportParams { audio_out_enabled: true, audio_out_sample_rate: .Some(rate), audio_out_10ms_chunks: chunk }, Recorder {}, .None, true)?
+        p.advance(100 * MS)
+        p.send_kind(.Text(pipecat.TextFrame { text: "on" }))
+        assert names(written(p)) == "TextFrame "
+        p.send_kind(.End(pipecat.EndFrame {}))
+        assert names(p.take_down()).ends_with("TextFrame EndFrame ")
+    }
+}
+
+test "an image of an impossible size is not written" {
+    let p = rig(video_params(false), Recorder {}, .None, false)?
+    let huge = pipecat.ImageSize { width: std.u64.MAX, height: 1 << 40 }
+    give(mut p, pipecat.Frame.new(.OutputImageRaw(pipecat.OutputImageRawFrame { image: Vec.filled(12, 1u8), size: huge, format: .Some("RGB") })))
+    p.advance(100 * MS)
+    assert written(p).is_empty()
+    give(mut p, image(2))
+    p.advance(100 * MS)
+    assert !written(p).is_empty()
+}
+
+test "a write may be given all the time there is" {
+    for write_timeout_secs in [1.0e30f64, 1.8e10] {
+        let p = rig(TransportParams { audio_out_enabled: true, write_timeout_secs }, Recorder { pace: .HeldAudio }, .None, false)?
+        p.advance(MS)
+        give(mut p, sound(1))
+        p.advance(1_000_000 * MS)
+        assert p.stage.inner.is_usable()
+    }
+}
+
+test "an urgent message does not wait for a slow frame, which an interruption gives up" {
+    let p = rig(audio_params(), Recorder { pace: .Slow { ns: 50 * MS } }, .None, false)?
+    p.send_kind(.Heartbeat(pipecat.HeartbeatFrame {}))
+    p.send_kind(.OutputTransportMessageUrgent(pipecat.OutputTransportMessageUrgentFrame {}))
+    assert names(written(p)) == "HeartbeatFrame OutputTransportMessageUrgentFrame "
+    // Two frames ahead of the queue, of which the second waits for the first.
+    let q = rig(audio_params(), Recorder { pace: .Slow { ns: 50 * MS } }, .None, false)?
+    q.send_kind(.Heartbeat(pipecat.HeartbeatFrame {}))
+    q.send_kind(.Text(pipecat.TextFrame { text: "lost" }))
+    interrupt(mut q)
+    q.send_kind(.Text(pipecat.TextFrame { text: "next" }))
+    assert texts(written(q)) == "next "
+}
+
+test "a writer can be changed from outside" {
+    let p = plain_rig()?
+    let before = p.stage.inner.with_writer { (mut w: Recorder) -> u64 =>
+        w.pace = .Refusing
+        w.written.len()
+    }
+    give(mut p, tts(1, CHUNK))
+    p.advance(200 * MS)
+    assert before == written(p).len()
+    assert p.stage.inner.writer().pace == .Refusing
+}

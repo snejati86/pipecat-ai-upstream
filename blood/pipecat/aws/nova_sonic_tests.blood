@@ -1,0 +1,317 @@
+/// Replays what upstream's Nova Sonic service did, as recorded by `tools/oracle/aws_nova_sonic.py`.
+namespace pipecat.aws
+
+/// The service between its neighbours, with the aggregators' context and AWS's end of the streams.
+priv struct SonicWorld {
+    p: pipecat.Pipeline<pipecat.Node<NovaSonic<pipecat.openai_realtime.Scripted>>>,
+    context: pipecat.LLMContext = pipecat.LLMContext {},
+    applied: pipecat.context.PatchLog = pipecat.context.PatchLog.new(),
+    /// The patches it has applied, which contexts tell the service of.
+    applied_ids: Vec<std.json.Value> = [],
+    edits: Vec<pipecat.context.RealtimePatch> = [],
+    ids: Vec<str> = [],
+    /// The streams that are open, oldest first.
+    open: Vec<u64> = [],
+    refuse: Option<str> = .None,
+}
+
+/// Ids of ours become "#1", "#2" and so on, in the order they are first sent. Sound becomes its size, with a checksum
+/// unless it is silence.
+priv fn SonicWorld.rename(mut w: SonicWorld, v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                if keys[i] == "audioInput" {
+                    let sound = pipecat.context.base64_decode_loose(field_text(values[i], "content")) ?? []
+                    let size = "audio:${sound.len()}"
+                    if sound.any({ b => b != 0 }) { size.push(":${std.hash.crc32(sound)}") }
+                    let body = pipecat.context.with_field(values[i], "content", text(size))
+                    out.push((keys[i].clone(), w.rename(body)))
+                } else { out.push((keys[i].clone(), w.rename(values[i]))) }
+            }
+            object(move out)
+        },
+        .List { .. } => list([w.rename(x) for x in pipecat.openai_realtime.items_in(v)]),
+        .Str(s) => {
+            if s.len() == 36 && s.byte(8) == '-' && s.byte(13) == '-' && s.byte(23) == '-' {
+                let at = w.ids.find_index { i => i == s }
+                if at is .Some(n) { return text("#${n + 1}") }
+                w.ids.push(s.clone())
+                return text("#${w.ids.len()}")
+            }
+            text(std.text.replace(s, pipecat.context.ASYNC_TOOL_INSTRUCTIONS, "<async tools>"))
+        },
+        _ => v.clone(),
+    }
+}
+
+/// An event of the model's as AWS sends it.
+priv fn chunk_of(event: std.json.Value) -> Vec<u8> {
+    let own = event.clone()
+    if field(event, "audioOutput").is_object() {
+        let size = std.text.parse_u64(field_text(field(event, "audioOutput"), "content")[6..]) ?? 0
+        own = wrapped("audioOutput", wrapped("content", text(std.enc.base64_str([0u8 for _ in 0..size], .Standard))))
+    }
+    nova_event(wrapped("event", own).encode()).encode()
+}
+
+/// The event inside a signed message, or null for the one that ends the input.
+priv fn event_in(data: Vec<u8>) -> std.json.Value {
+    let decoder = EventDecoder.new()
+    decoder.feed(data)
+    let outer = decoder.next() catch { _ => .None }
+    let .Some(signed) = outer else { return .Null }
+    if signed.payload.is_empty() { return .Null }
+    let inner = decode_message(signed.payload) catch { _ => return .Null }
+    let bytes = pipecat.context.base64_decode_loose(field_text(body_json(inner.payload), "bytes")) ?? []
+    field(body_json(bytes), "event")
+}
+
+priv fn sonic_frame(f: pipecat.Frame, way: str) -> std.json.Value {
+    if f.kind is .AggregatedText(a) { return list([text(way), text("AggregatedTextFrame"), text(a.text), .Bool(a.append_to_context)]) }
+    pipecat.openai_realtime.describe(f, way)
+}
+
+/// What the service sent and pushed since the last time, as recorded.
+priv fn SonicWorld.take(mut w: SonicWorld) -> std.json.Value {
+    w.p.advance(0)
+    let sent: Vec<std.json.Value> = []
+    let frames: Vec<std.json.Value> = []
+    while true {
+        let more = false
+        for io in move w.p.take_io() {
+            match move io.command {
+                .WsConnect { op, url, .. } => {
+                    more = true
+                    if w.refuse is .Some(why) {
+                        w.p.deliver(1, .Failed { op, message: why.clone(), why: .NotOpened })
+                        continue
+                    }
+                    let model = url.split("/model/")[1].split("/")[0].clone()
+                    sent.push(list([text("connect"), text(std.text.replace(model, "%3A", ":"))]))
+                    w.open.push(op)
+                },
+                .WsSendBinary { op, data } => {
+                    let event = event_in(data)
+                    if !event.is_null() && w.open.contains(op) { sent.push(w.rename(event)) }
+                },
+                .Close { op } => {
+                    if w.open.contains(op) { sent.push(list([text("close")])) }
+                    w.open.retain { o => o != op }
+                },
+                _ => sent.push(text("another command")),
+            }
+        }
+        w.p.advance(0)
+        for f in move w.p.take_down() {
+            pipecat.openai_realtime.aggregate(mut w.context, mut w.edits, f.kind)
+            frames.push(sonic_frame(f, "down"))
+        }
+        for f in move w.p.take_up() {
+            if pipecat.openai_realtime.is_edit(f.kind) { pipecat.openai_realtime.aggregate(mut w.context, mut w.edits, f.kind) }
+            frames.push(sonic_frame(f, "up"))
+        }
+        if !more { break }
+    }
+    list([list(move sent), list(move frames)])
+}
+
+priv fn SonicWorld.telling(w: SonicWorld, move kind: pipecat.FrameKind) -> pipecat.Frame {
+    let f = pipecat.Frame.new(move kind)
+    f.meta.metadata = wrapped(pipecat.context.APPLIED_PATCHES, list(w.applied_ids.clone()))
+    f
+}
+
+priv fn SonicWorld.play(mut w: SonicWorld, step: std.json.Value) {
+    let first = pipecat.openai_realtime.at(step, 1)
+    let word = first.as_str() ?? ""
+    match pipecat.openai_realtime.at(step, 0).as_str() ?? "" {
+        "server" => { if !w.open.is_empty() { w.p.deliver(1, .WsBinary { op: w.open[0], data: chunk_of(first) }) } },
+        "end" => w.p.deliver(1, .WsClosed { op: w.open.remove(0) catch { std.NotFound {} => return }, code: 1000, reason: "" }),
+        "error" => w.p.deliver(1, .WsClosed { op: w.open.remove(0) catch { std.NotFound {} => return }, code: 1006, reason: word.clone() }),
+        "frame" => {
+            let x = pipecat.openai_realtime.at(step, 2)
+            let kind = pipecat.openai_realtime.frame_named(word, x)
+            if kind is .InputAudioRaw(f) { kind = .InputAudioRaw(pipecat.InputAudioRawFrame { audio: f.audio.clone(), sample_rate: 16_000, num_channels: 1 }) }
+            pipecat.openai_realtime.send_kind_from(mut w.p, move kind, if pipecat.openai_realtime.at(step, 3) == text("up") { .Upstream } else { .Downstream }, mut w.context)
+        },
+        "context" => w.p.send(w.telling(.LLMContext(pipecat.LLMContextFrame { context: w.context.clone() })), if word == "up" { .Upstream } else { .Downstream }),
+        "attach" => w.p.send(w.telling(.LLMContextRealtimeAttach(pipecat.LLMContextRealtimeAttachFrame { context: w.context.clone() })), .Downstream),
+        "say" => w.context.messages.push(first),
+        "apply" => for e in move std.mem.take(mut w.edits) {
+            w.applied.apply(e, mut w.context)
+            w.applied_ids.push(number(e.id))
+        },
+        "wait" => w.p.advance((first.as_u64() ?? 0) * 1_000_000),
+        "result" => {
+            let partial = pipecat.openai_realtime.at(step, 3) == text("partial")
+            let properties: Option<pipecat.FunctionCallResultProperties> = if partial { .Some(pipecat.FunctionCallResultProperties { is_final: false }) } else { .None }
+            w.p.stage.inner.resolve_call(word, pipecat.openai_realtime.at(step, 2), properties)
+        },
+        "reset" => w.p.stage.inner.reset_conversation(),
+        "trigger" => w.p.stage.inner.trigger_assistant_response(),
+        other => w.p.stage.inner.warnings.push("unknown step $other"),
+    }
+}
+
+priv fn seconds_at(v: std.json.Value, key: str, missing: f64) -> f64 { field(v, key).as_f64() ?? missing }
+
+priv fn sonic_service(c: std.json.Value) -> NovaSonic<pipecat.openai_realtime.Scripted> fails { pipecat.llm.RegisterError } {
+    let more = field(c, "continuation")
+    let tools = pipecat.openai_realtime.tools_named(field(c, "own_tools"))
+    let service = NovaSonic.new(pipecat.openai_realtime.Scripted {}, pipecat.llm.LLMSettings.from_json(field(c, "settings")), NovaSonicOptions {
+        credentials: example_credentials("us-east-1", ""), tools: pipecat.context.ToolsSchema { standard: move tools }, id_seed: .Some(7),
+        continuation: SessionContinuationParams {
+            enabled: !(field(more, "enabled") is .Bool(false)), transition_threshold_seconds: seconds_at(more, "transition_threshold_seconds", 360.0),
+            audio_start_timeout_seconds: seconds_at(more, "audio_start_timeout_seconds", 80.0), audio_buffer_duration_seconds: seconds_at(more, "audio_buffer_duration_seconds", 3.0),
+        },
+    })
+    let own = pipecat.llm.FunctionOptions {}
+    for (name, options) in [
+        ("quick", own), ("nothing", own), ("slow", own), ("later", pipecat.llm.FunctionOptions { cancel_on_interruption: false }), ("brief", pipecat.llm.FunctionOptions { timeout_secs: .Some(2.0) }),
+    ] { service.register_function(name, options)? }
+    service
+}
+
+priv fn SonicWorld.new(c: std.json.Value) -> SonicWorld fails { pipecat.llm.RegisterError } {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(sonic_service(c)?))
+    let context = pipecat.LLMContext { tools: pipecat.openai_realtime.tools_named(field(c, "tools")) }
+    let w = SonicWorld { p: move p, context: move context, refuse: field(c, "refuse").as_str() }
+    w.p.set_time(0, 1_700_000_000_000)
+    w.p.setup(pipecat.Setup { enable_metrics: true, enable_usage_metrics: true })
+    w.p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    w
+}
+
+/// Frames that go up after those that go down. At the start, when nothing says whether a connection fails before or
+/// after `StartFrame`, in alphabetical order. Upstream holds the first context back while it says "ready".
+priv fn comparable(v: std.json.Value, at_start: bool, late_context: bool) -> std.json.Value {
+    let whole = pipecat.openai_realtime.sorted_ways(v)
+    let frames = pipecat.openai_realtime.items_in(pipecat.openai_realtime.at(whole, 1))
+    if at_start { frames.sort_by_key { f => f.encode() } }
+    if late_context { frames.retain { f => pipecat.openai_realtime.at(f, 1) != text("LLMContextFrame") } }
+    list([pipecat.openai_realtime.at(whole, 0), list(move frames)])
+}
+
+/// The first difference from what was recorded, or "".
+priv fn replay_sonic(c: std.json.Value) -> str fails { pipecat.llm.RegisterError } {
+    let w = SonicWorld.new(c)?
+    let steps: Vec<std.json.Value> = [text("setup")]
+    steps.append_move(pipecat.openai_realtime.items_in(field(c, "script")))
+    let want = pipecat.openai_realtime.items_in(field(c, "want"))
+    for i in 0..steps.len() {
+        if i > 0 { w.play(steps[i]) }
+        let got = comparable(w.take(), i == 0, field(c, "late_context") is .Bool(true))
+        let expected = comparable(want[i], i == 0, field(c, "late_context") is .Bool(true))
+        if !pipecat.openai_realtime.same(got, expected) {
+            return "${text_at(c, "name")}, step $i ${steps[i].encode()}\n got  ${got.encode()}\n want ${expected.encode()}\n log ${std.text.join(w.p.stage.inner.take_warnings(), "; ")}"
+        }
+    }
+    ""
+}
+
+/// Upstream closes a prepared session a second after the one before it broke, and the port at once.
+test "conversations with Nova Sonic go as upstream's" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for c in pipecat.openai_realtime.items_in(recorded("nova_sonic")?) {
+            let difference = replay_sonic(c)?
+            if difference.is_empty() { continue }
+            std.sys.Stdio.eprintln(difference)
+            wrong.push(text_at(c, "name"))
+        }
+        std.test.assert_eq_str("cases that differ", std.text.join(wrong, ", "), "a session that ends during the transition")
+    }
+}
+
+priv fn started(more: SessionContinuationParams) -> SonicWorld fails { pipecat.llm.RegisterError, std.json.Bad } {
+    let c = object([("continuation", object([
+        ("transition_threshold_seconds", std.json.Value.from_f64(more.transition_threshold_seconds)), ("audio_start_timeout_seconds", std.json.Value.from_f64(more.audio_start_timeout_seconds)),
+    ]))])
+    let w = SonicWorld.new(c)?
+    w.play(std.json.Value.parse("[\"say\", {\"role\": \"user\", \"content\": \"Hi.\"}]")?)
+    w.play(std.json.Value.parse("[\"context\", \"down\"]")?)
+    let _ = w.take()
+    w
+}
+
+/// The kinds of events sent, and what became of streams.
+priv fn sent_kinds(taken: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for e in pipecat.openai_realtime.items_in(pipecat.openai_realtime.at(taken, 0)) {
+        match e {
+            .Object { keys, .. } => out.push(keys[0].clone()),
+            _ => out.push(pipecat.openai_realtime.at(e, 0).as_str() ?? ""),
+        }
+    }
+    std.text.join(out, " ")
+}
+
+/// Upstream makes the new session, tells it everything, and then loses it.
+test "a silent assistant does not keep a session from being replaced" {
+    let w = started(SessionContinuationParams { transition_threshold_seconds: 5.0, audio_start_timeout_seconds: 4.0 })?
+    w.p.advance(9_000_000_000)
+    std.test.assert_eq_str("before", sent_kinds(w.take()), "")
+    w.p.advance(1_000_000_000)
+    std.test.assert_eq_str("then", sent_kinds(w.take()), "connect sessionStart promptStart contentStart textInput contentEnd contentStart textInput contentEnd contentStart contentEnd promptEnd sessionEnd close")
+    assert w.open.len() == 1 && w.p.stage.inner.is_connected()
+}
+
+test "a next session that fails leaves the conversation alone" {
+    let w = started(SessionContinuationParams { transition_threshold_seconds: 5.0 })?
+    w.p.advance(5_000_000_000)
+    w.play(std.json.Value.parse("[\"server\", {\"contentStart\": {\"type\": \"AUDIO\", \"role\": \"ASSISTANT\"}}]")?)
+    let _ = w.take()
+    assert w.open.len() == 2
+    w.p.deliver(1, .WsRefused { op: w.open[1], status: 429, headers: [pipecat.Header { name: "x-amzn-errortype", value: "ThrottlingException" }], body: std.bytes.of_str("{\"message\": \"Slow down\"}") })
+    let after = w.take()
+    std.test.assert_eq_str("frames", pipecat.openai_realtime.at(after, 1).encode(), "[]")
+    assert w.p.stage.inner.take_warnings().any({ l => l.contains("Slow down") }) && w.p.stage.inner.is_connected()
+}
+
+test "a refused stream is reported and tried again" {
+    let w = started(SessionContinuationParams {})?
+    w.p.deliver(1, .WsRefused { op: w.open[0], status: 403, headers: [pipecat.Header { name: "x-amzn-errortype", value: "AccessDeniedException:http://internal" }], body: std.bytes.of_str("{\"message\": \"No access\"}") })
+    let after = w.take()
+    std.test.assert_eq_str("frames", pipecat.openai_realtime.at(after, 1).encode(), "[[\"up\",\"ErrorFrame\",\"Error processing responses: No access\"]]")
+    w.p.advance(1_000_000_000)
+    assert sent_kinds(w.take()).starts_with("connect sessionStart promptStart")
+}
+
+test "the user is heard at the rate the session was promised" {
+    let w = started(SessionContinuationParams {})?
+    let heard: u64 = 0
+    for _ in 0..50 {
+        w.p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: [0u8 for _ in 0..960], sample_rate: 24_000, num_channels: 1 }))
+        for e in pipecat.openai_realtime.items_in(pipecat.openai_realtime.at(w.take(), 0)) {
+            heard += std.text.parse_u64(field_text(field(e, "audioInput"), "content")[6..]) ?? 0
+        }
+    }
+    // One second, less what the filter still holds.
+    assert heard <= 32_000 && heard > 31_000
+}
+
+test "a new session is told what fits, from the user's words on" {
+    let c = Continuation { params: SessionContinuationParams {} }
+    c.remember("USER", .Some("dropped with what does not fit"))
+    for _ in 0..5 { c.remember("ASSISTANT", .Some(std.text.repeat("é", 30_000))) }
+    c.remember("USER", .Some("a${std.text.repeat("é", 30_000)}"))
+    c.remember("ASSISTANT", .Some(""))
+    c.remember("ASSISTANT", .Some("last"))
+    let told = c.recent_history()
+    assert [m.role.clone() for m in told] == ["USER", "ASSISTANT"]
+    // A letter is not cut in two.
+    assert told[0].text.len() == 51_199 && told[1].text == "last"
+}
+
+test "a cancelled pipeline drops its calls, and one that ends does not" {
+    for (cancels, left) in [(true, 0u64), (false, 1)] {
+        let w = started(SessionContinuationParams {})?
+        w.play(std.json.Value.parse("[\"server\", {\"contentStart\": {\"type\": \"TOOL\", \"role\": \"TOOL\"}}]")?)
+        w.play(std.json.Value.parse("[\"server\", {\"toolUse\": {\"toolName\": \"slow\", \"toolUseId\": \"c1\", \"content\": \"{}\"}}]")?)
+        assert w.p.stage.inner.running_calls().len() == 1
+        w.p.send_kind(if cancels { .Cancel(pipecat.CancelFrame {}) } else { .End(pipecat.EndFrame {}) })
+        std.test.assert_eq_str("cancels $cancels", "${w.p.stage.inner.running_calls().len()}", "$left")
+    }
+}

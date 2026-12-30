@@ -1,0 +1,139 @@
+/// What the events of a streamed message mean. Ports the loop of `AnthropicLLMService._process_context`.
+namespace pipecat.anthropic
+
+/// A streamed message so far.
+struct Reply {
+    /// The id and name of the function call whose arguments arrive, or that came last.
+    call: Option<(str, str)> = .None,
+    arguments: str = "",
+    /// How many calls were passed on.
+    calls: u64 = 0,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    /// A guess for a message that is cut off, and so never gets its final count.
+    estimated_tokens: u64 = 0,
+    cache_creation_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    /// Part of the output tokens.
+    thinking_tokens: Option<u64> = .None,
+}
+
+/// The usage to report, or `.None` when nothing was used. Ports `_report_usage_metrics`.
+fn Reply.usage(r: Reply, cut: bool) -> Option<pipecat.TokenUsage> {
+    let completion_tokens = if cut { r.estimated_tokens } else { r.output_tokens }
+    // Anthropic counts cached tokens apart from the input; other providers include them.
+    let total_tokens: u64 = 0
+    for n in [r.input_tokens, r.cache_creation_tokens, r.cache_read_tokens, completion_tokens] { total_tokens = std.u64.saturating_add(total_tokens, n) }
+    if total_tokens == 0 { return .None }
+    .Some(pipecat.TokenUsage {
+        prompt_tokens: r.input_tokens, completion_tokens, total_tokens,
+        cache_read_input_tokens: .Some(r.cache_read_tokens),
+        cache_creation_input_tokens: .Some(r.cache_creation_tokens),
+        reasoning_tokens: if cut { .None } else { r.thinking_tokens },
+    })
+}
+
+/// The SDK's reading of server-sent events, then upstream's of what they hold.
+fn Reply.take_event(mut r: Reply, event: pipecat.llm.SseEvent, mut warnings: Vec<str>) -> Vec<pipecat.llm.LlmDelta> {
+    let name = event.event ?? ""
+    if name.is_empty() || name == "ping" { return [] }
+    if name == "error" {
+        // The status is that of the response, which was fine.
+        let body = pipecat.llm.parse_json(event.data) catch {
+            std.json.Bad {..} => return [.Failed(if event.data.is_empty() { "Error code: 200" } else { event.data.clone() })],
+        }
+        return [.Failed(pipecat.context.python_str(body))]
+    }
+    if event.data.is_empty() { return [] }
+    let data = pipecat.llm.parse_json(event.data) catch { std.json.Bad {..} => return [.Failed("The response stream holds an event that is not JSON")] }
+    match pipecat.context.str_field(data, "type") ?? "" {
+        "message_start" => {
+            if data.get_view("message") is .Some(m) && m.get_view("usage") is .Some(u) { r.count(u) }
+            []
+        },
+        "content_block_start" => r.start_block(data.get("content_block") ?? .Null),
+        "content_block_delta" => r.extend_block(data.get("delta") ?? .Null),
+        "message_delta" => {
+            let delta = data.get("delta") ?? .Null
+            let out: Vec<pipecat.llm.LlmDelta> = []
+            if pipecat.context.field_is(delta, "stop_reason", "tool_use") && r.call is .Some((id, name)) {
+                // Upstream runs the last call of a message only, and none that the token limit cut off.
+                if !r.arguments.is_empty() {
+                    let _ = pipecat.llm.parse_json(r.arguments) catch { std.json.Bad {..} => return [.Failed("The arguments of a tool call are not JSON")] }
+                }
+                out.push(.ToolCall { index: .Some(r.calls), id: .Some(id.clone()), name: name.clone(), arguments: r.arguments.clone() })
+                r.calls += 1
+            }
+            if stop_warning(delta) is .Some(w) { warnings.push(move w) }
+            if data.get_view("usage") is .Some(u) { r.count(u) }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// Take over the counts that `usage` holds. They cover the whole message so far, so each replaces the last.
+priv fn Reply.count(mut r: Reply, usage: std.json.Value) {
+    r.input_tokens = count_in(usage, "input_tokens") ?? r.input_tokens
+    r.output_tokens = count_in(usage, "output_tokens") ?? r.output_tokens
+    r.cache_creation_tokens = count_in(usage, "cache_creation_input_tokens") ?? r.cache_creation_tokens
+    r.cache_read_tokens = count_in(usage, "cache_read_input_tokens") ?? r.cache_read_tokens
+    if usage.get_view("output_tokens_details") is .Some(d) && d.is_object() { r.thinking_tokens = count_in(d, "thinking_tokens") }
+}
+
+priv fn count_in(v: std.json.Value, key: str) -> Option<u64> { v.get_view(key)?.as_u64() }
+
+priv fn Reply.start_block(mut r: Reply, block: std.json.Value) -> Vec<pipecat.llm.LlmDelta> {
+    match pipecat.context.str_field(block, "type") ?? "" {
+        "tool_use" => {
+            r.call = .Some((string_in(block, "id"), string_in(block, "name")))
+            r.arguments = ""
+            [.Output, .Answer]
+        },
+        "thinking" => [.Output, .Frame(.LLMThoughtStart(pipecat.LLMThoughtStartFrame { append_to_context: true, llm: .Some("anthropic") }))],
+        // Text, thinking the API hides, and the calls and results of tools that Anthropic runs itself.
+        _ => [.Output],
+    }
+}
+
+priv fn Reply.extend_block(mut r: Reply, delta: std.json.Value) -> Vec<pipecat.llm.LlmDelta> {
+    match pipecat.context.str_field(delta, "type") ?? "" {
+        "text_delta" => {
+            let own = string_in(delta, "text")
+            r.estimated_tokens += estimate_tokens(own)
+            [.Output, .Text(move own)]
+        },
+        // Without a call of the application's before it, this is the input of a tool that Anthropic runs.
+        "input_json_delta" => {
+            if r.call.is_some() {
+                let part = string_in(delta, "partial_json")
+                r.estimated_tokens += estimate_tokens(part)
+                r.arguments.push(part)
+            }
+            [.Output]
+        },
+        "thinking_delta" => [.Output, .Frame(.LLMThoughtText(pipecat.LLMThoughtTextFrame { text: string_in(delta, "thinking") }))],
+        "signature_delta" => [.Output, .Frame(.LLMThoughtEnd(pipecat.LLMThoughtEndFrame { signature: delta.get("signature") ?? .Null }))],
+        "citations_delta" | "compaction_delta" => [.Output],
+        // The SDK takes a kind it does not know for text, which it is if it holds any.
+        _ => {
+            let .Some(own) = pipecat.context.str_field(delta, "text") else { return [.Output] }
+            r.estimated_tokens += estimate_tokens(own)
+            [.Output, .Text(own.to_owned())]
+        },
+    }
+}
+
+priv fn string_in(v: std.json.Value, key: str) -> str { if pipecat.context.str_field(v, key) is .Some(s) { s.to_owned() } else { "" } }
+
+/// 1.3 tokens for each word, counting what lies around separators as words even when empty. Ports `_estimate_tokens`.
+pub fn estimate_tokens(s: str) -> u64 {
+    let pieces: u64 = 1
+    let in_separator = false
+    for c in s.chars() {
+        let is_word = c == '_' || pipecat.text.is_alnum(c)
+        if !is_word && !in_separator { pieces += 1 }
+        in_separator = !is_word
+    }
+    (pieces.to_f64() * 1.3).to_u64()
+}

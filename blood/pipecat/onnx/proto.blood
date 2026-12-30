@@ -1,0 +1,350 @@
+/// Neural networks in the ONNX format, and the two that upstream bundles: Silero, which tells speech from other sound, and
+/// Smart Turn, which tells whether a speaker is done.
+///
+/// This file reads the format, which is protobuf: `onnx.proto` of ONNX 1.x, as far as the two models use it.
+namespace pipecat.onnx
+
+/// What kind of trouble an `OnnxError` is.
+@derive(Copy, Eq, Show) pub enum Trouble {
+    /// The file could not be read.
+    Unreadable,
+    /// The bytes are no ONNX model, or one that contradicts itself.
+    Malformed,
+    /// A model that needs something this interpreter does not have.
+    Unsupported,
+    /// Tensors of shapes or types that do not go together.
+    Mismatch,
+}
+
+/// Why a model could not be loaded or run.
+@derive(Eq, Show) pub struct OnnxError { pub trouble: Trouble, pub message: str }
+
+priv fn malformed(move message: str) -> OnnxError { OnnxError { trouble: .Malformed, message: move message } }
+priv fn unsupported(move message: str) -> OnnxError { OnnxError { trouble: .Unsupported, message: move message } }
+priv fn mismatch(move message: str) -> OnnxError { OnnxError { trouble: .Mismatch, message: move message } }
+
+/// Graphs inside nodes of graphs may go this deep.
+priv const MAX_DEPTH: u64 = 16
+
+/// One field of a message: its number, and the number or the range of bytes it holds.
+@derive(Copy) priv struct Field { number: u64, wire: u64, value: u64 = 0, from: u64 = 0, to: u64 = 0 }
+
+@overflow(wrap) priv fn varint(b: [u8], mut at: u64, end: u64) -> u64 fails { OnnxError } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while at < end && shift < 64 {
+        let c = b[at]
+        at += 1
+        out = out | ((c & 127).to_u64() << shift)
+        if c < 128 { return out }
+        shift += 7
+    }
+    fail malformed("a number has no end")
+}
+
+/// The field at `at`, which moves behind it.
+priv fn next_field(b: [u8], mut at: u64, end: u64) -> Field fails { OnnxError } {
+    let key = varint(b, mut at, end)?
+    let f = Field { number: key >> 3, wire: key & 7 }
+    match f.wire {
+        0 => { f.value = varint(b, mut at, end)? }
+        1 | 5 => {
+            let size: u64 = if f.wire == 1 { 8 } else { 4 }
+            if end - at < size { fail malformed("a number is cut off") }
+            for i in 0..size { f.value = f.value | (b[at + i].to_u64() << (8 * i)) }
+            f.from = at
+            f.to = at + size
+            at += size
+        }
+        2 => {
+            let size = varint(b, mut at, end)?
+            if size > end - at { fail malformed("a field is longer than what holds it") }
+            f.from = at
+            f.to = at + size
+            at += size
+        }
+        _ => fail malformed("wire type ${f.wire}"),
+    }
+    f
+}
+
+priv fn text_of(b: [u8], f: Field) -> str fails { OnnxError } {
+    if f.wire != 2 { fail malformed("a number where a name belongs") }
+    std.text.from_utf8_slice(b[f.from..f.to]) catch { std.Malformed { .. } => fail malformed("a name that is not UTF-8") }
+}
+
+/// Add the numbers of a repeated field, packed or not.
+priv fn push_ints(b: [u8], f: Field, mut out: Vec<i64>) fails { OnnxError } {
+    match f.wire {
+        0 => out.push(f.value.to_i64()),
+        2 => {
+            let at = f.from
+            while at < f.to { out.push(varint(b, mut at, f.to)?.to_i64()) }
+        }
+        _ => fail malformed("wire type ${f.wire} for integers"),
+    }
+}
+
+priv fn f32_at(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+}
+
+priv fn i64_at(b: [u8], at: u64) -> i64 {
+    let v: u64 = 0
+    for i in 0..8 { v = v | (b[at + i].to_u64() << (8 * i)) }
+    v.to_i64()
+}
+
+/// Add the numbers of a repeated `float` field, packed or not.
+priv fn push_floats(b: [u8], f: Field, mut out: Vec<f32>) fails { OnnxError } {
+    if (f.wire != 2 && f.wire != 5) || (f.to - f.from) % 4 != 0 { fail malformed("floats of a wrong size") }
+    let at = f.from
+    while at < f.to {
+        out.push(f32_at(b, at))
+        at += 4
+    }
+}
+
+/// Numbers of the types the models use. `TensorProto.DataType` has more.
+priv enum Data { F32(Vec<f32>), U8(Vec<u8>), I8(Vec<i8>), I32(Vec<i32>), I64(Vec<i64>), Bool(Vec<bool>) }
+
+priv fn raw_data(b: [u8], kind: i64) -> Data fails { OnnxError } {
+    let size: u64 = match kind {
+        1 | 6 => 4,
+        7 => 8,
+        2 | 3 | 9 => 1,
+        _ => fail unsupported("tensors of ONNX data type $kind"),
+    }
+    if b.len() % size != 0 { fail malformed("a tensor with ${b.len()} bytes of data for numbers of $size") }
+    let n = b.len() / size
+    match kind {
+        1 => {
+            let v = Vec.with_capacity<f32>(n)
+            for i in 0..n { v.push(f32_at(b, i * 4)) }
+            .F32(move v)
+        }
+        2 => .U8(b.to_vec()),
+        3 => {
+            let v = Vec.with_capacity<i8>(n)
+            for x in b { v.push(x.to_i8()) }
+            .I8(move v)
+        }
+        6 => {
+            let v = Vec.with_capacity<i32>(n)
+            for i in 0..n { v.push(f32_at(b, i * 4).to_bits().to_i32()) }
+            .I32(move v)
+        }
+        7 => {
+            let v = Vec.with_capacity<i64>(n)
+            for i in 0..n { v.push(i64_at(b, i * 8)) }
+            .I64(move v)
+        }
+        _ => {
+            let v = Vec.with_capacity<bool>(n)
+            for x in b { v.push(x != 0) }
+            .Bool(move v)
+        }
+    }
+}
+
+/// `TensorProto`, with its name.
+priv fn read_tensor(b: [u8], from: u64, to: u64) -> (str, Tensor) fails { OnnxError } {
+    let name = ""
+    let kind: i64 = 0
+    let dims: Vec<i64> = []
+    let raw: Option<Field> = .None
+    let floats: Vec<f32> = []
+    let ints: Vec<i64> = []
+    let at = from
+    while at < to {
+        let f = next_field(b, mut at, to)?
+        match f.number {
+            1 => push_ints(b, f, mut dims)?,
+            2 => { kind = f.value.to_i64() }
+            4 => push_floats(b, f, mut floats)?,
+            // `int32_data`, which holds the small types too, and `int64_data`.
+            5 | 7 => push_ints(b, f, mut ints)?,
+            8 => { name = text_of(b, f)? }
+            9 => {
+                if f.wire != 2 { fail malformed("tensor $name has no bytes for data") }
+                raw = .Some(f)
+            }
+            13 | 14 => {
+                if f.wire == 2 || f.value != 0 { fail unsupported("tensor $name is in another file") }
+            }
+            _ => {},
+        }
+    }
+    let data: Data = if raw is .Some(f) {
+        raw_data(b[f.from..f.to], kind)?
+    } else {
+        match kind {
+            1 => .F32(move floats),
+            2 => {
+                in_range(ints, 0, 255)?
+                .U8(ints.map { x => x.to_u8() })
+            }
+            3 => {
+                in_range(ints, -128, 127)?
+                .I8(ints.map { x => x.to_i8() })
+            }
+            6 => {
+                in_range(ints, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?
+                .I32(ints.map { x => x.to_i32() })
+            }
+            7 => .I64(move ints),
+            9 => .Bool(ints.map { x => x != 0 }),
+            _ => fail unsupported("tensors of ONNX data type $kind"),
+        }
+    }
+    let shape = shape_of(dims)?
+    if elements(shape)? != count_of(data) { fail malformed("tensor $name has ${count_of(data)} numbers, which its shape $dims does not") }
+    (move name, Tensor { dims: move shape, data: move data })
+}
+
+priv fn in_range(xs: [i64], low: i64, high: i64) fails { OnnxError } {
+    for x in xs {
+        if x < low || x > high { fail malformed("the number $x in a tensor of numbers from $low to $high") }
+    }
+}
+
+/// What an attribute of a node holds.
+priv enum AttributeValue { Float(f32), Int(i64), Text(str), One(Tensor), Graph(Box<GraphProto>), Ints(Vec<i64>), Other }
+
+priv struct Attribute { name: str, value: AttributeValue }
+
+/// `NodeProto`.
+priv struct NodeProto { op: str = "", domain: str = "", inputs: Vec<str> = [], outputs: Vec<str> = [], attributes: Vec<Attribute> = [] }
+
+/// `GraphProto`, without the shapes it declares: those of the tensors that come count.
+priv struct GraphProto { nodes: Vec<NodeProto> = [], constants: Vec<(str, Tensor)> = [], inputs: Vec<str> = [], outputs: Vec<str> = [] }
+
+priv fn read_attribute(b: [u8], from: u64, to: u64, depth: u64) -> Attribute fails { OnnxError } {
+    let name = ""
+    let kind: u64 = 0
+    let value: AttributeValue = .Other
+    let ints: Vec<i64> = []
+    let at = from
+    while at < to {
+        let f = next_field(b, mut at, to)?
+        match f.number {
+            1 => { name = text_of(b, f)? }
+            2 => {
+                if f.wire != 5 { fail malformed("attribute $name is no float") }
+                value = .Float(f32_at(b, f.from))
+            }
+            3 => { value = .Int(f.value.to_i64()) }
+            4 => { value = .Text(text_of(b, f)?) }
+            5 | 6 => {
+                if f.wire != 2 { fail malformed("attribute $name is no message") }
+                if f.number == 5 {
+                    let (_, t) = read_tensor(b, f.from, f.to)?
+                    value = .One(move t)
+                } else {
+                    value = .Graph(Box.new(read_graph(b, f.from, f.to, depth + 1)?))
+                }
+            }
+            8 => push_ints(b, f, mut ints)?,
+            20 => { kind = f.value }
+            _ => {},
+        }
+    }
+    // `AttributeType.INTS`, which may be empty.
+    if kind == 7 || ints.len() > 0 { value = .Ints(move ints) }
+    Attribute { name: move name, value: move value }
+}
+
+priv fn read_node(b: [u8], from: u64, to: u64, depth: u64) -> NodeProto fails { OnnxError } {
+    let n = NodeProto {}
+    let at = from
+    while at < to {
+        let f = next_field(b, mut at, to)?
+        match f.number {
+            1 => n.inputs.push(text_of(b, f)?),
+            2 => n.outputs.push(text_of(b, f)?),
+            4 => { n.op = text_of(b, f)? }
+            5 => {
+                if f.wire != 2 { fail malformed("an attribute is no message") }
+                n.attributes.push(read_attribute(b, f.from, f.to, depth)?)
+            }
+            7 => { n.domain = text_of(b, f)? }
+            _ => {},
+        }
+    }
+    n
+}
+
+/// The name in a `ValueInfoProto`.
+priv fn value_name(b: [u8], f: Field) -> str fails { OnnxError } {
+    if f.wire != 2 { fail malformed("an input or output is no message") }
+    let name = ""
+    let at = f.from
+    while at < f.to {
+        let g = next_field(b, mut at, f.to)?
+        if g.number == 1 { name = text_of(b, g)? }
+    }
+    name
+}
+
+priv fn read_graph(b: [u8], from: u64, to: u64, depth: u64) -> GraphProto fails { OnnxError } {
+    if depth > MAX_DEPTH { fail unsupported("graphs more than $MAX_DEPTH deep in each other") }
+    let g = GraphProto {}
+    let at = from
+    while at < to {
+        let f = next_field(b, mut at, to)?
+        match f.number {
+            1 | 5 | 15 => {
+                if f.wire != 2 { fail malformed("a part of a graph is no message") }
+                match f.number {
+                    1 => g.nodes.push(read_node(b, f.from, f.to, depth)?),
+                    5 => g.constants.push(read_tensor(b, f.from, f.to)?),
+                    _ => fail unsupported("sparse tensors"),
+                }
+            }
+            11 => g.inputs.push(value_name(b, f)?),
+            12 => g.outputs.push(value_name(b, f)?),
+            _ => {},
+        }
+    }
+    g
+}
+
+/// The operator set of each model must be one whose operators mean what they do here. True if it is that of ONNX itself.
+priv fn check_opset(b: [u8], f: Field) -> bool fails { OnnxError } {
+    if f.wire != 2 { fail malformed("an operator set is no message") }
+    let domain = ""
+    let version: u64 = 0
+    let at = f.from
+    while at < f.to {
+        let g = next_field(b, mut at, f.to)?
+        match g.number {
+            1 => { domain = text_of(b, g)? }
+            2 => { version = g.value }
+            _ => {},
+        }
+    }
+    if domain != "" && domain != "ai.onnx" { return false }
+    if version < 13 || version > 18 { fail unsupported("operator set $version, where 13 to 18 are known") }
+    true
+}
+
+/// The graph of a `ModelProto`.
+priv fn read_model(b: [u8]) -> GraphProto fails { OnnxError } {
+    let graph: Option<GraphProto> = .None
+    let known = false
+    let at: u64 = 0
+    while at < b.len() {
+        let f = next_field(b, mut at, b.len())?
+        match f.number {
+            7 => {
+                if f.wire != 2 { fail malformed("the graph is no message") }
+                graph = .Some(read_graph(b, f.from, f.to, 0)?)
+            }
+            8 => { known = check_opset(b, f)? || known }
+            _ => {},
+        }
+    }
+    let .Some(g) = move graph else { fail malformed("there is no graph, so this is no ONNX model") }
+    if !known { fail malformed("the model does not say which operator set it uses") }
+    g
+}

@@ -1,0 +1,142 @@
+namespace pipecat.flow_control
+
+/// What `ParallelPipeline` does with frames, apart from pushing them out: `Switcher` extends it there.
+pub struct Junction<B> {
+    priv gate: Gate,
+    priv branches: B,
+    priv seen: SeenIds,
+    /// Branches still to pass on a lifecycle frame, by its id.
+    priv counters: Map<u64, u64>,
+    priv synchronizing: bool,
+    priv buffered: Vec<Waiting>,
+}
+
+/// See `pipecat.Stage.take_in`.
+fn Junction.take_in<B: Branches>(mut j: Junction<B>) {
+    j.gate.take_in(j.synchronizing)
+    j.branches.take_in()
+}
+
+pub fn Junction.new<B: Branches>(move branches: B) -> Junction<B> {
+    Junction<B> {
+        gate: Gate.new(), branches: move branches, seen: SeenIds.new(seen_limit()),
+        counters: Map.new<u64, u64>(), synchronizing: false, buffered: [],
+    }
+}
+
+/// The lifecycle frames every branch must pass on before the stage does.
+priv fn is_lifecycle(frame: pipecat.Frame) -> bool { frame.kind is .Start(_) | .End(_) | .Cancel(_) }
+
+/// The next frame at the gate. Both queues wait while a lifecycle frame is in the branches.
+pub fn Junction.next<B: Branches>(mut j: Junction<B>, system: bool, name: str) -> Option<Waiting> {
+    let hold = j.synchronizing
+    j.gate.next(system, hold, hold, name)
+}
+
+/// Before a frame goes to the branches.
+pub fn Junction.expect<B: Branches>(mut j: Junction<B>, frame: pipecat.Frame) {
+    if is_lifecycle(frame) {
+        let n = j.branches.count()
+        j.counters.insert(frame.meta.id, n)
+        j.synchronizing = true
+    }
+}
+
+pub fn Junction.feed_branch<B: Branches>(mut j: Junction<B>, name: str, i: u64, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    pipecat.note_push(mut ctx, name.clone(), j.branches.entry(i, dir), frame, dir)
+    j.branches.feed(i, move frame, dir)
+}
+
+/// Take a frame a branch let out, and append to `ready` whatever may leave the stage now, in order.
+pub fn Junction.arrive<B: Branches>(mut j: Junction<B>, name: str, move e: Exit, mut ctx: pipecat.Ctx, mut ready: Vec<Waiting>) {
+    let Exit { branch, frame, dir } = move e
+    pipecat.note_push(mut ctx, j.branches.entry(branch, dir.flip()), name.clone(), frame, dir)
+    if dir == .Upstream || !is_lifecycle(frame) {
+        j.push_once(move frame, dir, mut ready)
+        return
+    }
+    let left = j.counters.get(frame.meta.id) ?? 0
+    if left > 1 {
+        j.counters.insert(frame.meta.id, left - 1)
+        return
+    }
+    let _ = j.counters.remove(frame.meta.id)
+    j.synchronizing = false
+    // StartFrame goes before anything the branches pushed meanwhile, the others after it.
+    if frame.kind is .Start(_) {
+        j.push_once(move frame, dir, mut ready)
+        ready.append_move(std.mem.take(mut j.buffered))
+    } else {
+        ready.append_move(std.mem.take(mut j.buffered))
+        j.push_once(move frame, dir, mut ready)
+    }
+}
+
+pub fn Junction.push_once<B: Branches>(mut j: Junction<B>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ready: Vec<Waiting>) {
+    if !j.seen.add(frame.meta.id) { return }
+    if j.synchronizing {
+        j.buffered.push(Waiting { frame: move frame, dir })
+    } else {
+        ready.push(Waiting { frame: move frame, dir })
+    }
+}
+
+/// Sends every frame through each of its branches and lets one copy out. StartFrame, EndFrame and
+/// CancelFrame leave once every branch has passed them on; until then the stage takes nothing
+/// new and keeps what the branches push. Ports `ParallelPipeline`.
+pub struct Parallel<B> { pub name: str, priv junction: Junction<B> }
+
+/// `parallel(fork(branch(a), branch(b)))` sends frames through `a` and `b` at once.
+pub fn parallel<B: Branches>(move branches: B) -> Parallel<B> {
+    Parallel<B> { name: "ParallelPipeline", junction: Junction.new(move branches) }
+}
+
+pub fn Parallel.branches<B: Branches>(p: Parallel<B>) -> view B { p.junction.branches }
+
+priv fn Parallel.settle<B: Branches>(mut p: Parallel<B>, move out: Vec<Exit>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+    let ready: Vec<Waiting> = []
+    for e in move out { p.junction.arrive(p.name, move e, mut ctx, mut ready) }
+    for w in move ready {
+        let Waiting { frame, dir } = move w
+        leave(mut edges, move frame, dir)
+    }
+}
+
+impl<B: Branches> pipecat.Stage for Parallel<B> {
+    fn assign(mut s: Parallel<B>, next: u64) -> u64 { s.junction.branches.assign(next) }
+    fn entry(s: Parallel<B>, dir: pipecat.Direction) -> str { s.name.clone() }
+    fn feed(mut s: Parallel<B>, move frame: pipecat.Frame, dir: pipecat.Direction) { s.junction.gate.feed(move frame, dir) }
+    fn setup(mut s: Parallel<B>, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+        let out: Vec<Exit> = []
+        s.junction.branches.setup(setup, mut ctx, mut out)
+        s.settle(move out, mut ctx, mut edges)
+    }
+    fn draining(s: Parallel<B>) -> bool { s.junction.branches.draining() }
+    fn take_in(mut s: Parallel<B>) { s.junction.take_in() }
+    fn step(mut s: Parallel<B>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let out: Vec<Exit> = []
+        if s.junction.branches.step(system, mut ctx, mut out) {
+            s.settle(move out, mut ctx, mut edges)
+            return true
+        }
+        let .Some(w) = s.junction.next(system, s.name) else { return false }
+        let Waiting { frame, dir } = move w
+        pipecat.note_process(mut ctx, s.name.clone(), frame, dir)
+        s.junction.expect(frame)
+        for i in 0..s.junction.branches.count() { s.junction.feed_branch(s.name, i, frame.clone(), dir, mut ctx) }
+        true
+    }
+    fn tick(mut s: Parallel<B>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let out: Vec<Exit> = []
+        let ran = s.junction.branches.tick(mut ctx, mut out)
+        s.settle(move out, mut ctx, mut edges)
+        ran
+    }
+    fn deadline(s: Parallel<B>) -> Option<u64> { s.junction.branches.deadline() }
+    fn deliver(mut s: Parallel<B>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        let out: Vec<Exit> = []
+        let left = s.junction.branches.deliver(node, move event, mut ctx, mut out)
+        s.settle(move out, mut ctx, mut edges)
+        left
+    }
+}

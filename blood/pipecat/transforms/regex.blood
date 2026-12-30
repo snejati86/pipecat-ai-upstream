@@ -1,0 +1,511 @@
+/// Regular expressions with the syntax and meaning of Python's `re`.
+///
+/// Upstream's transforms are regular expressions, and an application's replacement rules are too, so what a
+/// pattern matches must not depend on the engine: Unicode's word characters and digits, letters that differ in
+/// case, and which of several matches is chosen. Offsets are bytes.
+namespace pipecat.transforms
+
+@derive(Copy) priv enum Step {
+    Char { c: u32, ignore: bool },
+    Any { newlines: bool },
+    Class { index: u64 },
+    At { anchor: Anchor },
+    Split { first: u64, second: u64 },
+    Jump { to: u64 },
+    Save { slot: u64 },
+    /// Fails when nothing was matched since `slot` was saved, so an empty repeat ends.
+    Moved { slot: u64 },
+    /// The steps up to `end`, an `Accept` at their end, are tried on their own.
+    Look { behind: Option<u64>, negate: bool, end: u64 },
+    Atomic { end: u64 },
+    Backref { group: u64, ignore: bool },
+    Accept,
+}
+
+/// A compiled pattern. Compile once and keep it.
+pub struct Regex {
+    priv steps: Vec<Step>,
+    priv classes: Vec<CharClass>,
+    priv names: Vec<(str, u64)>,
+    priv groups: u64,
+    priv slots: u64,
+    /// Whether a match can start with each ASCII character; empty when any can, or none is needed.
+    priv first: Vec<bool>,
+}
+
+/// What a pattern matched. Group 0 is the whole match.
+pub struct Match { priv spans: Vec<u64> }
+
+/// No position: a group that took no part.
+priv const UNSET: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn Match.start(m: Match) -> u64 { m.spans[0] }
+
+pub fn Match.end(m: Match) -> u64 { m.spans[1] }
+
+/// Where group `i` matched, if it took part.
+pub fn Match.span(m: Match, i: u64) -> Option<(u64, u64)> {
+    let at = i * 2
+    if at + 1 >= m.spans.len() || m.spans[at] == UNSET || m.spans[at + 1] == UNSET { return .None }
+    .Some((m.spans[at], m.spans[at + 1]))
+}
+
+/// Whether group `i` took part.
+pub fn Match.has(m: Match, i: u64) -> bool { m.span(i).is_some() }
+
+/// The text of group `i`, or "" when it took no part.
+pub fn Match.group(m: Match, text: str, i: u64) -> str {
+    if m.span(i) is .Some(s) { return text[s.0..s.1].clone() }
+    ""
+}
+
+/// The text matched.
+pub fn Match.text(m: Match, text: str) -> str { text[m.spans[0]..m.spans[1]].clone() }
+
+priv struct Code { steps: Vec<Step>, classes: Vec<CharClass>, slots: u64 }
+
+/// Compile a pattern.
+pub fn Regex.compile(pattern: str, flags: RegexFlags) -> Regex fails { RegexError } {
+    let Parsed { tree, groups, names } = parse_pattern(pattern, flags)?
+    let code = Code { steps: [], classes: [], slots: (groups + 1) * 2 }
+    code.emit(tree)
+    code.steps.push(.Accept)
+    let first = first_characters(code)
+    let Code { steps, classes, slots } = move code
+    Regex { steps, classes, names, groups, slots, first }
+}
+
+/// A pattern written in this package, or made of escaped words, which always compiles.
+/// A pattern known to be valid. Traps for one that isn't.
+pub fn regex(pattern: str) -> Regex { regex_with(pattern, RegexFlags {}) }
+
+priv fn regex_with(pattern: str, flags: RegexFlags) -> Regex {
+    match try Regex.compile(pattern, flags) {
+        .Ok(r) => r.clone(),
+        .Err(e) => {
+            // A trap here is a mistake in this package.
+            assert "${e.message} in $pattern" == ""
+            never()
+        }
+    }
+}
+
+/// Matches nothing.
+priv fn never() -> Regex {
+    Regex { steps: [.Look { behind: .None, negate: true, end: 2 }, .Accept, .Accept], classes: [], names: [], groups: 0, slots: 2, first: [] }
+}
+
+/// `re.escape`.
+pub fn escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if "()[]{}?*+-|^$\\.&~# \t\n\r\u{b}\u{c}".contains(std.text.from_scalar(c)) { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+/// The number of a named group.
+pub fn Regex.index(r: Regex, name: str) -> Option<u64> {
+    for known in r.names {
+        if known.0 == name { return .Some(known.1) }
+    }
+    .None
+}
+
+priv fn Code.patch(mut c: Code, at: u64, step: Step) { c.steps[at] = step }
+
+priv fn Code.emit_all(mut c: Code, parts: Vec<Tree>) {
+    for part in parts { c.emit(part) }
+}
+
+priv fn Code.emit(mut c: Code, t: Tree) {
+    match t {
+        .Empty => {}
+        .Char { c: ch, ignore } => c.steps.push(.Char { c: ch, ignore }),
+        .Any(newlines) => c.steps.push(.Any(newlines)),
+        .Class(class) => {
+            c.steps.push(.Class(c.classes.len()))
+            c.classes.push(class.clone())
+        }
+        .Cat(parts) => c.emit_all(parts),
+        .Alt(arms) => {
+            let jumps: Vec<u64> = []
+            for i in 0..arms.len() {
+                let split = c.steps.len()
+                let last = i + 1 == arms.len()
+                if !last { c.steps.push(.Accept) }
+                c.emit(arms[i])
+                if !last {
+                    jumps.push(c.steps.len())
+                    c.steps.push(.Accept)
+                    let next = c.steps.len()
+                    c.patch(split, .Split { first: split + 1, second: next })
+                }
+            }
+            let end = c.steps.len()
+            for j in jumps { c.patch(j, .Jump(end)) }
+        }
+        .Group { index, body } => {
+            c.steps.push(.Save(index * 2))
+            c.emit_all(body)
+            c.steps.push(.Save(index * 2 + 1))
+        }
+        .Look { behind, negate, body } => {
+            let at = c.steps.len()
+            c.steps.push(.Accept)
+            c.emit_all(body)
+            c.steps.push(.Accept)
+            let width: Option<u64> = if behind { .Some(sum_widths(body).0) } else { .None }
+            let end = c.steps.len()
+            c.patch(at, .Look { behind: width, negate, end })
+        }
+        .Atomic(body) => c.emit_atomic(body),
+        .At(anchor) => c.steps.push(.At(anchor)),
+        .Backref { group, ignore, .. } => c.steps.push(.Backref { group, ignore }),
+        .Repeat { body, min, max, how } => {
+            if how == .Possessive {
+                c.emit_atomic([.Repeat { body: body.clone(), min, max, how: .Greedy }])
+            } else {
+                c.emit_repeat(body, min, max, how == .Lazy)
+            }
+        }
+    }
+}
+
+priv fn Code.emit_atomic(mut c: Code, body: Vec<Tree>) {
+    let at = c.steps.len()
+    c.steps.push(.Accept)
+    c.emit_all(body)
+    c.steps.push(.Accept)
+    let end = c.steps.len()
+    c.patch(at, .Atomic(end))
+}
+
+priv fn Code.emit_repeat(mut c: Code, body: Vec<Tree>, min: u64, max: Option<u64>, lazy: bool) {
+    for _ in 0..min { c.emit_all(body) }
+    if max is .Some(most) {
+        let splits: Vec<u64> = []
+        for _ in min..most {
+            splits.push(c.steps.len())
+            c.steps.push(.Accept)
+            c.emit_all(body)
+        }
+        let end = c.steps.len()
+        for s in splits { c.patch(s, choice(s + 1, end, lazy)) }
+        return
+    }
+    let can_be_empty = sum_widths(body).0 == 0
+    let split = c.steps.len()
+    c.steps.push(.Accept)
+    let slot = c.slots
+    if can_be_empty {
+        c.slots += 1
+        c.steps.push(.Save(slot))
+    }
+    c.emit_all(body)
+    if can_be_empty { c.steps.push(.Moved(slot)) }
+    c.steps.push(.Jump(split))
+    let end = c.steps.len()
+    c.patch(split, choice(split + 1, end, lazy))
+}
+
+priv fn choice(more: u64, done: u64, lazy: bool) -> Step {
+    if lazy { .Split { first: done, second: more } } else { .Split { first: more, second: done } }
+}
+
+/// The ASCII characters a match can start with, or nothing when it may match without reading any.
+priv fn first_characters(c: Code) -> Vec<bool> {
+    let first: Vec<bool> = Vec.filled(128, false)
+    let seen: Vec<bool> = Vec.filled(c.steps.len(), false)
+    let todo: Vec<u64> = [0]
+    while todo.len() > 0 {
+        let pc = todo.pop() ?? 0
+        if seen[pc] { continue }
+        seen[pc] = true
+        match c.steps[pc] {
+            .Char { c: ch, ignore } => for a in 0u64..128 {
+                let same = if ignore { fold(a.to_u32()) == ch } else { a.to_u32() == ch }
+                if same { first[a] = true }
+            },
+            .Any(_) => return [],
+            .Class(index) => for a in 0u64..128 {
+                if class_has(c.classes[index], a.to_u32()) { first[a] = true }
+            },
+            .Split { first: a, second: b } => {
+                todo.push(a)
+                todo.push(b)
+            }
+            .Jump(to) => todo.push(to),
+            .At(_) | .Save(_) => todo.push(pc + 1),
+            .Look { end, .. } => todo.push(end),
+            .Atomic(_) => todo.push(pc + 1),
+            .Moved(_) | .Backref { .. } | .Accept => return [],
+        }
+    }
+    first
+}
+
+priv fn kind_has(kind: ClassKind, c: u32) -> bool {
+    match kind {
+        .Word => c == '_' || pipecat.text.is_alnum(c),
+        .Digit => pipecat.text.is_digit(c),
+        .Space => pipecat.text.is_space(c),
+    }
+}
+
+priv fn class_has(class: CharClass, c: u32) -> bool {
+    let folded = if class.ignore { fold(c) } else { c }
+    for item in class.items {
+        let found = match item {
+            .Range { lo, hi } => folded >= lo && folded <= hi,
+            .Kind { kind, negate } => kind_has(kind, c) != negate,
+        }
+        if found { return !class.negate }
+    }
+    class.negate
+}
+
+priv fn is_word_at(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    kind_has(.Word, pipecat.text.char_at(text, at).0)
+}
+
+priv fn is_word_before(text: str, at: u64) -> bool { at > 0 && kind_has(.Word, pipecat.text.char_before(text, at)) }
+
+priv fn anchored(text: str, at: u64, anchor: Anchor) -> bool {
+    let end = text.len()
+    match anchor {
+        .TextStart => at == 0,
+        .TextEnd => at == end,
+        .LineStart => at == 0 || text.byte(at - 1) == '\n',
+        .LineEnd => at == end || text.byte(at) == '\n',
+        .EndOrNewline => at == end || (at + 1 == end && text.byte(at) == '\n'),
+        .WordEdge => is_word_before(text, at) != is_word_at(text, at),
+        // Neither edge nor its absence matches in an empty text.
+        .NotWordEdge => end > 0 && is_word_before(text, at) == is_word_at(text, at),
+    }
+}
+
+/// A way not taken yet, or a slot to set back on the way to it.
+@derive(Copy) priv enum Saved { Try { pc: u64, at: u64 }, Restore { slot: u64, was: u64 } }
+
+/// Slots, and what to go back to.
+priv struct Search { slots: Vec<u64>, stack: Vec<Saved> }
+
+/// Drop the ways not taken above `base`, keeping how to set the slots back.
+priv fn Search.commit(mut s: Search, base: u64) {
+    let keep = base
+    for i in base..s.stack.len() {
+        let entry = s.stack[i]
+        if entry is .Restore { .. } {
+            s.stack[keep] = entry
+            keep += 1
+        }
+    }
+    s.stack.truncate(keep)
+}
+
+/// Undo everything above `base`.
+priv fn Search.abandon(mut s: Search, base: u64) {
+    while s.stack.len() > base {
+        let entry = s.stack.pop() ?? .Try { pc: 0, at: 0 }
+        if entry is .Restore { slot, was } { s.slots[slot] = was }
+    }
+}
+
+/// The position `n` characters before `at`.
+priv fn back(text: str, at: u64, n: u64) -> Option<u64> {
+    let now = at
+    for _ in 0..n {
+        if now == 0 { return .None }
+        now = std.text.char_start_before(text, now)
+    }
+    .Some(now)
+}
+
+/// Where a match may not end, and the only place it may; `UNSET` for neither.
+@derive(Copy) priv struct Goal { not_at: u64 = UNSET, only_at: u64 = UNSET }
+
+/// Run the steps from `pc` at `start`, to the `Accept` that ends them.
+priv fn Regex.run(r: Regex, text: str, start_pc: u64, start: u64, goal: Goal, mut s: Search) -> Option<u64> {
+    let base = s.stack.len()
+    let pc = start_pc
+    let at = start
+    while true {
+        let ok = match r.steps[pc] {
+            .Char { c, ignore } => {
+                let (now, n) = pipecat.text.char_at(text, at)
+                at += n
+                pc += 1
+                n > 0 && (if ignore { fold(now) == c } else { now == c })
+            }
+            .Any(newlines) => {
+                let (now, n) = pipecat.text.char_at(text, at)
+                at += n
+                pc += 1
+                n > 0 && (newlines || now != '\n')
+            }
+            .Class(index) => {
+                let (now, n) = pipecat.text.char_at(text, at)
+                at += n
+                pc += 1
+                n > 0 && class_has(r.classes[index], now)
+            }
+            .At(anchor) => {
+                pc += 1
+                anchored(text, at, anchor)
+            }
+            .Split { first, second } => {
+                s.stack.push(.Try { pc: second, at })
+                pc = first
+                true
+            }
+            .Jump(to) => {
+                pc = to
+                true
+            }
+            .Save(slot) => {
+                s.stack.push(.Restore { slot, was: s.slots[slot] })
+                s.slots[slot] = at
+                pc += 1
+                true
+            }
+            .Moved(slot) => {
+                pc += 1
+                // Python goes on after the repeat when a round matched nothing.
+                if s.slots[slot] == at && r.steps[pc] is .Jump(to) && r.steps[to] is .Split { first, second } {
+                    pc = if first == to + 1 { second } else { first }
+                }
+                true
+            }
+            .Look { behind, negate, end } => {
+                let from: Option<u64> = if behind is .Some(width) { back(text, at, width) } else { .Some(at) }
+                let level = s.stack.len()
+                let found = if from is .Some(f) { r.run(text, pc + 1, f, Goal {}, mut s).is_some() } else { false }
+                if found && !negate { s.commit(level) } else { s.abandon(level) }
+                pc = end
+                found != negate
+            }
+            .Atomic(end) => {
+                let level = s.stack.len()
+                let reached = r.run(text, pc + 1, at, Goal {}, mut s)
+                pc = end
+                if reached is .Some(to) {
+                    s.commit(level)
+                    at = to
+                }
+                reached.is_some()
+            }
+            .Backref { group, ignore } => {
+                pc += 1
+                let (lo, hi) = (s.slots[group * 2], s.slots[group * 2 + 1])
+                let end: Option<u64> = if lo == UNSET || hi == UNSET { .None } else { same_text(text, lo, hi, at, ignore) }
+                if end is .Some(to) { at = to }
+                end.is_some()
+            }
+            .Accept => {
+                if at != goal.not_at && (goal.only_at == UNSET || at == goal.only_at) { return .Some(at) }
+                false
+            }
+        }
+        if ok { continue }
+        // Take the latest way not taken.
+        while true {
+            if s.stack.len() == base { return .None }
+            match (s.stack.pop() ?? .Try { pc: 0, at: 0 }) {
+                .Restore { slot, was } => { s.slots[slot] = was }
+                .Try { pc: to, at: from } => {
+                    pc = to
+                    at = from
+                    break
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Where the text of `lo..hi` ends when it is written again at `at`.
+priv fn same_text(text: str, lo: u64, hi: u64, at: u64, ignore: bool) -> Option<u64> {
+    let (a, b) = (lo, at)
+    while a < hi {
+        let (x, n) = pipecat.text.char_at(text, a)
+        let (y, m) = pipecat.text.char_at(text, b)
+        if m == 0 || !(x == y || ignore && small(x) == small(y)) { return .None }
+        a += n
+        b += m
+    }
+    .Some(b)
+}
+
+priv fn Regex.attempt(r: Regex, text: str, at: u64, goal: Goal, mut s: Search) -> Option<Match> {
+    let .Some(end) = r.run(text, 0, at, goal, mut s) else { return .None }
+    let spans = s.slots[0..(r.groups + 1) * 2].to_vec()
+    spans[0] = at
+    spans[1] = end
+    .Some(Match { spans })
+}
+
+priv fn Regex.new_search(r: Regex) -> Search { Search { slots: Vec.filled(r.slots, UNSET), stack: [] } }
+
+/// The first match at or after `from` that is not empty at `not_empty_at`.
+priv fn Regex.next(r: Regex, text: str, from: u64, not_empty_at: u64) -> Option<Match> {
+    let s = r.new_search()
+    let at = from
+    while true {
+        let possible = r.first.is_empty() || (at < text.len() && (text.byte(at) >= 128 || r.first[text.byte(at).to_u64()]))
+        if possible {
+            let goal = Goal { not_at: if at == not_empty_at { at } else { UNSET } }
+            if r.attempt(text, at, goal, mut s) is .Some(m) { return .Some(m) }
+        }
+        if at >= text.len() { break }
+        at += pipecat.text.char_at(text, at).1
+    }
+    .None
+}
+
+/// `Pattern.search(text, from)`.
+pub fn Regex.search(r: Regex, text: str, from: u64) -> Option<Match> { r.next(text, from, UNSET) }
+
+/// `Pattern.match(text, at)`: a match that starts at `at`.
+pub fn Regex.match_at(r: Regex, text: str, at: u64) -> Option<Match> {
+    let s = r.new_search()
+    r.attempt(text, at, Goal {}, mut s)
+}
+
+/// `Pattern.fullmatch(text)`.
+pub fn Regex.full_match(r: Regex, text: str) -> Option<Match> {
+    let s = r.new_search()
+    r.attempt(text, 0, Goal { only_at: text.len() }, mut s)
+}
+
+/// `Pattern.finditer(text)`.
+pub fn Regex.find_all(r: Regex, text: str) -> Vec<Match> {
+    let out: Vec<Match> = []
+    let at: u64 = 0
+    let not_empty_at = UNSET
+    while true {
+        let .Some(m) = r.next(text, at, not_empty_at) else { break }
+        at = m.end()
+        not_empty_at = if m.end() == m.start() { at } else { UNSET }
+        out.push(m)
+    }
+    out
+}
+
+/// `Pattern.sub(say, text)`.
+pub fn Regex.replace(r: Regex, text: str, say: Match -> str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    for m in r.find_all(text) {
+        out.push(text[pos..m.start()])
+        out.push(say(m))
+        pos = m.end()
+    }
+    out.push(text[pos..text.len()])
+    out
+}
+
+/// `Pattern.sub(with, text)` for a text without references to groups.
+pub fn Regex.replace_all(r: Regex, text: str, with: str) -> str { r.replace(text) { m => with.clone() } }

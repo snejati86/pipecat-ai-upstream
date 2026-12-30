@@ -1,0 +1,345 @@
+/// Asks a provider's HTTP API: the connection made early, and requests with their retries and time limits.
+namespace pipecat.classifiers
+
+/// How long and how often to try.
+@derive(Copy) pub struct Limits {
+    /// Seconds. What it limits depends on `overall`.
+    pub timeout: f64 = 10.0,
+    /// Tries after the first for a provider that is busy.
+    pub max_retries: u64 = 3,
+    /// Whether `timeout` is for a request with all its tries, rather than for each silence of the server.
+    pub overall: bool = false,
+    /// Give a busy provider up at once if the next try would come after the overall timeout.
+    pub early: bool = false,
+}
+
+/// A request that got no complete response.
+pub struct Lost { pub why: pipecat.IoFailure, pub message: str }
+
+/// The error as Python shows it with `repr`. The transport doesn't say more than the three kinds.
+pub fn Lost.repr(l: Lost) -> str {
+    match l.why {
+        .TimedOut => "ReadTimeout('')",
+        .NotOpened => "ConnectError(${pipecat.context.python_repr(l.message)})",
+        .Dropped => "ReadError(${pipecat.context.python_repr(l.message)})",
+    }
+}
+
+/// The error's own text, which a timeout has none of.
+pub fn Lost.text(l: Lost) -> str { if l.why is .TimedOut { "" } else { l.message.clone() } }
+
+/// A response that is all there.
+pub struct Response { pub status: u64, pub headers: Vec<pipecat.Header>, pub body: Vec<u8> }
+
+/// The body's JSON, or null if it is none.
+fn Response.json(r: Response) -> std.json.Value { parse_body(r.body) catch { std.json.Bad {..} => .Null } }
+
+/// The JSON in a body of UTF-8. As with Python's `json.loads`, a byte order mark is skipped and bytes that aren't
+/// UTF-8 are an error.
+priv fn parse_body(body: Vec<u8>) -> std.json.Value fails { std.json.Bad } {
+    let start: u64 = if body.len() >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf { 3 } else { 0 }
+    std.json.Value.parse_bytes(body.view_of()[start..body.len()])?
+}
+
+fn Response.header(r: Response, name: str) -> Option<view str> {
+    for h in r.headers { if std.text.lower(h.name) == name { return .Some(h.value) } }
+    .None
+}
+
+/// The seconds in a `Retry-After` header, if it has a number.
+fn Response.retry_after(r: Response) -> Option<f64> {
+    let .Some(v) = r.header("retry-after") else { return .None }
+    parse_float_text(v)
+}
+
+/// What differs between the providers: their requests, their replies and their errors.
+pub trait Provider {
+    fn class_name(p: Self) -> str
+    /// The provider's name in errors.
+    fn label(p: Self) -> str
+    fn model(p: Self) -> Option<str>
+    fn supports(p: Self) -> Supports
+    fn limits(p: Self) -> Limits
+    /// What opens the connection ahead of the first question.
+    fn connect_request(p: Self) -> pipecat.HttpRequest
+    /// Why the connection is no use, going by the response to `connect_request`.
+    fn connect_refusal(p: Self, response: Response) -> Option<str> {
+        if response.status == 200 { .None } else { .Some("${p.label()} refused the connection: ${p.failure(response)}") }
+    }
+    fn connect_loss(p: Self, lost: Lost) -> str { "could not connect to ${p.label()}: ${lost.repr()}" }
+    fn request(mut p: Self, name: str, state: std.json.Value, questions: Vec<(str, Question)>, inputs: Vec<Input>) -> pipecat.HttpRequest fails { ClassifierError }
+    /// Change a request before each try.
+    fn begin_try(mut p: Self, mut request: pipecat.HttpRequest) {}
+    /// What errors say of the try besides the failure.
+    fn trace(p: Self, request: pipecat.HttpRequest) -> str { "" }
+    /// Whether to try again after this status.
+    fn is_busy(p: Self, status: u64, connecting: bool) -> bool
+    /// Whether to try again after a loss.
+    fn retries_loss(p: Self, lost: Lost, connecting: bool) -> bool { false }
+    /// Seconds to wait before the next try. `tries` have been made.
+    fn retry_wait(p: Self, tries: u64, response: Option<view Response>, connecting: bool, wall_ms: u64) -> f64 fails { ClassifierError } { backoff(tries) }
+    /// An error response in short.
+    fn failure(p: Self, response: Response) -> str
+    /// The error after the last try found the provider busy.
+    fn busy_error(p: Self, failure: str, tries: u64) -> str { "${p.label()} is busy ($failure) after $tries attempts" }
+    fn rejection(p: Self, failure: str) -> str { "${p.label()} rejected the request: $failure" }
+    fn loss(p: Self, lost: Lost) -> str { "${p.label()} request failed: ${lost.repr()}" }
+    fn accepts(p: Self, response: Response) -> bool { response.status == 200 }
+    /// The part of a reply that holds its answers and usage.
+    fn open_reply(p: Self, body: Vec<u8>) -> std.json.Value fails { ClassifierError } { reply_object(p.label(), body)? }
+    fn usage(p: Self, reply: std.json.Value) -> pipecat.TokenUsage fails { ClassifierError } { strict_usage(p.label(), reply)? }
+    fn answers(p: Self, reply: std.json.Value, questions: Vec<(str, Question)>) -> Answers fails { ClassifierError }
+}
+
+/// 0.25 seconds, doubled after each try, at most 2.
+priv fn backoff(tries: u64) -> f64 { pipecat.stt.exponential_backoff(tries, 0.25, 2.0, 0.25) }
+
+priv fn reply_object(label: str, body: Vec<u8>) -> std.json.Value fails { ClassifierError } {
+    let v = parse_body(body) catch {
+        std.json.Bad { at, expected, .. } => fail ClassifierError { message: "$label reply is not valid JSON: expected $expected (char $at)" }
+    }
+    if !v.is_object() { fail ClassifierError { message: "$label reply is not a JSON object" } }
+    v
+}
+
+/// One request with its tries. The one that connects has the id 0.
+priv struct Call {
+    id: u64,
+    questions: Vec<(str, Question)>,
+    request: pipecat.HttpRequest,
+    tries: u64 = 0,
+    /// The try in flight, or 0 between two.
+    op: u64 = 0,
+    response: Response = Response { status: 0, headers: [], body: [] },
+    /// When the server has been silent for too long.
+    silent_at: Option<u64> = .None,
+    retry_at: Option<u64> = .None,
+    /// When the whole request has taken too long.
+    over_at: Option<u64> = .None,
+}
+
+/// Asks one provider. Ports the clients of `pipecat.classifiers`.
+pub struct DecisionClient<P> {
+    pub provider: P,
+    /// The tokens of every reply so far.
+    pub usage: pipecat.TokenUsage,
+    /// Whether `setup` found the provider there.
+    pub connected: bool,
+    priv calls: Vec<Call>,
+    priv warnings: Vec<str>,
+}
+
+pub fn DecisionClient.new<P: Provider>(move provider: P) -> DecisionClient<P> {
+    DecisionClient { provider: move provider, usage: pipecat.TokenUsage {}, connected: false, calls: [], warnings: [] }
+}
+
+/// The operation of an HTTP event.
+priv fn http_op(event: pipecat.IoEvent) -> Option<u64> {
+    match event {
+        .HttpHead { op, .. } | .HttpChunk { op, .. } | .HttpDone { op } | .Failed { op, .. } => .Some(op),
+        _ => .None,
+    }
+}
+
+/// A server can ask for a wait longer than the clock counts, which becomes the longest there is.
+priv fn soon(now: u64, secs: f64) -> u64 { std.u64.saturating_add(now, pipecat.stt.nanos(secs)) }
+
+priv fn first_of(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+priv fn reached(at: Option<u64>, now: u64) -> bool { at is .Some(t) && t <= now }
+
+priv fn failed(id: u64, message: str) -> Reply { Reply { id, outcome: .Failed(ClassifierError { message: message.clone() }) } }
+
+priv fn DecisionClient.send<P: Provider>(mut c: DecisionClient<P>, mut call: Call, mut ctx: pipecat.Ctx) {
+    call.tries += 1
+    call.op = ctx.next_id()
+    call.retry_at = .None
+    call.response = Response { status: 0, headers: [], body: [] }
+    call.silent_at = .Some(soon(ctx.now(), c.provider.limits().timeout))
+    c.provider.begin_try(mut call.request)
+    ctx.start_io(.Http { op: call.op, request: call.request.clone() })
+}
+
+/// The end of a call: a reply, or for the one that connects a warning if it failed.
+priv fn DecisionClient.fail_call<P: Provider>(mut c: DecisionClient<P>, call: Call, message: str) -> Option<Reply> {
+    if call.id != 0 { return .Some(failed(call.id, message)) }
+    c.warnings.push(message.clone())
+    .None
+}
+
+/// Wait for the next try, and put the call back. Otherwise the provider's error for a wait it won't make.
+priv fn DecisionClient.wait<P: Provider>(mut c: DecisionClient<P>, move call: Call, secs: f64, now: u64) {
+    call.op = 0
+    call.silent_at = .None
+    call.retry_at = .Some(soon(now, secs))
+    c.calls.push(move call)
+}
+
+/// Read a complete response.
+priv fn DecisionClient.judge<P: Provider>(mut c: DecisionClient<P>, move call: Call, mut ctx: pipecat.Ctx) -> Option<Reply> {
+    let connecting = call.id == 0
+    let limits = c.provider.limits()
+    let status = call.response.status
+    let trace = c.provider.trace(call.request)
+    if c.provider.is_busy(status, connecting) {
+        let spent = call.tries > limits.max_retries
+        if !spent {
+            let secs = c.provider.retry_wait(call.tries, .Some(call.response), connecting, ctx.wall_time_ms()) catch {
+                ClassifierError { message } => return c.fail_call(call, message)
+            }
+            let late = limits.early && call.over_at is .Some(end) && soon(ctx.now(), secs) > end
+            if !late {
+                c.wait(move call, secs, ctx.now())
+                return .None
+            }
+        }
+        if !connecting { return .Some(failed(call.id, c.provider.busy_error("${c.provider.failure(call.response)}$trace", call.tries))) }
+    }
+    if connecting {
+        if c.provider.connect_refusal(call.response) is .Some(message) { return c.fail_call(call, message) }
+        c.connected = true
+        return .None
+    }
+    if !c.provider.accepts(call.response) { return .Some(failed(call.id, c.provider.rejection("${c.provider.failure(call.response)}$trace"))) }
+    let answers = c.read(call) catch { ClassifierError { message } => return .Some(failed(call.id, message)) }
+    .Some(Reply { id: call.id, outcome: .Answered { answers: answers.0, usage: .Some(answers.1) } })
+}
+
+/// Read a reply. Its tokens count even if its answers are no good.
+priv fn DecisionClient.read<P: Provider>(mut c: DecisionClient<P>, call: Call) -> (Answers, pipecat.TokenUsage) fails { ClassifierError } {
+    let reply = c.provider.open_reply(call.response.body)?
+    let usage = c.provider.usage(reply)?
+    let cached = std.u64.saturating_add(c.usage.cache_read_input_tokens ?? 0, usage.cache_read_input_tokens ?? 0)
+    c.usage = pipecat.TokenUsage {
+        prompt_tokens: std.u64.saturating_add(c.usage.prompt_tokens, usage.prompt_tokens),
+        completion_tokens: std.u64.saturating_add(c.usage.completion_tokens, usage.completion_tokens),
+        total_tokens: std.u64.saturating_add(c.usage.total_tokens, usage.total_tokens),
+        cache_read_input_tokens: if cached > 0 { .Some(cached) } else { .None },
+    }
+    (c.provider.answers(reply, call.questions)?, usage)
+}
+
+/// The connection failed, or the server fell silent.
+priv fn DecisionClient.lose<P: Provider>(mut c: DecisionClient<P>, move call: Call, lost: Lost, mut ctx: pipecat.Ctx) -> Option<Reply> {
+    let limits = c.provider.limits()
+    let connecting = call.id == 0
+    if c.provider.retries_loss(lost, connecting) && call.tries <= limits.max_retries {
+        let secs = c.provider.retry_wait(call.tries, .None, connecting, ctx.wall_time_ms()) catch { ClassifierError { message } => return c.fail_call(call, message) }
+        c.wait(move call, secs, ctx.now())
+        return .None
+    }
+    let message = if connecting { c.provider.connect_loss(lost) } else { "${c.provider.loss(lost)}${c.provider.trace(call.request)}" }
+    c.fail_call(call, message)
+}
+
+priv fn DecisionClient.take<P: Provider>(mut c: DecisionClient<P>, at: u64) -> Option<Call> {
+    let call = c.calls.remove(at) catch { std.NotFound {..} => return .None }
+    .Some(move call)
+}
+
+impl<P: Provider> Backend for DecisionClient<P> {
+    fn class_name(c: DecisionClient<P>) -> str { c.provider.class_name() }
+    fn model(c: DecisionClient<P>) -> Option<str> { c.provider.model() }
+    fn supports(c: DecisionClient<P>) -> Supports { c.provider.supports() }
+
+    /// Ports `connect`: once it worked it isn't done again.
+    fn setup(mut c: DecisionClient<P>, mut ctx: pipecat.Ctx) {
+        if c.connected || !c.ready() { return }
+        let limits = c.provider.limits()
+        let call = Call { id: 0, questions: [], request: c.provider.connect_request() }
+        if limits.overall && !limits.early { call.over_at = .Some(soon(ctx.now(), limits.timeout)) }
+        c.send(mut call, mut ctx)
+        c.calls.push(move call)
+    }
+
+    fn ready(c: DecisionClient<P>) -> bool { !c.calls.any({ x => x.id == 0 }) }
+
+    fn ask(mut c: DecisionClient<P>, name: str, id: u64, state: std.json.Value, move questions: Vec<(str, Question)>, inputs: Vec<Input>, mut ctx: pipecat.Ctx) fails { ClassifierError } {
+        let request = c.provider.request(name, state, questions, inputs)?
+        let limits = c.provider.limits()
+        let call = Call { id, questions: move questions, request: move request }
+        if limits.overall { call.over_at = .Some(soon(ctx.now(), limits.timeout)) }
+        c.send(mut call, mut ctx)
+        c.calls.push(move call)
+    }
+
+    fn on_io(mut c: DecisionClient<P>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<Reply> {
+        let .Some(op) = http_op(event) else { return .None }
+        let .Some(at) = c.calls.find_index({ x => x.op == op }) else { return .None }
+        let quiet = soon(ctx.now(), c.provider.limits().timeout)
+        c.calls[at].silent_at = .Some(quiet)
+        match move event {
+            .HttpHead { status, headers, .. } => {
+                c.calls[at].response = Response { status, headers: move headers, body: [] }
+                .None
+            }
+            .HttpChunk { data, .. } => {
+                c.calls[at].response.body.append_move(move data)
+                .None
+            }
+            .HttpDone { .. } => {
+                let .Some(call) = move c.take(at) else { return .None }
+                c.judge(move call, mut ctx)
+            }
+            .Failed { message, why, .. } => {
+                let .Some(call) = move c.take(at) else { return .None }
+                c.lose(move call, Lost { why, message: move message }, mut ctx)
+            }
+            _ => .None,
+        }
+    }
+
+    fn on_timer(mut c: DecisionClient<P>, mut ctx: pipecat.Ctx) -> Vec<Reply> {
+        let now = ctx.now()
+        let out: Vec<Reply> = []
+        let due = [x.op for x in c.calls if x.op != 0 && (reached(x.over_at, now) || reached(x.silent_at, now))]
+        let waiting = [x.id for x in c.calls if x.op == 0 && (reached(x.over_at, now) || reached(x.retry_at, now))]
+        for op in due {
+            let .Some(at) = c.calls.find_index({ x => x.op == op }) else { continue }
+            let .Some(call) = move c.take(at) else { continue }
+            ctx.start_io(.Close(op))
+            let reply = if reached(call.over_at, now) { c.fail_call(call, c.too_late()) } else { c.lose(move call, Lost { why: .TimedOut, message: "" }, mut ctx) }
+            if move reply is .Some(r) { out.push(move r) }
+        }
+        for id in waiting {
+            let .Some(at) = c.calls.find_index({ x => x.id == id }) else { continue }
+            let .Some(call) = move c.take(at) else { continue }
+            if reached(call.over_at, now) {
+                if move c.fail_call(call, c.too_late()) is .Some(r) { out.push(move r) }
+                continue
+            }
+            c.send(mut call, mut ctx)
+            c.calls.push(move call)
+        }
+        out
+    }
+
+    fn deadline(c: DecisionClient<P>) -> Option<u64> {
+        let at: Option<u64> = .None
+        for x in c.calls { at = first_of(at, first_of(x.silent_at, first_of(x.retry_at, x.over_at))) }
+        at
+    }
+
+    fn cancel(mut c: DecisionClient<P>, id: u64, mut ctx: pipecat.Ctx) {
+        for x in c.calls { if x.id == id && x.op != 0 { ctx.start_io(.Close(x.op)) } }
+        c.calls.retain { x => x.id != id }
+    }
+
+    fn stop(mut c: DecisionClient<P>, mut ctx: pipecat.Ctx) {
+        for x in c.calls { if x.op != 0 { ctx.start_io(.Close(x.op)) } }
+        c.calls = []
+        c.connected = false
+    }
+
+    fn take_warnings(mut c: DecisionClient<P>) -> Vec<str> { std.mem.take(mut c.warnings) }
+}
+
+priv fn DecisionClient.too_late<P: Provider>(c: DecisionClient<P>) -> str {
+    "${c.provider.label()} did not answer within ${pipecat.expressive.python_g(c.provider.limits().timeout)}s"
+}

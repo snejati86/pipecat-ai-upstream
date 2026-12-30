@@ -1,0 +1,130 @@
+/// The edges of the harness's transport, where audio flows as in a live call. Ports `evals/client_transport.py`.
+namespace pipecat.evals
+
+/// One frame of audio per tick, both ways. The bot's output comes in chunks of the same length.
+pub const EVAL_FRAME_NS: u64 = 40_000_000
+
+/// Gives out audio a frame per tick, and silence when there is none.
+priv struct Pace { rate: u64 = 0, pending: Vec<u8> = [], at: u64 = 0, due: Option<u64> = .None }
+
+priv fn Pace.start(mut p: Pace, rate: u64, now: u64) {
+    p.rate = rate
+    p.due = .Some(now)
+}
+
+priv fn Pace.left(p: Pace) -> u64 { p.pending.len() - p.at }
+
+/// Drop what has not gone out, and return how much that was.
+priv fn Pace.clear(mut p: Pace) -> u64 {
+    let left = p.left()
+    p.pending = []
+    p.at = 0
+    left
+}
+
+priv fn Pace.add(mut p: Pace, move audio: Vec<u8>) {
+    if p.at > 0 {
+        p.pending = p.pending[p.at..].to_vec()
+        p.at = 0
+    }
+    p.pending.append_move(move audio)
+}
+
+/// The frame of this tick, if it has come. After falling behind, ticks count from now: catching up would squeeze the audio.
+priv fn Pace.tick(mut p: Pace, now: u64) -> Option<Vec<u8>> {
+    let .Some(due) = p.due else { return .None }
+    if due > now { return .None }
+    p.due = .Some((if due < now { now } else { due }) + EVAL_FRAME_NS)
+    let size = p.rate * EVAL_FRAME_NS / 1_000_000_000 * 2
+    let take = std.num.min(size, p.left())
+    let out = p.pending[p.at..p.at + take].to_vec()
+    p.at += take
+    if p.left() == 0 { let _ = p.clear() }
+    // The end of an utterance fills its frame up with silence.
+    out.append_move(Vec.filled(size - take, 0u8))
+    .Some(move out)
+}
+
+/// Follows the transport's input, and turns the bot's audio into a steady stream. The bot sends only while it speaks, and
+/// a gap would end its turn in the middle of a sentence.
+pub struct EvalFill {
+    /// Whether the bot speaks at all.
+    pub enabled: bool,
+    pub recording: bool = false,
+    /// The bot's audio as it came.
+    pub track: RecorderTrack = RecorderTrack.new(),
+    priv pace: Pace = Pace {},
+}
+
+impl pipecat.Processor for EvalFill {
+    fn name(p: EvalFill) -> str { "EvalFill" }
+    fn process(mut p: EvalFill, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(f) => if p.enabled { p.pace.start(f.audio_in_sample_rate, ctx.now()) },
+            .End(_) | .Cancel(_) => p.pace.due = .None,
+            .InputAudioRaw(f) => if dir == .Downstream && p.enabled {
+                if p.recording { p.track.add(f.audio, f.sample_rate, ctx.now()) }
+                p.pace.add(f.audio.clone())
+                return
+            },
+            .InputTransportMessage(f) => if dir == .Downstream && text_of(f.message, "type") == "bot-interrupted" {
+                // A client would never play what is left.
+                p.track.drop_tail(p.pace.clear())
+            },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: EvalFill, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: EvalFill, mut ctx: pipecat.Ctx) {
+        if p.pace.tick(ctx.now()) is .Some(audio) {
+            ctx.down(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: audio.clone(), sample_rate: p.pace.rate, num_channels: 1 }))
+        }
+    }
+    fn deadline(p: EvalFill) -> Option<u64> { p.pace.due }
+}
+
+/// Comes before the transport's output, and turns the user's audio into a steady stream: the bot needs the silence to
+/// notice the end of a turn. The transport is to send without a pace of its own.
+pub struct EvalPacer {
+    /// Whether the user speaks at all.
+    pub enabled: bool,
+    pub recording: bool = false,
+    /// The user's audio as it was made.
+    pub track: RecorderTrack = RecorderTrack.new(),
+    priv pace: Pace = Pace {},
+    priv resampler: pipecat.audio.SincStreamAudioResampler = pipecat.audio.SincStreamAudioResampler.new(),
+}
+
+priv fn EvalPacer.queue(mut p: EvalPacer, move audio: Vec<u8>, now: u64) {
+    if p.recording { p.track.add(audio, p.pace.rate, now) }
+    p.pace.add(move audio)
+}
+
+impl pipecat.Processor for EvalPacer {
+    fn name(p: EvalPacer) -> str { "EvalPacer" }
+    fn process(mut p: EvalPacer, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.kind is .Start(f) && p.enabled { p.pace.start(f.audio_out_sample_rate, ctx.now()) }
+        if frame.kind is .End(_) | .Cancel(_) { p.pace.due = .None }
+        if frame.kind is .Interruption(_) {
+            p.track.drop_tail(p.pace.clear())
+            p.resampler.reset()
+        }
+        if frame.kind is .TTSStopped(_) { p.queue(p.resampler.flush(), ctx.now()) }
+        if dir == .Downstream && frame.is_a(.OutputAudioRaw) && frame.audio_of() is .Some(a) {
+            let audio = a.to_owned()
+            let (rate, _) = frame.audio_format() ?? (0, 0)
+            if rate != p.pace.rate { audio = p.resampler.resample(audio, rate, p.pace.rate) catch { _ => [] } }
+            if p.enabled { p.queue(move audio, ctx.now()) }
+            return
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: EvalPacer, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: EvalPacer, mut ctx: pipecat.Ctx) {
+        if p.pace.tick(ctx.now()) is .Some(audio) {
+            ctx.down(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: audio.clone(), sample_rate: p.pace.rate, num_channels: 1 }))
+        }
+    }
+    fn deadline(p: EvalPacer) -> Option<u64> { p.pace.due }
+}

@@ -1,0 +1,168 @@
+/// Compares requests, conversions and tables with the ones `tools/oracle/gemini_live.py` recorded from upstream.
+namespace pipecat.gemini_live
+
+fn expect_json(label: str, got: std.json.Value, want: std.json.Value) needs { std.test.Asserts } {
+    if !pipecat.context.values_equal(got, want) { std.test.assert_eq_str(label, got.encode(), want.encode()) }
+}
+
+fn text_or(v: Option<str>, missing: str) -> str { if v is .Some(s) { s.clone() } else { missing.clone() } }
+
+/// Let the service set up its sessions for a recorded case.
+fn check_setup(c: std.json.Value) needs { std.test.Asserts } fails { pipecat.llm.RegisterError } {
+    let label = text_under(c, "name")
+    let functions = list([object([("name", .Str("weather"))]), object([("name", .Str("search")), ("cancel_on_interruption", .Bool(false))])])
+    let service = service_of(pipecat.context.with_field(c, "functions", functions))?
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.set_time(0, 1_798_000_000_000)
+    let w = FakeServer { whole_setups: true }
+    p.setup(setup_of(w))
+    w.serve(mut p)
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    if given(c, "context") is .Some(context) { p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: context_of(context.to_owned()) })) }
+    w.serve(mut p)
+    let setups: Vec<std.json.Value> = []
+    for m in w.sent {
+        if items_of(m)[1].get_view("setup") is .Some(s) { setups.push(s.to_owned()) }
+    }
+    let connections = items_under(c, "connections")
+    std.test.assert_eq(label, setups.len(), connections.len())
+    for i in 0..connections.len() {
+        let want = connections[i]
+        expect_json("$label, session $i", setups[i], value_at(want, "setup"))
+        let (url, headers) = w.asked[i]
+        let path = text_under(want, "path")
+        // The host is the oracle's own server there.
+        std.test.assert_eq_str(label, url[std.text.find_from(url, "/", "wss://".len()) catch { NotFound => 0 }..url.len()].clone(), path)
+        for name in ["x-goog-api-key", "authorization", "content-type", "x-goog-user-project"] {
+            std.test.assert_eq_str("$label $name", text_or(pipecat.stt.header_value(headers, name), "none"), text_or(value_at(value_at(want, "headers"), name).as_str(), "none"))
+        }
+    }
+    assert items_under(c, "errors").is_empty() && p.stage.inner.is_connected()
+}
+
+test "sessions start with upstream's setup" {
+    provide { std.sys.Host } { for c in items_of(cases_in("setups")?) { check_setup(c)? } }
+}
+
+/// Compare one context's conversion, or its failure.
+fn check_context(c: std.json.Value) needs { std.test.Asserts } {
+    let adapter = GeminiLiveAdapter.new()
+    let context = pipecat.LLMContext { messages: items_under(c, "messages") }
+    let label = value_at(c, "messages").encode()
+    let got = adapter.conversation(context, value_at(c, "system_instruction").as_str()) catch {
+        e => return std.test.assert_eq_str(label, e.message(), text_under(c, "error")),
+    }
+    std.test.assert_eq_str(label, "", text_under(c, "error"))
+    std.test.assert_eq_str(label, text_or(got.system, "none"), text_or(value_at(c, "system").as_str(), "none"))
+    expect_json(label, list(got.turns), value_at(c, "turns"))
+}
+
+test "contexts become upstream's turns" {
+    provide { std.sys.Host } { for c in items_of(cases_in("contexts")?) { check_context(c) } }
+}
+
+test "language codes, model traits and MIME types are upstream's" {
+    provide { std.sys.Host } {
+        let t = cases_in("tables")?
+        let codes = items_under(t, "codes")
+        let live = items_under(t, "live")
+        let stt = items_under(t, "stt")
+        for i in 0..codes.len() {
+            let code = codes[i].as_str() ?? ""
+            std.test.assert_eq_str(code, gemini_language(code), live[i].as_str() ?? "")
+            std.test.assert_eq_str(code, google_stt_language(code), stt[i].as_str() ?? "")
+        }
+        for m in items_under(t, "models") {
+            let name = text_under(m, "model")
+            let got = model_traits(name, is_set(m, "vertex"))
+            std.test.assert_eq(name, got, ModelTraits {
+                gemini_3: is_set(m, "gemini_3"), interaction_status: is_set(m, "status"), non_blocking_tools: is_set(m, "non_blocking"),
+                non_blocking_by_default: is_set(m, "default_non_blocking"), blocking_tools: is_set(m, "blocking"),
+            })
+        }
+        if value_at(t, "types_map") is .Object { keys, values } {
+            for i in 0..keys.len() { std.test.assert_eq_str(keys[i], text_or(guess_mime_type("name${keys[i]}"), "none"), values[i].as_str() ?? "none") }
+        }
+        for n in items_under(t, "names") {
+            let row = items_of(n)
+            let name = row[0].as_str() ?? ""
+            std.test.assert_eq_str(name, text_or(guess_mime_type(name), "none"), text_or(row[1].as_str(), "none"))
+        }
+    }
+}
+
+fn answer_of(v: std.json.Value) -> FileAnswer {
+    let row = items_of(v)
+    let headers: Vec<pipecat.Header> = []
+    if row[1] is .Object { keys, values } { for i in 0..keys.len() { headers.push(pipecat.Header { name: keys[i].clone(), value: values[i].as_str() ?? "" }) } }
+    FileAnswer { status: row[0].as_u64() ?? 0, headers: move headers, body: std.bytes.of_str(row[2].as_str() ?? "") }
+}
+
+/// Do a recorded operation with the recorded answers. Pushes the requests it made.
+fn run_file_case(c: std.json.Value, mut made: Vec<pipecat.HttpRequest>) -> std.json.Value fails { FileError } {
+    let api = FileApi { api_key: "k y&", base_url: "BASE/v1beta/files", upload_url: "BASE/upload/v1beta/files" }
+    let args = value_at(c, "args")
+    let name = text_under(args, "name")
+    let answers = [answer_of(a) for a in items_under(c, "answers")]
+    match text_under(c, "op") {
+        "upload" => {
+            let data = std.bytes.of_str(text_under(args, "data"))
+            made.push(api.start_upload(name, data.len(), value_at(args, "display_name").as_str()))
+            let url = upload_url_in(answers[0])?
+            made.push(upload_request(url, move data))
+            uploaded_file(answers[1])?
+        },
+        "get" => {
+            made.push(api.get_request(name))
+            file_metadata(answers[0])?
+        },
+        "list" => {
+            made.push(api.list_request(count_under(args, "page_size") ?? 10, value_at(args, "page_token").as_str()))
+            listed_files(answers[0])?
+        },
+        _ => {
+            made.push(api.delete_request(name))
+            check_deleted(answers[0])?
+            .Bool(true)
+        },
+    }
+}
+
+test "file requests are upstream's" {
+    provide { std.sys.Host } {
+        for c in items_of(cases_in("files")?) {
+            let label = "${text_under(c, "op")} ${value_at(c, "args").encode()}"
+            let made: Vec<pipecat.HttpRequest> = []
+            let failure = ""
+            let result = run_file_case(c, mut made) catch {
+                FileError { message } => {
+                    failure = message
+                    .Null
+                },
+            }
+            std.test.assert_eq_str(label, failure, text_under(c, "error"))
+            expect_json(label, result, value_at(c, "result"))
+            let wanted = items_under(c, "requests")
+            std.test.assert_eq(label, made.len(), wanted.len())
+            for i in 0..wanted.len() {
+                let want = wanted[i]
+                std.test.assert_eq_str(label, made[i].method, text_under(want, "method"))
+                // Upstream writes the key into some URLs as it is, which would cut one with an ampersand short, and its
+                // client leaves slashes alone.
+                let path = text_under(want, "path").replace("key=k+y&", "key=k+y%26")
+                std.test.assert_eq_str(label, made[i].url.replace("BASE", "").replace("%2F", "/"), path)
+                let body = std.text.from_utf8_lossy(pipecat.context.base64_decode_loose(text_under(want, "body")) ?? [])
+                let sent = std.text.from_utf8_lossy(made[i].body)
+                // JSON may be spaced as it likes.
+                std.test.assert_eq_str(label, if sent.starts_with("{") { sent.replace(": ", ":") } else { sent }, body.replace(": ", ":"))
+                if value_at(want, "headers") is .Object { keys, values } {
+                    for k in 0..keys.len() {
+                        // The transport adds the length of the body.
+                        if keys[k] == "Content-Length" { continue }
+                        std.test.assert_eq_str("$label ${keys[k]}", text_or(pipecat.stt.header_value(made[i].headers, keys[k]), "none"), values[k].as_str() ?? "")
+                    }
+                }
+            }
+        }
+    }
+}

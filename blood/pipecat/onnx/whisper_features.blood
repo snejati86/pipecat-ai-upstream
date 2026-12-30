@@ -1,0 +1,162 @@
+/// The features Whisper hears by: a log-mel spectrogram. Ports `pipecat/audio/turn/smart_turn/_whisper_features.py`, whose
+/// mathematics comes from Hugging Face Transformers.
+///
+///     Copyright 2022 The HuggingFace Inc. team.
+///     Copyright 2023 The HuggingFace Inc. team and the librosa & torchaudio authors.
+///     Licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+namespace pipecat.onnx
+
+priv const N_FFT: u64 = 400
+priv const HOP: u64 = 160
+priv const BINS: u64 = 201
+/// The rows of the spectrogram, and its columns: 8 seconds of 10 ms.
+pub const WHISPER_MELS: u64 = 80
+pub const WHISPER_FRAMES: u64 = 800
+/// The samples it is made of: 8 seconds at 16 kHz.
+pub const WHISPER_SAMPLES: u64 = 128_000
+priv const MEL_FLOOR: f64 = 1.0e-10
+
+/// What does not depend on the audio: Hann's window, the turning factors of the Fourier transform, and the triangles that
+/// gather frequencies on the mel scale.
+pub struct WhisperFeatures {
+    priv window: Vec<f64>,
+    priv cosines: Vec<f64>,
+    priv sines: Vec<f64>,
+    /// For each mel its first frequency, and its weights from there.
+    priv filters: Vec<(u64, Vec<f64>)>,
+}
+
+/// Slaney's scale: linear up to 1000 Hz, and logarithmic above.
+priv fn mel_of(hertz: f64) -> f64 { if hertz >= 1000.0 { 15.0 + std.f64.ln(hertz / 1000.0) * (27.0 / std.f64.ln(6.4)) } else { 3.0 * hertz / 200.0 } }
+priv fn hertz_of(mel: f64) -> f64 { if mel >= 15.0 { 1000.0 * std.f64.exp(std.f64.ln(6.4) / 27.0 * (mel - 15.0)) } else { 200.0 * mel / 3.0 } }
+
+pub fn WhisperFeatures.new() -> WhisperFeatures {
+    let window: Vec<f64> = []
+    let cosines: Vec<f64> = []
+    let sines: Vec<f64> = []
+    for i in 0..N_FFT {
+        let turn = 2.0 * std.f64.PI * i.to_f64() / N_FFT.to_f64()
+        window.push(0.5 - 0.5 * std.f64.cos(turn))
+        cosines.push(std.f64.cos(turn))
+        sines.push(-std.f64.sin(turn))
+    }
+    let edges: Vec<f64> = []
+    let top = mel_of(8000.0)
+    for i in 0..WHISPER_MELS + 2 { edges.push(hertz_of(top * i.to_f64() / (WHISPER_MELS + 1).to_f64())) }
+    let filters: Vec<(u64, Vec<f64>)> = []
+    for m in 0..WHISPER_MELS {
+        let first: u64 = 0
+        let weights: Vec<f64> = []
+        for bin in 0..BINS {
+            let f = 8000.0 * bin.to_f64() / (BINS - 1).to_f64()
+            let up = (f - edges[m]) / (edges[m + 1] - edges[m])
+            let down = (edges[m + 2] - f) / (edges[m + 2] - edges[m + 1])
+            let w = std.f64.min(up, down)
+            if w > 0.0 {
+                if weights.len() == 0 { first = bin }
+                weights.push(w * 2.0 / (edges[m + 2] - edges[m]))
+            }
+        }
+        filters.push((first, move weights))
+    }
+    WhisperFeatures { window: move window, cosines: move cosines, sines: move sines, filters: move filters }
+}
+
+@inline(always) priv fn f64s(xs: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(xs, at * 4) }
+@inline(always) priv fn all4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+/// One round of a Fourier transform by Stockham's method: groups of `parts` numbers become their own small transforms. There
+/// are four transforms side by side, so that every number is a vector of four.
+priv fn fourier_round(f: WhisperFeatures, re: [f64], im: [f64], mut re_out: [f64], mut im_out: [f64], parts: u64, done: u64) {
+    let groups = N_FFT / (done * parts)
+    let zero = all4(0.0)
+    let turn = N_FFT / parts
+    for j in 0..groups {
+        for q in 0..parts {
+            let twist = j * q * done
+            let (wr, wi) = (all4(f.cosines[twist]), all4(f.sines[twist]))
+            for k in 0..done {
+                let sr = zero
+                let si = zero
+                for i in 0..parts {
+                    let at = k + done * (j + i * groups)
+                    let c = i * q % parts * turn
+                    let (cr, ci) = (all4(f.cosines[c]), all4(f.sines[c]))
+                    let (xr, xi) = (f64s(re, at), f64s(im, at))
+                    sr = sr + xr * cr - xi * ci
+                    si = si + xr * ci + xi * cr
+                }
+                let to = (k + done * (parts * j + q)) * 4
+                std.simd.f64x4.store_slice(sr * wr - si * wi, mut re_out, to)
+                std.simd.f64x4.store_slice(sr * wi + si * wr, mut im_out, to)
+            }
+        }
+    }
+}
+
+/// Log-mel features of 8 seconds at 16 kHz, `WHISPER_MELS` rows of `WHISPER_FRAMES`. Shorter audio is filled up with zeros at its
+/// end, and of longer audio the beginning counts. Ports `compute_whisper_log_mel_features` with `do_normalize`.
+pub fn WhisperFeatures.compute(f: WhisperFeatures, audio: [f32]) -> Vec<f32> {
+    let n = std.num.min(audio.len(), WHISPER_SAMPLES)
+    let count = WHISPER_SAMPLES.to_f64()
+    let sum = 0.0f64
+    for x in audio[0..n] { sum += x.to_f64() }
+    let mean = sum / count
+    let squares = mean * mean * (WHISPER_SAMPLES - n).to_f64()
+    for x in audio[0..n] { squares += (x.to_f64() - mean) * (x.to_f64() - mean) }
+    let deviation = std.f64.sqrt(squares / count + 1.0e-7)
+    // Half a window more on each side, mirrored.
+    let half = N_FFT / 2
+    let padded = Vec.filled<f64>(WHISPER_SAMPLES + N_FFT, -mean / deviation)
+    for i in 0..n { padded[half + i] = (audio[i].to_f64() - mean) / deviation }
+    for i in 1..=half {
+        padded[half - i] = padded[half + i]
+        padded[half + WHISPER_SAMPLES - 1 + i] = padded[half + WHISPER_SAMPLES - 1 - i]
+    }
+    let logs = Vec.filled<f64>(WHISPER_MELS * WHISPER_FRAMES, 0.0)
+    let re = Vec.filled<f64>(N_FFT * 4, 0.0)
+    let im = Vec.filled<f64>(N_FFT * 4, 0.0)
+    let re2 = Vec.filled<f64>(N_FFT * 4, 0.0)
+    let im2 = Vec.filled<f64>(N_FFT * 4, 0.0)
+    let power = Vec.filled<f64>(BINS * 8, 0.0)
+    let frame: u64 = 0
+    let most = std.f64.NEG_INFINITY
+    while frame < WHISPER_FRAMES {
+        // Two frames go through one transform, as its real and its imaginary part.
+        for i in 0..N_FFT {
+            for lane in 0..4 {
+                re[i * 4 + lane] = padded[(frame + lane) * HOP + i] * f.window[i]
+                im[i * 4 + lane] = padded[(frame + 4 + lane) * HOP + i] * f.window[i]
+            }
+        }
+        fourier_round(f, re, im, mut re2.view_of_mut(), mut im2.view_of_mut(), 4, 1)
+        fourier_round(f, re2, im2, mut re.view_of_mut(), mut im.view_of_mut(), 4, 4)
+        fourier_round(f, re, im, mut re2.view_of_mut(), mut im2.view_of_mut(), 5, 16)
+        fourier_round(f, re2, im2, mut re.view_of_mut(), mut im.view_of_mut(), 5, 80)
+        for bin in 0..BINS {
+            let mirrored = (N_FFT - bin) % N_FFT
+            let (ar, ai, br, bi) = (f64s(re, bin), f64s(im, bin), f64s(re, mirrored), f64s(im, mirrored))
+            let (r1, i1, r2, i2) = (ar + br, ai - bi, ai + bi, br - ar)
+            std.simd.f64x4.store_slice((r1 * r1 + i1 * i1) * all4(0.25), mut power, bin * 8)
+            std.simd.f64x4.store_slice((r2 * r2 + i2 * i2) * all4(0.25), mut power, bin * 8 + 4)
+        }
+        for m in 0..WHISPER_MELS {
+            let filter = f.filters[m]
+            let low = all4(0.0)
+            let high = all4(0.0)
+            for i in 0..filter.1.len() {
+                let w = all4(filter.1[i])
+                low = low + w * f64s(power, (filter.0 + i) * 2)
+                high = high + w * f64s(power, (filter.0 + i) * 2 + 1)
+            }
+            let (a, b) = (std.simd.f64x4.to_array(low), std.simd.f64x4.to_array(high))
+            for lane in 0..8 {
+                let v = std.f64.log10(std.f64.max(MEL_FLOOR, if lane < 4 { a[lane] } else { b[lane - 4] }))
+                most = std.f64.max(most, v)
+                logs[m * WHISPER_FRAMES + frame + lane] = v
+            }
+        }
+        frame += 8
+    }
+    logs.map { v => ((std.f64.max(v, most - 8.0) + 4.0) / 4.0).to_f32() }
+}

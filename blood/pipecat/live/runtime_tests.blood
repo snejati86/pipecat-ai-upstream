@@ -1,0 +1,232 @@
+namespace pipecat.live
+
+/// Fetches on "get URL", dials on "dial URL", sends other text to the open WebSocket, waits on
+/// "wait MS", gives up on a response at its head after "hasty", abandons everything on an interruption, and reports what happens as text.
+priv struct Caller { label: str, abandon_at_head: bool = false, body: Vec<u8> = [], at: Option<u64> = .None,
+    /// Dialled in `setup`, and fetched at the end.
+    early: str = "", late: str = "", busy: bool = false }
+
+impl pipecat.Processor for Caller {
+    fn name(p: Caller) -> str { p.label.clone() }
+    fn setup(mut p: Caller, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        if p.early == "" { return }
+        ctx.start_io(.WsConnect { op: 2, url: p.early.clone(), headers: [], protocol: .None })
+        ctx.hold_frames()
+    }
+    fn draining(p: Caller) -> bool { p.busy }
+    fn process(mut p: Caller, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.kind is .End(_) | .Cancel(_) && p.late != "" {
+            p.busy = true
+            ctx.start_io(.Http { op: 1, request: pipecat.HttpRequest { method: "GET", url: p.late.clone() } })
+        }
+        if frame.kind is .Interruption(_) {
+            ctx.start_io(.Close { op: 1 })
+            ctx.start_io(.Close { op: 2 })
+        }
+        if frame.kind is .Text(t) && t.text.starts_with("${p.label} ") {
+            let words: Vec<str> = [w.clone() for w in t.text.split(" ")]
+            if words[1] == "get" {
+                ctx.start_io(.Http { op: 1, request: pipecat.HttpRequest { method: "GET", url: words[2].clone() } })
+            } else if words[1] == "dial" {
+                ctx.start_io(.WsConnect { op: 2, url: words[2].clone(), headers: [], protocol: .None })
+            } else if words[1] == "hasty" {
+                p.abandon_at_head = true
+            } else if words[1] == "wait" {
+                p.at = .Some(ctx.now() + (std.text.parse_u64(words[2]) ?? 0) * MS)
+            } else {
+                ctx.start_io(.WsSendText { op: 2, text: words[1].clone() })
+            }
+            return
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: Caller, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if p.abandon_at_head && event is .HttpHead { .. } { ctx.start_io(.Close { op: 1 }) }
+        if event is .WsOpen { .. } { ctx.release_frames() }
+        if event is .HttpDone { .. } { p.busy = false }
+        let news = match event {
+            .HttpHead { status, .. } => "head $status",
+            .HttpChunk { data, .. } => {
+                p.body.push_bytes(data)
+                return
+            },
+            .HttpDone { .. } => "body ${p.body.to_str() ?? "?"}",
+            .WsOpen { .. } => "open",
+            .WsText { text, .. } => "heard $text",
+            .WsBinary { .. } => "heard bytes",
+            .WsRefused { status, .. } => "refused $status",
+            .WsClosed { code, .. } => "closed $code",
+            .Failed { message, .. } => "failed $message",
+            .Resolved { addresses, .. } => "resolved ${std.text.join(addresses, " ")}",
+            .Output { data, .. } => "output ${std.text.from_utf8_lossy(data)}",
+            .Exited { .. } => "exited",
+        }
+        ctx.down(.Text(pipecat.TextFrame { text: "${p.label}: $news" }))
+    }
+    fn on_timer(mut p: Caller, mut ctx: pipecat.Ctx) {
+        p.at = .None
+        ctx.down(.Text(pipecat.TextFrame { text: "${p.label}: waited" }))
+    }
+    fn deadline(p: Caller) -> Option<u64> { p.at }
+}
+
+priv fn pair_runtime() -> Runtime<pipecat.Chain<pipecat.Node<Caller>, pipecat.Node<Caller>>> needs { std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock } fails { NetError } {
+    let stage = pipecat.chain(pipecat.Node.new(Caller { label: "a" }), pipecat.Node.new(Caller { label: "b" }))
+    Runtime.new(pipecat.Pipeline.new(stage), NetConfig {})?
+}
+
+priv fn drop_runtime<S: pipecat.Stage>(move rt: Runtime<S>) needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, tls.Tls } { let _ = rt.close() }
+
+/// Collect the text that comes out until every line of `want` has. After ten seconds, or if the
+/// runtime fails, the last line says so.
+priv fn listen_for<S: pipecat.Stage>(mut rt: Runtime<S>, dns: Resolver, want: Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    let heard: Vec<str> = []
+    let give_up = std.sys.Clock.now() + 10 * SECOND_NS
+    while std.sys.Clock.now() < give_up {
+        for f in move rt.pipeline.take_down() {
+            if f.text_of() is .Some(t) { heard.push(t.to_owned()) }
+        }
+        let missing = false
+        for w in want { missing = missing || !heard.contains(w) }
+        if !missing { return heard }
+        let turned = try rt.turn(dns, SECOND_NS)
+        if turned is .Err(e) {
+            heard.push("BROKEN ${e.message}")
+            return heard
+        }
+    }
+    heard.push("TIMEOUT")
+    heard
+}
+
+priv fn Runtime.tell<S: pipecat.Stage>(mut rt: Runtime<S>, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    rt.send(pipecat.Frame.new(.Text(pipecat.TextFrame { text: text.clone() })), .Downstream)
+}
+
+test "setup connects before the start, and work left at the end is done" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        for cancel in [true, false] {
+            let caller = Caller {
+                label: "a", early: "ws://127.0.0.1:${peer.port("ws")}/echo", late: "http://127.0.0.1:${peer.port("http")}/stream",
+            }
+            let rt = Runtime.new(pipecat.Pipeline.new(pipecat.Node.new(move caller)), NetConfig {})?
+            let s = Session.open(move rt, RawCodec {}, SessionParams { port: 0 })?
+            defer s.close()
+            s.runtime.start(pipecat.Setup {})
+            assert s.runtime.pipeline.take_down().is_empty()
+            let seen = ""
+            while !seen.contains("StartFrame") {
+                let _ = s.runtime.turn(dns, SECOND_NS)?
+                seen = "$seen${pipecat.class_names(s.runtime.pipeline.take_down())} "
+            }
+            std.test.assert_eq("order", seen.trim().clone(), "TextFrame StartFrame")
+            s.runtime.send(pipecat.Frame.new(if cancel { .Cancel(pipecat.CancelFrame {}) } else { .End(pipecat.EndFrame {}) }), .Downstream)
+            assert s.runtime.pipeline.draining()
+            s.run(dns)?
+            assert s.runtime.pipeline.stage.inner.body.to_str()? == "one € two three"
+        }
+    }
+}
+
+test "events reach the processor that asked, and timers keep real time meanwhile" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let rt = pair_runtime()?
+        defer drop_runtime(move rt)
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let at = "http://127.0.0.1:${peer.port("http")}"
+        rt.send(pipecat.Frame.new(.Start(pipecat.StartFrame {})), .Downstream)
+        // Both processors use the same operation numbers.
+        rt.tell("a get $at/stream")
+        rt.tell("b get $at/endless")
+        rt.tell("a dial ws://127.0.0.1:${peer.port("ws")}/echo")
+        rt.tell("a hello")
+        rt.tell("b dial ws://127.0.0.1:${peer.port("refused")}/")
+        let start = std.sys.Clock.now()
+        rt.tell("b wait 60")
+        let first = listen_for(mut rt, dns, ["b: waited"])
+        let waited = std.sys.Clock.now() - start
+        assert waited >= 60 * MS && waited < 1000 * MS
+        let heard = listen_for(mut rt, dns, [w.clone() for w in ["a: heard hello", "a: body one € two three"] if !first.contains(w)])
+        for h in heard { first.push(h.clone()) }
+        assert !first.contains("TIMEOUT")
+        assert first.contains("a: head 200") && first.contains("b: head 200") && first.contains("a: open")
+        let refused: Vec<str> = [h.clone() for h in first if h.starts_with("b: failed")]
+        assert refused.len() == 1 && refused[0].contains("refused")
+        // An interruption abandons the endless response and closes the WebSocket.
+        assert rt.net.busy() == 2
+        rt.send(pipecat.Frame.new(.Interruption(pipecat.InterruptionFrame {})), .Downstream)
+        let until = std.sys.Clock.now() + 3 * SECOND_NS
+        while rt.net.busy() > 0 && std.sys.Clock.now() < until { let _ = rt.turn(dns, 50 * MS)? }
+        assert rt.net.busy() == 0
+        for f in move rt.pipeline.take_down() { assert f.text_of() is .None }
+    }
+}
+
+test "the pipeline's clock follows the real one" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let rt = pair_runtime()?
+        defer drop_runtime(move rt)
+        let dns = Resolver.in_place()
+        defer dns.release()
+        rt.send(pipecat.Frame.new(.Start(pipecat.StartFrame {})), .Downstream)
+        let _ = rt.pipeline.take_down()
+        let was = rt.pipeline.now()
+        let _ = rt.turn(dns, 30 * MS)?
+        let passed = rt.pipeline.now() - was
+        assert passed >= 30 * MS && passed < 1000 * MS
+    }
+}
+
+test "names are resolved off the pipeline's thread" {
+    provide { std.sys.Host, tls.Unaudited, http.DnsLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let rt = pair_runtime()?
+        defer drop_runtime(move rt)
+        let dns = Resolver.new()
+        defer dns.release()
+        let waker = rt.net.waker()?
+        defer waker.release()
+        rt.send(pipecat.Frame.new(.Start(pipecat.StartFrame {})), .Downstream)
+        rt.tell("a get http://localhost:${peer.port("http")}/stream")
+        rt.tell("b get http://no-such-host.invalid/")
+        scope {
+            let one = fork { dns.serve(waker) }
+            let two = fork { dns.serve(waker) }
+            let heard = listen_for(mut rt, dns, ["a: body one € two three", "b: failed could not resolve no-such-host.invalid"])
+            dns.stop()
+            one.join()
+            two.join()
+            assert heard.len() == 3 && heard.contains("a: head 200") && !heard.contains("TIMEOUT")
+        }
+    }
+}
+
+test "nothing is heard of an operation after closing it" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let rt = pair_runtime()?
+        defer drop_runtime(move rt)
+        let dns = Resolver.in_place()
+        defer dns.release()
+        rt.send(pipecat.Frame.new(.Start(pipecat.StartFrame {})), .Downstream)
+        rt.tell("a hasty")
+        // Head, body and end arrive together.
+        rt.tell("a get http://127.0.0.1:${peer.port("http")}/status/200")
+        let heard = listen_for(mut rt, dns, ["a: head 200"])
+        rt.tell("b wait 50")
+        for h in listen_for(mut rt, dns, ["b: waited"]) { heard.push(h.clone()) }
+        assert heard == ["a: head 200", "b: waited"]
+        assert rt.net.busy() == 0
+    }
+}

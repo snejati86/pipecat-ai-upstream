@@ -1,0 +1,284 @@
+/// Ports the behaviour in upstream's test_deepgram_stt.py, test_deepgram_flux_stt.py and
+/// test_deepgram_flux_stt_reconnect.py that the recorded scripts do not cover.
+namespace pipecat.stt
+
+priv fn nova(settings: str) -> pipecat.Pipeline<pipecat.Node<SttStream<DeepgramDialect>>> {
+    pipecat.Pipeline.new(pipecat.Node.new(deepgram_stt(DeepgramOptions { api_key: "k", settings: json_of(settings) })))
+}
+
+priv fn flux(settings: str, move options: DeepgramFluxOptions, move link: WsLinkOptions) -> pipecat.Pipeline<pipecat.Node<SttStream<FluxDialect>>>
+    fails { SttConfigError } {
+    options.settings = json_of(settings)
+    pipecat.Pipeline.new(pipecat.Node.new(deepgram_flux_stt(move options, SttOptions {}, move link)?))
+}
+
+/// The value of `name` in the query of a connect line.
+priv fn asked(line: str, name: str) -> str {
+    for part in std.text.split(std.text.replace(line, "?", "&"), "&") {
+        if std.text.starts_with(part, "$name=") { return part[name.len() + 1..].clone() }
+    }
+    ""
+}
+
+/// The text messages sent, without the connection number.
+priv fn texts<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in p.take_io() { if r.command is .WsSendText { op, text } { out.push(text.clone()) } }
+    out
+}
+
+test "an idle Nova connection gets KeepAlive messages, which are not billed" {
+    let p = nova("{}")
+    begin(mut p)
+    p.advance(3 * SEC)
+    assert io_lines(p.take_io()) == ["text 1 {\"type\":\"KeepAlive\"}"]
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert io_lines(p.take_io()) == ["text 1 {\"type\":\"CloseStream\"}", "close 1"]
+    assert p.stage.inner.session.core.usage_reports == 0
+}
+
+test "usage is reported once per final transcript" {
+    let p = nova("{}")
+    begin(mut p)
+    p.send_kind(input_audio(silence(1600)))
+    say(mut p, 1, "{\"type\":\"Results\",\"is_final\":true,\"channel\":{\"alternatives\":[{\"transcript\":\"hi\"}]}}")
+    assert p.stage.inner.session.core.usage_reported == 0.1
+}
+
+test "Deepgram's reason for refusing is reported, and refused credentials end the service" {
+    let p = nova("{}")
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.deliver(1, .WsRefused { op: 1, status: 401, headers: [pipecat.Header { name: "dg-error", value: "Invalid credentials." }] })
+    let up = p.take_up()
+    assert error_lines(up) == ["Deepgram refused the connection (HTTP 401): Invalid credentials."]
+    assert error_categories(up) == [.Authentication]
+    p.advance(60 * SEC)
+    assert io_lines(p.take_io()).len() == 1 && !p.stage.inner.session.core.usable
+}
+
+test "keyterm changes go over a nova-3 connection, and the next connection has them" {
+    let p = nova("{}")
+    begin(mut p)
+    p.send_kind(delta("{\"keyterm\":[\"Pipecat\"]}"))
+    assert io_lines(p.take_io()) == ["text 1 {\"type\":\"Configure\",\"keyterms\":[\"Pipecat\"]}"]
+    say(mut p, 1, "{\"type\":\"ConfigureSuccess\"}")
+    p.send_kind(delta("{\"speaker_format\":\"{speaker}: {text}\"}"))
+    assert p.take_io().is_empty()
+    p.send_kind(delta("{\"language\":\"es\"}"))
+    let sent = io_lines(p.take_io())
+    assert sent.len() == 3 && asked(sent[2], "keyterm") == "Pipecat" && asked(sent[2], "language") == "es"
+}
+
+test "keyterm changes reconnect on other models" {
+    let p = nova("{\"model\":\"nova-2\"}")
+    begin(mut p)
+    p.send_kind(delta("{\"keyterm\":\"x\"}"))
+    let sent = io_lines(p.take_io())
+    assert sent.len() == 3 && asked(sent[2], "keyterm") == "x"
+}
+
+test "a rejected keyterm change keeps newer keyterms" {
+    let p = nova("{}")
+    begin(mut p)
+    p.send_kind(started())
+    p.send_kind(delta("{\"keyterm\":[\"A\"]}"))
+    p.send_kind(delta("{\"keyterm\":[\"B\"],\"endpointing\":500}"))
+    say(mut p, 1, "{\"type\":\"ConfigureFailure\",\"code\":\"CONFIGURE_KEYTERM_LIMIT_EXCEEDED\",\"description\":\"no\"}")
+    assert p.stage.inner.session.core.settings.value("keyterm").encode() == "[\"B\"]"
+}
+
+test "a connection that cannot change keyterms is replaced, now and later" {
+    for reply in ["{\"type\":\"ConfigureFailure\",\"code\":\"CONFIGURE_KEYTERMS_NOT_SUPPORTED\"}", "{\"type\":\"Error\",\"description\":\"unknown field\"}"] {
+        let p = nova("{}")
+        begin(mut p)
+        p.send_kind(delta("{\"keyterm\":[\"A\"]}"))
+        let _ = p.take_io()
+        say(mut p, 1, reply)
+        let sent = io_lines(p.take_io())
+        assert asked(sent[2], "keyterm") == "A"
+        p.deliver(1, .WsOpen { op: 2 })
+        p.send_kind(delta("{\"keyterm\":[\"B\"]}"))
+        let again = io_lines(p.take_io())
+        assert again.len() == 3 && asked(again[2], "keyterm") == "B"
+    }
+}
+
+test "Nova's words are not a reason to drop the connection when they are not JSON" {
+    let p = nova("{}")
+    begin(mut p)
+    say(mut p, 1, "not json")
+    say(mut p, 1, "{\"type\":\"Results\",\"is_final\":true,\"channel\":{\"alternatives\":[{\"transcript\":\"hi\",\"languages\":[\"xx\"]}]}}")
+    assert error_lines(p.take_up()) == ["Error handling message: 'xx' is not a valid Language"]
+    assert p.take_io().is_empty() && heard_lines(p.take_down()).is_empty()
+}
+
+// Flux
+
+priv const CONNECTED: str = "{\"type\":\"Connected\"}"
+
+priv fn turn(event: str, transcript: str) -> str { "{\"type\":\"TurnInfo\",\"event\":\"$event\",\"transcript\":\"$transcript\"}" }
+
+test "eager end of turn and forced turn ends exclude each other" {
+    let refused = false
+    let _ = flux("{}", DeepgramFluxOptions { enable_eager_end_of_turn: true, vad_force_turn_endpoint: true }, WsLinkOptions {}) catch {
+        SttConfigError.Bad(_) => {
+            refused = true
+            flux("{}", DeepgramFluxOptions {}, WsLinkOptions {})?
+        }
+    }
+    assert refused
+    // Only with VAD is there an end of speech to measure from.
+    for force in [true, false] {
+        let p = flux("{}", DeepgramFluxOptions { vad_force_turn_endpoint: force }, WsLinkOptions {})?
+        assert p.stage.inner.session.core.ttfs_p99 == (if force { 1.0f64 } else { 0.0 })
+    }
+}
+
+test "a Flux connection must be confirmed within ten seconds" {
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions {})?
+    begin(mut p)
+    p.advance(10 * SEC)
+    assert io_lines(p.take_io()).len() == 3
+    p.deliver(1, .WsOpen { op: 2 })
+    say(mut p, 2, CONNECTED)
+    p.advance(60 * SEC)
+    assert p.take_io().is_empty() && p.stage.inner.session.core.usable
+}
+
+test "a fatal Flux error is reported and drops the connection" {
+    for (code, category) in [("UNPARSABLE_CLIENT_MESSAGE", pipecat.ErrorCategory.InvalidRequest), ("INTERNAL", .Unknown)] {
+        let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions {})?
+        begin(mut p)
+        say(mut p, 1, CONNECTED)
+        say(mut p, 1, "{\"type\":\"Error\",\"code\":\"$code\",\"description\":\"d\"}")
+        let up = p.take_up()
+        assert error_lines(up) == ["Unknown error occurred: DeepgramFluxSTTService: Fatal error [$code] d"]
+        assert error_categories(up) == [category]
+        // Only an error that cannot be retried away ends the service.
+        let sent = io_lines(p.take_io())
+        assert with_prefix(sent, "connect 2").len() == (if code == "INTERNAL" { 1u64 } else { 0 })
+    }
+}
+
+test "Flux gets silence when audio stops mid-turn" {
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions {})?
+    begin(mut p)
+    say(mut p, 1, CONNECTED)
+    p.send_kind(input_audio(silence(320)))
+    let _ = p.take_io()
+    p.advance(2 * SEC)
+    assert p.take_io().is_empty()
+    p.send_kind(input_audio(silence(320)))
+    say(mut p, 1, turn("StartOfTurn", ""))
+    let _ = p.take_io()
+    p.advance(499 * MS)
+    assert p.take_io().is_empty()
+    p.advance(MS)
+    assert io_lines(p.take_io()) == ["binary 1 16000"]
+    p.advance(500 * MS)
+    assert io_lines(p.take_io()) == ["binary 1 16000"]
+    say(mut p, 1, turn("EndOfTurn", "hi"))
+    p.advance(2 * SEC)
+    assert p.take_io().is_empty()
+    // The silence is billed.
+    assert p.stage.inner.session.core.usage_reported == 1.04
+}
+
+test "a Configure never answered stops holding updates back after five seconds" {
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions {})?
+    begin(mut p)
+    say(mut p, 1, CONNECTED)
+    p.send_kind(delta("{\"eot_threshold\":0.8}"))
+    p.advance(6 * SEC)
+    p.send_kind(delta("{\"eager_eot_threshold\":0.3}"))
+    assert texts(mut p) == [
+        "{\"type\":\"Configure\",\"thresholds\":{\"eot_threshold\":0.8}}",
+        "{\"type\":\"Configure\",\"thresholds\":{\"eager_eot_threshold\":0.3}}",
+    ]
+}
+
+test "a new connection does not wait for the old one's Configure" {
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions {})?
+    begin(mut p)
+    say(mut p, 1, CONNECTED)
+    p.send_kind(delta("{\"eot_threshold\":0.8}"))
+    p.send_kind(delta("{\"eager_eot_threshold\":0.3}"))
+    let _ = p.take_io()
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    let sent = io_lines(p.take_io())
+    assert asked(sent[0], "eager_eot_threshold") == "0.3" && asked(sent[0], "eot_threshold") == "0.8"
+    p.deliver(1, .WsOpen { op: 2 })
+    say(mut p, 2, CONNECTED)
+    p.send_kind(delta("{\"eot_timeout_ms\":3000}"))
+    assert texts(mut p) == ["{\"type\":\"Configure\",\"thresholds\":{\"eot_timeout_ms\":3000}}"]
+}
+
+test "Flux settings that need a new connection get one" {
+    for (change, name, value) in [
+        ("{\"model\":\"flux-x\"}", "model", "flux-x"), ("{\"redact\":\"pci\"}", "redact", "pci"),
+        ("{\"redact_usage\":false}", "redact_usage", "false"),
+    ] {
+        let p = flux("{\"redact_usage\":true}", DeepgramFluxOptions {}, WsLinkOptions {})?
+        begin(mut p)
+        say(mut p, 1, CONNECTED)
+        p.send_kind(delta(change))
+        let sent = with_prefix(io_lines(p.take_io()), "connect 2")
+        assert sent.len() == 1 && asked(sent[0], name) == value
+    }
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions {})?
+    begin(mut p)
+    p.send_kind(delta("{\"language\":\"es\",\"min_confidence\":0.4}"))
+    assert p.take_io().is_empty()
+}
+
+test "a turn cut short by a drop ends with its transcript so far" {
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions { jitter: .Some(0.0) })?
+    begin(mut p)
+    p.advance(9 * SEC)
+    say(mut p, 1, CONNECTED)
+    p.send_kind(input_audio(silence(320)))
+    say(mut p, 1, turn("StartOfTurn", "hello"))
+    say(mut p, 1, turn("Update", "hello there"))
+    let _ = p.take_down()
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    assert heard_lines(p.take_down()) == ["final|hello there||en|False|-", "broadcast ProposedUserStoppedSpeakingFrame"]
+    assert p.stage.inner.session.core.usage_reports == 1
+    // Speech that goes on is a new turn.
+    p.deliver(1, .WsOpen { op: 2 })
+    say(mut p, 2, CONNECTED)
+    say(mut p, 2, turn("StartOfTurn", "how are you"))
+    say(mut p, 2, turn("EndOfTurn", "how are you"))
+    assert heard_lines(p.take_down()) == [
+        "broadcast ProposedUserStartedSpeakingFrame", "final|how are you||en|True|-", "broadcast ProposedUserStoppedSpeakingFrame",
+    ]
+}
+
+test "a turn ends once when reconnecting gives up" {
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions { jitter: .Some(0.0) })?
+    begin(mut p)
+    p.advance(9 * SEC)
+    say(mut p, 1, CONNECTED)
+    say(mut p, 1, turn("StartOfTurn", "hello there"))
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    for op in 2..8 {
+        p.deliver(1, .Failed { op, message: "down" })
+        p.advance(4 * SEC)
+    }
+    assert heard_lines(p.take_down()) == [
+        "broadcast ProposedUserStartedSpeakingFrame", "final|hello there||-|False|-", "broadcast ProposedUserStoppedSpeakingFrame",
+    ]
+    assert !p.stage.inner.session.core.usable
+}
+
+test "forcing a turn end does nothing without a turn or a connection" {
+    let p = flux("{}", DeepgramFluxOptions { vad_force_turn_endpoint: true }, WsLinkOptions {})?
+    begin(mut p)
+    say(mut p, 1, CONNECTED)
+    p.send_kind(stopped())
+    assert p.take_io().is_empty()
+    say(mut p, 1, turn("StartOfTurn", ""))
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    let _ = p.take_io()
+    p.send_kind(stopped())
+    assert p.take_io().is_empty()
+}

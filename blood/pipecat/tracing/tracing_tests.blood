@@ -1,0 +1,551 @@
+/// The observer with real services, and the exporter against a collector. Ports `tests/test_tts_span_text.py`,
+/// `tests/test_tracing_system_instruction.py`, `tests/test_sentry_metrics.py`, `tests/test_log_config.py` and
+/// `tests/test_utils_startup.py`.
+namespace pipecat.tracing
+
+priv const SEC: u64 = 1_000_000_000
+
+priv struct NoTools {}
+
+impl pipecat.llm.ToolHandler for NoTools {
+    fn call(mut h: NoTools, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> pipecat.llm.ToolOutcome { .Failed("no tools") }
+    fn client_result(mut h: NoTools, call: pipecat.FunctionCall, result: std.json.Value) -> pipecat.llm.ToolOutcome { .Failed("no tools") }
+    fn cancelled(mut h: NoTools, call: pipecat.FunctionCall) {}
+}
+
+priv fn clock() -> pipecat.observers.WallClock { pipecat.observers.WallClock { epoch_secs: 1000.0 } }
+
+priv fn text_attribute(s: pipecat.observers.SpanRecord, key: str) -> str { if s.attribute(key) is .Some(.Text(t)) { t.clone() } else { "" } }
+
+priv fn message(role: str, content: str) -> std.json.Value { pipecat.context.object_value([("role", .Str(role.clone())), ("content", .Str(content.clone()))]) }
+
+/// Tell `o` what has happened in `p`.
+priv fn watch<S: pipecat.Stage>(mut o: TracingObserver, mut p: pipecat.Pipeline<S>) { for e in p.take_events() { pipecat.observers.Observer.on_event(mut o, e) } }
+
+/// The numbers of the HTTP requests made since last asked.
+priv fn requests<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in p.take_io() { if r.command is .Http { op, .. } { out.push((r.node, op)) } }
+    out
+}
+
+priv fn answer<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, to: (u64, u64), data: Vec<u8>) {
+    p.deliver(to.0, .HttpHead { op: to.1, status: 200, headers: [] })
+    p.deliver(to.0, .HttpChunk { op: to.1, data: data.clone() })
+    p.deliver(to.0, .HttpDone { op: to.1 })
+}
+
+test "a turn of a real LLM and a real voice" {
+    let llm = pipecat.llm.LLMService.new(pipecat.llm.OpenAIDialect { api_key: "k" }, NoTools {}, pipecat.llm.openai_settings("gpt-4.1"), pipecat.llm.ServiceOptions { name: "OpenAILLMService" })
+    let tts = pipecat.tts.openai_tts(pipecat.tts.OpenAITtsOptions { api_key: "k" })
+    let stage = pipecat.chain(pipecat.Node.new(move llm), pipecat.Node.new(move tts))
+    let names = [stage.first.inner.name(), stage.second.inner.name()]
+    let p = pipecat.Pipeline.new(move stage)
+    p.observe(true)
+    let services: Vec<TracedService> = [TracedService.new(names[0], .Llm), TracedService.new(names[1], .Tts)]
+    services[0].settings = pipecat.context.object_value([("model", .Str("gpt-4.1")), ("system_instruction", .Str("Be kind."))])
+    let o = TracingObserver.new(clock(), 42, services)
+    p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: [message("user", "Hi")] } }))
+    p.advance(SEC / 2)
+    let asked = requests(mut p)
+    let events = "data: {\"id\":\"1\",\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello there. How are you?\"}}]}\n\ndata: {\"id\":\"1\",\"model\":\"gpt-4.1\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\ndata: [DONE]\n\n"
+    answer(mut p, asked[0], std.bytes.of_str(events))
+    // One request for each sentence.
+    for _ in 0..4 {
+        p.advance(SEC / 4)
+        for r in requests(mut p) { answer(mut p, r, std.Vec.filled(4800, 0u8)) }
+    }
+    p.advance(10 * SEC)
+    p.send_kind(.End(pipecat.EndFrame {}))
+    p.advance(SEC)
+    watch(mut o, mut p)
+    o.finish(p.now())
+    let spans = o.take_spans()
+    let by = names_of(spans)
+    std.test.assert_eq_str("spans", by, "turn conversation llm tts")
+    let (l, t, turn) = (spans[2].clone(), spans[3].clone(), spans[0].clone())
+    assert text_attribute(l, "gen_ai.provider.name") == "openai" && text_attribute(l, "gen_ai.request.model") == "gpt-4.1"
+    assert text_attribute(l, "input") == "[{\"role\": \"user\", \"content\": \"Hi\"}]"
+    assert text_attribute(l, "output") == "Hello there. How are you?"
+    assert text_attribute(l, "gen_ai.system_instructions") == "Be kind."
+    assert l.attribute("metrics.ttfb") == .Some(.Float(0.5))
+    assert l.attribute("gen_ai.usage.input_tokens") == .Some(.Int(7)) && l.attribute("gen_ai.usage.output_tokens") == .Some(.Int(3))
+    assert l.start_time == 1000.0 && l.end_time == 1000.5
+    assert text_attribute(t, "text") == "Hello there. How are you?"
+    assert t.attribute("metrics.character_count") == .Some(.Int(24))
+    assert t.attribute("metrics.ttfb") is .Some(.Float(_))
+    // All in one trace, and both under the turn.
+    for s in spans { assert s.context.trace_id == turn.context.trace_id }
+    assert l.parent == .Some(turn.context.clone()) && t.parent == .Some(turn.context.clone())
+}
+
+priv fn names_of(spans: Vec<pipecat.observers.SpanRecord>) -> str { std.text.join([s.name.clone() for s in spans], " ") }
+
+test "the text of streamed tokens reads as it was spoken" {
+    for mode in [pipecat.text.AggregationMode.Token, .Sentence] {
+        let tts = pipecat.tts.openai_tts(pipecat.tts.OpenAITtsOptions { api_key: "k" }, pipecat.tts.TtsOptions { text_aggregation_mode: mode })
+        let node = pipecat.Node.new(move tts)
+        let service = TracedService.new(node.inner.name(), .Tts)
+        let p = pipecat.Pipeline.new(move node)
+        p.observe(true)
+        let o = TracingObserver.new(clock(), 1, [move service])
+        p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+        p.send_kind(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}))
+        for token in ["That's", " un", "believ", "able", "!", " See", " you", "."] { p.send_kind(.LLMText(pipecat.LLMTextFrame { text: token.clone(), includes_inter_frame_spaces: true })) }
+        p.send_kind(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}))
+        for _ in 0..12 {
+            for r in requests(mut p) { answer(mut p, r, std.Vec.filled(4800, 0u8)) }
+            p.advance(SEC / 4)
+        }
+        p.advance(10 * SEC)
+        watch(mut o, mut p)
+        let spans = [s.clone() for s in o.take_spans() if s.name == "tts"]
+        assert spans.len() == 1
+        std.test.assert_eq_str("text", text_attribute(spans[0], "text"), "That's unbelievable! See you.")
+        // The space between sentences is only spoken when it was streamed.
+        assert spans[0].attribute("metrics.character_count") == .Some(.Int(if mode == .Token { 29 } else { 28 }))
+    }
+}
+
+test "the system instruction is that of the settings, else of the context" {
+    let from_context = pipecat.LLMContext { messages: [message("system", "from context")] }
+    let settings = pipecat.context.object_value([("system_instruction", .Str("from settings"))])
+    assert system_instruction(settings, from_context) == .Some("from settings")
+    assert system_instruction(.Null, from_context) == .Some("from context")
+    let multi = pipecat.context.object_value([("role", .Str("system")), ("content", pipecat.context.list_value([part("part one."), part("part two.")]))])
+    assert system_instruction(.Null, pipecat.LLMContext { messages: [move multi] }) == .Some("part one. part two.")
+    assert system_instruction(.Null, pipecat.LLMContext {}).is_none()
+    assert system_instruction(.Null, pipecat.LLMContext { messages: [message("user", "x")] }).is_none()
+}
+
+priv fn part(text: str) -> std.json.Value { pipecat.context.object_value([("type", .Str("text")), ("text", .Str(text.clone()))]) }
+
+priv fn pushed(source: str, move kind: pipecat.FrameKind, at_ns: u64) -> pipecat.FrameEvent {
+    pipecat.FrameEvent { source: source.clone(), destination: .Some("next"), frame: pipecat.Frame.new(move kind), direction: .Downstream, at_ns }
+}
+
+priv fn handled(source: str, move kind: pipecat.FrameKind, at_ns: u64) -> pipecat.FrameEvent {
+    pipecat.FrameEvent { source: source.clone(), destination: .None, frame: pipecat.Frame.new(move kind), direction: .Downstream, at_ns }
+}
+
+test "settings frames change what later spans say" {
+    let o = TracingObserver.new(clock(), 1, [TracedService.new("OpenAILLMService", .Llm)])
+    let context = pipecat.LLMContextFrame { context: pipecat.LLMContext {} }
+    let events: Vec<pipecat.FrameEvent> = [
+        handled("OpenAILLMService", .LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: pipecat.context.object_value([("model", .Str("new"))]) }), 1),
+        // For another service.
+        handled("OpenAILLMService", .LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: pipecat.context.object_value([("model", .Str("other"))]), service: .Some("x") }), 1),
+        handled("OpenAILLMService", .LLMContext(move context), 2),
+        pushed("OpenAILLMService", .LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), 3),
+    ]
+    for e in events { pipecat.observers.Observer.on_event(mut o, e) }
+    let spans = o.take_spans()
+    assert spans.len() == 1 && text_attribute(spans[0], "gen_ai.request.model") == "new"
+}
+
+priv fn failed_span(message: str, processor: Option<str>) -> bool {
+    let o = TracingObserver.new(clock(), 1, [TracedService.new("OpenAILLMService", .Llm)])
+    let context = pipecat.LLMContextFrame { context: pipecat.LLMContext {} }
+    let events: Vec<pipecat.FrameEvent> = [
+        handled("OpenAILLMService", .LLMContext(move context), 2),
+        pushed("OpenAILLMService", .Error(pipecat.ErrorFrame { error: message.clone(), processor: processor.clone() }), 3),
+        pushed("OpenAILLMService", .LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), 4),
+    ]
+    for e in events { pipecat.observers.Observer.on_event(mut o, e) }
+    let spans = o.take_spans()
+    spans.len() == 1 && spans[0].status == .Error(message.clone())
+}
+
+test "only the service's own errors are those of its response" {
+    assert failed_span("boom", .Some("OpenAILLMService")) && failed_span("boom", .None)
+    // One of the voice after it, on its way up.
+    assert !failed_span("boom", .Some("OpenAITTSService"))
+    // One of the application's function.
+    assert !failed_span("Error executing function call [f]: boom", .Some("OpenAILLMService"))
+}
+
+test "token counts beyond all bounds are still counts" {
+    let most = pipecat.TokenUsage { prompt_tokens: std.u64.MAX, completion_tokens: std.u64.MAX, total_tokens: std.u64.MAX, reasoning_tokens: .Some(std.u64.MAX) }
+    let sum = sum_token_usage(most, most)
+    assert sum.prompt_tokens == std.u64.MAX && sum.reasoning_tokens == .Some(std.u64.MAX)
+    let span = some_spans(1)[0].clone()
+    add_token_usage(mut span, sum)
+    assert span.attribute("gen_ai.usage.input_tokens") == .Some(.Int(std.i64.MAX))
+}
+
+test "a realtime reply ends by time, and the pipeline's end closes what is open" {
+    let o = TracingObserver.new(clock(), 1, [TracedService.new("GrokRealtimeLLMService", .Realtime)])
+    pipecat.observers.Observer.on_event(mut o, pushed("GrokRealtimeLLMService", .LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), 0))
+    pipecat.observers.Observer.on_event(mut o, pushed("GrokRealtimeLLMService", .LLMText(pipecat.LLMTextFrame { text: "Hi" }), 0))
+    pipecat.observers.Observer.on_event(mut o, pushed("GrokRealtimeLLMService", .LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), SEC))
+    // Its usage may yet come.
+    assert o.take_spans().is_empty() && o.due() == .Some(3 * SEC)
+    o.on_time(3 * SEC)
+    let first = o.take_spans()
+    assert first.len() == 1 && first[0].end_time == 1001.0 && text_attribute(first[0], "output") == "Hi"
+    pipecat.observers.Observer.on_event(mut o, pushed("GrokRealtimeLLMService", .LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), 4 * SEC))
+    o.finish(5 * SEC)
+    assert names_of(o.take_spans()).starts_with("llm_response")
+}
+
+test "a timing becomes one Sentry transaction" {
+    let o = SentryObserver.new(clock())
+    pipecat.observers.Observer.on_event(mut o, pushed("Tts#0", .Metrics(timings("Tts#0")), 2 * SEC))
+    // The same on its way through the next processor, and as a frame that is handled.
+    pipecat.observers.Observer.on_event(mut o, pushed("Output", .Metrics(timings("Tts#0")), 2 * SEC))
+    pipecat.observers.Observer.on_event(mut o, handled("Tts#0", .Metrics(timings("Tts#0")), 2 * SEC))
+    assert o.take_transactions() == [
+        SentryTransaction { op: "ttfb", name: "TTFB for Tts#0", start_time: 1001.5, end_time: 1002.0 },
+        SentryTransaction { op: "processing", name: "Processing for Tts#0", start_time: 1001.0, end_time: 1002.0 },
+    ]
+    assert o.take_transactions().is_empty()
+}
+
+priv fn timings(processor: str) -> pipecat.MetricsFrame {
+    pipecat.MetricsFrame { data: [
+        pipecat.MetricsData { processor: processor.clone(), value: .Ttfb(0.5) }, pipecat.MetricsData { processor: processor.clone(), value: .Processing(1.0) },
+        pipecat.MetricsData { processor: processor.clone(), value: .TtsUsage(5) },
+    ] }
+}
+
+test "the log line of an LLM has the context only when asked to" {
+    let messages: Vec<std.json.Value> = [message("user", "it's me")]
+    assert llm_log_line("A#0", "Generating chat from context", messages, .Full) == "A#0: Generating chat from context [{'role': 'user', 'content': \"it's me\"}]"
+    assert llm_log_line("A#0", "Generating chat from context", messages, .Off) == "A#0: Generating chat from context"
+}
+
+test "setup files are listed between colons" {
+    assert setup_file_paths(.Some("/a/first.py:/b/second.py:")) == ["/a/first.py", "/b/second.py"]
+    assert setup_file_paths(.None).is_empty()
+}
+
+priv fn environment(name: str) -> Option<str> {
+    match name {
+        "OTEL_EXPORTER_OTLP_ENDPOINT" => .Some("https://otel.example.test"),
+        "OTEL_EXPORTER_OTLP_HEADERS" => .Some("Authorization=Basic%20abc"),
+        "OTEL_EXPORTER_OTLP_TIMEOUT" => .Some("3"),
+        "OTEL_BSP_SCHEDULE_DELAY" => .Some("250"),
+        "OTEL_BSP_MAX_EXPORT_BATCH_SIZE" => .Some("5"),
+        "HOSTNAME" => .Some("box"),
+        _ => .None,
+    }
+}
+
+priv fn no_environment(name: str) -> Option<str> { .None }
+
+priv fn traces_environment(name: str) -> Option<str> {
+    if name == "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" { .Some("https://t.example.test/x") } else if name == "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT" { .Some("junk") } else { environment(name) }
+}
+
+test "the exporter's options come from the environment" {
+    let a = OtlpOptions.from_env(environment)
+    assert a.endpoint == "https://otel.example.test/v1/traces" && a.timeout_secs == 3.0 && a.schedule_delay_secs == 0.25 && a.max_export_batch_size == 5
+    assert a.headers.len() == 1 && a.headers[0].name == "authorization" && a.headers[0].value == "Basic abc"
+    let b = OtlpOptions.from_env(traces_environment)
+    // This one is the whole URL. A timeout that is no number does not leave it to the general one.
+    assert b.endpoint == "https://t.example.test/x" && b.timeout_secs == 10.0
+    let c = OtlpOptions.from_env(no_environment)
+    assert c.endpoint == "http://localhost:4318/v1/traces" && c.timeout_secs == 10.0 && c.max_queue_size == 2048 && c.max_export_batch_size == 512 && c.schedule_delay_secs == 5.0
+    let r = resource_attributes("bot", environment)
+    let texts = ["${x.key}=${if x.value is .Text(t) { t.clone() } else { "" }}" for x in r]
+    assert texts.contains("service.name=bot") && texts.contains("service.instance.id=box") && texts.contains("deployment.environment=development")
+}
+
+// The exporter
+
+priv fn exporting(move options: OtlpOptions = OtlpOptions {}) -> pipecat.Pipeline<pipecat.Node<TraceExporter>> {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(TraceExporter.new(resource_attributes("bot", no_environment), move options, 3)))
+    p.set_time(0, 1769851805000)
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let _ = p.take_down()
+    p
+}
+
+priv fn some_spans(n: u64) -> Vec<pipecat.observers.SpanRecord> {
+    let tracer = Tracer.new(9)
+    [tracer.start("s$i", .None, 1000.0) for i in 0..n]
+}
+
+/// What the exporter did since last asked: `POST <spans>` with the request's number, or `close`.
+priv fn done(mut p: pipecat.Pipeline<pipecat.Node<TraceExporter>>) -> (str, u64) {
+    let out: Vec<str> = []
+    let last: u64 = 0
+    for r in p.take_io() {
+        match r.command {
+            .Http { op, request } => {
+                last = op
+                out.push("POST ${std.text.split(std.text.from_utf8_lossy(request.body), "\"spanId\"").len() - 1}")
+            },
+            .Close { .. } => out.push("close"),
+            _ => out.push("?"),
+        }
+    }
+    (std.text.join(out, " "), last)
+}
+
+priv fn reply(mut p: pipecat.Pipeline<pipecat.Node<TraceExporter>>, op: u64, status: u64, headers: Vec<pipecat.Header> = []) {
+    p.deliver(1, .HttpHead { op, status, headers: headers.clone() })
+    p.deliver(1, .HttpDone { op })
+}
+
+test "spans wait for more, but not for long" {
+    let p = exporting()
+    p.stage.inner.export(some_spans(2))
+    p.advance(4 * SEC)
+    assert done(mut p).0 == ""
+    p.stage.inner.export(some_spans(1))
+    p.advance(SEC)
+    let (what, op) = done(mut p)
+    assert what == "POST 3"
+    // While one batch is sent, the next one waits.
+    p.stage.inner.export(some_spans(600))
+    p.advance(SEC)
+    assert done(mut p).0 == ""
+    reply(mut p, op, 200)
+    let (more, next) = done(mut p)
+    assert more == "POST 512"
+    reply(mut p, next, 202)
+    p.advance(4 * SEC)
+    assert done(mut p).0 == ""
+    p.advance(SEC)
+    assert done(mut p).0 == "POST 88"
+    assert p.stage.inner.take_warnings().is_empty()
+}
+
+test "the request has the options' headers" {
+    let options = OtlpOptions { endpoint: "https://otel.example.test/v1/traces", headers: [pipecat.Header { name: "Authorization", value: "Basic x" }, pipecat.Header { name: "user-agent", value: "me" }] }
+    let r = export_request(options, resource_attributes("bot", no_environment), some_spans(1))
+    assert r.url == "https://otel.example.test/v1/traces" && r.method == "POST"
+    assert ["${h.name}: ${h.value}" for h in r.headers] == ["Content-Type: application/json", "Authorization: Basic x", "user-agent: me"]
+}
+
+test "the oldest spans are dropped when too many wait" {
+    let p = exporting(OtlpOptions { max_queue_size: 3, max_export_batch_size: 3 })
+    p.stage.inner.export(some_spans(5))
+    assert p.stage.inner.queued() == 3 && p.stage.inner.take_warnings() == ["Queue full, dropping span", "Queue full, dropping span"]
+    p.advance(1)
+    for r in p.take_io() { if r.command is .Http { request, .. } { assert std.text.contains(std.text.from_utf8_lossy(request.body), "\"name\":\"s2\"") } }
+}
+
+test "a busy collector is tried again, waiting longer each time" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 1, timeout_secs: 100.0 })
+    p.stage.inner.export(some_spans(1))
+    p.advance(1)
+    let op = done(mut p).1
+    let wait: u64 = 1
+    for _ in 0..5 {
+        reply(mut p, op, 503)
+        p.advance(wait * SEC * 79 / 100)
+        assert done(mut p).0 == ""
+        p.advance(wait * SEC * 42 / 100)
+        let (what, next) = done(mut p)
+        assert what == "POST 1"
+        op = next
+        wait *= 2
+    }
+    reply(mut p, op, 503)
+    p.advance(60 * SEC)
+    assert done(mut p).0 == ""
+    assert p.stage.inner.take_warnings() == ["Failed to export spans batch due to timeout, max retries or shutdown."]
+}
+
+test "the collector can say how long to wait" {
+    for value in ["2", "Sat, 31 Jan 2026 09:30:07 GMT"] {
+        let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+        p.stage.inner.export(some_spans(1))
+        p.advance(0)
+        let op = done(mut p).1
+        reply(mut p, op, 429, [pipecat.Header { name: "Retry-After", value: value.clone() }])
+        p.advance(SEC * 19 / 10)
+        assert done(mut p).0 == ""
+        p.advance(SEC / 5)
+        assert done(mut p).0 == "POST 1"
+    }
+    // Longer than there is.
+    let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+    p.stage.inner.export(some_spans(1))
+    p.advance(0)
+    let op = done(mut p).1
+    reply(mut p, op, 429, [pipecat.Header { name: "Retry-After", value: "11" }])
+    assert p.stage.inner.take_warnings().len() == 1
+}
+
+test "a refusal is final" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+    p.stage.inner.export(some_spans(2))
+    p.advance(0)
+    let (first, op) = done(mut p)
+    assert first == "POST 1"
+    reply(mut p, op, 401)
+    // On to the next.
+    assert done(mut p).0 == "POST 1"
+    assert p.stage.inner.take_warnings() == ["Failed to export spans batch code: 401, reason: Unauthorized"]
+}
+
+test "a lost connection is repeated at once, then after a wait" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+    p.stage.inner.export(some_spans(1))
+    p.advance(0)
+    let (_, op) = done(mut p)
+    p.deliver(1, .Failed { op, message: "reset" })
+    let (what, again) = done(mut p)
+    assert what == "POST 1"
+    p.deliver(1, .Failed { op: again, message: "reset" })
+    assert done(mut p).0 == ""
+    p.advance(SEC * 13 / 10)
+    assert done(mut p).0 == "POST 1"
+}
+
+test "a silent collector is given up on" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+    p.stage.inner.export(some_spans(1))
+    p.advance(0)
+    let _ = done(mut p)
+    p.advance(10 * SEC)
+    assert done(mut p).0 == "close"
+    assert p.stage.inner.take_warnings() == ["Failed to export spans batch due to timeout, max retries or shutdown."]
+}
+
+test "a request that timed out is repeated while there is time" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+    p.stage.inner.export(some_spans(1))
+    p.advance(0)
+    let (_, op) = done(mut p)
+    p.advance(SEC)
+    p.deliver(1, .Failed { op, message: "connect timed out", why: .TimedOut })
+    assert done(mut p).0 == "POST 1" && p.stage.inner.take_warnings().is_empty()
+}
+
+test "what comes late from an earlier attempt does not answer the next one" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+    p.stage.inner.export(some_spans(2))
+    p.advance(0)
+    let (_, first) = done(mut p)
+    p.deliver(1, .Failed { op: first, message: "connection reset", why: .Dropped })
+    let (again, second) = done(mut p)
+    assert again == "POST 1" && second != first
+    reply(mut p, first, 200)
+    assert done(mut p).0 == ""
+    reply(mut p, second, 200)
+    assert done(mut p).0 == "POST 1"
+}
+
+test "a redirect is an answer, not a way to somewhere else" {
+    assert !export_request(OtlpOptions {}, [], some_spans(1)).follow_redirects
+}
+
+test "no wait is too long to count" {
+    for value in ["1e300", "18446744073", "99999999999999999999"] {
+        let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+        p.advance(SEC)
+        p.stage.inner.export(some_spans(1))
+        p.advance(0)
+        let op = done(mut p).1
+        reply(mut p, op, 503, [pipecat.Header { name: "Retry-After", value: value.clone() }])
+        assert p.stage.inner.take_warnings() == ["Failed to export spans batch due to timeout, max retries or shutdown."]
+    }
+    let endless = 1.0 / 0.0
+    let p = exporting(OtlpOptions { timeout_secs: endless, schedule_delay_secs: endless, shutdown_timeout_secs: endless })
+    p.advance(SEC)
+    p.stage.inner.export(some_spans(1))
+    p.advance(SEC)
+    assert done(mut p).0 == ""
+    p.send_kind(.End(pipecat.EndFrame {}))
+    let (what, op) = done(mut p)
+    assert what == "POST 1" && p.draining()
+    reply(mut p, op, 200)
+    assert !p.draining()
+}
+
+test "batches of nothing are not sent" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 0, max_queue_size: 0 })
+    p.stage.inner.export(some_spans(1))
+    p.advance(0)
+    let (what, op) = done(mut p)
+    assert what == "POST 1"
+    reply(mut p, op, 200)
+    assert done(mut p).0 == "" && p.stage.inner.queued() == 0
+}
+
+priv fn odd_batches(name: str) -> Option<str> {
+    if name == "OTEL_BSP_MAX_QUEUE_SIZE" { .Some("100") } else if name == "OTEL_BSP_SCHEDULE_DELAY" { .Some("1.5") } else if name == "OTEL_EXPORTER_OTLP_TRACES_HEADERS" { .Some("") }
+        else if name == "OTEL_EXPORTER_OTLP_HEADERS" { .Some("k=v") } else { .None }
+}
+
+priv fn no_batches(name: str) -> Option<str> { if name.starts_with("OTEL_BSP_") { .Some("0") } else { .None } }
+
+test "sizes from the environment are ones that work" {
+    // Upstream reads whole numbers only.
+    let a = OtlpOptions.from_env(odd_batches)
+    assert a.max_queue_size == 100 && a.max_export_batch_size == 100 && a.schedule_delay_secs == 5.0
+    // Empty headers for traces leave it to the general ones.
+    assert a.headers.len() == 1
+    let b = OtlpOptions.from_env(no_batches)
+    assert b.max_queue_size == 2048 && b.max_export_batch_size == 512
+}
+
+test "the pipeline's end waits for the spans, for a while" {
+    let p = exporting()
+    p.stage.inner.export(some_spans(1))
+    p.send_kind(.End(pipecat.EndFrame {}))
+    // The frame itself does not wait.
+    assert p.take_down().len() == 1
+    let (what, op) = done(mut p)
+    assert what == "POST 1" && p.draining()
+    reply(mut p, op, 200)
+    assert !p.draining()
+
+    let q = exporting(OtlpOptions { timeout_secs: 100.0 })
+    q.stage.inner.export(some_spans(1))
+    q.send_kind(.Cancel(pipecat.CancelFrame {}))
+    let _ = done(mut q)
+    q.advance(30 * SEC)
+    assert done(mut q).0 == "close" && !q.draining()
+    assert q.stage.inner.take_warnings().len() == 1
+}
+
+test "spans that end with the pipeline are awaited when asked to" {
+    let p = exporting(OtlpOptions { await_shutdown: true })
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert p.draining()
+    p.stage.inner.export(some_spans(2))
+    p.stage.inner.shutdown()
+    p.stage.inner.export(some_spans(1))
+    assert p.stage.inner.take_warnings() == ["Shutdown called, ignoring span s0"]
+    p.advance(0)
+    let (what, op) = done(mut p)
+    assert what == "POST 2"
+    reply(mut p, op, 200)
+    assert !p.draining()
+}
+
+test "a worker's spans reach the collector" {
+    let stage = pipecat.chain(pipecat.Node.new(pipecat.tts.openai_tts(pipecat.tts.OpenAITtsOptions { api_key: "k" })), pipecat.Node.new(TraceExporter.new([], OtlpOptions { await_shutdown: true }, 1)))
+    let observer = TracingObserver.new(clock(), 5, [TracedService.new(stage.first.inner.name(), .Tts)])
+    let w = pipecat.flow_control.PipelineWorker.new(move stage, move observer, pipecat.flow_control.WorkerConfig {})
+    w.run()
+    w.queue_kind(.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {}))
+    w.advance(SEC)
+    w.stop_when_done()
+    assert w.has_finished()
+    // As the documentation of `TraceExporter` says.
+    let now = w.now()
+    let ended: Vec<pipecat.observers.SpanRecord> = []
+    w.with_observer { o =>
+        o.finish(now)
+        ended.append_move(o.take_spans())
+    }
+    let spans = std.mem.take(mut ended)
+    assert names_of(spans).ends_with("conversation")
+    w.apply_to_stage(hand_over, move spans)
+    w.advance(0)
+    let sent: u64 = 0
+    for r in w.take_io() { if r.command is .Http { request, .. } && std.text.contains(std.text.from_utf8_lossy(request.body), "\"name\":\"conversation\"") { sent += 1 } }
+    assert sent == 1
+}
+
+priv fn hand_over<S: pipecat.Stage>(mut s: pipecat.Chain<S, pipecat.Node<TraceExporter>>, move spans: Vec<pipecat.observers.SpanRecord>) {
+    s.second.inner.export(move spans)
+    s.second.inner.shutdown()
+}

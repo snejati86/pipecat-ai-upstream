@@ -1,0 +1,306 @@
+/// Choosing, measuring and formatting messages to summarize. Ports `utils/context/llm_context_summarization.py`,
+/// and the pure parts of `LLMService._generate_summary`.
+namespace pipecat.context
+
+/// Seconds to wait for a summary when a request names no timeout.
+pub const DEFAULT_SUMMARIZATION_TIMEOUT: f64 = 120.0
+
+/// The industry heuristic of one token to four characters.
+const CHARS_PER_TOKEN: u64 = 4
+const TOKEN_OVERHEAD_PER_MESSAGE: u64 = 10
+const IMAGE_TOKEN_ESTIMATE: u64 = 500
+/// Gemini's rate; OpenAI's is 10, so this errs high.
+const AUDIO_TOKENS_PER_SECOND: u64 = 32
+/// The base64 prefix decoded to read a WAV header.
+const WAV_HEADER_BASE64_CHARS: u64 = 1024
+/// The share of the context limit a summary may take.
+const SUMMARY_TOKEN_BUFFER: f64 = 0.8
+
+pub const DEFAULT_SUMMARIZATION_PROMPT: str = "You are summarizing a conversation between a user and an AI assistant.\n\nYour task:\n1. Create a concise summary that preserves:\n   - Key facts, decisions, and agreements\n   - Important context needed to continue the conversation\n   - User preferences and requirements mentioned\n   - Any unresolved questions or action items\n\n2. Format:\n   - Use clear, factual statements\n   - Group related information\n   - Prioritize information likely to be referenced later\n   - Keep the summary concise to fit within the specified token budget\n\n3. Omit:\n   - Greetings and small talk\n   - Redundant information\n   - Tangential discussions that were resolved\n\nThe conversation transcript follows. Generate only the summary, no other text."
+
+/// A configuration upstream rejects with a `ValueError`.
+@derive(Eq, Show) pub struct ConfigError { pub message: str }
+
+/// How a summary is generated and written back. Ports `LLMContextSummaryConfig`.
+pub struct SummaryConfig {
+    pub target_context_tokens: u64 = 6000,
+    /// Recent messages left uncompressed.
+    pub min_messages_after_summary: u64 = 4,
+    /// `.None` uses `DEFAULT_SUMMARIZATION_PROMPT`.
+    pub summarization_prompt: Option<str> = .None,
+    /// Python format syntax: `{summary}` is the summary.
+    pub summary_message_template: str = "Conversation summary: {summary}",
+    /// The name of a dedicated service to ask, instead of the pipeline's. Upstream holds the service itself.
+    pub llm: Option<str> = .None,
+    pub summarization_timeout: f64 = 120.0,
+}
+
+/// When to summarize automatically. A `.None` limit is off. Ports `LLMAutoContextSummarizationConfig`.
+pub struct AutoSummarizationConfig {
+    pub max_context_tokens: Option<u64> = .Some(8000),
+    pub max_unsummarized_messages: Option<u64> = .Some(20),
+    pub summary: SummaryConfig = SummaryConfig {},
+}
+
+pub fn SummaryConfig.validate(c: SummaryConfig) fails { ConfigError } {
+    if c.target_context_tokens == 0 { fail ConfigError { message: "target_context_tokens must be positive" } }
+}
+
+pub fn SummaryConfig.prompt(c: SummaryConfig) -> str {
+    if c.summarization_prompt is .Some(p) && !p.is_empty() { p.clone() } else { DEFAULT_SUMMARIZATION_PROMPT.clone() }
+}
+
+/// Check the limits, and shrink a summary target over the context limit to 80% of it. Ports `__post_init__`.
+pub fn AutoSummarizationConfig.validated(move c: AutoSummarizationConfig) -> AutoSummarizationConfig fails { ConfigError } {
+    c.summary.validate()?
+    if c.max_context_tokens.is_none() && c.max_unsummarized_messages.is_none() {
+        fail ConfigError { message: "At least one of max_context_tokens and max_unsummarized_messages must be set" }
+    }
+    if c.max_context_tokens is .Some(0) { fail ConfigError { message: "max_context_tokens must be positive" } }
+    if c.max_unsummarized_messages is .Some(0) { fail ConfigError { message: "max_unsummarized_messages must be at least 1" } }
+    if c.max_context_tokens is .Some(limit) && c.summary.target_context_tokens > limit {
+        c.summary.target_context_tokens = (limit.to_f64() * SUMMARY_TOKEN_BUFFER).to_u64()
+    }
+    c
+}
+
+/// The config as the JSON an `LLMSummarizeContextFrame` carries.
+pub fn SummaryConfig.to_json(c: SummaryConfig) -> std.json.Value {
+    let o = std.json.object()
+    o.push("target_context_tokens", std.json.Value.from_u64(c.target_context_tokens))
+    o.push("min_messages_after_summary", std.json.Value.from_u64(c.min_messages_after_summary))
+    if c.summarization_prompt is .Some(p) { o.push("summarization_prompt", str_value(p)) }
+    o.push("summary_message_template", str_value(c.summary_message_template))
+    if c.llm is .Some(l) { o.push("llm", str_value(l)) }
+    o.push("summarization_timeout", std.json.Value.from_f64(c.summarization_timeout))
+    o.finish()
+}
+
+/// Read a frame's config; absent or null fields take their defaults.
+pub fn SummaryConfig.from_json(v: std.json.Value) -> SummaryConfig fails { ConfigError } {
+    if !v.is_object() { fail ConfigError { message: "summary config must be an object" } }
+    let c = SummaryConfig {}
+    if v.get_view("target_context_tokens") is .Some(x) && !x.is_null() {
+        c.target_context_tokens = x.as_u64() ?? 0
+    }
+    if v.get_view("min_messages_after_summary") is .Some(x) && !x.is_null() {
+        let .Some(n) = x.as_u64() else { fail ConfigError { message: "min_messages_after_summary must be non-negative" } }
+        c.min_messages_after_summary = n
+    }
+    if str_field(v, "summarization_prompt") is .Some(p) { c.summarization_prompt = .Some(p.to_owned()) }
+    if str_field(v, "summary_message_template") is .Some(t) { c.summary_message_template = t.to_owned() }
+    if str_field(v, "llm") is .Some(l) { c.llm = .Some(l.to_owned()) }
+    if v.get_view("summarization_timeout") is .Some(x) && x.as_f64() is .Some(t) { c.summarization_timeout = t }
+    c.validate()?
+    c
+}
+
+/// One token to four characters. Ports `estimate_tokens`.
+pub fn estimate_tokens(text: str) -> u64 { char_len(text) / CHARS_PER_TOKEN }
+
+/// Estimate the size of a context's standard messages. Ports `estimate_context_tokens`.
+pub fn estimate_context_tokens(context: pipecat.LLMContext) -> u64 {
+    let total: u64 = 0
+    for m in context.messages {
+        if !is_specific(m) { total += estimate_message(m) }
+    }
+    total
+}
+
+priv fn estimate_message(m: std.json.Value) -> u64 {
+    let total = TOKEN_OVERHEAD_PER_MESSAGE
+    if m.get_view("content") is .Some(content) {
+        match content {
+            .Str(s) => { total += estimate_tokens(s) },
+            .List { items } => {
+                for x in items.view_of() {
+                    let .Some(kind) = str_field(x, "type") else { continue }
+                    total += match kind {
+                        "text" => if str_field(x, "text") is .Some(t) { estimate_tokens(t) } else { 0 },
+                        "image_url" | "image" => IMAGE_TOKEN_ESTIMATE,
+                        "input_audio" => if x.get_view("input_audio") is .Some(a) { estimate_audio_tokens(a) } else { 0 },
+                        _ => 0,
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if m.get_view("tool_calls") is .Some(calls) && calls is .List { items } {
+        for call in items.view_of() {
+            let .Some(f) = call.get_view("function") else { continue }
+            let chars: u64 = 0
+            if str_field(f, "name") is .Some(n) { chars += char_len(n) }
+            if str_field(f, "arguments") is .Some(a) { chars += char_len(a) }
+            total += chars / CHARS_PER_TOKEN
+        }
+    }
+    if m.get_view("tool_call_id").is_some() { total += TOKEN_OVERHEAD_PER_MESSAGE }
+    total
+}
+
+priv fn read_u32_le(b: Vec<u8>, at: u64) -> u64 {
+    b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24
+}
+
+priv fn tag_at(b: Vec<u8>, at: u64, tag: str) -> bool {
+    if at + tag.len() > b.len() { return false }
+    for i in 0..tag.len() {
+        if b[at + i] != tag.byte(i) { return false }
+    }
+    true
+}
+
+/// Tokens for the duration of an `input_audio` WAV: its decoded size over the byte rate in its
+/// header. Anything unreadable counts as 0. Ports `_estimate_audio_tokens`.
+priv fn estimate_audio_tokens(input_audio: std.json.Value) -> u64 {
+    let .Some(data) = str_field(input_audio, "data") else { return 0 }
+    let cut = std.num.min(data.len(), WAV_HEADER_BASE64_CHARS)
+    // A character across the cut is not ASCII, which base64 refuses.
+    if !data.is_char_boundary(cut) { return 0 }
+    let .Some(header) = base64_decode_loose(data[0..cut]) else { return 0 }
+    if !tag_at(header, 0, "RIFF") || !tag_at(header, 8, "WAVE") { return 0 }
+    let at: u64 = 12
+    while at + 20 <= header.len() {
+        let size = read_u32_le(header, at + 4)
+        if tag_at(header, at, "fmt ") {
+            let byte_rate = read_u32_le(header, at + 16)
+            if byte_rate == 0 { return 0 }
+            let bytes = char_len(data) * 3 / 4
+            for i in data.len() - 2..data.len() {
+                if data.byte(i) == '=' { bytes -= 1 }
+            }
+            return bytes * AUDIO_TOKENS_PER_SECOND / byte_rate
+        }
+        at += 8 + size + size % 2
+    }
+    0
+}
+
+/// The first message in `from..to` with a call whose result is not in that range too.
+/// Ports `_get_earliest_function_call_not_resolved_in_range`.
+priv fn earliest_unresolved_call(messages: Vec<std.json.Value>, from: u64, to: u64) -> Option<u64> {
+    let pending: Map<str, u64> = Map.new()
+    for i in from..to {
+        let m = messages[i]
+        if is_specific(m) { continue }
+        if field_is(m, "role", "assistant") && m.get_view("tool_calls") is .Some(calls) && calls is .List { items } {
+            for call in items.view_of() {
+                if str_field(call, "id") is .Some(id) && !id.is_empty() { pending.insert(id.to_owned(), i) }
+            }
+        }
+        if field_is(m, "role", "tool") && !is_pending_tool_message(m) && str_field(m, "tool_call_id") is .Some(id) {
+            let _ = pending.remove(id)
+        }
+        if parse_async_message(m) is .Some(p) && p.kind == .Final {
+            let _ = pending.remove(p.tool_call_id)
+        }
+    }
+    let first: Option<u64> = .None
+    for at in pending.values_view() {
+        first = .Some(if first is .Some(f) { std.num.min(f, at) } else { at })
+    }
+    first
+}
+
+/// The messages to summarize and the index of the last one, or an empty list and -1.
+/// Ports `LLMMessagesToSummarize`.
+pub struct MessagesToSummarize { pub messages: Vec<std.json.Value> = [], pub last_summarized_index: i64 = -1 }
+
+/// 1 when the first message is a system message, which summaries leave in place, else 0.
+priv fn leading_system_count(messages: Vec<std.json.Value>) -> u64 {
+    if !messages.is_empty() && field_is(messages[0], "role", "system") { 1 } else { 0 }
+}
+
+/// Everything but the initial system message, the last `min_messages_to_keep` messages, and whatever
+/// follows the first function call still in progress. Ports `get_messages_to_summarize`.
+pub fn messages_to_summarize(context: pipecat.LLMContext, min_messages_to_keep: u64) -> MessagesToSummarize {
+    let messages = context.messages
+    if messages.len() <= min_messages_to_keep { return MessagesToSummarize {} }
+    let start = leading_system_count(messages)
+    let end = messages.len() - min_messages_to_keep
+    if start >= end { return MessagesToSummarize {} }
+    if earliest_unresolved_call(messages, start, end) is .Some(i) { end = i }
+    if start >= end { return MessagesToSummarize {} }
+    MessagesToSummarize { messages: messages.slice(start, end), last_summarized_index: end.to_i64() - 1 }
+}
+
+/// Format messages as a transcript, one paragraph each. Ports `format_messages_for_summary`.
+pub fn format_messages_for_summary(messages: Vec<std.json.Value>) -> str {
+    let parts: Vec<str> = []
+    for m in messages {
+        if is_specific(m) { continue }
+        let role = if m.get_view("role") is .Some(r) { python_str(r) } else { "unknown" }
+        let text = ""
+        if m.get_view("content") is .Some(content) {
+            text = match content {
+                .Null | .Bool(false) => "",
+                .Number(_) if content.as_f64() == .Some(0.0) => "",
+                .Object { keys, .. } if keys.len() == 0 => "",
+                .List { items } => {
+                    let texts: Vec<str> = []
+                    for x in items.view_of() {
+                        if field_is(x, "type", "text") { texts.push(if str_field(x, "text") is .Some(t) { t.to_owned() } else { "" }) }
+                    }
+                    std.text.join(texts, " ")
+                },
+                _ => python_str(content),
+            }
+        }
+        let is_tool = role == "tool"
+        if !text.is_empty() && !is_tool { parts.push("${std.text.ascii_upper_str(role)}: $text") }
+        if m.get_view("tool_calls") is .Some(calls) && calls is .List { items } {
+            for call in items.view_of() {
+                if !call.is_object() { continue }
+                let name = "unknown"
+                let args = ""
+                if call.get_view("function") is .Some(f) {
+                    if !f.is_object() { continue }
+                    if f.get_view("name") is .Some(n) { name = python_str(n) }
+                    if f.get_view("arguments") is .Some(a) { args = python_str(a) }
+                }
+                parts.push("TOOL_CALL: $name($args)")
+            }
+        }
+        if is_tool {
+            let id = if m.get_view("tool_call_id") is .Some(i) { python_str(i) } else { "unknown" }
+            parts.push("TOOL_RESULT[$id]: $text")
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// The one-shot inference that produces a summary.
+pub struct SummaryInference {
+    pub context: pipecat.LLMContext,
+    pub max_tokens: u64,
+    pub system_instruction: str,
+    pub last_summarized_index: i64,
+}
+
+/// What to ask the model for `request`, or `.None` when there is nothing to summarize; report that with
+/// `summary_error(id, "No messages to summarize")`. Ports the first half of `_generate_summary`.
+pub fn summary_inference(request: pipecat.LLMContextSummaryRequestFrame) -> Option<SummaryInference> {
+    let found = messages_to_summarize(request.context, request.min_messages_to_keep)
+    if found.messages.is_empty() { return .None }
+    let transcript = format_messages_for_summary(found.messages)
+    .Some(SummaryInference {
+        context: pipecat.LLMContext { messages: [text_message("user", "Conversation history:\n$transcript")] },
+        max_tokens: request.target_context_tokens,
+        system_instruction: request.summarization_prompt.clone(),
+        last_summarized_index: found.last_summarized_index,
+    })
+}
+
+/// The result frame for the model's answer; an empty answer is an error. Ports the second half.
+pub fn summary_result(request_id: str, answer: str, last_summarized_index: i64) -> pipecat.LLMContextSummaryResultFrame {
+    if answer.is_empty() { return summary_error(request_id, "LLM returned empty summary") }
+    pipecat.LLMContextSummaryResultFrame { request_id: request_id.clone(), summary: python_strip(answer), last_summarized_index }
+}
+
+/// The result frame for a summary that failed for `cause`.
+pub fn summary_error(request_id: str, cause: str) -> pipecat.LLMContextSummaryResultFrame {
+    pipecat.LLMContextSummaryResultFrame {
+        request_id: request_id.clone(), last_summarized_index: -1, error: .Some("Error generating context summary: $cause"),
+    }
+}

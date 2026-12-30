@@ -1,0 +1,190 @@
+/// AWS credentials, and Signature Version 4 as `botocore` and AWS's Python SDKs compute it.
+namespace pipecat.aws
+
+/// Keys, and the region they are used in. Ports `AWSCredentials`.
+pub struct AwsCredentials {
+    pub access_key: str = "",
+    pub secret_key: str = "",
+    /// For temporary credentials.
+    pub session_token: str = "",
+    pub region_name: str = "",
+}
+
+/// Fill what `given` leaves empty from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and
+/// `AWS_REGION`. Ports `resolve_credentials`. Keys may still be missing afterwards: AWS's own chain of credential
+/// sources beyond the environment is the application's to consult.
+pub fn resolve_credentials(given: AwsCredentials) -> AwsCredentials needs { std.sys.Env } {
+    let place = or_env(given.region_name, "AWS_REGION")
+    AwsCredentials {
+        access_key: or_env(given.access_key, "AWS_ACCESS_KEY_ID"),
+        secret_key: or_env(given.secret_key, "AWS_SECRET_ACCESS_KEY"),
+        session_token: or_env(given.session_token, "AWS_SESSION_TOKEN"),
+        region_name: if place.is_empty() { "us-east-1" } else { place },
+    }
+}
+
+priv fn or_env(given: str, name: str) -> str needs { std.sys.Env } {
+    if given.is_empty() { std.sys.Env.var(name) ?? "" } else { given.clone() }
+}
+
+/// Whether there is anything to sign with.
+pub fn AwsCredentials.is_complete(c: AwsCredentials) -> bool { !c.access_key.is_empty() && !c.secret_key.is_empty() }
+
+/// Whether AWS's client asks again after this answer. The name of an error that is no matter of the status is in a
+/// header. Ports botocore's `_retry.json`.
+pub fn should_retry(status: u64, headers: Vec<pipecat.Header>) -> bool {
+    match status {
+        429 | 500 | 502 | 503 | 504 | 509 => true,
+        400 => match error_id(headers, .Null) {
+            "Throttling" | "ThrottlingException" | "ThrottledException" | "RequestThrottledException" | "ProvisionedThroughputExceededException" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+const ALGORITHM: str = "AWS4-HMAC-SHA256"
+/// Stands for the hash of a body that is a signed event stream.
+const EVENT_STREAM_BODY: str = "STREAMING-AWS4-HMAC-SHA256-EVENTS"
+/// Stands for the hash of a body that is not signed.
+const UNSIGNED_BODY: str = "UNSIGNED-PAYLOAD"
+const EVENT_STREAM_TYPE: str = "application/vnd.amazon.eventstream"
+
+/// Signs requests to one service.
+pub struct Signer {
+    pub credentials: AwsCredentials,
+    /// The service's signing name, such as `bedrock`.
+    pub service: str,
+}
+
+/// Add `X-Amz-Date`, `Authorization`, and a session's token to `request`, in the place of any it has. AWS takes the
+/// signature for five minutes.
+pub fn Signer.sign(s: Signer, mut request: pipecat.HttpRequest, wall_ms: u64) {
+    let hash = std.enc.hex_str(std.crypto.sha256(request.body))
+    let _ = s.sign_as(mut request, wall_ms, hash, false)
+}
+
+/// Sign a request to S3, without its body, as the SDK does when it adds no checksum. The path of an object is signed as
+/// it is sent, dots and all. Ports `S3SigV4Auth`.
+pub fn Signer.sign_s3(s: Signer, mut request: pipecat.HttpRequest, wall_ms: u64) {
+    request.headers.push(pipecat.Header { name: "X-Amz-Content-SHA256", value: UNSIGNED_BODY })
+    let _ = s.sign_as(mut request, wall_ms, UNSIGNED_BODY, true)
+}
+
+/// Sign the request that opens an event stream, and return what signs its first event.
+fn Signer.sign_stream(s: Signer, mut request: pipecat.HttpRequest, wall_ms: u64) -> str {
+    request.headers.push(pipecat.Header { name: "X-Amz-Content-SHA256", value: EVENT_STREAM_BODY })
+    s.sign_as(mut request, wall_ms, EVENT_STREAM_BODY, false)
+}
+
+priv fn Signer.sign_as(s: Signer, mut request: pipecat.HttpRequest, wall_ms: u64, hash: str, path_as_sent: bool) -> str {
+    request.headers.retain { h =>
+        let name = std.text.ascii_lower_str(h.name)
+        name != "x-amz-date" && name != "x-amz-security-token" && name != "authorization"
+    }
+    let at = amz_date(wall_ms)
+    request.headers.push(pipecat.Header { name: "X-Amz-Date", value: at.clone() })
+    if !s.credentials.session_token.is_empty() {
+        request.headers.push(pipecat.Header { name: "X-Amz-Security-Token", value: s.credentials.session_token.clone() })
+    }
+    let place = split_url(request.url)
+    let (canonical, signed) = canonical_headers(request.headers, place.authority)
+    let text = "${request.method}\n${if path_as_sent { place.path } else { canonical_path(place.path) }}\n${canonical_query(place.query)}\n$canonical\n$signed\n$hash"
+    let signature = s.signature(at, text)
+    request.headers.push(pipecat.Header {
+        name: "Authorization",
+        value: "$ALGORITHM Credential=${s.credentials.access_key}/${s.scope(at)}, SignedHeaders=$signed, Signature=$signature",
+    })
+    signature
+}
+
+/// The signature of a canonical request.
+fn Signer.signature(s: Signer, at: str, canonical_request: str) -> str {
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical_request)))
+    let text = "$ALGORITHM\n$at\n${s.scope(at)}\n$digest"
+    std.enc.hex_str(std.crypto.hmac_sha256(s.key(at), std.bytes.of_str(text)))
+}
+
+/// `20150830/us-east-1/service/aws4_request`.
+fn Signer.scope(s: Signer, at: str) -> str { "${at[0..8]}/${s.credentials.region_name}/${s.service}/aws4_request" }
+
+/// The key for a day.
+fn Signer.key(s: Signer, at: str) -> [u8; 32] {
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${s.credentials.secret_key}"), std.bytes.of_str(at[0..8]))
+    for part in [s.credentials.region_name.clone(), s.service.clone(), "aws4_request"] { key = std.crypto.hmac_sha256(key, std.bytes.of_str(part)) }
+    key
+}
+
+/// `20150830T123600Z`.
+pub fn amz_date(wall_ms: u64) -> str {
+    let at = std.time.utc(std.time.Timestamp { ns: (wall_ms * 1_000_000).to_i64() })
+    "${std.time.format_civil(at, "%Y%m%dT%H%M%S")}Z"
+}
+
+priv struct Place { authority: str, path: str, query: str }
+
+/// The parts of an `https` address that are signed, without the port when it is the usual one.
+priv fn split_url(url: str) -> Place {
+    let scheme = url.find("://") catch { NotFound { .. } => return Place { authority: "", path: url.clone(), query: "" } }
+    let rest = url[scheme + 3..]
+    let end = rest.find("?") ?? rest.len()
+    let slash = std.num.min(rest.find("/") ?? rest.len(), end)
+    let authority = rest[0..slash]
+    if authority.ends_with(":443") { authority = authority[0..authority.len() - 4] }
+    Place {
+        authority: authority.clone(),
+        path: if slash == end { "/" } else { rest[slash..end].clone() },
+        query: if end == rest.len() { "" } else { rest[end + 1..].clone() },
+    }
+}
+
+/// The path without empty and dotted segments, encoded once more than it is on the wire.
+priv fn canonical_path(path: str) -> str {
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = kept.pop() ?? "" } else { kept.push(uri_encode(part)) }
+    }
+    if kept.is_empty() { return "/" }
+    "/${std.text.join(kept, "/")}${if path.ends_with("/") { "/" } else { "" }}"
+}
+
+/// The parameters, which are encoded already, in order.
+priv fn canonical_query(query: str) -> str {
+    if query.is_empty() { return "" }
+    let pairs: Vec<(str, str)> = []
+    for part in query.split("&") {
+        let at = part.find("=") ?? part.len()
+        pairs.push((part[0..at].clone(), if at == part.len() { "" } else { part[at + 1..].clone() }))
+    }
+    pairs.sort()
+    std.text.join(["${p.0}=${p.1}" for p in pairs], "&")
+}
+
+/// One line for each header that is signed, and their names. `Host` is added when it is missing.
+priv fn canonical_headers(headers: Vec<pipecat.Header>, authority: str) -> (str, str) {
+    let lines: Vec<(str, str)> = []
+    for h in headers {
+        let name = std.text.ascii_lower_str(h.name)
+        match name { "expect" | "transfer-encoding" | "user-agent" | "x-amzn-trace-id" => continue, _ => {} }
+        let value = std.text.join([w.clone() for w in h.value.replace("\t", " ").split(" ") if !w.is_empty()], " ")
+        if lines.find_index({ l => l.0 == name }) is .Some(i) { lines[i].1 = "${lines[i].1},$value" } else { lines.push((move name, move value)) }
+    }
+    if !lines.any({ l => l.0 == "host" }) { lines.push(("host", authority.clone())) }
+    lines.sort_by_key { l => l.0.clone() }
+    (std.text.join(["${l.0}:${l.1}\n" for l in lines], ""), std.text.join([l.0.clone() for l in lines], ";"))
+}
+
+/// `s` with every byte escaped that is not a letter, a digit, or one of `-._~`. Ports `quote(s, safe="~")`.
+pub fn uri_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    out.into_str_lossy()
+}

@@ -1,0 +1,337 @@
+/// One HTTP request with the retries, limits and error texts of a provider's client.
+namespace pipecat.llm
+
+const MAX_RETRIES: u64 = 2
+const INITIAL_RETRY_DELAY: f64 = 0.5
+const MAX_RETRY_DELAY: f64 = 8.0
+/// A server that asks for a longer wait is not asked again.
+const MAX_RETRY_AFTER: f64 = 120.0
+/// Where a policy sets no limit to the wait a server asks for.
+const LONGEST_WAIT: f64 = 4_294_967.0
+/// Seconds without a byte before a request counts as lost.
+const READ_TIMEOUT: f64 = 600.0
+
+/// A request that failed for good. `status` and `body` are set when the server answered.
+pub struct HttpFailure {
+    pub message: str = "",
+    pub status: Option<u64> = .None,
+    /// The parsed error body, or null.
+    pub body: std.json.Value = .Null,
+    /// The body of an error response stopped arriving.
+    pub stalled: bool = false,
+    /// The body of an error response as it came, or the transport's own words for a lost connection.
+    pub detail: str = "",
+    /// The provider reported this in the middle of a stream that began well.
+    pub in_stream: bool = false,
+    /// The headers of an error response. AWS names the error there.
+    pub headers: Vec<pipecat.Header> = [],
+    /// How often the request was made again before this.
+    pub retries: u64 = 0,
+    /// The address asked.
+    pub url: str = "",
+}
+
+/// What an event or timer meant for the request.
+pub enum Progress { Nothing, Data { chunk: Vec<u8> }, Finished, Failed { failure: HttpFailure } }
+
+/// Where a request stands.
+@derive(Copy) pub enum Phase {
+    /// No response yet.
+    Waiting,
+    Streaming,
+    /// Reading a whole response, whose status counts only once all of it is there.
+    Reading,
+    /// Reading the body of an error response.
+    Rejected { status: u64 },
+    /// Nothing is in flight until `at`.
+    BackingOff { at: u64 },
+    Over,
+}
+
+/// A request under way, for a processor to feed with the I/O events and timers that are its own.
+pub struct Exchange {
+    request: pipecat.HttpRequest,
+    policy: ClientPolicy,
+    /// The request in flight, or 0.
+    pub op: u64 = 0,
+    phase: Phase = .Waiting,
+    retries: u64 = 0,
+    /// The caller wants a whole response rather than a stream. It is in `body` when the exchange finishes.
+    whole: bool = false,
+    /// The dialect sent the request, and answers for its fate.
+    foreign: bool = false,
+    head: Option<(u64, Vec<pipecat.Header>)> = .None,
+    error_headers: Vec<pipecat.Header> = [],
+    /// A whole response's body, or that of an error.
+    pub body: Vec<u8> = [],
+    /// When silence becomes a failure.
+    silent_at: Option<u64> = .None,
+    /// When to give up on the first response and ask again without a limit. Ports `retry_on_timeout`.
+    reissue_at: Option<u64> = .None,
+}
+
+/// Whether the response's head has come and its body is being passed on.
+pub fn Exchange.is_streaming(x: Exchange) -> bool { x.phase is .Streaming }
+
+/// Send `request`. With `whole` the answer comes in one piece, in `body` once the progress is `Finished`. After
+/// `reissue_after` seconds without a head the request is sent again, once.
+pub fn start_exchange(move request: pipecat.HttpRequest, reissue_after: Option<f64>, whole: bool, policy: ClientPolicy, mut ctx: pipecat.Ctx) -> Exchange {
+    let reissue_at: Option<u64> = if reissue_after is .Some(s) { .Some(after(ctx.now(), s)) } else { .None }
+    let x = Exchange { request: move request, policy: policy.clone(), whole, reissue_at }
+    x.issue(mut ctx)
+    x
+}
+
+/// The exchange for a request that the dialect sent as `op`. It has no retries or limits of its own.
+priv fn foreign_exchange(op: u64) -> Exchange { Exchange { request: pipecat.HttpRequest {}, policy: ClientPolicy {}, op, phase: .Streaming, foreign: true } }
+
+fn Exchange.issue(mut x: Exchange, mut ctx: pipecat.Ctx) {
+    x.op = ctx.next_id()
+    x.phase = .Waiting
+    x.body = []
+    x.head = .None
+    x.expect_more(ctx.now())
+    let request = x.request.clone()
+    if x.policy.signer is .Some(s) { s.sign(mut request, ctx.wall_time_ms()) }
+    ctx.start_io(.Http { op: x.op, request: move request })
+}
+
+priv fn Exchange.expect_more(mut x: Exchange, now: u64) {
+    x.silent_at = if x.policy.read_timeout_secs is .Some(s) { .Some(after(now, s)) } else { .None }
+}
+
+/// Abandon whatever is in flight.
+pub fn Exchange.close(mut x: Exchange, mut ctx: pipecat.Ctx) {
+    if x.op != 0 && !x.foreign { ctx.start_io(.Close(x.op)) }
+    x.op = 0
+    x.finish()
+}
+
+/// Expect nothing more, but leave the connection to run dry so that it can be reused.
+fn Exchange.finish(mut x: Exchange) {
+    x.phase = .Over
+    x.silent_at = .None
+    x.reissue_at = .None
+}
+
+/// When `on_timer` is due.
+pub fn Exchange.deadline(x: Exchange) -> Option<u64> {
+    let at = pipecat.earlier(x.silent_at, x.reissue_at)
+    if x.phase is .BackingOff { at: retry } { at = pipecat.earlier(at, .Some(retry)) }
+    at
+}
+
+fn Exchange.give_up(mut x: Exchange, message: str, status: Option<u64>, body: std.json.Value, detail: str) -> Progress {
+    x.finish()
+    .Failed(HttpFailure { message: message.clone(), status, body: body.clone(), detail: detail.clone(), headers: std.mem.take(mut x.error_headers), retries: x.retries, url: x.request.url.clone() })
+}
+
+/// Wait and ask again, unless this was the last try.
+fn Exchange.retry(mut x: Exchange, delay: f64, mut ctx: pipecat.Ctx) -> bool {
+    if x.retries >= x.policy.max_retries { return false }
+    if x.op != 0 { ctx.start_io(.Close(x.op)) }
+    x.op = 0
+    x.retries += 1
+    x.silent_at = .None
+    x.phase = .BackingOff { at: after(ctx.now(), delay) }
+    true
+}
+
+/// Ask again after the wait the server asks for, unless that is too long.
+fn Exchange.wait(mut x: Exchange, headers: Vec<pipecat.Header>, mut ctx: pipecat.Ctx) -> bool {
+    // AWS's client goes by its own backoff only.
+    let asked = if x.policy.signer.is_some() { Option<f64>.None } else { retry_after(headers, ctx.wall_time_ms()) }
+    if asked is .Some(d) && x.policy.max_retry_after_secs is .Some(most) && d > most { return false }
+    let delay = if asked is .Some(d) && d > 0.0 { std.num.min(d, LONGEST_WAIT) } else { x.backoff() }
+    x.retry(delay, mut ctx)
+}
+
+/// Exponential, without the SDK's random reduction of up to a quarter: a pipeline must replay the same way.
+fn Exchange.backoff(x: Exchange) -> f64 { std.num.min(x.policy.first_retry_delay_secs * (1 << x.retries).to_f64(), x.policy.max_retry_delay_secs) }
+
+/// The response will not be completed: ask again if there was none yet. `cause` is the transport's own message.
+fn Exchange.lost(mut x: Exchange, message: str, cause: str, stalled: bool, mut ctx: pipecat.Ctx) -> Progress {
+    match x.phase {
+        .Waiting => {
+            if x.policy.retries_lost_connections && x.retry(x.backoff(), mut ctx) { return .Nothing }
+            if !stalled || !x.policy.silent_head_stalls { return x.give_up(message, .None, .Null, cause) }
+            x.finish()
+            .Failed(HttpFailure { message: message.clone(), stalled })
+        },
+        // Whatever the status, only the headers can speak against another try.
+        .Reading => {
+            let headers: Vec<pipecat.Header> = if x.head.take() is .Some((_, h)) { h } else { [] }
+            let forbidden = !x.policy.retries_statuses || (x.policy.reads_should_retry && header(headers, "x-should-retry") is .Some(v) && v == "false")
+            if !forbidden && x.wait(headers, mut ctx) { .Nothing } else { x.give_up(message, .None, .Null, cause) }
+        },
+        // The SDK does not wrap an error while it reads the body of an error response, so it says nothing of the status.
+        .Rejected { .. } => {
+            x.finish()
+            .Failed(HttpFailure { message: cause.clone(), stalled, detail: cause.clone() })
+        },
+        .Streaming if x.policy.wraps_stream_errors => x.give_up(message, .None, .Null, cause),
+        .Streaming => {
+            x.finish()
+            .Failed(HttpFailure { message: cause.clone(), stalled, detail: cause.clone() })
+        },
+        .BackingOff { .. } | .Over => .Nothing,
+    }
+}
+
+/// Take an event for `op`.
+pub fn Exchange.on_event(mut x: Exchange, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Progress {
+    if x.phase is .Over { return .Nothing }
+    if !x.foreign { x.expect_more(ctx.now()) }
+    match move event {
+        .HttpHead { status, headers, .. } => {
+            if x.whole {
+                x.head = .Some((status, move headers))
+                x.phase = .Reading
+            } else {
+                x.judge(status, headers, mut ctx)
+            }
+            .Nothing
+        },
+        .HttpChunk { data, .. } => match x.phase {
+            .Streaming => .Data(move data),
+            .Rejected { .. } | .Reading => {
+                x.body.append_move(move data)
+                .Nothing
+            },
+            _ => .Nothing,
+        },
+        .HttpDone { .. } => {
+            x.op = 0
+            if x.head.take() is .Some((status, headers)) {
+                x.judge(status, headers, mut ctx)
+                if x.phase is .BackingOff { .. } { return .Nothing }
+            }
+            match x.phase {
+                .Rejected { status } => {
+                    let text = std.text.from_utf8_lossy(x.body)
+                    let body = parse_json(text) catch { std.json.Bad {..} => .Null }
+                    x.give_up(status_message(status, body), .Some(status), body, text)
+                },
+                _ => {
+                    x.finish()
+                    .Finished
+                },
+            }
+        },
+        .Failed { message, .. } => {
+            x.op = 0
+            x.lost("Connection error.", message, false, mut ctx)
+        },
+        _ => .Nothing,
+    }
+}
+
+/// Decide from the status whether to read on, to ask again, or to expect an error.
+fn Exchange.judge(mut x: Exchange, status: u64, headers: Vec<pipecat.Header>, mut ctx: pipecat.Ctx) {
+    if status == 200 || (!x.policy.only_200 && status > 200 && status < 300) {
+        if !x.whole && x.policy.only_event_streams && !is_event_stream(headers) {
+            x.phase = .Rejected { status }
+            return
+        }
+        x.phase = .Streaming
+        x.reissue_at = .None
+        return
+    }
+    if should_retry(status, headers, x.policy) && x.wait(headers, mut ctx) { return }
+    x.error_headers = headers.clone()
+    x.phase = .Rejected { status }
+}
+
+/// Act on the deadline.
+pub fn Exchange.on_timer(mut x: Exchange, mut ctx: pipecat.Ctx) -> Progress {
+    let now = ctx.now()
+    if is_due(x.reissue_at, now) {
+        if x.op != 0 { ctx.start_io(.Close(x.op)) }
+        x.reissue_at = .None
+        x.retries = 0
+        x.issue(mut ctx)
+        return .Nothing
+    }
+    if x.phase is .BackingOff { at } && at <= now {
+        x.issue(mut ctx)
+        return .Nothing
+    }
+    if is_due(x.silent_at, now) {
+        if x.op != 0 { ctx.start_io(.Close(x.op)) }
+        x.op = 0
+        let message = x.policy.timeout_text.clone()
+        return x.lost(message, message, true, mut ctx)
+    }
+    .Nothing
+}
+
+/// The exception text for an error response: its `message`, when it has one.
+pub fn status_message(status: u64, body: std.json.Value) -> str {
+    if str_field(error_object(body), "message") is .Some(m) && !m.is_empty() { return "Error code: $status - $m" }
+    "Error code: $status"
+}
+
+/// The `error` of an error response, or the whole body when it has none.
+priv fn error_object(body: std.json.Value) -> std.json.Value { body.get("error") ?? body.clone() }
+
+priv fn header(headers: Vec<pipecat.Header>, name: str) -> Option<view str> {
+    for h in headers {
+        if std.text.ascii_lower_str(h.name) == name { return .Some(h.value) }
+    }
+    .None
+}
+
+priv fn is_event_stream(headers: Vec<pipecat.Header>) -> bool {
+    let .Some(kind) = header(headers, "content-type") else { return false }
+    let own = std.text.ascii_lower_str(kind.to_owned())
+    std.text.trim(own.split(";")[0]) == "text/event-stream"
+}
+
+priv fn should_retry(status: u64, headers: Vec<pipecat.Header>, policy: ClientPolicy) -> bool {
+    if !policy.retries_statuses { return false }
+    if policy.signer.is_some() { return pipecat.aws.should_retry(status, headers) }
+    if policy.reads_should_retry && header(headers, "x-should-retry") is .Some(v) {
+        if v == "true" { return true }
+        if v == "false" { return false }
+    }
+    status == 408 || status == 409 || status == 429 || status >= 500
+}
+
+/// The seconds the server asks to wait, `.None` when the usual backoff applies. Milliseconds count only when they
+/// are a number that is not negative. Ports `_retry_hint`.
+priv fn retry_after(headers: Vec<pipecat.Header>, wall_ms: u64) -> Option<f64> {
+    if header(headers, "retry-after-ms") is .Some(v) && parse_secs(v) is .Some(ms) && ms >= 0.0 { return .Some(ms / 1000.0) }
+    let .Some(v) = header(headers, "retry-after") else { return .None }
+    let at = http_date(v) ?? (return parse_secs(v))
+    .Some((at - wall_ms.to_i64()).to_f64() / 1000.0)
+}
+
+/// A number, `.None` for the words `inf` and `nan`. Too large a number is infinite, and so refused.
+priv fn parse_secs(text: str) -> Option<f64> {
+    let t = std.text.trim(text)
+    if !t.trim_bytes({ b => b == 43 || b == 45 }).starts_with(".") && !starts_with_digit(t.trim_bytes({ b => b == 43 || b == 45 })) { return .None }
+    let n = std.num.parse_f64(t) catch { std.Malformed {..} => return .None }
+    .Some(n)
+}
+
+priv fn starts_with_digit(t: str) -> bool { !t.is_empty() && t.byte(0) >= 48 && t.byte(0) <= 57 }
+
+/// Unix milliseconds of a date such as `Fri, 31 Dec 1999 23:59:59 GMT`.
+fn http_date(text: str) -> Option<i64> {
+    let words = [w.clone() for w in std.text.trim(text).split(" ") if !w.is_empty()]
+    if words.len() != 6 || !words[0].ends_with(",") || words[5] != "GMT" { return .None }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let .Some(month) = months.find_index({ m => m == words[2] }) else { return .None }
+    let date = std.time.parse_date("${words[3]}-${two_digits(month + 1)}-${words[1]}") catch { std.Malformed {..} => return .None }
+    let clock = words[4].split(":")
+    if clock.len() != 3 { return .None }
+    let secs: u64 = 0
+    for part in clock {
+        let n = std.num.parse_u64(part) catch { std.Malformed {..} | std.Overflow {..} => return .None }
+        if n > 60 { return .None }
+        secs = secs * 60 + n
+    }
+    .Some((std.time.days_from_civil(date) * 86_400 + secs.to_i64()) * 1000)
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

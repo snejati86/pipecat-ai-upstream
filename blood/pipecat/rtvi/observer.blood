@@ -1,0 +1,552 @@
+/// Tells the client what goes on in the pipeline. Ports `processors/frameworks/rtvi/observer.py`.
+namespace pipecat.rtvi
+
+/// The progress of a segment a transform is called for.
+@derive(Eq, Show) pub struct TransformInput {
+    pub text: str,
+    pub text_type: str,
+    /// Set when the segment is being spoken: what has been said of it, and what is left.
+    pub progress: Option<SpokenProgress> = .None,
+}
+
+/// What a transform makes of a segment. `.None` progress keeps what it was given. Ports `BotOutputTransformResult`.
+@derive(Eq, Show) pub struct TransformResult { pub text: str, pub progress: Option<SpokenProgress> = .None }
+
+/// Changes text of one type, or of every type (`*`), before the client gets it. Upstream's transforms are any
+/// callable; one here can't capture, and has a name to remove it by.
+pub struct BotOutputTransform { pub name: str, pub text_type: str = "*", pub run: fn(TransformInput) -> TransformResult }
+
+priv fn no_details() -> Vec<(str, ReportLevel)> { [("*", .NoDetails)] }
+
+/// What the observer reports. Ports `RTVIObserverParams`.
+pub struct RtviObserverParams {
+    pub bot_output_enabled: bool = true,
+    /// `bot-llm-started`, `bot-llm-stopped` and the deprecated `bot-llm-text`.
+    pub bot_llm_enabled: bool = true,
+    /// The markers in the LLM's responses and their raw text: for evaluation, not for clients.
+    pub bot_llm_marker_enabled: bool = false,
+    /// `bot-tts-started`, `bot-tts-stopped` and the deprecated `bot-tts-text`.
+    pub bot_tts_enabled: bool = true,
+    /// When the bot starts and stops speaking and when it is interrupted.
+    pub bot_speaking_enabled: bool = true,
+    pub bot_audio_level_enabled: bool = false,
+    pub user_llm_enabled: bool = true,
+    pub user_speaking_enabled: bool = true,
+    /// The VAD's own signal, whatever turn strategies make of it.
+    pub vad_user_speaking_enabled: bool = false,
+    pub user_mute_enabled: bool = true,
+    /// The deprecated `user-transcription`.
+    pub user_transcription_enabled: bool = true,
+    /// What the user said or typed: transcriptions, backchannels and the client's own text.
+    pub user_input_enabled: bool = true,
+    pub user_audio_level_enabled: bool = false,
+    pub metrics_enabled: bool = true,
+    /// Whether `RTVIObserver.system_log` sends anything.
+    pub system_logs_enabled: bool = false,
+    /// These three need a client of protocol 2.2.0.
+    pub stt_raw_text_enabled: bool = false,
+    pub llm_raw_text_enabled: bool = false,
+    pub tts_raw_text_enabled: bool = false,
+    /// Processors whose frames are not reported, such as an LLM that only evaluates.
+    pub ignored_sources: Vec<pipecat.observers.ProcessorMatch> = [],
+    /// Text types to leave out of `bot-output` and the TTS text messages. To keep a secret, turn off
+    /// `bot_llm_enabled` and `llm_raw_text_enabled` too.
+    pub skip_text_types: Vec<str> = [],
+    pub bot_output_transforms: Vec<BotOutputTransform> = [],
+    pub audio_level_period_secs: f64 = 0.15,
+    /// How much of each function's calls is reported. `*` is for functions not listed.
+    pub function_call_report_level: Vec<(str, ReportLevel)> = no_details(),
+    /// Which processor releases text as it plays: upstream's `BaseOutputTransport`.
+    pub output_transport: pipecat.observers.ProcessorMatch = .Contains("OutputTransport"),
+}
+
+/// The fields of an `AggregatedTextFrame` or `TTSTextFrame` that count here.
+priv struct BotText {
+    id: u64,
+    interruptible: bool,
+    text: str,
+    text_type: str,
+    skip_tts: bool,
+    will_be_spoken: bool,
+    speaker: Option<pipecat.Speaker>,
+    /// A `TTSTextFrame`.
+    from_tts: bool = false,
+    segment_id: Option<u64> = .None,
+    delivery: Vec<str> = [],
+}
+
+/// Watches a pipeline and makes messages for the client of what it sees. Ports `RTVIObserver`.
+///
+/// Upstream's observer pushes through the RTVI processor. This one keeps its messages until `take_frames`;
+/// `PipelineWorker` takes them after each step and puts them in at the beginning of the pipeline, and `pump` does it
+/// for a bare `Pipeline`. An `RTVIProcessor` in the pipeline tells it of the client's version.
+pub struct RTVIObserver {
+    pub params: RtviObserverParams,
+    priv client_ready: bool,
+    priv client_version: [i64; 3],
+    priv out: Vec<ServerMessage>,
+    /// The LLM's text since the last whole sentence.
+    priv bot_transcription: str,
+    priv user_volume: pipecat.audio.AudioVolumeTracker,
+    priv bot_volume: pipecat.audio.AudioVolumeTracker,
+    priv user_level_at: Option<u64>,
+    priv bot_level_at: Option<u64>,
+    priv bot_is_speaking: bool,
+    /// Text that waits for the bot to speak.
+    priv queued: Vec<BotText>,
+    /// Segments left out whose spoken words may still come.
+    priv skipped: Set<u64>,
+    /// An interruption cut off the segments in `skipped`.
+    priv skipped_interrupted: bool,
+    /// Processors that read how the user spoke.
+    priv perceivers: Set<str>,
+    /// Transcriptions on their way through a perceiver.
+    priv unread: Set<u64>,
+    /// For `on_event`, whose events don't say what is a first push.
+    priv seen: pipecat.observers.FirstPush,
+}
+
+pub fn RTVIObserver.new(move params: RtviObserverParams) -> RTVIObserver {
+    RTVIObserver {
+        params: move params, client_ready: false, client_version: [0, 0, 0], out: [], bot_transcription: "",
+        user_volume: pipecat.audio.AudioVolumeTracker.new(), bot_volume: pipecat.audio.AudioVolumeTracker.new(),
+        user_level_at: .None, bot_level_at: .None, bot_is_speaking: false, queued: [], skipped: Set.new<u64>(),
+        skipped_interrupted: false, perceivers: Set.new<str>(), unread: Set.new<u64>(), seen: pipecat.observers.FirstPush.new(),
+    }
+}
+
+/// Take the messages made since the last call, in order.
+pub fn RTVIObserver.take_messages(mut o: RTVIObserver) -> Vec<ServerMessage> { std.mem.take(mut o.out) }
+
+/// Take the messages as frames for the beginning of the pipeline.
+pub fn RTVIObserver.take_message_frames(mut o: RTVIObserver) -> Vec<pipecat.Frame> { [m.frame() for m in o.take_messages()] }
+
+/// Send a message of your own. Ports `send_rtvi_message`.
+pub fn RTVIObserver.send(mut o: RTVIObserver, move message: ServerMessage) { o.out.push(move message) }
+
+/// Send a line of the log, if `system_logs_enabled`. Upstream listens to its logger; here whoever logs calls this.
+pub fn RTVIObserver.system_log(mut o: RTVIObserver, line: str) {
+    if o.params.system_logs_enabled { o.send(.Text { kind: .SystemLog, text: line.clone() }) }
+}
+
+/// Stop reporting what these processors push. Ports `add_ignored_source`.
+pub fn RTVIObserver.add_ignored_source(mut o: RTVIObserver, move source: pipecat.observers.ProcessorMatch) {
+    if !o.params.ignored_sources.contains(source) { o.params.ignored_sources.push(move source) }
+}
+
+/// Ports `remove_ignored_source`.
+pub fn RTVIObserver.remove_ignored_source(mut o: RTVIObserver, source: pipecat.observers.ProcessorMatch) {
+    o.params.ignored_sources.retain { s => s != source }
+}
+
+/// Transforms run in the order they were added. Ports `add_bot_output_transformer`.
+pub fn RTVIObserver.add_bot_output_transform(mut o: RTVIObserver, move transform: BotOutputTransform) { o.params.bot_output_transforms.push(move transform) }
+
+/// Ports `remove_bot_output_transformer`.
+pub fn RTVIObserver.remove_bot_output_transform(mut o: RTVIObserver, name: str, text_type: str) {
+    o.params.bot_output_transforms.retain { t => t.name != name || t.text_type != text_type }
+}
+
+/// A 1.x client.
+priv fn RTVIObserver.is_legacy(o: RTVIObserver) -> bool { o.client_version[0] == LEGACY_SUPPORTED_MAJOR }
+
+/// Whether the client's protocol is 2.`minor` or later. Before it says, as when the bot greets on connecting, it is
+/// taken to be the current one.
+priv fn RTVIObserver.client_has(o: RTVIObserver, minor: i64) -> bool {
+    let v = o.client_version
+    !o.client_ready || v[0] > 2 || v[0] == 2 && (v[1] > minor || v[1] == minor && v[2] >= 0)
+}
+
+priv fn RTVIObserver.signal(mut o: RTVIObserver, on: bool, signal: Signal) { if on { o.send(.Signal(signal)) } }
+
+/// Ports `_get_function_call_report_level`.
+priv fn RTVIObserver.report_level(o: RTVIObserver, function_name: str) -> ReportLevel {
+    let level: ReportLevel = .NoDetails
+    for l in o.params.function_call_report_level {
+        if l.0 == function_name { return l.1 }
+        if l.0 == "*" { level = l.1 }
+    }
+    level
+}
+
+@derive(Copy, Eq) priv enum Phase { Started, InProgress, Stopped }
+
+/// Ports `_report_function_call`. The in-progress message is how a client gets a call it is to execute, so for that
+/// one it has the name and arguments at least.
+priv fn RTVIObserver.report_call(
+    mut o: RTVIObserver, phase: Phase, name: str, id: str, data: std.json.Value, cancelled: bool, client_function: bool,
+) {
+    let level = o.report_level(name)
+    if phase == .InProgress && client_function && level != .Full { level = .Arguments }
+    if level == .Disabled { return }
+    let function_name: Option<str> = if level == .NoDetails { .None } else { .Some(name.clone()) }
+    let tool_call_id = id.clone()
+    o.send(match phase {
+        .Started => .FunctionCallStarted(function_name),
+        .InProgress => .FunctionCallInProgress {
+            tool_call_id, function_name, arguments: if level is .Arguments | .Full { data.clone() } else { .Null },
+        },
+        .Stopped => .FunctionCallStopped {
+            tool_call_id, cancelled, function_name, result: if level == .Full && !cancelled { data.clone() } else { .Null },
+        },
+    })
+}
+
+/// Ports `_apply_config`.
+priv fn RTVIObserver.configure(
+    mut o: RTVIObserver, levels: Option<Vec<(str, ReportLevel)>>, vad_user_speaking: Option<bool>, bot_llm_marker: Option<bool>,
+) {
+    if levels is .Some(l) { o.params.function_call_report_level = l.clone() }
+    if vad_user_speaking is .Some(on) { o.params.vad_user_speaking_enabled = on }
+    if bot_llm_marker is .Some(on) { o.params.bot_llm_marker_enabled = on }
+}
+
+/// By the time the bot starts or stops speaking, the output transport has dropped the words of what was interrupted.
+/// Ports `_forget_interrupted_segments`.
+priv fn RTVIObserver.forget_interrupted(mut o: RTVIObserver) {
+    if o.skipped_interrupted {
+        o.skipped.clear()
+        o.skipped_interrupted = false
+    }
+}
+
+priv fn RTVIObserver.bot_started_speaking(mut o: RTVIObserver) {
+    o.signal(o.params.bot_speaking_enabled, .BotStartedSpeaking)
+    o.forget_interrupted()
+    for t in std.mem.take(mut o.queued) { o.send_bot_text(t) }
+    o.bot_is_speaking = true
+}
+
+priv fn RTVIObserver.bot_stopped_speaking(mut o: RTVIObserver) {
+    o.signal(o.params.bot_speaking_enabled, .BotStoppedSpeaking)
+    o.forget_interrupted()
+    o.bot_is_speaking = false
+}
+
+/// Tells the client to drop what the bot was saying, and drops the text whose speech was cut off.
+priv fn RTVIObserver.bot_interrupted(mut o: RTVIObserver) {
+    o.signal(o.params.bot_speaking_enabled, .BotInterrupted)
+    o.skipped_interrupted = true
+    o.queued.retain { t => !t.interruptible }
+}
+
+/// Whether text of this type is kept from the client. An older client would take a backchannel, a sound or a pause
+/// for part of the response. Ports `_is_skipped_type`.
+priv fn RTVIObserver.skips_type(o: RTVIObserver, text_type: str) -> bool {
+    if text_type == pipecat.text.TEXT_TYPE_BACKCHANNEL && !o.client_has(2) { return true }
+    if is_expression(text_type) && !o.client_has(3) { return true }
+    o.params.skip_text_types.contains(text_type)
+}
+
+priv fn is_expression(text_type: str) -> bool {
+    text_type == pipecat.text.TEXT_TYPE_EXPRESSION_SOUND || text_type == pipecat.text.TEXT_TYPE_EXPRESSION_PAUSE
+}
+
+/// Whether the text's type, or its segment's, keeps it from the client. Ports `_is_skipped`.
+priv fn RTVIObserver.skips(mut o: RTVIObserver, t: BotText) -> bool {
+    if o.skips_type(t.text_type) {
+        // Spoken in one piece: no words of the segment follow.
+        if t.segment_id is .Some(id) { let _ = o.skipped.remove(id) }
+        // The words it will be spoken in are to be left out too.
+        else if t.will_be_spoken { let _ = o.skipped.insert(t.id) }
+        return true
+    }
+    if t.segment_id is .Some(id) { o.skipped.contains(id) } else { false }
+}
+
+priv fn RTVIObserver.transformed(o: RTVIObserver, text: str, text_type: str, move progress: Option<SpokenProgress>) -> TransformInput {
+    let x = TransformInput { text: text.clone(), text_type: text_type.clone(), progress: move progress }
+    for t in o.params.bot_output_transforms {
+        if t.text_type != "*" && t.text_type != text_type { continue }
+        let run = t.run
+        let r = run(x)
+        let TransformResult { text: new_text, progress: new_progress } = move r
+        x.text = move new_text
+        if x.progress.is_some() && new_progress.is_some() { x.progress = move new_progress }
+    }
+    x
+}
+
+/// Speakers are part of protocol 2.5.0. Ports `_bot_speaker`.
+priv fn RTVIObserver.speaker_for_client(o: RTVIObserver, speaker: Option<pipecat.Speaker>) -> Option<pipecat.Speaker> {
+    if o.client_has(5) { speaker.clone() } else { .None }
+}
+
+/// Text waits for the bot to speak, even text spoken without a TTS service. What the TTS left out waits only for
+/// text before it. Ports `_handle_aggregated_llm_text`.
+priv fn RTVIObserver.bot_text(mut o: RTVIObserver, move t: BotText) {
+    if o.bot_is_speaking || t.skip_tts && o.queued.is_empty() { o.send_bot_text(t) } else { o.queued.push(move t) }
+}
+
+/// Ports `_send_aggregated_llm_text`.
+priv fn RTVIObserver.send_bot_text(mut o: RTVIObserver, t: BotText) {
+    if o.skips(t) || pipecat.text.strip(t.text).is_empty() { return }
+    // Words and tokens are for legacy clients: others follow the segment's progress.
+    let partial = t.text_type == "word" || t.text_type == "token"
+    let text = o.transformed(t.text, t.text_type, .None).text
+    if o.params.bot_output_enabled && (o.is_legacy() || !partial) {
+        let progress: Option<SpokenProgress> = if !t.will_be_spoken { .None }
+            else if t.from_tts { .Some(SpokenProgress { accumulated_text: text.clone() }) }
+            else { .Some(SpokenProgress { remaining_text: text.clone() }) }
+        let output = BotOutput {
+            text: text.clone(), output_type: t.text_type.clone(), segment_id: .Some(t.segment_id ?? t.id), spoken: .Some(t.from_tts),
+            will_be_spoken: .Some(t.will_be_spoken), spoken_status: .Some(if t.will_be_spoken && t.from_tts { .Completed } else { .New }),
+            spoken_progress: progress, delivery: t.delivery.clone(), speaker: o.speaker_for_client(t.speaker),
+        }
+        o.send(.BotOutput(output))
+    }
+    // A sound or a pause isn't a word the bot spoke.
+    if !t.from_tts || is_expression(t.text_type) { return }
+    if o.params.tts_raw_text_enabled && o.client_has(2) { o.send(.Text { kind: .TTSRaw, text: text.clone() }) }
+    if o.params.bot_tts_enabled { o.send(.Text { kind: .BotTTS, text: move text }) }
+}
+
+/// Ports `_handle_aggregated_progress`.
+priv fn RTVIObserver.bot_progress(mut o: RTVIObserver, f: pipecat.AggregatedTextProgressFrame) {
+    let done = f.remaining_text.is_empty()
+    if o.skips_type(f.text_type) {
+        if done { let _ = o.skipped.remove(f.segment_id) }
+        return
+    }
+    if o.is_legacy() || !o.params.bot_output_enabled { return }
+    let progress = SpokenProgress { accumulated_text: f.accumulated_text.clone(), remaining_text: f.remaining_text.clone() }
+    let x = o.transformed(f.text, f.text_type, .Some(progress))
+    let output = BotOutput {
+        text: x.text.clone(), output_type: f.text_type.clone(), segment_id: .Some(f.segment_id), will_be_spoken: .Some(true),
+        // Not by what a transform left.
+        spoken_status: .Some(if done { .Completed } else { .InProgress }), spoken_progress: x.progress.clone(),
+        delivery: f.delivery.clone(), speaker: o.speaker_for_client(f.speaker),
+    }
+    o.send(.BotOutput(output))
+}
+
+/// Ports `_handle_llm_text_frame`.
+priv fn RTVIObserver.llm_text(mut o: RTVIObserver, text: str) {
+    if o.params.llm_raw_text_enabled && o.client_has(2) { o.send(.Text { kind: .LLMRaw, text: text.clone() }) }
+    if !o.params.bot_llm_enabled { return }
+    o.send(.Text { kind: .BotLLM, text: text.clone() })
+    o.bot_transcription.push(text)
+    if pipecat.text.match_endofsentence(o.bot_transcription, .None) > 0 {
+        let sentence = std.mem.take(mut o.bot_transcription)
+        o.send(.Text { kind: .BotTranscription, text: move sentence })
+    }
+}
+
+/// Ports `_handle_user_transcriptions`.
+priv fn RTVIObserver.transcription(mut o: RTVIObserver, move t: Transcript, perception: Vec<std.json.Value>) {
+    if o.params.user_input_enabled {
+        o.send(.UserInput(UserInput {
+            text: t.text.clone(), timestamp: t.timestamp.clone(), final: t.final, user_id: .Some(t.user_id.clone()),
+            perception: perception.clone(), speaker: t.speaker.clone(),
+        }))
+    }
+    if o.params.stt_raw_text_enabled && o.client_has(2) { o.send(.STTRawText(t.clone())) }
+    if o.params.user_transcription_enabled { o.send(.UserTranscription(move t)) }
+}
+
+/// Whether to report a transcription now. A processor behind the STT adds its reading to the transcription as it
+/// passes, so one on its way to such a processor waits until it goes on to another. Ports
+/// `_handle_transcription_push`.
+priv fn RTVIObserver.is_read(mut o: RTVIObserver, event: pipecat.FrameEvent, first_push: bool) -> bool {
+    let id = event.frame.meta.id
+    if event.destination is .Some(to) && o.perceivers.contains(to) {
+        if first_push { let _ = o.unread.insert(id) }
+        return false
+    }
+    o.unread.remove(id) || first_push
+}
+
+/// The text of a user's message as upstream's Python would join it, `.None` where that raises or there is none.
+priv fn user_text(content: std.json.Value) -> Option<str> {
+    match content {
+        .Str(s) => .Some(s.clone()),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for x in items.view_of() {
+                match x {
+                    .Object { .. } => if x.get_view("text") is .Some(t) {
+                        if t is .Str(s) { parts.push(s.clone()) } else { return .None }
+                    },
+                    // Python looks for the substring, then fails to index by it.
+                    .Str(s) => if s.contains("text") { return .None },
+                    .List { items: inner } => for y in inner.view_of() { if y is .Str(s) && s == "text" { return .None } },
+                    _ => return .None,
+                }
+            }
+            .Some(std.text.join(parts, " "))
+        },
+        .Object { keys, .. } => {
+            for k in keys.view_of() { if k.contains("text") { return .None } }
+            .Some("")
+        },
+        _ => .None,
+    }
+}
+
+/// Ports `_handle_context`.
+priv fn RTVIObserver.context(mut o: RTVIObserver, messages: Vec<std.json.Value>) {
+    if messages.is_empty() { return }
+    let last: view std.json.Value = messages[messages.len() - 1]
+    if !pipecat.context.field_is(last, "role", "user") { return }
+    if last.get_view("content") is .Some(content) && user_text(content) is .Some(text) { o.send(.Text { kind: .UserLLM, text: text.clone() }) }
+}
+
+/// Whether a level is due `at`, more than a period after the last one.
+priv fn level_due(last: Option<u64>, at: u64, period_secs: f64) -> bool {
+    if last is .Some(t) { pipecat.observers.secs(at.saturating_sub(t)) > period_secs } else { true }
+}
+
+/// Every frame counts towards the level, which is worked out only when one is due.
+priv fn RTVIObserver.user_audio(mut o: RTVIObserver, audio: [u8], sample_rate: u64, at: u64) {
+    o.user_volume.update(audio, sample_rate)
+    if !level_due(o.user_level_at, at, o.params.audio_level_period_secs) { return }
+    let value = o.user_volume.volume()
+    o.send(.UserAudioLevel(value))
+    o.user_level_at = .Some(at)
+}
+
+priv fn RTVIObserver.bot_audio(mut o: RTVIObserver, audio: [u8], sample_rate: u64, at: u64) {
+    o.bot_volume.update(audio, sample_rate)
+    if !level_due(o.bot_level_at, at, o.params.audio_level_period_secs) { return }
+    let value = o.bot_volume.volume()
+    o.send(.BotAudioLevel(value))
+    o.bot_level_at = .Some(at)
+}
+
+/// Ports `time_now_iso8601`: UTC with milliseconds, as `2026-01-02T03:04:05.678+00:00`.
+priv fn iso8601(wall_ms: u64) -> str {
+    let seconds = std.time.format_rfc3339(std.time.Timestamp { ns: (wall_ms / 1000 * 1_000_000_000).to_i64() })
+    let ms = "${wall_ms % 1000 + 1000}"
+    "${seconds[0..19]}.${ms[1..4]}+00:00"
+}
+
+/// Take in one push of a frame. Ports `on_push_frame`.
+pub fn RTVIObserver.see(mut o: RTVIObserver, event: pipecat.FrameEvent, first_push: bool) {
+    let frame: view pipecat.Frame = event.frame
+    for s in o.params.ignored_sources { if s.accepts(event.source) { return } }
+    // The copy that goes downstream stands for both halves of a broadcast.
+    if frame.meta.broadcast_sibling_id.is_some() && event.direction == .Upstream { return }
+    // Text is reported once it comes out of the output transport, when it is spoken, and transcriptions once read.
+    // Every other frame is, the first time it is pushed.
+    match frame.kind {
+        .PerceptionMetadata(_) => if first_push { let _ = o.perceivers.insert(event.source.clone()) },
+        .Transcription(f) => if o.is_read(event, first_push) {
+            o.transcription(Transcript {
+                text: f.text.clone(), user_id: f.user_id.clone(), timestamp: f.timestamp.clone(), final: true, speaker: f.speaker.clone(),
+            }, f.perception)
+        },
+        .InterimTranscription(f) => if o.is_read(event, first_push) {
+            o.transcription(Transcript {
+                text: f.text.clone(), user_id: f.user_id.clone(), timestamp: f.timestamp.clone(), speaker: f.speaker.clone(),
+            }, f.perception)
+        },
+        .AggregatedTextProgress(f) => if o.params.output_transport.accepts(event.source) { o.bot_progress(f) },
+        .AggregatedText(f) => if o.wants_bot_text(event) {
+            o.bot_text(BotText {
+                id: frame.meta.id, interruptible: frame.meta.interruptible, text: f.text.clone(), text_type: f.text_type.clone(),
+                skip_tts: f.skip_tts ?? false, will_be_spoken: f.will_be_spoken, speaker: f.speaker.clone(),
+            })
+        },
+        .TTSText(f) => if o.wants_bot_text(event) {
+            o.bot_text(BotText {
+                id: frame.meta.id, interruptible: frame.meta.interruptible, text: f.text.clone(), text_type: f.text_type.clone(),
+                skip_tts: f.skip_tts ?? false, will_be_spoken: f.will_be_spoken, speaker: f.speaker.clone(), from_tts: true,
+                segment_id: f.segment_id, delivery: f.delivery.clone(),
+            })
+        },
+        _ => if first_push { o.see_first(frame, event.at_ns) },
+    }
+}
+
+priv fn RTVIObserver.wants_bot_text(o: RTVIObserver, event: pipecat.FrameEvent) -> bool {
+    (o.params.bot_output_enabled || o.params.bot_tts_enabled || o.params.tts_raw_text_enabled) && o.params.output_transport.accepts(event.source)
+}
+
+priv fn RTVIObserver.see_first(mut o: RTVIObserver, frame: pipecat.Frame, at_ns: u64) {
+    match frame.kind {
+        .UserStartedSpeaking(_) => o.signal(o.params.user_speaking_enabled, .UserStartedSpeaking),
+        .UserStoppedSpeaking(_) => o.signal(o.params.user_speaking_enabled, .UserStoppedSpeaking),
+        .VADUserStartedSpeaking(_) => o.signal(o.params.vad_user_speaking_enabled, .VADUserStartedSpeaking),
+        .VADUserStoppedSpeaking(_) => o.signal(o.params.vad_user_speaking_enabled, .VADUserStoppedSpeaking),
+        .UserMuteStarted(_) => o.signal(o.params.user_mute_enabled, .UserMuteStarted),
+        .UserMuteStopped(_) => o.signal(o.params.user_mute_enabled, .UserMuteStopped),
+        .BotStartedSpeaking(_) => o.bot_started_speaking(),
+        .BotStoppedSpeaking(_) => o.bot_stopped_speaking(),
+        .Interruption(_) => o.bot_interrupted(),
+        .UserBackchannel(f) => if o.params.user_input_enabled {
+            o.send(.UserInput(UserInput {
+                text: f.text.clone(), input_type: .Backchannel, timestamp: f.timestamp.clone(), final: true, user_id: .Some(f.user_id.clone()),
+            }))
+        },
+        .LLMContext(f) => if o.params.user_llm_enabled { o.context(f.context.messages) },
+        .LLMFullResponseStart(_) | .VisionFullResponseStart(_) => o.signal(o.params.bot_llm_enabled, .BotLLMStarted),
+        .LLMFullResponseEnd(_) | .VisionFullResponseEnd(_) => o.signal(o.params.bot_llm_enabled, .BotLLMStopped),
+        .LLMText(f) => o.llm_text(f.text),
+        .VisionText(f) => o.llm_text(f.text),
+        .LLMMarkerResponse(f) => if o.params.bot_llm_marker_enabled {
+            o.send(.BotLLMMarker { text: f.marker.clone() ?? "", kind: f.kind.clone(), raw: f.raw.clone(), markers: f.markers.clone() })
+        },
+        .TTSStarted(_) => o.signal(o.params.bot_tts_enabled, .BotTTSStarted),
+        .TTSStopped(_) => o.signal(o.params.bot_tts_enabled, .BotTTSStopped),
+        .Metrics(f) => if o.params.metrics_enabled { o.send(.Metrics(f.data.clone())) },
+        .FunctionCallsStarted(f) => for c in f.function_calls { o.report_call(.Started, c.function_name, c.tool_call_id, .Null, false, false) },
+        .ExternalFunctionCallsStarted(f) => for c in f.function_calls { o.report_call(.Started, c.function_name, c.tool_call_id, .Null, false, false) },
+        .FunctionCallInProgress(f) => o.report_call(.InProgress, f.function_name, f.tool_call_id, f.arguments, false, f.client_function),
+        .ExternalFunctionCallInProgress(f) => o.report_call(.InProgress, f.function_name, f.tool_call_id, f.arguments, false, false),
+        .FunctionCallCancel(f) => o.report_call(.Stopped, f.function_name, f.tool_call_id, .Null, true, false),
+        .ExternalFunctionCallCancel(f) => o.report_call(.Stopped, f.function_name, f.tool_call_id, .Null, true, false),
+        // An intermediate result leaves the call running.
+        .FunctionCallResult(f) => if !(f.properties is .Some(p) && !p.is_final) {
+            o.report_call(.Stopped, f.function_name, f.tool_call_id, f.result, false, false)
+        },
+        .ExternalFunctionCallResult(f) => if f.is_final { o.report_call(.Stopped, f.function_name, f.tool_call_id, f.result, false, false) },
+        .UserAudioRaw(f) => if o.params.user_audio_level_enabled { o.user_audio(f.audio, f.sample_rate, at_ns) },
+        .InputAudioRaw(f) => if o.params.user_audio_level_enabled { o.user_audio(f.audio, f.sample_rate, at_ns) },
+        .TTSAudioRaw(f) => if o.params.bot_audio_level_enabled { o.bot_audio(f.audio, f.sample_rate, at_ns) },
+        .RTVIClientState(f) => {
+            o.client_ready = f.ready
+            o.client_version = [f.major, f.minor, f.patch]
+        },
+        .RTVISendText(f) => if o.params.user_input_enabled {
+            o.send(.UserInput(UserInput {
+                text: f.text.clone(), input_type: .Chat, timestamp: iso8601(f.wall_ms), final: true, user_id: f.user_id.clone(),
+                msg_id: .Some(f.msg_id.clone()),
+            }))
+        },
+        .RTVIServerMessage(f) => o.send(.App(f.data.clone())),
+        .RTVIFlowNodeEntered(f) => if o.client_has(4) { o.send(.FlowNodeEntered(f.data.clone())) },
+        .RTVIUICommand(f) => o.send(.UICommand { command: f.command.clone(), payload: f.payload.clone() }),
+        .RTVIUIJobGroup(f) => if f.data is .Some(event) { o.send(.UIJobGroup(event.clone())) },
+        .RTVIConfigureObserver(f) => o.configure(f.function_call_report_level, f.vad_user_speaking_enabled, f.bot_llm_marker_enabled),
+        .RTVIServerResponse(f) => {
+            let id = f.client_msg.msg_id.clone()
+            if f.error is .Some(why) { o.send(.ErrorResponse { id, error: why.clone() }) }
+            else { o.send(.ServerResponse { id, type: f.client_msg.type.clone(), data: f.data.clone() }) }
+        },
+        _ => {},
+    }
+}
+
+impl pipecat.flow_control.Observer for RTVIObserver {
+    fn observe_every_push(o: RTVIObserver) -> bool { true }
+    fn on_process_frame(mut o: RTVIObserver, event: pipecat.FrameEvent) {}
+    fn on_push_frame(mut o: RTVIObserver, event: pipecat.FrameEvent, first_push: bool) { o.see(event, first_push) }
+    fn take_frames(mut o: RTVIObserver) -> Vec<pipecat.Frame> { o.take_message_frames() }
+}
+
+/// For a pipeline whose driver only has events: finds out which pushes are first itself.
+impl pipecat.observers.Observer for RTVIObserver {
+    fn on_event(mut o: RTVIObserver, event: pipecat.FrameEvent) {
+        if event.destination.is_some() { o.see(event, o.seen.mark(event.frame.meta.id)) }
+    }
+}
+
+/// Run a bare `Pipeline`, in place of `Pipeline.settle`, sending each message the observer makes from the pipeline's
+/// beginning. The pipeline must be observed (`Pipeline.observe(true)`).
+pub fn pump<S: pipecat.Stage>(mut pipeline: pipecat.Pipeline<S>, mut observer: RTVIObserver) {
+    while true {
+        for e in pipeline.take_events() { pipecat.observers.Observer.on_event(mut observer, e) }
+        for f in move observer.take_message_frames() { pipeline.enqueue(move f, .Downstream) }
+        if !pipeline.step() { return }
+    }
+}

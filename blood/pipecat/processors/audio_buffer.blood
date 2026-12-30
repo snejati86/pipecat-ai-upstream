@@ -1,0 +1,459 @@
+/// Ports `processors/audio/audio_buffer_processor.py`. All audio is 16-bit little-endian PCM.
+namespace pipecat.processors
+
+/// Ports `TurnAudioData`: everything one speaker said in one turn, without the pauses between runs of
+/// speech.
+@derive(Eq, Show) pub struct TurnAudio { pub turn_number: u64, pub audio: Vec<u8>, pub sample_rate: u64, pub num_channels: u64 }
+
+/// Ports the events of `AudioBufferProcessor`.
+@derive(Eq, Show) pub enum AudioBufferEvent {
+    /// `on_recording_started`.
+    RecordingStarted,
+    /// `on_recording_stopped`, after the recording's last audio.
+    RecordingStopped,
+    /// `on_audio_data`: both speakers, mixed into one channel or on the left and right of two.
+    Audio { audio: Vec<u8>, sample_rate: u64, num_channels: u64 },
+    /// `on_track_audio_data`: each speaker apart, in tracks of equal length. `num_channels` is that of
+    /// the merged audio, as upstream reports it.
+    Tracks { user: Vec<u8>, bot: Vec<u8>, sample_rate: u64, num_channels: u64 },
+    /// `on_user_turn_audio`.
+    UserTurn { turn: TurnAudio },
+    /// `on_bot_turn_audio`.
+    BotTurn { turn: TurnAudio },
+    /// `on_user_turn_audio_data`: one run of speech. Deprecated upstream.
+    UserRun { audio: Vec<u8>, sample_rate: u64 },
+    /// `on_bot_turn_audio_data`: one run of speech. Deprecated upstream.
+    BotRun { audio: Vec<u8>, sample_rate: u64 },
+    /// `on_recording_stored`.
+    RecordingStored { location: str },
+}
+
+/// Receives the events. Ports the processor's event handlers.
+pub trait AudioBufferHandler {
+    fn on_event(mut h: Self, move event: AudioBufferEvent, mut ctx: pipecat.Ctx)
+}
+
+/// Keeps the events for the application to take.
+pub struct CollectAudio { pub events: Vec<AudioBufferEvent> = [] }
+
+impl AudioBufferHandler for CollectAudio {
+    fn on_event(mut h: CollectAudio, move event: AudioBufferEvent, mut ctx: pipecat.Ctx) { h.events.push(move event) }
+}
+
+/// Audio to storage every this many seconds, when no buffer size is given.
+priv const STORAGE_BUFFER_SECS: u64 = 30
+
+@derive(Copy) pub struct AudioBufferOptions {
+    /// Rate of the recording. `.None`, or 0, uses the pipeline's output rate.
+    pub sample_rate: Option<u64> = .None,
+    /// 1 mixes the speakers; 2 puts the user on the left and the bot on the right.
+    pub num_channels: u64 = 1,
+    /// Bytes both tracks must reach before their audio is handed over. 0 waits for the recording to
+    /// stop, or takes 30 seconds when there is storage.
+    pub buffer_size: u64 = 0,
+    /// Report `UserTurn`, `BotTurn` and the runs of speech.
+    pub enable_turn_audio: bool = false,
+    /// Start recording at `StartFrame`.
+    pub auto_start_recording: bool = false,
+    /// Seconds of bot silence that end a turn, as in upstream's `TurnTrackingObserver`.
+    pub turn_end_timeout_secs: f64 = 2.5,
+}
+
+/// One speaker's side of the recording.
+priv struct Track {
+    audio: Vec<u8> = [],
+    /// When `audio` was last written, or brought level with the other track.
+    updated: Option<u64> = .None,
+    speaking: bool = false,
+    /// The run of speech in progress.
+    run: Vec<u8> = [],
+    /// Finished runs of the current turn.
+    turn: Vec<u8> = [],
+}
+
+/// Ports `AudioBufferProcessor`: records the user and the bot, keeping both in time with silence.
+///
+/// `handler` receives the audio when both tracks reach the buffer size and when recording stops.
+/// Recording starts and stops with `AudioBufferStartRecordingFrame` and `AudioBufferStopRecordingFrame`,
+/// and stops at the end of the pipeline. Every frame is forwarded.
+///
+/// Turns are counted here, by the rules of upstream's `TurnTrackingObserver`, which upstream attaches
+/// to from the pipeline worker.
+pub struct AudioBufferProcessor<R, H, S> {
+    pub label: str,
+    pub handler: H,
+    pub storage: S,
+    priv opt: AudioBufferOptions,
+    priv sample_rate: u64,
+    priv buffer_size: u64,
+    priv user: Track,
+    priv bot: Track,
+    priv recording: bool,
+    priv input_resampler: R,
+    priv output_resampler: R,
+    priv turns: TurnTracker,
+}
+
+/// Each direction has its own resampler. `storage` is `NoStorage {}` or a `QueuedStorage`.
+pub fn AudioBufferProcessor.new<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    move input_resampler: R, move output_resampler: R, move handler: H, move storage: S, opt: AudioBufferOptions,
+) -> AudioBufferProcessor<R, H, S> {
+    AudioBufferProcessor<R, H, S> {
+        label: "AudioBufferProcessor", handler: move handler, storage: move storage, opt, sample_rate: opt.sample_rate ?? 0,
+        buffer_size: opt.buffer_size, user: Track {}, bot: Track {}, recording: false,
+        input_resampler: move input_resampler, output_resampler: move output_resampler,
+        turns: TurnTracker { timeout_ns: secs_to_ns(opt.turn_end_timeout_secs) },
+    }
+}
+
+/// The recording's rate. 0 before `StartFrame` unless the options give one.
+pub fn AudioBufferProcessor.sample_rate<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(p: AudioBufferProcessor<R, H, S>) -> u64 { p.sample_rate }
+
+/// Whether either track holds audio not yet handed over.
+pub fn AudioBufferProcessor.has_audio<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(p: AudioBufferProcessor<R, H, S>) -> bool {
+    !p.user.audio.is_empty() || !p.bot.audio.is_empty()
+}
+
+/// Both tracks as one stream: mixed for 1 channel, interleaved for 2, and empty for any other number.
+pub fn AudioBufferProcessor.merge_audio_buffers<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    p: AudioBufferProcessor<R, H, S>,
+) -> Vec<u8> {
+    match p.opt.num_channels {
+        1 => pipecat.audio.mix_audio(p.user.audio, p.bot.audio),
+        2 => pipecat.audio.interleave_stereo_audio(p.user.audio, p.bot.audio),
+        _ => [],
+    }
+}
+
+/// Start recording with empty buffers. Does nothing while recording.
+pub fn AudioBufferProcessor.start_recording<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, mut ctx: pipecat.Ctx,
+) {
+    if p.recording { return }
+    p.recording = true
+    p.clear_tracks()
+    p.user.run = []
+    p.user.turn = []
+    p.bot.run = []
+    p.bot.turn = []
+    p.input_resampler.reset()
+    p.output_resampler.reset()
+    p.storage.start_recording(p.sample_rate, p.opt.num_channels)
+    p.handler.on_event(.RecordingStarted, mut ctx)
+}
+
+/// Hand over the audio held and stop recording. Does nothing unless recording. Audio of a turn still
+/// open is kept until the turn ends.
+pub fn AudioBufferProcessor.stop_recording<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, mut ctx: pipecat.Ctx,
+) {
+    if !p.recording { return }
+    p.hand_over(mut ctx)
+    p.clear_tracks()
+    p.recording = false
+    p.storage.stop_recording()
+    p.handler.on_event(.RecordingStopped, mut ctx)
+    p.run_storage(mut ctx)
+}
+
+priv fn AudioBufferProcessor.clear_tracks<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(mut p: AudioBufferProcessor<R, H, S>) {
+    p.user.audio = []
+    p.user.updated = .None
+    p.bot.audio = []
+    p.bot.updated = .None
+}
+
+priv fn AudioBufferProcessor.run_storage<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, mut ctx: pipecat.Ctx,
+) {
+    let outcomes = p.storage.run(mut ctx)
+    p.report(move outcomes, mut ctx)
+}
+
+priv fn AudioBufferProcessor.report<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, move outcomes: Vec<StorageOutcome>, mut ctx: pipecat.Ctx,
+) {
+    for o in move outcomes {
+        match o {
+            .Stored(location) => p.handler.on_event(.RecordingStored(location.clone()), mut ctx),
+            // Only this recording is lost.
+            .Failed(message) => ctx.push_error("Recording storage failed: $message", .Unknown),
+        }
+    }
+}
+
+/// Emit both tracks, the shorter one padded with silence. Leaves them in place.
+priv fn AudioBufferProcessor.hand_over<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, mut ctx: pipecat.Ctx,
+) {
+    if !p.has_audio() { return }
+    let length = std.num.max(p.user.audio.len(), p.bot.audio.len())
+    pad_to(mut p.user.audio, length)
+    pad_to(mut p.bot.audio, length)
+    let merged = p.merge_audio_buffers()
+    if p.storage.is_enabled() {
+        p.storage.write_audio(merged.clone())
+        p.run_storage(mut ctx)
+    }
+    let sample_rate = p.sample_rate
+    let num_channels = p.opt.num_channels
+    p.handler.on_event(.Audio { audio: move merged, sample_rate, num_channels }, mut ctx)
+    let user = p.user.audio.clone()
+    let bot = p.bot.audio.clone()
+    p.handler.on_event(.Tracks { user: move user, bot: move bot, sample_rate, num_channels }, mut ctx)
+}
+
+/// Hand over what both tracks have, once that is a full buffer. The tracks fill up in turns, so what
+/// the longer one has beyond the other stays for next time rather than facing silence.
+priv fn AudioBufferProcessor.hand_over_if_full<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, mut ctx: pipecat.Ctx,
+) {
+    let end = std.num.min(p.user.audio.len(), p.bot.audio.len())
+    if p.buffer_size == 0 || end < p.buffer_size { return }
+    let user_rest = p.user.audio[end..p.user.audio.len()].to_vec()
+    let bot_rest = p.bot.audio[end..p.bot.audio.len()].to_vec()
+    p.user.audio.truncate(end)
+    p.bot.audio.truncate(end)
+    p.hand_over(mut ctx)
+    p.user.audio = move user_rest
+    p.bot.audio = move bot_rest
+}
+
+/// Ports `_process_recording`.
+priv fn AudioBufferProcessor.record<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, frame: pipecat.Frame, mut ctx: pipecat.Ctx,
+) fails { pipecat.audio.AudioError } {
+    match frame.kind {
+        .UserStartedSpeaking(_) => { p.user.speaking = true }
+        .UserStoppedSpeaking(_) => { p.user.speaking = false }
+        .BotStartedSpeaking(_) => {
+            p.bot.speaking = true
+            // No bot audio comes between replies, so each starts without the end of the previous one.
+            p.output_resampler.reset()
+        }
+        .BotStoppedSpeaking(_) => { p.bot.speaking = false }
+        // Likewise for the user, whose audio stops while muted.
+        .UserMuteStopped(_) => p.input_resampler.reset(),
+        _ => {}
+    }
+
+    let is_input = frame.is_a(.InputAudioRaw)
+    let is_output = frame.is_a(.OutputAudioRaw)
+    let audio: Vec<u8> = []
+    if (is_input || is_output) && frame.audio_of() is .Some(bytes) {
+        let (rate, channels) = frame.audio_format() ?? (p.sample_rate, 1)
+        let mono = pipecat.audio.mix_channels(bytes.view_of(), channels)
+        audio = if is_input {
+            p.input_resampler.resample(mono, rate, p.sample_rate)?
+        } else {
+            p.output_resampler.resample(mono, rate, p.sample_rate)?
+        }
+    }
+    if !audio.is_empty() {
+        if is_input {
+            lay_down(mut p.user, mut p.bot, audio, p.sample_rate, ctx.now())
+        } else {
+            lay_down(mut p.bot, mut p.user, audio, p.sample_rate, ctx.now())
+        }
+    }
+    p.hand_over_if_full(mut ctx)
+    if p.opt.enable_turn_audio { p.record_turn(frame, audio, is_input, mut ctx) }
+}
+
+/// Add audio to `track`, first filling the time since its last audio with silence, and bringing the
+/// other track level with where this audio starts unless its speaker is mid-utterance.
+priv fn lay_down(mut track: Track, mut other: Track, audio: Vec<u8>, rate: u64, now: u64) {
+    if track.updated is .Some(last) {
+        let gap = silence_bytes(last, now, audio.len(), rate)
+        pad_to(mut track.audio, track.audio.len() + gap)
+    }
+    track.updated = .Some(now)
+    if !other.speaking {
+        pad_to(mut other.audio, track.audio.len())
+        // The silence just added accounts for the time until now.
+        other.updated = .Some(now)
+    }
+    track.audio.append_copy(audio)
+}
+
+/// Bytes of silence for the time between two writes that the new audio does not account for. Up to
+/// 200 ms counts as jitter.
+priv fn silence_bytes(last: u64, now: u64, frame_bytes: u64, rate: u64) -> u64 {
+    if rate == 0 { return 0 }
+    let bytes_per_sec = (rate * 2).to_f64()
+    let gap = (now.to_f64() / 1e9 - last.to_f64() / 1e9) - frame_bytes.to_f64() / bytes_per_sec
+    if !(gap > 0.2) { return 0 }
+    (gap * bytes_per_sec).to_u64() / 2 * 2
+}
+
+/// Ports `_process_turn_recording`.
+priv fn AudioBufferProcessor.record_turn<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, frame: pipecat.Frame, audio: Vec<u8>, is_input: bool, mut ctx: pipecat.Ctx,
+) {
+    let sample_rate = p.sample_rate
+    if frame.is_a(.UserStoppedSpeaking) {
+        p.handler.on_event(.UserRun { audio: p.user.run.clone(), sample_rate }, mut ctx)
+        end_run(mut p.user)
+    } else if frame.is_a(.BotStoppedSpeaking) {
+        p.handler.on_event(.BotRun { audio: p.bot.run.clone(), sample_rate }, mut ctx)
+        end_run(mut p.bot)
+    }
+    if audio.is_empty() { return }
+    if is_input {
+        p.user.run.append_copy(audio)
+        // The report that the user speaks comes late, so keep one second of what came before it.
+        let keep = sample_rate * 2
+        let have = p.user.run.len()
+        if !p.user.speaking && have > keep { p.user.run = p.user.run[have - keep..have].to_vec() }
+    } else if p.bot.speaking {
+        p.bot.run.append_copy(audio)
+    }
+}
+
+/// Add a finished run of speech to the turn.
+priv fn end_run(mut t: Track) {
+    let run = std.mem.take(mut t.run)
+    t.turn.append_copy(run)
+}
+
+/// Ports `_emit_turn_audio`: report what each speaker said in the turn that just ended.
+priv fn AudioBufferProcessor.end_turn<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage>(
+    mut p: AudioBufferProcessor<R, H, S>, turn_number: u64, mut ctx: pipecat.Ctx,
+) {
+    // A barge-in ends the turn before the bot stops, so its run ends here. The user's run is the start
+    // of their interruption, and belongs to the next turn.
+    end_run(mut p.bot)
+    let user = std.mem.take(mut p.user.turn)
+    let bot = std.mem.take(mut p.bot.turn)
+    let sample_rate = p.sample_rate
+    if !user.is_empty() {
+        p.handler.on_event(.UserTurn(TurnAudio { turn_number, audio: move user, sample_rate, num_channels: 1 }), mut ctx)
+    }
+    if !bot.is_empty() {
+        p.handler.on_event(.BotTurn(TurnAudio { turn_number, audio: move bot, sample_rate, num_channels: 1 }), mut ctx)
+    }
+}
+
+impl<R: pipecat.audio.AudioResampler, H: AudioBufferHandler, S: RecordingStorage> pipecat.Processor for AudioBufferProcessor<R, H, S> {
+    fn name(p: AudioBufferProcessor<R, H, S>) -> str { p.label.clone() }
+    fn process(mut p: AudioBufferProcessor<R, H, S>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if p.opt.enable_turn_audio && p.turns.observe(frame, ctx.now()) is .Some(ended) { p.end_turn(ended, mut ctx) }
+        match frame.kind {
+            .Start(f) => {
+                let wanted = p.opt.sample_rate ?? 0
+                p.sample_rate = if wanted > 0 { wanted } else { f.audio_out_sample_rate }
+                if p.storage.is_enabled() && p.opt.buffer_size == 0 { p.buffer_size = p.sample_rate * 2 * STORAGE_BUFFER_SECS }
+                if p.opt.auto_start_recording { p.start_recording(mut ctx) }
+            }
+            .AudioBufferStartRecording(_) => p.start_recording(mut ctx),
+            .AudioBufferStopRecording(_) => p.stop_recording(mut ctx),
+            _ => {}
+        }
+        if p.recording {
+            match try p.record(frame, mut ctx) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    // As upstream when `process_frame` raises: report it, and the frame goes no further.
+                    ctx.push_error("Error processing frame: ${e.message()}", .Unknown)
+                    return
+                }
+            }
+        }
+        if frame.is_a(.End) || frame.is_a(.Cancel) {
+            p.stop_recording(mut ctx)
+            p.storage.finish_by_timeout(ctx.now())
+            p.run_storage(mut ctx)
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: AudioBufferProcessor<R, H, S>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let outcomes = p.storage.on_io(move event, mut ctx)
+        p.report(move outcomes, mut ctx)
+    }
+    fn on_timer(mut p: AudioBufferProcessor<R, H, S>, mut ctx: pipecat.Ctx) {
+        if p.storage.deadline() is .Some(at) && at <= ctx.now() { p.storage.on_timer(mut ctx) }
+        if p.turns.time_out(ctx.now()) is .Some(ended) { p.end_turn(ended, mut ctx) }
+    }
+    /// A recording is still being stored.
+    fn draining(p: AudioBufferProcessor<R, H, S>) -> bool { p.storage.is_busy() }
+    fn deadline(p: AudioBufferProcessor<R, H, S>) -> Option<u64> {
+        match (p.storage.deadline(), p.turns.end_at) {
+            (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+            (.Some(a), .None) => .Some(a),
+            (.None, b) => b,
+        }
+    }
+}
+
+/// The turn boundaries of upstream's `TurnTrackingObserver`. The first turn starts with the pipeline
+/// and later ones when the user speaks. A turn ends when the user speaks after the bot has, when the
+/// bot has been silent for a while, or with the pipeline.
+priv struct TurnTracker {
+    timeout_ns: u64,
+    count: u64 = 0,
+    active: bool = false,
+    bot_speaking: bool = false,
+    bot_has_spoken: bool = false,
+    end_at: Option<u64> = .None,
+}
+
+/// Follow a frame. Returns the number of the turn it ends.
+priv fn TurnTracker.observe(mut t: TurnTracker, frame: pipecat.Frame, now: u64) -> Option<u64> {
+    match frame.kind {
+        .Start(_) => {
+            if t.count == 0 { t.start_turn() }
+            .None
+        }
+        .UserStartedSpeaking(_) => {
+            if t.bot_speaking || (t.active && t.bot_has_spoken) {
+                let ended = t.end_turn()
+                t.bot_speaking = false
+                t.start_turn()
+                return ended
+            }
+            if !t.active { t.start_turn() }
+            .None
+        }
+        .BotStartedSpeaking(_) => {
+            t.bot_speaking = true
+            t.bot_has_spoken = true
+            t.end_at = .None
+            .None
+        }
+        .BotStoppedSpeaking(_) => {
+            // One that follows an interruption is late, and ends nothing.
+            if t.bot_speaking {
+                t.bot_speaking = false
+                t.end_at = .Some(now + t.timeout_ns)
+            }
+            .None
+        }
+        .End(_) => t.end_turn(),
+        .Cancel(_) => t.end_turn(),
+        _ => .None,
+    }
+}
+
+priv fn TurnTracker.start_turn(mut t: TurnTracker) {
+    t.active = true
+    t.bot_has_spoken = false
+    t.count += 1
+}
+
+priv fn TurnTracker.end_turn(mut t: TurnTracker) -> Option<u64> {
+    t.end_at = .None
+    if !t.active { return .None }
+    t.active = false
+    .Some(t.count)
+}
+
+priv fn TurnTracker.time_out(mut t: TurnTracker, now: u64) -> Option<u64> {
+    let .Some(at) = t.end_at else { return .None }
+    if at > now { return .None }
+    t.end_turn()
+}
+
+/// Lengthen `v` to `n` bytes with silence.
+priv fn pad_to(mut v: Vec<u8>, n: u64) {
+    if v.len() < n { v.resize_u8(n, 0) }
+}

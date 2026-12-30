@@ -1,0 +1,137 @@
+/// AssemblyAI's Sync API, with a request per utterance. Ports `AssemblyAISyncSTTService`.
+namespace pipecat.stt_streaming
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const ASSEMBLYAI_SYNC_TTFS_P99: f64 = 0.65
+
+pub struct AssemblyAISyncOptions {
+    pub api_key: str = "",
+    pub base_url: str = "https://sync.assemblyai.com",
+    /// Whether to open a connection as soon as the user speaks, for the segment's request to use.
+    pub enable_prewarming: bool = true,
+    /// The conversation's last turns sent along: how many, and how many characters together. A
+    /// single turn is always kept.
+    pub max_context_turns: u64 = 5,
+    pub max_context_chars: u64 = 1500,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct AssemblyAISyncDialect {
+    pub options: AssemblyAISyncOptions,
+    priv base: str,
+    /// The conversation's last turns, the agent's and the user's.
+    priv turns: Vec<str>,
+}
+
+/// An AssemblyAI Sync service.
+pub fn assemblyai_sync_stt(
+    move options: AssemblyAISyncOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+) -> pipecat.stt.SegmentedStt<AssemblyAISyncDialect> {
+    let settings = configured([
+        ("model", .Str("universal-3-6-pro")), ("language", .Str("en")), ("prompt", .Null), ("keyterms_prompt", .Null),
+        ("conversation_context", .Null), ("language_codes", .Null), ("timestamps", .Null),
+    ], options.settings)
+    let base = options.base_url.clone()
+    while std.text.ends_with(base, "/") { base = base[0..base.len() - 1].clone() }
+    pipecat.stt.SegmentedStt.new(
+        AssemblyAISyncDialect { options: move options, base: move base, turns: [] }, move stt, move settings, ASSEMBLYAI_SYNC_TTFS_P99,
+    )
+}
+
+/// Keep a turn for the next requests, unless the settings give the context. Ports `_append_context_turn`.
+priv fn AssemblyAISyncDialect.remember(mut d: AssemblyAISyncDialect, text: str, core: pipecat.stt.SttCore) {
+    let turn = pipecat.stt.strip(text)
+    if turn == "" || d.options.max_context_turns == 0 || pipecat.context.python_truth(core.settings.value("conversation_context")) { return }
+    d.turns.push(move turn)
+    let chars = 0u64
+    for t in d.turns { chars += char_count(t) }
+    let drop = 0u64
+    while d.turns.len() - drop > 1 && (d.turns.len() - drop > d.options.max_context_turns || chars > d.options.max_context_chars) {
+        chars -= char_count(d.turns[drop])
+        drop += 1
+    }
+    if drop > 0 { d.turns = [t.clone() for t in d.turns[drop..]] }
+}
+
+/// The request's options. Ports `_build_config`.
+priv fn AssemblyAISyncDialect.config(d: AssemblyAISyncDialect, core: pipecat.stt.SttCore) -> Vec<(str, std.json.Value)> {
+    let s = core.settings
+    let out: Vec<(str, std.json.Value)> = []
+    let codes = s.items("language_codes")
+    if !codes.is_empty() {
+        out.push(("language_codes", pipecat.stt.json_strs(assemblyai_codes(codes))))
+    } else if s.text("language") is .Some(code) {
+        out.push(("language_codes", pipecat.stt.json_strs([code.clone()])))
+    }
+    if !s.value("prompt").is_null() { out.push(("prompt", s.value("prompt"))) }
+    if pipecat.context.python_truth(s.value("keyterms_prompt")) { out.push(("keyterms_prompt", s.value("keyterms_prompt"))) }
+    if !s.value("timestamps").is_null() { out.push(("timestamps", s.value("timestamps"))) }
+    if pipecat.context.python_truth(s.value("conversation_context")) {
+        out.push(("conversation_context", s.value("conversation_context")))
+    } else if !d.turns.is_empty() {
+        out.push(("conversation_context", pipecat.stt.json_strs(d.turns)))
+    }
+    out
+}
+
+/// What a failed response says, from its problem details if it has them. Ports `_error_detail`.
+priv fn sync_error(body: str) -> str {
+    let data = std.json.Value.parse(body) catch { std.json.Bad { .. } => return body.clone() }
+    let parts: Vec<str> = []
+    let detail = if pipecat.stt.member_flag(data, "detail") { "detail" } else { "message" }
+    for name in ["error_code", "title", detail] {
+        if pipecat.context.python_truth(member(data, name)) { parts.push(python_text(member(data, name))) }
+    }
+    if parts.is_empty() { body.clone() } else { std.text.join(parts, " - ") }
+}
+
+impl pipecat.stt.SegmentDialect for AssemblyAISyncDialect {
+    fn label(d: AssemblyAISyncDialect) -> str { "AssemblyAISyncSTTService" }
+
+    fn language(d: AssemblyAISyncDialect, code: str) -> str { assemblyai_language(code) }
+
+    fn succeeded(d: AssemblyAISyncDialect, status: u64) -> bool { status == 200 }
+
+    fn on_start(mut d: AssemblyAISyncDialect) { d.turns = [] }
+
+    fn times_empty(d: AssemblyAISyncDialect) -> bool { false }
+
+    fn warm(mut d: AssemblyAISyncDialect, core: pipecat.stt.SttCore) -> Option<pipecat.HttpRequest> {
+        if !d.options.enable_prewarming { return .None }
+        .Some(pipecat.HttpRequest {
+            method: "GET", url: "${d.base}/v1/warm",
+            headers: [pipecat.Header { name: "X-AAI-Model", value: core.settings.text("model") ?? "" }],
+        })
+    }
+
+    fn request(mut d: AssemblyAISyncDialect, audio: Vec<u8>, nonce: u64, core: pipecat.stt.SttCore) -> pipecat.HttpRequest {
+        let parts: Vec<Part> = [Part { name: "audio", filename: "audio.wav", mime: "audio/wav", data: audio.clone() }]
+        let config = d.config(core)
+        if !config.is_empty() {
+            let text = pipecat.stt.json_object(move config).encode()
+            parts.push(Part { name: "config", mime: "application/json", data: std.slice.to_vec(std.bytes.of_str(text)) })
+        }
+        upload("${d.base}/v1/transcribe", [
+            pipecat.Header { name: "Authorization", value: d.options.api_key.clone() },
+            pipecat.Header { name: "X-AAI-Model", value: core.settings.text("model") ?? "" },
+        ], parts, nonce)
+    }
+
+    fn parse(mut d: AssemblyAISyncDialect, body: str, language: Option<str>, core: pipecat.stt.SttCore) -> pipecat.stt.SegmentOutcome {
+        let data = std.json.Value.parse(body) catch { std.json.Bad { .. } => return .Failed("Sync transcription error: the response is not JSON") }
+        if !data.is_object() { return .Failed("Sync transcription error: ${lacks(data, "get")}") }
+        let text = pipecat.stt.strip(pipecat.stt.member_text(data, "text") ?? "")
+        if text == "" { return .Empty }
+        d.remember(text, core)
+        .Transcript(pipecat.stt.Heard { text: move text, language: language.clone(), result: move data })
+    }
+
+    fn describe(d: AssemblyAISyncDialect, failure: pipecat.stt.SegmentFailure) -> (str, pipecat.ErrorCategory) {
+        let .Some(status) = failure.status else { return ("Sync transcription error: ${failure.detail}", .Connectivity) }
+        let why = "$status, message=${python_repr(sync_error(failure.detail))}, url='${d.base}/v1/transcribe'"
+        ("Sync transcription error: $why", pipecat.stt.classify_http_status(status))
+    }
+
+    fn on_assistant_turn(mut d: AssemblyAISyncDialect, text: str, core: pipecat.stt.SttCore) { d.remember(text, core) }
+}

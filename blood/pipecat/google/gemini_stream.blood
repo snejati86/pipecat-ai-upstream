@@ -1,0 +1,182 @@
+/// The stream of streamGenerateContent. Ports the stream decoding of the google-genai SDK (`_api_client.py`) and its
+/// automatic continuation (`_extra_utils.py`).
+namespace pipecat.google
+
+/// Splits a stream into lines at CR, LF or CRLF. A chunk may end anywhere.
+struct LineSplitter {
+    priv line: Vec<u8> = [],
+    priv after_cr: bool = false,
+    /// A line that ends in the last byte of a chunk waits to see whether a line feed follows.
+    priv waits_for_lf: bool = false,
+}
+
+fn LineSplitter.new(waits_for_lf: bool) -> LineSplitter { LineSplitter { waits_for_lf } }
+
+/// The lines that `chunk` completes.
+fn LineSplitter.feed(mut s: LineSplitter, chunk: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for b in chunk {
+        let was_cr = s.after_cr
+        s.after_cr = b == 13
+        if was_cr && s.waits_for_lf { out.push(std.mem.take(mut s.line)) }
+        if was_cr && b == 10 { continue }
+        if b == 10 || (b == 13 && !s.waits_for_lf) { out.push(std.mem.take(mut s.line)) } else if b != 13 { s.line.push(b) }
+    }
+    out
+}
+
+/// The line the stream ended in, if any.
+fn LineSplitter.rest(mut s: LineSplitter) -> Vec<u8> { std.mem.take(mut s.line) }
+
+/// Decodes the JSON texts of a stream. An event is its `data: ` lines; any other line belongs to JSON sent without them, as
+/// errors are, which ends where its braces balance.
+struct PayloadDecoder {
+    priv lines: LineSplitter = LineSplitter.new(true),
+    priv data: Vec<str> = [],
+    priv raw: str = "",
+    priv depth: i64 = 0,
+    priv in_string: bool = false,
+    priv escaped: bool = false,
+}
+
+fn PayloadDecoder.new() -> PayloadDecoder { PayloadDecoder {} }
+
+fn PayloadDecoder.feed(mut d: PayloadDecoder, chunk: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in d.lines.feed(chunk) { d.add_line(std.text.from_utf8_lossy(line), mut out) }
+    out
+}
+
+/// What the end of the stream completes.
+fn PayloadDecoder.finish(mut d: PayloadDecoder) -> Vec<str> {
+    let out: Vec<str> = []
+    let last = d.lines.rest()
+    if !last.is_empty() { d.add_line(std.text.from_utf8_lossy(last), mut out) }
+    if !d.raw.is_empty() { out.push(d.take_raw()) }
+    d.end_event(mut out)
+    out
+}
+
+priv fn PayloadDecoder.end_event(mut d: PayloadDecoder, mut out: Vec<str>) {
+    if !d.data.is_empty() { out.push(std.text.join(std.mem.take(mut d.data), "\n")) }
+}
+
+priv fn PayloadDecoder.take_raw(mut d: PayloadDecoder) -> str {
+    d.depth = 0
+    d.in_string = false
+    d.escaped = false
+    std.mem.take(mut d.raw)
+}
+
+priv fn PayloadDecoder.add_line(mut d: PayloadDecoder, line: str, mut out: Vec<str>) {
+    if line.is_empty() { return d.end_event(mut out) }
+    if line.starts_with("data: ") {
+        d.data.push(line[6..line.len()].clone())
+        return
+    }
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if d.in_string {
+            if d.escaped { d.escaped = false } else if b == 92 { d.escaped = true } else if b == '"' { d.in_string = false }
+        } else if b == '"' {
+            d.in_string = true
+        } else if b == '{' {
+            d.depth += 1
+        } else if b == '}' {
+            d.depth -= 1
+        }
+    }
+    d.raw.push(line)
+    if d.depth == 0 { out.push(d.take_raw()) }
+}
+
+/// The most requests in a row that may resume from the same token without bringing anything.
+priv const MAX_RECONNECTS: u64 = 3
+
+/// Follows a response over several requests. A long response stops with a continuation token, or is cut off after one, and
+/// the next request goes on from there. Ports `StreamContinuation`.
+struct GeminiContinuation {
+    /// What the requests before this one used.
+    priv used: Usage = Usage {},
+    /// The token this request started from, or "".
+    priv start: str = "",
+    priv reconnects: u64 = 0,
+    priv last_error: Option<pipecat.llm.HttpFailure> = .None,
+    priv token: str = "",
+    priv finish_reason: str = "",
+    priv has_feedback: bool = false,
+    priv has_content: bool = false,
+    priv has_chunk: bool = false,
+    /// What all requests used, up to the last count.
+    priv usage: Option<Usage> = .None,
+}
+
+/// The counts of `usageMetadata`.
+@derive(Copy) struct Usage {
+    prompt: u64 = 0,
+    tool_use: u64 = 0,
+    candidates: u64 = 0,
+    thoughts: u64 = 0,
+    cached: u64 = 0,
+}
+
+fn GeminiContinuation.new() -> GeminiContinuation { GeminiContinuation {} }
+
+/// Note what a chunk says about the rest of the response, and return the counts so far if it has any.
+fn GeminiContinuation.observe(mut c: GeminiContinuation, chunk: std.json.Value) -> Option<Usage> {
+    c.has_chunk = true
+    if field(chunk, "promptFeedback").is_some() { c.has_feedback = true }
+    let candidates = items(chunk, "candidates")
+    if !candidates.is_empty() {
+        let first = candidates[0]
+        if field(first, "content") is .Some(content) && !items(content, "parts").is_empty() { c.has_content = true }
+        let reason = text(first, "finishReason")
+        let token = text(first, "continuationToken")
+        if !reason.is_empty() { c.finish_reason = reason.clone() }
+        if !token.is_empty() { c.token = token } else if !reason.is_empty() && reason != "CONTINUATION" { c.token = "" }
+    }
+    let .Some(u) = field(chunk, "usageMetadata") else { return .None }
+    let all = Usage {
+        prompt: std.u64.saturating_add(c.used.prompt, count(u, "promptTokenCount")),
+        tool_use: std.u64.saturating_add(c.used.tool_use, count(u, "toolUsePromptTokenCount")),
+        candidates: std.u64.saturating_add(c.used.candidates, count(u, "candidatesTokenCount")),
+        thoughts: std.u64.saturating_add(c.used.thoughts, count(u, "thoughtsTokenCount")),
+        cached: std.u64.saturating_add(c.used.cached, count(u, "cachedContentTokenCount")),
+    }
+    c.usage = .Some(all)
+    c.usage
+}
+
+/// What follows the end of a request: the token to go on from, or the end. Ports `end_hop`.
+fn GeminiContinuation.end_request(mut c: GeminiContinuation, move failure: Option<pipecat.llm.HttpFailure>) -> std.Result<Option<str>, pipecat.llm.HttpFailure> {
+    if c.usage is .Some(u) { c.used = u }
+    // Asking again after a refusal is not for this.
+    if !c.has_chunk && failure is .Some(f) && f.status.is_some() { return .Err(f.clone()) }
+    let has_new_token = !c.token.is_empty() && c.token != c.start
+    if failure is .Some(f) { c.last_error = .Some(f.clone()) } else if c.has_content || has_new_token { c.last_error = .None }
+    let is_over = !c.finish_reason.is_empty() || c.has_feedback
+    let next = ""
+    if is_over {
+        c.reconnects = 0
+        if c.finish_reason == "CONTINUATION" && !c.has_feedback && has_new_token { next = c.token.clone() }
+    } else if has_new_token {
+        c.reconnects = 0
+        next = c.token.clone()
+    } else if !c.has_content && c.reconnects < MAX_RECONNECTS {
+        // It may have been cut off before it could give a token of its own.
+        c.reconnects += 1
+        next = c.start.clone()
+    }
+    if !next.is_empty() {
+        c.start = next.clone()
+        c.token = ""
+        c.finish_reason = ""
+        c.has_content = false
+        c.has_chunk = false
+        c.usage = .None
+        return .Ok(.Some(move next))
+    }
+    if failure is .Some(f) { return .Err(f.clone()) }
+    if !is_over && c.last_error is .Some(f) { return .Err(f.clone()) }
+    .Ok(.None)
+}

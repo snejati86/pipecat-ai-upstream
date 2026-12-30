@@ -1,0 +1,151 @@
+/// OpenAI's Realtime API in transcription mode. Ports `OpenAIRealtimeSTTService`.
+///
+/// `pipecat.stt.openai_stt` is the service with one request per utterance.
+namespace pipecat.stt_more
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const OPENAI_REALTIME_TTFS_P99: f64 = 1.66
+
+/// The rate the API takes audio at.
+priv const OPENAI_SAMPLE_RATE: u64 = 24000
+
+/// The default model. It takes no prompt.
+priv const OPENAI_REALTIME_WHISPER_MODEL: str = "gpt-realtime-whisper"
+
+/// Who decides when the user's turns start and end.
+pub enum OpenAiTurnDetection {
+    /// The pipeline's VAD. Each stop commits the audio so far.
+    Off,
+    /// The server, with its defaults.
+    ServerDefault,
+    /// The server, with this `turn_detection` object.
+    Server { config: std.json.Value },
+}
+
+pub struct OpenAiRealtimeOptions {
+    pub api_key: str = "",
+    pub base_url: str = "wss://api.openai.com/v1/realtime",
+    pub turn_detection: OpenAiTurnDetection = .Off,
+    /// Whether the user interrupts the bot when the server hears them. Upstream's `should_interrupt`.
+    pub enable_interruptions: bool = true,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct OpenAiRealtimeDialect {
+    pub options: OpenAiRealtimeOptions,
+    /// Whether the server has taken the session's settings.
+    priv ready: bool = false,
+}
+
+/// Drop a prompt the model would refuse.
+priv fn omit_prompt(mut settings: pipecat.stt.SttSettings) {
+    if settings.text("model") == .Some(OPENAI_REALTIME_WHISPER_MODEL) { let _ = settings.set("prompt", .Null) }
+}
+
+/// An OpenAI Realtime transcription service.
+pub fn openai_realtime_stt(
+    move options: OpenAiRealtimeOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<OpenAiRealtimeDialect> {
+    let settings = pipecat.stt.SttSettings.new([
+        ("model", .Str(OPENAI_REALTIME_WHISPER_MODEL)), ("language", .Str("en")), ("prompt", .Null), ("noise_reduction", .Null), ("delay", .Null),
+    ])
+    let _ = settings.apply(options.settings)
+    omit_prompt(mut settings)
+    let strategies: Option<pipecat.RecommendedTurnStrategies> = if options.turn_detection is .Off {
+        .None
+    } else {
+        .Some(.External { enable_interruptions: options.enable_interruptions })
+    }
+    let service = pipecat.stt.SttStream.new(
+        OpenAiRealtimeDialect { options: move options }, move stt, move settings, move link, OPENAI_REALTIME_TTFS_P99,
+    )
+    service.session.core.turn_strategies = strategies
+    service
+}
+
+/// The `session.update` message for the current settings.
+pub fn OpenAiRealtimeDialect.session_update(d: OpenAiRealtimeDialect, core: pipecat.stt.SttCore) -> std.json.Value {
+    let s = core.settings
+    let transcription: Vec<(str, std.json.Value)> = [("model", s.value("model"))]
+    if s.text("language") is .Some(code) && code != "" { transcription.push(("language", .Str(base_code(code)))) }
+    for name in ["prompt", "delay"] {
+        if pipecat.context.python_truth(s.value(name)) { transcription.push((name.clone(), s.value(name))) }
+    }
+    let input: Vec<(str, std.json.Value)> = [
+        ("format", object([("type", .Str("audio/pcm")), ("rate", number(OPENAI_SAMPLE_RATE))])), ("transcription", object(move transcription)),
+    ]
+    match d.options.turn_detection {
+        .Off => input.push(("turn_detection", .Null)),
+        .ServerDefault => {}
+        .Server(config) => input.push(("turn_detection", config.clone())),
+    }
+    let noise = s.value("noise_reduction")
+    if pipecat.context.python_truth(noise) { input.push(("noise_reduction", object([("type", move noise)]))) }
+    object([
+        ("type", .Str("session.update")),
+        ("session", object([("type", .Str("transcription")), ("audio", object([("input", object(move input))]))])),
+    ])
+}
+
+priv fn OpenAiRealtimeDialect.send_update(d: OpenAiRealtimeDialect, s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let _ = s.link.send_text(d.session_update(s.core).encode(), mut ctx)
+}
+
+impl pipecat.stt.SttDialect for OpenAiRealtimeDialect {
+    fn label(d: OpenAiRealtimeDialect) -> str { "OpenAIRealtimeSTTService" }
+    fn send_rate(d: OpenAiRealtimeDialect, sample_rate: u64) -> u64 { OPENAI_SAMPLE_RATE }
+
+    fn connect(mut d: OpenAiRealtimeDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        d.ready = false
+        pipecat.stt.WsEndpoint { url: "${d.options.base_url}?intent=transcription", headers: [bearer(d.options.api_key)] }
+    }
+
+    fn describe(d: OpenAiRealtimeDialect, error: pipecat.stt.ConnectError) -> str { "Error connecting to OpenAI Realtime STT: ${error.message}" }
+
+    fn send_audio(mut d: OpenAiRealtimeDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        // The resampler may have kept it all.
+        if pcm.is_empty() { return }
+        let _ = send_json(s, [("type", .Str("input_audio_buffer.append")), ("audio", .Str(base64(pcm)))], mut ctx)
+    }
+
+    fn on_message(mut d: OpenAiRealtimeDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        let .Some(data) = parse_object(text) else { return .None }
+        let error = member(data, "error")
+        match member_text(data, "type") ?? "" {
+            "session.created" => d.send_update(s, mut ctx),
+            "session.updated" => { d.ready = true }
+            "conversation.item.input_audio_transcription.delta" => {
+                let said = member_text(data, "delta") ?? ""
+                if said != "" { s.core.push_interim(move said, .None, data.clone(), mut ctx) }
+            }
+            "conversation.item.input_audio_transcription.completed" => {
+                let said = member_text(data, "transcript") ?? ""
+                if said != "" { push_final(mut s.core, said, .None, data, false, mut ctx) }
+            }
+            "conversation.item.input_audio_transcription.failed" => {
+                s.core.error("OpenAI Realtime STT error: ${py_member(error, "message", "Transcription failed")}", .Unknown, false, mut ctx)
+            }
+            "input_audio_buffer.speech_started" => propose_start(mut ctx),
+            "input_audio_buffer.speech_stopped" => propose_stop(mut ctx),
+            "error" => {
+                let why = "OpenAI Realtime STT error [${py_member(error, "code", "")}]: ${py_member(error, "message", "Unknown error")}"
+                s.core.error(why, .Unknown, false, mut ctx)
+                return .Some(move why)
+            }
+            _ => {}
+        }
+        .None
+    }
+
+    fn on_speech_stopped(mut d: OpenAiRealtimeDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if d.options.turn_detection is .Off { let _ = send_json(s, [("type", .Str("input_audio_buffer.commit"))], mut ctx) }
+    }
+
+    /// The session takes new settings as it is.
+    fn on_settings(mut d: OpenAiRealtimeDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        omit_prompt(mut s.core.settings)
+        if d.ready { d.send_update(s, mut ctx) }
+    }
+}

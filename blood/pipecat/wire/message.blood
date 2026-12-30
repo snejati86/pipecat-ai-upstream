@@ -1,0 +1,420 @@
+/// WebSocket codecs: frames to and from the wire formats of Pipecat's protobuf transport, Genesys
+/// AudioHook, Amazon Connect A2A and an RTVI client.
+///
+/// Every codec is a `pipecat.serializers.FrameSerializer`, and is pure state: random IDs come from the
+/// seed given to `new`, and time from `set_time`. What upstream would pass to an event handler waits in
+/// the codec's own `take_events`.
+namespace pipecat.wire
+
+/// What upstream's Python would raise.
+@derive(Eq, Show) pub enum WireError {
+    /// `AttributeError`, `IndexError`, `KeyError` or `TypeError`: a message of the wrong shape.
+    Shape { message: str },
+    /// `ValueError` or `OverflowError`: a value out of range.
+    Value { message: str },
+}
+
+pub fn WireError.message(e: WireError) -> str {
+    match e { .Shape { message } => message.clone(), .Value { message } => message.clone() }
+}
+
+/// The `label` of every RTVI protocol message.
+pub const RTVI_LABEL: str = "rtvi-ai"
+
+/// The message of an outgoing transport message frame, urgent or not.
+priv fn transport_message(frame: pipecat.Frame) -> Option<view std.json.Value> {
+    match frame.kind {
+        .OutputTransportMessage(m) => .Some(m.message),
+        .OutputTransportMessageUrgent(m) => .Some(m.message),
+        _ => .None,
+    }
+}
+
+/// Whether `message` is an object labelled as RTVI.
+priv fn is_rtvi(message: std.json.Value) -> bool { is_text(message.get_view("label"), RTVI_LABEL) }
+
+/// `uuid.uuid4()` drawn from a seeded generator.
+priv struct Ids { rng: std.rand.Rng }
+
+/// 32 hex digits.
+priv fn next_hex(mut ids: Ids) -> str {
+    let high = (ids.rng.next() & 0xffff_ffff_ffff_0fff) | 0x4000
+    let low = (ids.rng.next() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    let out = std.bytes.Bytes.new()
+    out.push_hex(high, 16, .Lower)
+    out.push_hex(low, 16, .Lower)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// The first `n` hex digits.
+priv fn short_id(mut ids: Ids, n: u64) -> str { next_hex(mut ids)[0..n].clone() }
+
+/// The hyphenated form.
+priv fn next_uuid(mut ids: Ids) -> str {
+    let h = next_hex(mut ids)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+// ---- Building JSON ----
+
+priv fn text_value(text: str) -> std.json.Value { .Str(text.clone()) }
+
+priv fn list_value(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: move out }
+}
+
+priv fn object_value(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for field in move fields {
+        let (key, value) = move field
+        keys.push(move key)
+        values.push(move value)
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+/// `{**object, key: value}`: an existing key keeps its place.
+priv fn with_key(object: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    let found = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                found = true
+                fields.push((key.clone(), value.clone()))
+            } else {
+                fields.push((keys[i].clone(), values[i].clone()))
+            }
+        }
+    }
+    if !found { fields.push((key.clone(), move value)) }
+    object_value(move fields)
+}
+
+// ---- JSON as Python reads and writes it ----
+
+/// The digits Python converts to an `int`, by default.
+priv const MAX_INT_DIGITS: u64 = 4300
+
+/// `json.loads(text)`, or `.None` for malformed JSON. Fails on an integer of more digits than Python
+/// converts, a `ValueError` that is not a `JSONDecodeError`.
+priv fn loads(text: [u8]) -> Option<std.json.Value> fails { WireError } {
+    let value = std.json.decode_value_bytes(text, std.json.MAX_VALUE_DEPTH) catch { std.json.Bad { .. } => return .None }
+    .Some(unique_keys(move value)?)
+}
+
+/// `json.loads` of a message, or `.None` for any `ValueError`. A UTF-8 byte order mark is dropped from bytes, but malformed in text.
+priv fn loads_message(message: pipecat.serializers.Wire) -> Option<std.json.Value> {
+    try {
+        match message {
+            .Text { text } => loads(text)?,
+            .Binary { data } => {
+                let marked = data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
+                loads(data[if marked { 3 } else { 0 }..data.len()])?
+            }
+        }
+    } catch { WireError.Shape { .. } | WireError.Value { .. } => .None }
+}
+
+/// Keep the last value of a repeated key, in the place of the first.
+priv fn unique_keys(move value: std.json.Value) -> std.json.Value fails { WireError } {
+    match value {
+        .Number(n) => {
+            let digits = if n.text.starts_with("-") { n.text.len() - 1 } else { n.text.len() }
+            if digits > MAX_INT_DIGITS && !is_float_text(n.text) {
+                fail .Value {
+                    message: "Exceeds the limit ($MAX_INT_DIGITS digits) for integer string conversion: value has $digits digits; use sys.set_int_max_str_digits() to increase the limit",
+                }
+            }
+            value.clone()
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(unique_keys(items[i].clone())?) }
+            list_value(move out)
+        }
+        .Object { keys, values } => {
+            // A value that is not used is still read.
+            let read: Vec<std.json.Value> = []
+            for i in 0..values.len() { read.push(unique_keys(values[i].clone())?) }
+            let fields = [(keys[i].clone(), read[i].clone()) for i in pipecat.context.dict_places(keys.view_of())]
+            object_value(move fields)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// `json.dumps(value)`: `", "` and `": "` separators, ASCII only.
+priv fn dumps(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_dumps(mut out, value)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn push_dumps(mut out: std.bytes.Bytes, value: std.json.Value) {
+    let ascii = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    match value {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Number(n) => out.push_str(number_text(n.text)),
+        .Str(text) => std.json.push_str_with(mut out, text, ascii),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                push_dumps(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(", ") }
+                std.json.push_str_with(mut out, keys[i], ascii)
+                out.push_str(": ")
+                push_dumps(mut out, values[i])
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn is_float_text(text: str) -> bool { text.contains(".") || text.contains("e") || text.contains("E") }
+
+/// A JSON number as Python prints it after `json.loads`: an `int` as written, a `float` by `repr`.
+priv fn number_text(text: str) -> str {
+    if !is_float_text(text) { return if text == "-0" { "0" } else { text.clone() } }
+    let x = std.num.parse_f64(text) ?? 0.0
+    if !std.f64.is_finite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    let shortest = "$x"
+    let e = shortest.find("e") ?? return shortest
+    let exponent: view str = shortest[e + 1..shortest.len()]
+    let negative = exponent.starts_with("-")
+    let digits: view str = if negative { exponent[1..exponent.len()] } else { exponent }
+    let pad = if digits.len() < 2 { "0" } else { "" }
+    "${shortest[0..e]}e${if negative { "-" } else { "+" }}$pad$digits"
+}
+
+// ---- Python's operations on a decoded value ----
+
+/// The name of the type `json.loads` gives a value.
+priv fn type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "NoneType",
+        .Bool(_) => "bool",
+        .Number(n) => if is_float_text(n.text) { "float" } else { "int" },
+        .Str(_) => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+/// `value.get(key)`
+priv fn get(value: std.json.Value, key: str) -> Option<view std.json.Value> from { value } fails { WireError } {
+    if !value.is_object() { fail .Shape { message: "'${type_name(value)}' object has no attribute 'get'" } }
+    value.get_view(key)
+}
+
+/// `value[key]`
+priv fn index(value: std.json.Value, key: str) -> view std.json.Value from { value } fails { WireError } {
+    let message = match value {
+        .Object { .. } => {
+            if value.get_view(key) is .Some(found) { return found }
+            "'$key'"
+        }
+        .List { .. } => "list indices must be integers or slices, not str",
+        .Str(_) => "string indices must be integers, not 'str'",
+        _ => "'${type_name(value)}' object is not subscriptable",
+    }
+    fail .Shape { message }
+}
+
+/// `key in value`
+priv fn contains(value: std.json.Value, key: str) -> bool fails { WireError } {
+    match value {
+        .Object { .. } => value.get_view(key).is_some(),
+        .Str(text) => text.contains(key),
+        .List { items } => {
+            for i in 0..items.len() { if is_text(.Some(items[i]), key) { return true } }
+            false
+        }
+        _ => fail .Shape { message: "argument of type '${type_name(value)}' is not iterable" },
+    }
+}
+
+/// `item in value`
+priv fn contains_value(value: std.json.Value, item: std.json.Value) -> bool fails { WireError } {
+    if item is .Str(key) { return contains(value, key)? }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { if equal(items[i], item) { return true } }
+            false
+        }
+        .Str(_) => fail .Shape { message: "'in <string>' requires string as left operand, not ${type_name(item)}" },
+        .Object { .. } => {
+            if item.is_array() || item.is_object() { fail .Shape { message: "unhashable type: '${type_name(item)}'" } }
+            false
+        }
+        _ => fail .Shape { message: "argument of type '${type_name(value)}' is not iterable" },
+    }
+}
+
+/// `a == b`, where `1`, `1.0` and `True` are equal.
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Str(x), .Str(y)) => x == y,
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !equal(x[i], y[i]) { return false } }
+            true
+        }
+        (.Object { keys, values }, .Object { .. }) => {
+            if a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys[i]) else { return false }
+                if !equal(values[i], other) { return false }
+            }
+            true
+        }
+        _ => number_of(a) is .Some(x) && number_of(b) is .Some(y) && x == y,
+    }
+}
+
+/// A number, or a bool as the number Python takes it for. One past the range of `f64` is infinite.
+priv fn number_of(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Number(n) => {
+            let huge = if n.text.starts_with("-") { -std.f64.INFINITY } else { std.f64.INFINITY }
+            .Some(value.as_f64() ?? huge)
+        }
+        _ => .None,
+    }
+}
+
+/// `value == text`
+priv fn is_text(value: Option<view std.json.Value>, text: str) -> bool {
+    let .Some(v) = value else { return false }
+    v.as_str_view() is .Some(s) && s == text
+}
+
+/// Python's truth test; a missing value is `None`.
+priv fn truthy(value: Option<view std.json.Value>) -> bool { value is .Some(v) && pipecat.context.python_truth(v) }
+
+/// `str(value)`
+priv fn str_of(value: Option<view std.json.Value>) -> str {
+    let .Some(v) = value else { return "None" }
+    if v is .Str(text) { text.clone() } else { repr(v) }
+}
+
+/// `repr(value)`. Characters past ASCII are taken to be printable.
+priv fn repr(value: std.json.Value) -> str {
+    match value {
+        .Null => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Number(n) => {
+            let text = number_text(n.text)
+            if text.ends_with("Infinity") { text.replace("Infinity", "inf") } else { text }
+        }
+        .Str(text) => text_repr(text),
+        .List { items } => "[${std.text.join([repr(items[i]) for i in 0..items.len()], ", ")}]",
+        .Object { keys, values } =>
+            "{${std.text.join(["${text_repr(keys[i])}: ${repr(values[i])}" for i in 0..keys.len()], ", ")}}",
+    }
+}
+
+priv fn text_repr(text: str) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in text.chars() {
+        let code: u32 = c
+        if code == 92 { out.push("\\\\") }
+        else if code == 39 && quote == "'" { out.push("\\'") }
+        else if code == 10 { out.push("\\n") }
+        else if code == 13 { out.push("\\r") }
+        else if code == 9 { out.push("\\t") }
+        else if code < 32 || code == 127 {
+            out.push("\\x")
+            out.push(std.enc.hex_str([code.to_u8()]))
+        } else { out.push_char(c) }
+    }
+    out.push(quote)
+    out
+}
+
+/// An owned copy, `.Null` when missing.
+priv fn owned(value: Option<view std.json.Value>) -> std.json.Value {
+    match value { .Some(v) => v.to_owned(), .None => .Null }
+}
+
+/// A frame for a key of the telephone keypad: `KeypadEntry(digit)`.
+priv fn keypad_frame(digit: str) -> Option<pipecat.Frame> {
+    if digit.len() != 1 || !"0123456789#*".contains(digit) { return .None }
+    .Some(pipecat.Frame.new(.InputDTMF(pipecat.InputDTMFFrame { button: .Some(digit.clone()) })))
+}
+
+/// An urgent transport message, which the transport sends at once.
+priv fn urgent(move message: std.json.Value) -> pipecat.Frame {
+    pipecat.Frame.new(.OutputTransportMessageUrgent(pipecat.OutputTransportMessageUrgentFrame { message: move message }))
+}
+
+priv fn base64_digit(b: u8) -> Option<u64> {
+    let c = b.to_u64()
+    if b >= 'A' && b <= 'Z' { .Some(c - 65) }
+    else if b >= 'a' && b <= 'z' { .Some(c - 71) }
+    else if b >= '0' && b <= '9' { .Some(c + 4) }
+    else if b == '+' { .Some(62) }
+    else if b == '/' { .Some(63) }
+    else { .None }
+}
+
+/// `base64.b64decode(text, validate=strict)`, or `.None` when Python raises `ValueError`. Without
+/// `strict`, characters outside the alphabet are skipped and input after the padding is ignored.
+/// With it, padding may still follow a whole group, as in Python 3.12.
+priv fn unbase64(text: str, strict: bool) -> Option<Vec<u8>> {
+    let bytes: [u8] = text
+    for b in bytes { if b >= 128 { return .None } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len() / 4 * 3 + 3)
+    let quad: u64 = 0
+    let pads: u64 = 0
+    let padded = false
+    let left: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '=' {
+            if strict && i == 0 { return .None }
+            padded = true
+            if quad >= 2 {
+                pads += 1
+                if quad + pads >= 4 {
+                    return if strict && i + 1 < bytes.len() { .None } else { .Some(move out) }
+                }
+            }
+            continue
+        }
+        let .Some(v) = base64_digit(b) else {
+            if strict { return .None }
+            continue
+        }
+        if strict && padded { return .None }
+        pads = 0
+        if quad == 1 { out.push(((left << 2) | (v >> 4)).to_u8()) }
+        if quad == 2 { out.push(((left << 4) | (v >> 2)).to_u8()) }
+        if quad == 3 { out.push(((left << 6) | v).to_u8()) }
+        left = if quad == 0 { v } else if quad == 1 { v & 15 } else { v & 3 }
+        quad = (quad + 1) % 4
+    }
+    if quad == 0 { .Some(move out) } else { .None }
+}
+
+/// What `made` holds, or its error as the exception upstream raises.
+fn raised(move made: Result<Vec<u8>, pipecat.audio.AudioError>) -> Vec<u8> fails { WireError } {
+    match made {
+        .Ok(audio) => move audio,
+        .Err(e) => fail .Value(e.message()),
+    }
+}

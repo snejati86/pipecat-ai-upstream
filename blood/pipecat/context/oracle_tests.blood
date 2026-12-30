@@ -1,0 +1,280 @@
+/// Compares the port with what upstream did, as recorded by `tools/oracle/context.py`.
+namespace pipecat.context
+
+priv fn load(section: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let text = std.sys.Fs.read_text("testdata/context/cases.json")?
+    std.json.Value.parse(text)?.get(section)?
+}
+
+/// The elements of the list under `key`.
+priv fn items_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(l) && l is .List { items } {
+        for x in items.view_of() { out.push(x.clone()) }
+    }
+    out
+}
+
+priv fn cases_of(v: std.json.Value) -> Vec<std.json.Value> { items_of(object_value([("all", v.clone())]), "all") }
+
+priv fn number_of(v: std.json.Value, key: str) -> i64 {
+    let .Some(x) = v.get_view(key) else { return -999 }
+    x.as_i64() ?? -999
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str { if str_field(v, key) is .Some(s) { s.to_owned() } else { "<none>" } }
+
+priv fn is_true(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(x) && x.as_bool() == .Some(true) }
+
+/// Report the first difference as text.
+priv fn expect_messages(label: str, got: Vec<std.json.Value>, want: Vec<std.json.Value>) needs { std.test.Asserts } {
+    if !messages_equal(got, want) { std.test.assert_eq(label, list_value(got).encode(), list_value(want).encode()) }
+}
+
+test "contexts are measured, selected, formatted, shortened and converted as upstream does" {
+    provide { std.sys.Host } {
+        let cases = cases_of(load("contexts")?)
+        assert cases.len() == 60
+        for c in cases {
+            let context = pipecat.LLMContext { messages: items_of(c, "messages") }
+            assert estimate_context_tokens(context).to_i64() == number_of(c, "tokens")
+            let found = messages_to_summarize(context, number_of(c, "keep").to_u64())
+            assert found.last_summarized_index == number_of(c, "last_index")
+            expect_messages("selected", found.messages, items_of(c, "selected"))
+            assert format_messages_for_summary(context.messages) == text_of(c, "transcript")
+            expect_messages("truncated", truncate_large_values(context.messages), items_of(c, "truncated"))
+            let texts = items_of(c, "texts")
+            let pending = items_of(c, "pending")
+            for i in 0..texts.len() {
+                assert texts[i].as_str() == .Some(message_text(context.messages[i]))
+                assert pending[i].as_bool() == .Some(is_pending_tool_message(context.messages[i]))
+            }
+            let system: Option<str> = if str_field(c, "system_instruction") is .Some(s) { .Some(s.to_owned()) } else { .None }
+            let adapter = OpenAIAdapter {}
+            let params = adapter.invocation_params(context, .{ system_instruction: system, convert_developer_to_user: is_true(c, "convert") })?
+            expect_messages("openai", params.messages, items_of(c, "openai"))
+            assert params.tools.is_none() && params.tool_choice.is_none()
+            assert remove_invalid_file_message(mut context) == is_true(c, "removed")
+            expect_messages("after removal", context.messages, items_of(c, "after_removal"))
+        }
+    }
+}
+
+test "patches match upstream's diff and application" {
+    provide { std.sys.Host } {
+        let cases = cases_of(load("patches")?)
+        assert cases.len() == 200
+        for c in cases {
+            let patch = RealtimePatch.from_diff(items_of(c, "old"), items_of(c, "new"), 1)
+            expect_messages("removals", [r.value.clone() for r in patch.removals], items_of(c, "removals"))
+            let insertions = items_of(c, "insertions")
+            assert patch.insertions.len() == insertions.len()
+            for i in 0..insertions.len() {
+                let after: std.json.Value = if patch.insertions[i].after is .Some(r) { r.value.clone() } else { .Null }
+                assert values_equal(after, insertions[i].get("after")?)
+                expect_messages("insertion", patch.insertions[i].messages, items_of(insertions[i], "messages"))
+            }
+            patch.appends = items_of(c, "appends")
+            let messages = items_of(c, "before")
+            patch.apply(mut messages)
+            expect_messages("result", messages, items_of(c, "result"))
+        }
+    }
+}
+
+test "async-tool messages are built and parsed as upstream does" {
+    provide { std.sys.Host } {
+        let data = load("async")?
+        let built = items_of(data, "built")
+        assert values_equal(async_started_message("id1"), built[0])
+        assert values_equal(async_intermediate_message("idé", "{\"x\": \"é\\n\\\"q\"}"), built[1])
+        assert values_equal(async_final_message("id3", "COMPLETED"), built[2])
+        assert values_equal(async_cancelled_message("id4"), built[3])
+        assert ASYNC_TOOL_INSTRUCTIONS == text_of(data, "instructions")
+        for c in items_of(data, "parsed") {
+            let message = c.get("message")?
+            let want = c.get("parsed")?
+            assert is_pending_tool_message(message) == is_true(c, "pending")
+            let .Some(got) = parse_async_message(message) else {
+                assert want.is_null()
+                continue
+            }
+            let kind = match got.kind { .Started => "started", .Intermediate => "intermediate", .Final => "final" }
+            assert kind == text_of(want, "kind")
+            assert got.tool_call_id == text_of(want, "tool_call_id")
+            assert (if got.finished { "finished" } else { "running" }) == text_of(want, "status")
+            assert got.description == text_of(want, "description")
+            assert (got.result ?? "<none>") == text_of(want, "result")
+        }
+    }
+}
+
+priv fn stop_tool() -> pipecat.ToolSchema { pipecat.ToolSchema { name: "stop", description: "Stops." } }
+
+test "typed parameters and tool schemas become upstream's JSON" {
+    provide { std.sys.Host } {
+        let data = load("tools")?
+        let one: std.json.Value = std.json.Value.from_i64(1)
+        let two: std.json.Value = std.json.Value.from_i64(2)
+        let place: ParamType = .Record { fields: [("city", .String), ("zip", .Integer)], total: true }
+        let loose: ParamType = .Record { fields: [("note", .String)], total: false }
+        let everything = tool_from_params("everything", "Does everything.", [
+            ToolParam { name: "a", kind: .String, description: .Some("The first one.") },
+            ToolParam { name: "b", kind: .Integer },
+            ToolParam { name: "c", kind: .Number },
+            ToolParam { name: "d", kind: .Boolean },
+            ToolParam { name: "e", kind: .ListOf { item: .Integer } },
+            ToolParam { name: "f", kind: .MapOf { value: .Number } },
+            ToolParam { name: "g", kind: move place },
+            ToolParam { name: "h" },
+            ToolParam { name: "i", kind: .OneOf([str_value("x"), two.clone()]) },
+            ToolParam { name: "j", kind: .OneOf([str_value("red"), str_value("blue")]) },
+            ToolParam { name: "k", kind: .Union([.String, .Null]), description: .Some("An optional one."), required: false },
+            ToolParam { name: "l", kind: .Union([.Array, .Null]), required: false },
+            ToolParam { name: "m", kind: .Union([move loose, .Object]), required: false },
+            ToolParam { name: "n", kind: .OneOf([move one, move two]), required: false },
+        ])
+        let plain = tool_from_params("plain", "Says hi.", [ToolParam { name: "who", kind: .String }])
+        let gemini = pipecat.CustomTools { adapter: .Gemini, tools: [object_value([("google_search", object_value([]))])] }
+        let search = pipecat.CustomTools { adapter: .OpenAI, tools: [object_value([("type", str_value("web_search"))])] }
+        let adapter = OpenAIAdapter {}
+        adapter.base.set_builtin_tool(stop_tool())
+        let schema = ToolsSchema { standard: [move plain, move everything], custom: [move search, gemini.clone()] }
+        let .Some(converted) = provider_tools(adapter, schema) else { assert false }
+        expect_messages("converted", converted, items_of(data, "converted"))
+        let .Some(builtin) = provider_tools(adapter, ToolsSchema {}) else { assert false }
+        expect_messages("builtin", builtin, items_of(data, "builtin_only"))
+        let .Some(none) = provider_tools(OpenAIAdapter {}, ToolsSchema { custom: [move gemini] }) else { assert false }
+        assert none.is_empty() && items_of(data, "gemini_only").is_empty()
+    }
+}
+
+test "loose base64 decodes what Python's b64decode does" {
+    provide { std.sys.Host } {
+        for c in cases_of(load("base64")?) {
+            let input = text_of(c, "input")
+            let want = c.get("output")?
+            let got: std.json.Value = if base64_decode_loose(input) is .Some(b) {
+                list_value([std.json.Value.from_u64(x.to_u64()) for x in b])
+            } else { .Null }
+            std.test.assert_eq(input, got.encode(), want.encode())
+        }
+    }
+}
+
+test "audio messages carry the same WAV bytes" {
+    provide { std.sys.Host } {
+        for c in cases_of(load("audio")?) {
+            let frames: Vec<pipecat.InputAudioRawFrame> = []
+            for f in items_of(c, "frames") {
+                let bytes = [(x.as_u64() ?? 0).to_u8() for x in cases_of(f)]
+                frames.push(pipecat.InputAudioRawFrame {
+                    audio: move bytes, sample_rate: number_of(c, "rate").to_u64(), num_channels: number_of(c, "channels").to_u64(),
+                })
+            }
+            let .Some(m) = audio_message(frames, .{}) else { assert false }
+            assert values_equal(m, c.get("message")?)
+        }
+    }
+}
+
+test "JSON is written with Python's spacing, escapes and repr" {
+    provide { std.sys.Host } {
+        for c in cases_of(load("dumps")?) {
+            let v = c.get("value")?
+            assert json_dumps(v, false) == text_of(c, "plain")
+            assert json_dumps(v, true) == text_of(c, "ascii")
+            assert python_str(v) == text_of(c, "str")
+        }
+    }
+}
+
+test "a summarizer driven by random frames asks and compresses as upstream does" {
+    provide { std.sys.Host } {
+        let applied: u64 = 0
+        for c in cases_of(load("summarizers")?) {
+            let config = c.get("config")?
+            let limit = number_of(config, "max_context_tokens")
+            let s = Summarizer.new(AutoSummarizationConfig {
+                max_context_tokens: if limit < 0 { .None } else { .Some(limit.to_u64()) },
+                max_unsummarized_messages: .Some(number_of(config, "max_unsummarized_messages").to_u64()),
+                summary: SummaryConfig {
+                    target_context_tokens: number_of(config, "target_context_tokens").to_u64(),
+                    min_messages_after_summary: number_of(config, "min_messages_after_summary").to_u64(),
+                    summary_message_template: "<{summary}> {{ok}}",
+                },
+            }, is_true(c, "auto"))?
+            let context = pipecat.LLMContext { messages: items_of(c, "initial") }
+            let ctx = pipecat.Ctx.new()
+            let last_id = "stale"
+            for step in items_of(c, "steps") {
+                let event: Option<SummarizerEvent> = .None
+                match text_of(step, "op") {
+                    "add" => context.messages.push(step.get("message")?),
+                    "clear" => context.messages.clear(),
+                    "start" => {
+                        event = s.process_frame(pipecat.Frame.new(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {})), mut context, mut ctx)
+                    },
+                    "interrupt" => {
+                        event = s.process_frame(pipecat.Frame.new(.Interruption(pipecat.InterruptionFrame {})), mut context, mut ctx)
+                    },
+                    "manual" => {
+                        let keep = number_of(step, "keep")
+                        let own: std.json.Value = if keep < 0 { .Null } else { SummaryConfig { min_messages_after_summary: keep.to_u64() }.to_json() }
+                        event = s.process_frame(pipecat.Frame.new(.LLMSummarizeContext(pipecat.LLMSummarizeContextFrame { config: own })), mut context, mut ctx)
+                    },
+                    op => {
+                        let result = pipecat.LLMContextSummaryResultFrame {
+                            request_id: if is_true(step, "stale") { "stale" } else { last_id.clone() },
+                            summary: text_of(step, "summary"),
+                            last_summarized_index: number_of(step, "index"),
+                            error: if op == "error" { .Some("boom") } else { .None },
+                        }
+                        event = s.process_frame(pipecat.Frame.new(.LLMContextSummaryResult(result)), mut context, mut ctx)
+                        expect_messages("context", context.messages, items_of(step, "context"))
+                    },
+                }
+                assert context.messages.len().to_i64() == number_of(step, "count")
+                let want_request = step.get("request")?
+                assert want_request.is_null() == !(event is .Some(.Request(_)))
+                if event is .Some(.Request(f)) {
+                    last_id = f.request_id.clone()
+                    assert f.min_messages_to_keep.to_i64() == number_of(want_request, "keep")
+                    assert f.target_context_tokens.to_i64() == number_of(want_request, "target")
+                    assert f.summarization_prompt == text_of(config, "prompt")
+                    assert f.summarization_timeout == want_request.get("timeout")?.as_f64()
+                }
+                let want = step.get("applied")?
+                assert want.is_null() == !(event is .Some(.Applied(_)))
+                if event is .Some(.Applied(n)) {
+                    applied += 1
+                    assert n.original_message_count.to_i64() == number_of(want, "original_message_count")
+                    assert n.new_message_count.to_i64() == number_of(want, "new_message_count")
+                    assert n.summarized_message_count.to_i64() == number_of(want, "summarized_message_count")
+                    assert n.preserved_message_count.to_i64() == number_of(want, "preserved_message_count")
+                }
+            }
+        }
+        assert applied > 20
+    }
+}
+
+test "raw pixels expand to RGB as Pillow converts them" {
+    provide { std.sys.Host } {
+        for c in cases_of(load("pixels")?) {
+            let mode = text_of(c, "mode")
+            let raw = std.enc.base64_decode_vec(std.bytes.of_str(text_of(c, "raw")), .Standard)?
+            let want = std.enc.base64_decode_vec(std.bytes.of_str(text_of(c, "rgb")), .Standard)?
+            let got = pixels_to_rgba(pipecat.ImageData { image: raw, size: .{ width: 20, height: 10 } }, mode)?
+            let off: u64 = 0
+            for i in 0..200 {
+                for b in 0..3 {
+                    let g = got[i * 4 + b]
+                    let w = want[i * 3 + b]
+                    off = std.num.max(off, (std.num.max(g, w) - std.num.min(g, w)).to_u64())
+                }
+            }
+            std.test.assert_eq(mode, off, 0)
+        }
+    }
+}

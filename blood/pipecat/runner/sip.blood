@@ -1,0 +1,166 @@
+/// The SIP account a bot registers with, and the settings of its SIP stack. Ports `runner/sip.py`. The stack itself is not
+/// ported.
+namespace pipecat.runner
+
+/// An account at a SIP registrar.
+@derive(Eq, Show) pub struct SipAccount {
+    pub user: str,
+    pub password: str,
+    pub domain: str,
+    /// `udp`, `tcp` or `tls`.
+    pub transport: str,
+    /// The address others dial, when it is known.
+    pub sip_uri: Option<str> = .None,
+    /// It was made at Daily for this session, which ends with `cleanup_sip`.
+    pub provisioned: bool = false,
+}
+
+priv fn truthy_text(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) && pipecat.context.python_truth(x) { .Some(pipecat.context.python_str(x)) } else { .None }
+}
+
+/// Find the account: in `body.sip_client`, which a trunk of Daily's sends for each call, in the environment, or a new one at
+/// Daily that lasts `exp_hours`. Ports `configure`.
+pub fn configure_sip(body: std.json.Value, exp_hours: u64, mut notes: Vec<Note>) -> SipAccount needs { http.Client, std.sys.Env, std.sys.Random } fails { RunnerError } {
+    if named_account(body) is .Some(a) { return a }
+    let user = std.sys.Env.var("SIP_USER") ?? ""
+    let domain = std.sys.Env.var("SIP_DOMAIN") ?? ""
+    if user != "" && domain != "" {
+        return SipAccount { user, password: std.sys.Env.var("SIP_PASS") ?? "", domain, transport: std.sys.Env.var("SIP_TRANSPORT") ?? "udp" }
+    }
+    let rest = DailyRest.from_env() catch { _ => fail RunnerError {
+        message: "A SIP account is required: set SIP_USER/SIP_PASS/SIP_DOMAIN, or set DAILY_API_KEY to provision a temporary Daily SIP client automatically. Get your API key from https://dashboard.daily.co/developers",
+    } }
+    let username = "pipecat-${random_hex(4)?}"
+    notes.push(Note.info("Creating temporary Daily SIP client: $username"))
+    let client = rest.create_sip_client(username, .None, .Some(exp_hours * 3600))?
+    notes.push(Note.info("Created Daily SIP client: ${client.sip_uri}"))
+    SipAccount {
+        user: client.username.clone(), password: client.password.clone() ?? "", domain: client.domain.clone(), transport: std.sys.Env.var("SIP_TRANSPORT") ?? "tls",
+        sip_uri: .Some(client.sip_uri.clone()), provisioned: true,
+    }
+}
+
+/// The account in a session's body, if there is one.
+priv fn named_account(body: std.json.Value) -> Option<SipAccount> needs { std.sys.Env } {
+    let .Some(client) = body.get_view("sip_client") else { return .None }
+    let .Some(user) = truthy_text(client, "username") else { return .None }
+    let .Some(domain) = truthy_text(client, "domain") else { return .None }
+    let ours = std.sys.Env.var("SIP_TRANSPORT") ?? ""
+    let transport = truthy_text(client, "transport") ?? if ours == "" { "tls" } else { ours }
+    .Some(SipAccount { password: truthy_text(client, "password") ?? "", transport, sip_uri: .Some(truthy_text(client, "sip_uri") ?? "sip:$user@$domain"), user, domain })
+}
+
+/// Delete an account that `configure_sip` made. A failure is only noted, for the account expires by itself. Ports `cleanup`.
+pub fn cleanup_sip(account: SipAccount, mut notes: Vec<Note>) needs { http.Client, std.sys.Env } {
+    if !account.provisioned { return }
+    let rest = DailyRest.from_env() catch { _ => return }
+    let done = try rest.delete_sip_client(account.user)
+    notes.push(match done {
+        .Ok(_) => Note.info("Deleted Daily SIP client: ${account.user}"),
+        .Err(e) => Note.warning("Failed to delete Daily SIP client ${account.user}: ${e.message}"),
+    })
+}
+
+@derive(Copy, Eq, Show) pub enum JitterMode { Off, Fixed, Adaptive }
+
+/// How long received audio is held back, in milliseconds. `.None` leaves it to the stack.
+@derive(Copy, Eq, Show) pub struct JitterBuffer { pub mode: Option<JitterMode> = .None, pub range_ms: Option<(u64, u64)> = .None }
+
+/// Read `SIP_JITTER_BUFFER`. Ports `parse_jitter_buffer`.
+pub fn parse_jitter_buffer(spec: str) -> JitterBuffer fails { RunnerError } {
+    let text = std.text.ascii_lower_str(pipecat.context.python_strip(spec))
+    let shown = pipecat.context.python_repr(spec)
+    if text == "" { return JitterBuffer {} }
+    if text == "off" { return JitterBuffer { mode: .Some(.Off) } }
+    let (name, span) = ("fixed", text.clone())
+    if (try text.find(":")) is .Ok(i) {
+        name = text[0..i].clone()
+        span = text[i + 1..].clone()
+    }
+    let mode: JitterMode = match name { "fixed" => .Fixed, "adaptive" => .Adaptive, _ => fail RunnerError { message: "expected off, fixed:MIN-MAX or adaptive:MIN-MAX, got $shown" } }
+    let dash = span.find("-") ?? span.len()
+    let low = digits_of(span[0..dash])
+    let high = if dash < span.len() { digits_of(span[dash + 1..]) } else { Option<u64>.None }
+    let (.Some(min), .Some(max)) = (low, high) else { fail RunnerError { message: "expected a MIN-MAX range in milliseconds, got $shown" } }
+    if min == 0 || min > max { fail RunnerError { message: "MIN must be greater than 0 and no more than MAX, got $shown" } }
+    JitterBuffer { mode: .Some(mode), range_ms: .Some((min, max)) }
+}
+
+priv fn digits_of(text: str) -> Option<u64> {
+    let t = pipecat.context.python_strip(text)
+    if t == "" { return .None }
+    for i in 0..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return .None } }
+    let n = std.num.parse_u64(t) catch { _ => return .None }
+    .Some(n)
+}
+
+/// The settings of the SIP stack for one session. Ports `SIPRunnerArguments`.
+@derive(Eq, Show) pub struct SipSession {
+    pub user: str,
+    pub domain: str,
+    pub password: str = "",
+    pub transport: str = "udp",
+    /// By the stack's names, the preferred first. Empty leaves it to the stack.
+    pub audio_codecs: Vec<str> = [],
+    /// Who to authenticate as, when it is not `user`.
+    pub auth_user: Option<str> = .None,
+    /// Parameters of the account, each `key=value`.
+    pub extra_params: Vec<str> = [],
+    /// Seconds between registrations; 0 never registers.
+    pub reg_interval: i64 = 240,
+    /// Seconds without audio after which a call is over; 0 for never.
+    pub rtp_timeout: i64 = 30,
+    pub instance_id: Option<str> = .None,
+    pub native_log_level: str = "warning",
+    pub sip_trace: bool = false,
+    pub net_interface: Option<str> = .None,
+    pub sip_port: Option<i64> = .None,
+    pub jitter_buffer: JitterBuffer = JitterBuffer {},
+    /// Encrypt every call. Otherwise only received calls whose caller offers it are.
+    pub srtp: bool = false,
+    /// Lines of the stack's own configuration.
+    pub extra_config: Vec<str> = [],
+}
+
+priv fn listed_var(name: str, separator: str) -> Vec<str> needs { std.sys.Env } {
+    let items: Vec<str> = []
+    for part in (std.sys.Env.var(name) ?? "").split(separator) {
+        let t = pipecat.context.python_strip(part)
+        if t != "" { items.push(t) }
+    }
+    items
+}
+
+/// The account's parameters for audio behind a NAT: `SIP_EXTRA_PARAMS`, or else a STUN server. Ports `resolve_media_nat_params`.
+pub fn sip_nat_params(mut notes: Vec<Note>) -> Vec<str> needs { std.sys.Env } {
+    if (std.sys.Env.var("SIP_EXTRA_PARAMS") ?? "") != "" { return listed_var("SIP_EXTRA_PARAMS", ",") }
+    let stun = pipecat.context.python_strip(std.sys.Env.var("SIP_STUN_SERVER") ?? "stun:stun.l.google.com:19302")
+    match std.text.ascii_lower_str(stun) { "" | "off" | "none" | "false" | "0" => return [], _ => {} }
+    let uri = if stun.starts_with("stun:") || stun.starts_with("stuns:") { stun } else { "stun:$stun" }
+    notes.push(Note.info("SIP media-NAT: enabling medianat=stun via $uri by default. If a call has one-way or no audio, either this STUN server is unreachable, or a symmetric NAT made the advertised port unreachable: the peer has to latch onto the bot's RTP source address, or set SIP_EXTRA_PARAMS=medianat=turn,stunserver=turn:HOST:3478,stunuser=USER,stunpass=PASS. Disable with SIP_STUN_SERVER=off."))
+    ["medianat=stun", "stunserver=$uri"]
+}
+
+/// Add the environment's settings to an account. Ports `sip_runner_arguments`.
+pub fn SipSession.of(account: SipAccount, mut notes: Vec<Note>) -> SipSession needs { std.sys.Env } fails { RunnerError } {
+    let whole = RunnerError { message: "SIP_REG_INTERVAL and SIP_RTP_TIMEOUT must be integers (seconds)" }
+    let .Some(reg_interval) = python_int(std.sys.Env.var("SIP_REG_INTERVAL") ?? "240") else { fail whole }
+    let .Some(rtp_timeout) = python_int(std.sys.Env.var("SIP_RTP_TIMEOUT") ?? "30") else { fail whole }
+    let port = filled_var("SIP_PORT")
+    let sip_port: Option<i64> = .None
+    if port is .Some(p) { sip_port = .Some(python_int(p) ?? fail RunnerError { message: "SIP_PORT must be an integer, got ${pipecat.context.python_repr(p)}" }) }
+    let jitter_buffer = parse_jitter_buffer(std.sys.Env.var("SIP_JITTER_BUFFER") ?? "") catch { e => fail RunnerError { message: "SIP_JITTER_BUFFER: ${e.message}" } }
+    let encryption = filled_var("SIP_MEDIA_ENCRYPTION") ?? "none"
+    let srtp = match std.text.ascii_lower_str(pipecat.context.python_strip(encryption)) {
+        "none" => false, "srtp" => true, _ => fail RunnerError { message: "SIP_MEDIA_ENCRYPTION: media encryption must be one of 'none', 'srtp', got ${pipecat.context.python_repr(encryption)}" },
+    }
+    let trace = std.text.ascii_lower_str(std.sys.Env.var("SIP_TRACE") ?? "")
+    SipSession {
+        user: account.user.clone(), domain: account.domain.clone(), password: account.password.clone(), transport: account.transport.clone(),
+        audio_codecs: listed_var("SIP_AUDIO_CODECS", ","), auth_user: std.sys.Env.var("SIP_AUTH_USER"), extra_params: sip_nat_params(mut notes), reg_interval, rtp_timeout,
+        instance_id: std.sys.Env.var("SIP_INSTANCE_ID"), native_log_level: std.sys.Env.var("SIP_NATIVE_LOG_LEVEL") ?? "warning",
+        sip_trace: trace == "1" || trace == "true" || trace == "yes", net_interface: filled_var("SIP_NET_INTERFACE"), sip_port, jitter_buffer, srtp,
+        extra_config: listed_var("SIP_EXTRA_CONFIG", ";"),
+    }
+}

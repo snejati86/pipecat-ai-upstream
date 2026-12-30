@@ -1,0 +1,265 @@
+/// A classifier backed by any LLM service that can run a one-shot inference.
+namespace pipecat.classifiers
+
+pub const LLM_CLASSIFIER_INSTRUCTIONS: str = "You are a classifier. Each message describes some input and asks one or more questions about it. Every question has a name and says the shape its answer must have. Reply with a single JSON object, and nothing else: one key per question name, each holding that question's answer in the shape asked for. Probabilities and confidences are numbers from 0 to 1. For example, a yes or no question named \"voicemail\" is answered {\"voicemail\": {\"probability\": 0.97}}. A choice question named \"department\" with the options billing, support and sales is answered {\"department\": {\"choice\": \"billing\", \"probabilities\": {\"billing\": 0.92, \"support\": 0.06, \"sales\": 0.02}}}. A score question named \"mood\" on a scale of three levels is answered with a probability per level, by position, {\"mood\": {\"probabilities\": {\"0\": 0.1, \"1\": 0.7, \"2\": 0.2}}}. Several questions about one input get one object with an answer for each of them."
+
+/// Answers questions by asking an LLM for a JSON object. Ports `LLMClassifier`.
+///
+/// The probabilities are whatever the LLM wrote, so they are not calibrated. The provider enforces the reply's shape
+/// where the service supports a schema; otherwise it is asked for in the prompt. Images go to the LLM with the
+/// questions, so they need an LLM that can see them. No token usage is reported.
+pub struct LLMBackend<D, H> {
+    pub llm: pipecat.llm.LLMService<D, H>,
+    /// Replaces the default system instruction.
+    pub instructions: str = LLM_CLASSIFIER_INSTRUCTIONS,
+    /// Cap on the reply's length.
+    pub max_tokens: Option<u64> = .None,
+    /// Seconds to wait for the reply.
+    pub timeout: f64 = 10.0,
+    priv calls: Vec<LLMCall> = [],
+}
+
+priv struct LLMCall { id: u64, questions: Vec<(str, Question)>, inference: pipecat.llm.Inference, over_at: u64 }
+
+pub fn LLMBackend.new<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler>(move llm: pipecat.llm.LLMService<D, H>) -> LLMBackend<D, H> {
+    LLMBackend<D, H> { llm: move llm }
+}
+
+pub fn LLMBackend.classifier<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler>(move b: LLMBackend<D, H>) -> Classifier<LLMBackend<D, H>> {
+    if b.instructions.is_empty() { b.instructions = LLM_CLASSIFIER_INSTRUCTIONS }
+    Classifier.new(move b)
+}
+
+/// The message the LLM answers: any images, then the state and the questions.
+priv fn llm_message(state: std.json.Value, questions: Vec<(str, Question)>, inputs: Vec<Input>) -> std.json.Value {
+    let text = llm_prompt(state, questions)
+    let content: Vec<std.json.Value> = []
+    for item in inputs {
+        if item is .Image(image) { content.push(object_json([("type", str_json("image_url")), ("image_url", object_json([("url", .Str(data_url(image)))]))])) }
+    }
+    if content.is_empty() { return object_json([("role", str_json("user")), ("content", .Str(move text))]) }
+    content.push(object_json([("type", str_json("text")), ("text", .Str(move text))]))
+    object_json([("role", str_json("user")), ("content", pipecat.context.list_value(content))])
+}
+
+/// The state and the questions, each with the shape its answer must have.
+priv fn llm_prompt(state: std.json.Value, questions: Vec<(str, Question)>) -> str {
+    let out: Vec<str> = ["Input:\n${text_of(state, .Indented)}"]
+    let names: Vec<str> = []
+    for asked in questions {
+        let name = asked.0.clone()
+        names.push("\"$name\": <answer to \"$name\">")
+        let lines: Vec<str> = []
+        match asked.1 {
+            .YesNo(q) => {
+                lines.push("Question \"$name\": ${yes_no_text(q, .Indented)}")
+                lines.push("Answer shape: {\"probability\": <probability that the answer is yes>}")
+            }
+            .Choice(q) => {
+                lines.push("Question \"$name\": ${text_of(q.instructions, .Indented)}")
+                lines.push("Options:")
+                for o in q.options { lines.push(if o.1 is .Some(d) { "- ${o.0}: ${text_of(d, .Indented)}" } else { "- ${o.0}" }) }
+                lines.push("Answer shape: {\"choice\": <the option that fits best>, \"probabilities\": {<a probability per option, summing to 1>}}")
+            }
+            .Score(q) => {
+                lines.push("Question \"$name\": ${text_of(q.instructions, .Indented)}")
+                lines.push("Scale, lowest first:")
+                for i in 0..q.levels.len() { lines.push("$i: ${text_of(q.levels[i], .Indented)}") }
+                let places = ["\"$i\": <probability>" for i in 0..q.levels.len()]
+                lines.push("Answer shape: {\"probabilities\": {${std.text.join(places, ", ")}}}, one per level by position, summing to 1")
+            }
+        }
+        out.push(std.text.join(lines, "\n"))
+    }
+    out.push("Reply with one JSON object of this shape: {${std.text.join(names, ", ")}}")
+    std.text.join(out, "\n\n")
+}
+
+/// The JSON schema of the reply: one answer per question, in its shape.
+priv fn llm_schema(questions: Vec<(str, Question)>) -> std.json.Value {
+    let number = object_json([("type", str_json("number"))])
+    let answers: Vec<(str, std.json.Value)> = []
+    for asked in questions {
+        let shape = match asked.1 {
+            .YesNo(_) => closed_schema([("probability", number.clone())]),
+            .Choice(q) => {
+                let options = option_names(q)
+                let choice = object_json([("type", str_json("string")), ("enum", pipecat.context.list_value([str_json(o) for o in options]))])
+                closed_schema([("choice", choice), ("probabilities", closed_schema([(o.clone(), number.clone()) for o in options]))])
+            }
+            .Score(q) => closed_schema([("probabilities", closed_schema([("$i", number.clone()) for i in 0..q.levels.len()]))]),
+        }
+        answers.push((asked.0.clone(), shape))
+    }
+    closed_schema(move answers)
+}
+
+/// A schema for an object with exactly these properties, all required.
+priv fn closed_schema(move properties: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let required = [str_json(p.0) for p in properties]
+    object_json([("type", str_json("object")), ("properties", object_json(move properties)), ("required", pipecat.context.list_value(required)), ("additionalProperties", .Bool(false))])
+}
+
+/// The JSON object in the LLM's reply, fences and prose around it ignored.
+priv fn llm_object(reply: str) -> std.json.Value fails { ClassifierError } {
+    let text = pipecat.context.python_strip(reply)
+    let parts = std.text.split(text, "```")
+    if parts.len() >= 3 {
+        let inner = parts[1].clone()
+        if inner.starts_with("json") { inner = inner[4..inner.len()].clone() }
+        text = pipecat.context.python_strip(inner)
+    }
+    let first = text.find("{") ?? text.len()
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) != '}' { end -= 1 }
+    if first == text.len() || end == 0 { fail ClassifierError { message: "the LLM did not answer with a JSON object: ${pipecat.context.python_repr(reply)}" } }
+    let object = if first < end { text[first..end].clone() } else { "" }
+    std.json.Value.parse(object) catch {
+        std.json.Bad { at, expected, .. } => fail ClassifierError { message: "the LLM's answer is not valid JSON: expected $expected (char $at)" }
+    }
+}
+
+/// A number the LLM wrote, kept between 0 and 1. Anything else is 0.
+priv fn clamped(v: std.json.Value) -> f64 {
+    let n = python_float(v) catch { ClassifierError {..} => 0.0 }
+    if n > 0.0 { if n < 1.0 { n } else { 1.0 } } else { 0.0 }
+}
+
+priv fn llm_probability(answer: std.json.Value, key: str) -> f64 {
+    if answer.get_view("probabilities") is .Some(given) && given.get_view(key) is .Some(v) { clamped(v.to_owned()) } else { 0.0 }
+}
+
+/// Python's `sum` of floats, which since 3.12 makes up for what each addition rounds off.
+priv fn python_sum(xs: Vec<f64>) -> f64 {
+    let sum = 0.0
+    let lost = 0.0
+    for x in xs {
+        let t = sum + x
+        lost += if std.f64.abs(sum) >= std.f64.abs(x) { (sum - t) + x } else { (x - t) + sum }
+        sum = t
+    }
+    if std.f64.is_finite(lost) { sum + lost } else { sum }
+}
+
+/// A result built from the LLM's answer to the question.
+priv fn llm_answer(question: Question, answer: std.json.Value) -> Answer fails { ClassifierError } {
+    match question {
+        .YesNo(_) => {
+            let v = answer.get("probability") ?? .Null
+            let _ = python_float(v) catch { ClassifierError {..} => fail ClassifierError { message: "the LLM's answer has no usable 'probability'" } }
+            .YesNo(YesNoResult { probability: clamped(v) })
+        }
+        .Choice(q) => {
+            let choice = if answer.get_view("choice") is .Some(v) { pipecat.context.python_str(v.to_owned()) } else { "" }
+            let names = option_names(q)
+            if !names.contains(choice) { fail ClassifierError { message: "the LLM chose ${pipecat.context.python_repr(choice)}, which is not an option" } }
+            let result = ChoiceResult { choice: move choice, probabilities: [(n.clone(), llm_probability(answer, n)) for n in names], confidence: 0.0 }
+            result.confidence = result.probability(result.choice)
+            .Choice(move result)
+        }
+        .Score(q) => {
+            // The score is the probability-weighted position and the confidence the largest share. A distribution that
+            // does not sum to 1 is scaled to.
+            let shares = [llm_probability(answer, "$i") for i in 0..q.levels.len()]
+            let total = python_sum(shares)
+            if total <= 0.0 { fail ClassifierError { message: "the LLM gave no probability for any level" } }
+            let placed: Vec<f64> = []
+            let levels: Vec<ScoreLevel> = []
+            for i in 0..shares.len() {
+                shares[i] = shares[i] / total
+                placed.push(i.to_f64() * shares[i])
+                levels.push(ScoreLevel { level: q.levels[i].clone(), probability: shares[i] })
+            }
+            .Score(ScoreResult { score: python_sum(placed), levels: move levels, confidence: largest(shares) })
+        }
+    }
+}
+
+/// Every answer in the LLM's reply.
+priv fn llm_answers(reply: str, questions: Vec<(str, Question)>) -> Answers fails { ClassifierError } {
+    let given = llm_object(reply)?
+    if questions.len() == 1 && given.get_view(questions[0].0).is_none() {
+        // A lone answer often comes back without its name around it.
+        given = object_json([(questions[0].0.clone(), given)])
+    }
+    let items: Vec<(str, Answer)> = []
+    for q in questions {
+        let answer = given.get(q.0) ?? .Null
+        if !answer.is_object() { fail ClassifierError { message: "the LLM gave no answer for ${pipecat.context.python_repr(q.0)}" } }
+        items.push((q.0.clone(), llm_answer(q.1, answer)?))
+    }
+    Answers { items: move items }
+}
+
+priv fn LLMBackend.progress<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler>(mut b: LLMBackend<D, H>, at: u64, move p: pipecat.llm.InferenceProgress) -> Option<Reply> {
+    match move p {
+        .Pending => .None,
+        .Answered { body } => {
+            let call = b.calls.remove(at) catch { std.NotFound {..} => return .None }
+            let answers = llm_answers(b.llm.inference_text(body) ?? "", call.questions) catch { ClassifierError { message } => return .Some(failed(call.id, message)) }
+            .Some(Reply { id: call.id, outcome: .Answered { answers: move answers, usage: .None } })
+        }
+        .Failed { failure } => {
+            let call = b.calls.remove(at) catch { std.NotFound {..} => return .None }
+            .Some(failed(call.id, "${b.llm.name()} failed to answer: ${b.llm.failure_text(failure)}"))
+        }
+    }
+}
+
+impl<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler> Backend for LLMBackend<D, H> {
+    fn class_name(b: LLMBackend<D, H>) -> str { "LLMClassifier" }
+    fn model(b: LLMBackend<D, H>) -> Option<str> {
+        let m = b.llm.settings().model()
+        if m.is_empty() { .None } else { .Some(m.clone()) }
+    }
+    fn supports(b: LLMBackend<D, H>) -> Supports { Supports { images: true } }
+
+    fn ask(mut b: LLMBackend<D, H>, name: str, id: u64, state: std.json.Value, move questions: Vec<(str, Question)>, inputs: Vec<Input>, mut ctx: pipecat.Ctx) fails { ClassifierError } {
+        let context = pipecat.LLMContext { messages: [llm_message(state, questions, inputs)] }
+        let options = pipecat.llm.InferenceOptions { max_tokens: b.max_tokens, system_instruction: .Some(b.instructions.clone()), response_schema: llm_schema(questions) }
+        let request = b.llm.inference_request(context, options) catch {
+            e => fail ClassifierError { message: "${b.llm.name()} failed to answer: ${e.text()}" }
+        }
+        let inference = b.llm.start_inference(move request, mut ctx)
+        b.calls.push(LLMCall { id, questions: move questions, inference: move inference, over_at: soon(ctx.now(), b.timeout) })
+    }
+
+    fn on_io(mut b: LLMBackend<D, H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<Reply> {
+        let .Some(op) = http_op(event) else { return .None }
+        let .Some(at) = b.calls.find_index({ c => c.inference.op() == op }) else { return .None }
+        let p = b.calls[at].inference.on_event(move event, mut ctx)
+        b.progress(at, move p)
+    }
+
+    fn on_timer(mut b: LLMBackend<D, H>, mut ctx: pipecat.Ctx) -> Vec<Reply> {
+        let out: Vec<Reply> = []
+        for id in [c.id for c in b.calls] {
+            let .Some(at) = b.calls.find_index({ c => c.id == id }) else { continue }
+            if b.calls[at].over_at <= ctx.now() {
+                b.cancel(id, mut ctx)
+                let limit = pipecat.context.python_str(std.json.Value.from_f64(b.timeout))
+                out.push(failed(id, "${b.llm.name()} did not answer within ${limit}s"))
+                continue
+            }
+            let p = b.calls[at].inference.on_timer(mut ctx)
+            if move b.progress(at, move p) is .Some(r) { out.push(move r) }
+        }
+        out
+    }
+
+    fn deadline(b: LLMBackend<D, H>) -> Option<u64> {
+        let at: Option<u64> = .None
+        for c in b.calls { at = first_of(at, first_of(.Some(c.over_at), c.inference.deadline())) }
+        at
+    }
+
+    fn cancel(mut b: LLMBackend<D, H>, id: u64, mut ctx: pipecat.Ctx) {
+        for i in 0..b.calls.len() { if b.calls[i].id == id { b.calls[i].inference.close(mut ctx) } }
+        b.calls.retain { c => c.id != id }
+    }
+
+    fn stop(mut b: LLMBackend<D, H>, mut ctx: pipecat.Ctx) {
+        for i in 0..b.calls.len() { b.calls[i].inference.close(mut ctx) }
+        b.calls = []
+    }
+}

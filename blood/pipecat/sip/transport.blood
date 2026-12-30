@@ -1,0 +1,429 @@
+/// A SIP endpoint as a transport: the bot answers and places calls, and the pipeline hears and speaks.
+namespace pipecat.sip
+
+/// Names the event that makes a node look at what the phone has for it, as in `WebsocketTransport`.
+priv const NUDGE_OP: u64 = u64.MAX
+/// Music is made in pieces of this length. Ports `AUDIO_HOLD_CHUNK_SECS`.
+priv const MUSIC_NS: u64 = 20_000_000
+
+/// From the input end to the phone.
+@derive(Copy, Eq) priv enum Signal { Connect, Finished }
+
+/// The North American ring tone: 440 Hz and 480 Hz, two seconds on and four off. Ports `_RingToneMixer`.
+pub struct RingTone { priv sample_rate: u64 = 0, priv position: u64 = 0 }
+
+impl pipecat.audio.AudioMixer for RingTone {
+    fn start(mut m: RingTone, sample_rate: u64) {
+        m.sample_rate = sample_rate
+        m.position = 0
+    }
+    fn stop(mut m: RingTone) { m.sample_rate = 0 }
+    fn process_frame(mut m: RingTone, frame: pipecat.Frame) {}
+    /// As much of the tone as `audio` is long, in its place.
+    fn mix(mut m: RingTone, audio: [u8]) -> Vec<u8> {
+        if m.sample_rate == 0 { return audio.to_vec() }
+        let out: Vec<u8> = []
+        for _ in 0..audio.len / 2 {
+            let value: i16 = 0
+            if m.position < 2 * m.sample_rate {
+                let t = m.position.to_f64() / m.sample_rate.to_f64()
+                value = std.f64.trunc((std.f64.sin(std.f64.TAU * 440.0 * t) + std.f64.sin(std.f64.TAU * 480.0 * t)) * 4000.0).to_i16()
+            }
+            pipecat.audio.push_sample(mut out, value)
+            m.position = (m.position + 1) % (6 * m.sample_rate)
+        }
+        out
+    }
+}
+
+/// The output end's side of the calls, with the phone that both ends share.
+pub struct SipWriter<M> {
+    pub phone: Phone,
+    priv hold_mixer: Vec<M>,
+    priv ring: RingTone,
+    priv rate: u64,
+    priv music_at: u64,
+    priv converter: pipecat.audio.SincStreamAudioResampler,
+    /// The music under way, to see another begin.
+    priv playing: Option<Music>,
+}
+
+priv fn SipWriter.play_music<M: pipecat.audio.AudioMixer>(mut w: SipWriter<M>, now: u64) {
+    if w.phone.music != w.playing {
+        w.playing = w.phone.music
+        w.music_at = now + MUSIC_NS
+        w.converter = pipecat.audio.SincStreamAudioResampler.new()
+        w.ring.start(w.rate)
+    }
+    let .Some(kind) = w.playing else { return }
+    if now < w.music_at { return }
+    w.music_at = now + MUSIC_NS
+    let (chunks, rate, channels) = w.phone.music_wanted()
+    for _ in 0..chunks {
+        let pcm = std.Vec.zeroed_u8(w.rate / 50 * 2)
+        match kind {
+            .RingTone => pcm = w.ring.mix(pcm.view_of()),
+            .Mixer => for m in mut w.hold_mixer { pcm = m.mix(pcm.view_of()) },
+        }
+        let audio = convert_audio(mut w.converter, pcm.view_of(), w.rate, 1, rate, channels)
+        w.phone.play_music(audio.view_of())
+    }
+}
+
+/// The keys of a DTMF frame in one text.
+priv fn keys_of(button: Option<str>, buttons: Vec<str>) -> str { if buttons.is_empty() { button.clone() ?? "" } else { std.text.join(buttons, "") } }
+
+impl<M: pipecat.audio.AudioMixer> pipecat.transports.FrameWriter for SipWriter<M> {
+    fn setup(mut w: SipWriter<M>, format: pipecat.transports.OutputFormat, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        w.rate = format.sample_rate
+        w.phone.can_ring = format.sample_rate > 0
+        for m in mut w.hold_mixer { m.start(format.sample_rate) }
+        w.phone.has_mixer = !w.hold_mixer.is_empty()
+    }
+    fn write(mut w: SipWriter<M>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> pipecat.transports.Written {
+        w.phone.stack.set_time(ctx.now(), ctx.wall_time_ms() * 1_000_000)
+        if frame.audio_of() is .Some(audio) && frame.audio_format() is .Some((rate, channels)) { return w.phone.speak(audio.view_of(), rate, channels) }
+        match frame.kind {
+            .OutputDTMF(v) => w.press(keys_of(v.button, v.buttons)),
+            .OutputDTMFUrgent(v) => w.press(keys_of(v.button, v.buttons)),
+            .OutputTransportMessage(v) => {
+                let settings = read_call_transfer(v.message) ?? return .Refused
+                return w.phone.queue_transfer(move settings)
+            },
+            _ => return .Refused,
+        }
+        .Done
+    }
+    fn native_dtmf(w: SipWriter<M>) -> bool { true }
+    fn interrupted(mut w: SipWriter<M>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) { w.phone.interrupt() }
+    fn finish(mut w: SipWriter<M>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+        w.phone.stack.set_time(ctx.now(), ctx.wall_time_ms() * 1_000_000)
+        w.phone.finish()
+        for m in mut w.hold_mixer { m.stop() }
+        w.phone.has_mixer = false
+    }
+    fn on_io(mut w: SipWriter<M>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<pipecat.transports.WriteEnd> {
+        if std.mem.replace(mut w.phone.due, .None) is .Some(settings) {
+            w.phone.call_transfer(settings) catch { e => ctx.push_error("Unable to transfer SIP call: ${e.message}", .Unknown) }
+            w.phone.transfer_started()
+        }
+        std.mem.replace(mut w.phone.ended, .None)
+    }
+    fn draining(w: SipWriter<M>) -> bool { w.phone.stack.draining() }
+}
+
+/// Send digits the pipeline asks for. Without a call there is nobody to hear them, which upstream only logs.
+priv fn SipWriter.press<M>(mut w: SipWriter<M>, keys: str) { if !keys.is_empty() { let _ = try w.phone.send_dtmf(keys, .None, .None) } }
+
+/// The input end: an `InputTransport` that takes what the calls bring.
+pub struct SipInput<FI> {
+    pub base: pipecat.transports.InputTransport<FI>,
+    /// Hold the pipeline back until the endpoint can be used.
+    priv waits: bool,
+    priv set_up: bool,
+    /// The pipeline runs.
+    priv begun: bool,
+    /// A `StartFrame` that came without a setup, while the endpoint registers.
+    priv start: Option<pipecat.Frame>,
+    priv signals: Vec<Signal>,
+    priv news: Vec<PhoneNews>,
+}
+
+priv fn SipInput.take_in<FI: pipecat.audio.AudioFilter>(mut p: SipInput<FI>, move n: PhoneNews, mut ctx: pipecat.Ctx) {
+    match move n {
+        .Settled { failure } => {
+            if failure is .Some(message) { ctx.push_permanent_error("SIP connection failed: $message", .Unknown) }
+            if !p.waits { return }
+            p.waits = false
+            ctx.release_frames()
+            if std.mem.replace(mut p.start, .None) is .Some(f) {
+                p.begun = true
+                p.base.process(move f, .Downstream, mut ctx)
+            }
+        },
+        .Client => ctx.down(.ClientConnected(pipecat.ClientConnectedFrame {})),
+        .Key { button } => ctx.down(.InputDTMF(pipecat.InputDTMFFrame { button: .Some(move button) })),
+        .Audio { audio } => {
+            let frame = pipecat.InputAudioRawFrame { audio: move audio, sample_rate: p.base.sample_rate(), num_channels: p.base.params.audio_in_channels }
+            p.base.push_audio_frame(pipecat.Frame.new(.InputAudioRaw(move frame)), mut ctx)
+        },
+    }
+}
+
+impl<FI: pipecat.audio.AudioFilter> pipecat.Processor for SipInput<FI> {
+    fn name(p: SipInput<FI>) -> str { "SIPInputTransport" }
+    fn setup(mut p: SipInput<FI>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        p.set_up = true
+        p.base.setup(setup, mut ctx)
+        p.signals.push(.Connect)
+        if p.waits { ctx.hold_frames() }
+    }
+    fn process(mut p: SipInput<FI>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(_) => {
+                if p.waits && !p.set_up {
+                    p.signals.push(.Connect)
+                    p.start = .Some(move frame)
+                    ctx.hold_frames()
+                } else {
+                    p.begun = true
+                    p.base.process(move frame, dir, mut ctx)
+                }
+            },
+            .End(_) | .Cancel(_) => {
+                p.begun = false
+                p.base.process(move frame, dir, mut ctx)
+                p.signals.push(.Finished)
+            },
+            _ => p.base.process(move frame, dir, mut ctx),
+        }
+    }
+    fn on_io(mut p: SipInput<FI>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        for n in move std.mem.take(mut p.news) { p.take_in(move n, mut ctx) }
+    }
+    fn on_timer(mut p: SipInput<FI>, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: SipInput<FI>) -> Option<u64> { .None }
+}
+
+/// The nodes of a `SipTransport`: the input end, the application's processors, the output end. Ports
+/// `SIPTransport` with its `SIPConnection`.
+pub struct SipTransport<B, FI, FO, M> {
+    pub nodes: pipecat.Chain<pipecat.Node<SipInput<FI>>, pipecat.Chain<B, pipecat.Node<pipecat.transports.OutputTransport<SipWriter<M>, FO, M>>>>,
+    priv input_id: u64,
+    priv output_id: u64,
+}
+
+/// A SIP account with the application's processors between its two ends, so
+/// `Pipeline([transport.input(), …, transport.output()])` as one stage.
+///
+/// `entropy` is 32 random bytes, for keys and tags. `hold_mixer` is what a caller hears while waiting in a
+/// transfer. The network is not a processor's business: `SipRuntime` connects the endpoint, and tests play
+/// the far end through `SipStage`.
+pub fn SipTransport.new<B: pipecat.Stage, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>(
+    move config: SipConfig, entropy: Vec<u8>, move options: SipOptions, params: pipecat.transports.TransportParams,
+    move media: pipecat.transports.Media<FI, FO, M>, move hold_mixer: Option<M>, move body: B,
+) -> SipTransport<B, FI, FO, M> fails { SipError } {
+    if params.audio_in_channels != 1 && params.audio_in_channels != 2 { fail SipError { message: "SIPParams.audio_in_channels must be 1 or 2" } }
+    if params.audio_out_channels != 1 && params.audio_out_channels != 2 { fail SipError { message: "SIPParams.audio_out_channels must be 1 or 2" } }
+    if params.video_in_enabled || params.video_out_enabled { fail SipError { message: "video calls are not supported" } }
+    let phone = Phone.new(SipStack.new(move config, entropy)?, move options)
+    phone.in_channels = params.audio_in_channels
+    let pipecat.transports.Media { in_filter, out_filter, mixers } = move media
+    let none: Option<FI> = .None
+    let rest = pipecat.transports.Media<FI, FO, M> { in_filter: move none, out_filter: move out_filter, mixers: move mixers }
+    let base = pipecat.transports.InputTransport.new(params, move in_filter) catch { e => fail SipError { message: e.message.clone() } }
+    let input = SipInput<FI> { base: move base, waits: true, set_up: false, begun: false, start: .None, signals: [], news: [] }
+    let hold: Vec<M> = []
+    if move hold_mixer is .Some(m) { hold.push(move m) }
+    let writer = SipWriter<M> {
+        phone: move phone, hold_mixer: move hold, ring: RingTone {}, rate: 0, music_at: 0, converter: pipecat.audio.SincStreamAudioResampler.new(), playing: .None,
+    }
+    let output = pipecat.transports.OutputTransport.new(params, move writer, move rest) catch { e => fail SipError { message: e.message.clone() } }
+    SipTransport<B, FI, FO, M> {
+        nodes: pipecat.chain(pipecat.Node.new(move input), pipecat.chain(move body, pipecat.Node.new(move output))), input_id: 0, output_id: 0,
+    }
+}
+
+/// What has happened since the last call, oldest first.
+pub fn SipTransport.take_events<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>) -> Vec<SipTransportEvent> {
+    std.mem.take(mut t.nodes.second.second.inner.bench.writer.phone.events)
+}
+
+/// The calls and the endpoint, to look at. Ports `connection`, with `call_data`, `media_encrypted` and the rest.
+pub fn SipTransport.phone<B, FI, FO, M>(t: SipTransport<B, FI, FO, M>) -> view Phone from { t } { t.nodes.second.second.inner.bench.writer.phone }
+
+/// Place a call, and give its session id. Ports `start_dialout`.
+pub fn SipTransport.start_dialout<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, settings: DialoutSettings) -> str fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.start_dialout(settings)?
+}
+
+/// Hang up a call this side placed. Ports `stop_dialout`.
+pub fn SipTransport.stop_dialout<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, session_id: str) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.stop_dialout(session_id)?
+}
+
+/// Answer a call that `SipTransportEvent.Incoming` told of. Ports `connection.answer`.
+pub fn SipTransport.answer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>) fails { SipError } { t.nodes.second.second.inner.bench.writer.phone.stack.answer(0)? }
+
+/// Refuse such a call. 486 is what upstream says by default. Ports `connection.reject`.
+pub fn SipTransport.reject<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, status: u64, reason: Option<str>, headers: Vec<pipecat.Header>) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.stack.reject(0, status, reason, headers)?
+}
+
+/// Headers for the message that ends the call; none clears them. Ports `set_hangup_headers`.
+pub fn SipTransport.set_hangup_headers<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, headers: Vec<pipecat.Header>) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.stack.set_hangup_headers(0, headers)?
+}
+
+/// Send digits. `session_id` and `method` are checked if given. Ports `send_dtmf`.
+pub fn SipTransport.send_dtmf<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, tones: str, session_id: Option<str>, method: Option<str>) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.send_dtmf(tones, session_id, method)?
+}
+
+/// Ask the far end to call someone else. Ports `sip_refer`, which waits for the outcome: here it comes as
+/// `TransferFailed`, or as the end of the call with the reason `transferred`.
+pub fn SipTransport.sip_refer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, settings: ReferSettings) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.refer(settings)?
+}
+
+/// Call the target, and hand the caller over once it answers. Ports `sip_attended_transfer`. The outcome
+/// comes as with `sip_refer`.
+pub fn SipTransport.sip_attended_transfer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, settings: ReferSettings) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.start_attended(settings, true)?
+}
+
+/// Call the target of a transfer in which the bot takes the steps. Ports `sip_start_attended_transfer`.
+pub fn SipTransport.sip_start_attended_transfer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, settings: ReferSettings) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.start_attended(settings, false)?
+}
+
+/// Move the pipeline to the target, while the caller hears the hold mixer. Ports `sip_brief_attended_transfer`.
+pub fn SipTransport.sip_brief_attended_transfer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.brief_attended()?
+}
+
+/// Connect the caller to the target: by the far end, or here with `bridge`. Ports `sip_complete_attended_transfer`.
+pub fn SipTransport.sip_complete_attended_transfer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, bridge: bool) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.complete_attended(bridge)?
+}
+
+/// Drop the target and go back to the caller. Ports `sip_cancel_attended_transfer`.
+pub fn SipTransport.sip_cancel_attended_transfer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.cancel_attended()?
+}
+
+/// Call the target and connect the caller to it here, without the bot. Ports `sip_call_transfer`. To start
+/// it after the speech that is queued, send a `call_transfer_frame`.
+pub fn SipTransport.sip_call_transfer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>, settings: CallTransferSettings) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.call_transfer(settings)?
+}
+
+/// Hang up the caller and the target of such a transfer. Ports `sip_end_call_transfer`.
+pub fn SipTransport.sip_end_call_transfer<B, FI, FO, M>(mut t: SipTransport<B, FI, FO, M>) fails { SipError } {
+    t.nodes.second.second.inner.bench.writer.phone.end_call_transfer()?
+}
+
+/// Hand over what the ends and the phone have for each other until they have no more.
+priv fn SipTransport.sync<B: pipecat.Stage, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>(
+    mut t: SipTransport<B, FI, FO, M>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges,
+) {
+    while true {
+        t.nodes.second.second.inner.bench.writer.phone.in_rate = t.nodes.first.inner.base.sample_rate()
+        t.nodes.second.second.inner.bench.writer.phone.streaming = t.nodes.first.inner.begun && t.nodes.first.inner.base.streaming && t.nodes.first.inner.base.params.audio_in_enabled
+        for s in move std.mem.take(mut t.nodes.first.inner.signals) {
+            match s {
+                .Connect => t.nodes.second.second.inner.bench.writer.phone.connect(),
+                .Finished => t.nodes.second.second.inner.bench.writer.phone.finish_input(),
+            }
+        }
+        let to = if !t.nodes.second.second.inner.bench.writer.phone.news.is_empty() {
+            t.nodes.first.inner.news.append_move(std.mem.take(mut t.nodes.second.second.inner.bench.writer.phone.news))
+            t.input_id
+        } else if t.nodes.second.second.inner.bench.writer.phone.has_news() {
+            t.output_id
+        } else {
+            return
+        }
+        let _ = t.nodes.deliver(to, .HttpDone { op: NUDGE_OP }, mut ctx, mut edges)
+        // After a cancellation a node takes no more events.
+        if to == t.output_id {
+            t.nodes.second.second.inner.bench.writer.phone.due = .None
+            t.nodes.second.second.inner.bench.writer.phone.ended = .None
+        }
+    }
+}
+
+impl<B: pipecat.Stage, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer> pipecat.Stage for SipTransport<B, FI, FO, M> {
+    fn assign(mut s: SipTransport<B, FI, FO, M>, next: u64) -> u64 {
+        let end = s.nodes.assign(next)
+        s.input_id = next
+        s.output_id = end - 1
+        end
+    }
+    fn entry(s: SipTransport<B, FI, FO, M>, dir: pipecat.Direction) -> str { s.nodes.entry(dir) }
+    fn feed(mut s: SipTransport<B, FI, FO, M>, move frame: pipecat.Frame, dir: pipecat.Direction) { s.nodes.feed(move frame, dir) }
+    fn setup(mut s: SipTransport<B, FI, FO, M>, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+        s.nodes.setup(setup, mut ctx, mut edges)
+        s.sync(mut ctx, mut edges)
+    }
+    fn draining(s: SipTransport<B, FI, FO, M>) -> bool { s.nodes.draining() }
+    fn take_in(mut s: SipTransport<B, FI, FO, M>) { s.nodes.take_in() }
+    fn step(mut s: SipTransport<B, FI, FO, M>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let ran = s.nodes.step(system, mut ctx, mut edges)
+        if ran { s.sync(mut ctx, mut edges) }
+        ran
+    }
+    fn tick(mut s: SipTransport<B, FI, FO, M>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        s.sip_tick(ctx.now(), ctx.wall_time_ms() * 1_000_000)
+        s.sync(mut ctx, mut edges)
+        let ran = s.nodes.tick(mut ctx, mut edges)
+        s.sync(mut ctx, mut edges)
+        ran
+    }
+    fn deadline(s: SipTransport<B, FI, FO, M>) -> Option<u64> { pipecat.earlier(s.nodes.deadline(), s.sip_deadline()) }
+    fn deliver(mut s: SipTransport<B, FI, FO, M>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        let left = s.nodes.deliver(node, move event, mut ctx, mut edges)
+        s.sync(mut ctx, mut edges)
+        left
+    }
+}
+
+/// A stage with a SIP endpoint in it, which `SipRuntime` connects to the network.
+pub trait SipStage {
+    /// Take something from the network. The stage's deadline is due if the pipeline has to know.
+    fn sip_arrive(mut s: Self, move a: SipArrival, now: u64, wall_ns: u64)
+    fn take_sip_commands(mut s: Self) -> Vec<SipCommand>
+    /// Run the endpoint's timers. `Stage.tick` does it too, while the pipeline runs.
+    fn sip_tick(mut s: Self, now: u64, wall_ns: u64)
+    fn sip_deadline(s: Self) -> Option<u64>
+    /// Whether two calls are connected here that outlive the pipeline.
+    fn carries_call(s: Self) -> bool
+    /// All calls are over and nothing is left to say.
+    fn sip_is_over(s: Self) -> bool
+    /// Hang up such calls, as the process is about to stop.
+    fn sip_shut_down(mut s: Self, now: u64, wall_ns: u64)
+    /// The transport and port to listen on, and the address to bind; empty for any.
+    fn sip_address(s: Self) -> (SipTransportKind, u64, str)
+}
+
+impl<B, FI, FO, M: pipecat.audio.AudioMixer> SipStage for SipTransport<B, FI, FO, M> {
+    fn sip_arrive(mut s: SipTransport<B, FI, FO, M>, move a: SipArrival, now: u64, wall_ns: u64) { s.nodes.second.second.inner.bench.writer.phone.arrive(move a, now, wall_ns) }
+    fn take_sip_commands(mut s: SipTransport<B, FI, FO, M>) -> Vec<SipCommand> { s.nodes.second.second.inner.bench.writer.phone.stack.take_commands() }
+    fn sip_tick(mut s: SipTransport<B, FI, FO, M>, now: u64, wall_ns: u64) {
+        s.nodes.second.second.inner.bench.writer.phone.tick(now, wall_ns)
+        s.nodes.second.second.inner.bench.writer.play_music(now)
+    }
+    fn sip_deadline(s: SipTransport<B, FI, FO, M>) -> Option<u64> {
+        let w = s.nodes.second.second.inner.bench.writer.view_writer()
+        let music: Option<u64> = if w.phone.music != w.playing { .Some(0) } else if w.playing.is_some() { .Some(w.music_at) } else { .None }
+        pipecat.earlier(w.phone.deadline(), music)
+    }
+    fn carries_call(s: SipTransport<B, FI, FO, M>) -> bool { s.nodes.second.second.inner.bench.writer.phone.carries_call() }
+    fn sip_is_over(s: SipTransport<B, FI, FO, M>) -> bool {
+        let p = s.phone()
+        !p.carries_call() && p.stack.is_over()
+    }
+    fn sip_shut_down(mut s: SipTransport<B, FI, FO, M>, now: u64, wall_ns: u64) {
+        s.nodes.second.second.inner.bench.writer.phone.shut_down()
+        s.sip_tick(now, wall_ns)
+    }
+    fn sip_address(s: SipTransport<B, FI, FO, M>) -> (SipTransportKind, u64, str) {
+        let c = s.phone().stack.config.view_config()
+        (c.transport, c.sip_port ?? 0, c.net_interface.clone() ?? "")
+    }
+}
+
+/// The transport may be the first part of a longer pipeline.
+impl<A: SipStage, B> SipStage for pipecat.Chain<A, B> {
+    fn sip_arrive(mut s: pipecat.Chain<A, B>, move a: SipArrival, now: u64, wall_ns: u64) { s.first.sip_arrive(move a, now, wall_ns) }
+    fn take_sip_commands(mut s: pipecat.Chain<A, B>) -> Vec<SipCommand> { s.first.take_sip_commands() }
+    fn sip_tick(mut s: pipecat.Chain<A, B>, now: u64, wall_ns: u64) { s.first.sip_tick(now, wall_ns) }
+    fn sip_deadline(s: pipecat.Chain<A, B>) -> Option<u64> { s.first.sip_deadline() }
+    fn carries_call(s: pipecat.Chain<A, B>) -> bool { s.first.carries_call() }
+    fn sip_is_over(s: pipecat.Chain<A, B>) -> bool { s.first.sip_is_over() }
+    fn sip_shut_down(mut s: pipecat.Chain<A, B>, now: u64, wall_ns: u64) { s.first.sip_shut_down(now, wall_ns) }
+    fn sip_address(s: pipecat.Chain<A, B>) -> (SipTransportKind, u64, str) { s.first.sip_address() }
+}
+
+priv fn SipWriter.view_writer<M>(w: SipWriter<M>) -> view SipWriter<M> from { w } { w }
+priv fn SipConfig.view_config(c: SipConfig) -> view SipConfig from { c } { c }

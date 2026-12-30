@@ -1,0 +1,375 @@
+/// Flows on running pipelines. Ports the parts of `tests/test_flows_actions.py` and
+/// `tests/test_flows_manager.py` that need a pipeline or an LLM service.
+namespace pipecat.flows
+
+/// Holds what is behind a `TTSSpeakFrame` for 10 seconds, as a service that is speaking does.
+priv struct HoldingSpeaker { until: Option<u64> = .None, spoken: Vec<str> = [] }
+
+impl pipecat.Processor for HoldingSpeaker {
+    fn name(p: HoldingSpeaker) -> str { "speaker" }
+    fn process(mut p: HoldingSpeaker, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.kind is .Interruption(_) && p.until.is_some() {
+            p.until = .None
+            ctx.release_frames()
+        }
+        if frame.kind is .TTSSpeak(t) {
+            p.spoken.push(t.text.clone())
+            p.until = .Some(ctx.now() + 10_000_000_000)
+            return ctx.hold_frames()
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: HoldingSpeaker, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: HoldingSpeaker, mut ctx: pipecat.Ctx) {
+        p.until = .None
+        ctx.release_frames()
+        ctx.down(.BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}))
+    }
+    fn deadline(p: HoldingSpeaker) -> Option<u64> { p.until }
+}
+
+/// The smallest context there can be: what the aggregators do with the frames a flow sends.
+priv struct Keeper { context: pipecat.LLMContext = pipecat.LLMContext {} }
+
+impl pipecat.Processor for Keeper {
+    fn name(p: Keeper) -> str { "keeper" }
+    fn process(mut p: Keeper, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .LLMMessagesAppend(f) => { for m in f.messages { p.context.messages.push(m.clone()) } },
+            .LLMMessagesUpdate(f) => { p.context.messages = f.messages.clone() },
+            .LLMSetTools(f) => { p.context.tools = f.tools.clone() },
+            .LLMRun(_) => ctx.down(.LLMContext(pipecat.LLMContextFrame { context: p.context.clone() })),
+            .FunctionCallResult(f) => {
+                p.context.messages.push(pipecat.context.object_value([("role", s_value("tool")), ("tool_call_id", s_value(f.tool_call_id)), ("content", s_value(f.result.encode()))]))
+                let runs = if f.properties is .Some(q) && q.run_llm is .Some(b) { b } else { f.run_llm.unwrap_or(true) }
+                let updated: Option<pipecat.FrameKind> = if f.properties is .Some(q) && q.report_context_update {
+                    .Some(.FunctionCallContextUpdated(pipecat.FunctionCallContextUpdatedFrame { function_name: f.function_name.clone(), tool_call_id: f.tool_call_id.clone() }))
+                } else { .None }
+                ctx.push(move frame, dir)
+                if runs { ctx.down(.LLMContext(pipecat.LLMContextFrame { context: p.context.clone() })) }
+                if updated is .Some(kind) { ctx.up(kind) }
+                return
+            },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: Keeper, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Keeper, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: Keeper) -> Option<u64> { .None }
+}
+
+/// Does what the name says, and keeps what it saw.
+priv struct Waiter { seen: Vec<str> = [] }
+
+impl FlowHandler for Waiter {
+    fn call(mut h: Waiter, call: FlowCall, mut flow: FlowManager) -> FlowOutcome {
+        h.seen.push("${call.handler}(${call.arguments.encode()})")
+        match call.handler {
+            "wait" => .Pending,
+            "leave" => .Then { result: .Some(one_field("from", s_value("leave"))), next: .Node(plain_node("second", [])) },
+            _ => .Failed("no ${call.handler}"),
+        }
+    }
+    fn action(mut h: Waiter, call: ActionCall, mut flow: FlowManager) -> ActionOutcome {
+        h.seen.push("${call.handler} #${call.id}")
+        match call.handler { "wait" => .Pending, "break" => .Failed("handler failed"), _ => .Done }
+    }
+    fn on_node_entered(mut h: Waiter, entered: NodeEntered, mut flow: FlowManager) { h.seen.push("at ${entered.node}") }
+}
+
+priv fn named_function(name: str) -> FlowFunction { FlowFunction.new(pipecat.ToolSchema { name: name.clone(), description: "d", properties: no_fields() }) }
+
+priv fn plain_node(name: str, functions: Vec<str>) -> NodeConfig {
+    NodeConfig { name: .Some(name.clone()), task_messages: [pipecat.context.text_message("developer", name)], functions: [named_function(f) for f in functions] }
+}
+
+priv fn no_register(mut s: pipecat.Node<HoldingSpeaker>, move change: ToolChange) {}
+priv fn no_context(s: pipecat.Node<HoldingSpeaker>) -> Option<Vec<std.json.Value>> { .None }
+
+priv fn speaking_runner(move manager: FlowManager) -> FlowRunner<pipecat.Node<HoldingSpeaker>, pipecat.flow_control.NoObserver, Waiter> {
+    let worker = pipecat.flow_control.PipelineWorker.new(pipecat.Node.new(HoldingSpeaker {}), pipecat.flow_control.NoObserver {}, pipecat.flow_control.WorkerConfig {})
+    let r = FlowRunner.new(move worker, move manager, Waiter {}, FlowHooks<pipecat.Node<HoldingSpeaker>> { register: no_register, context: no_context })
+    r.run()
+    r
+}
+
+priv fn acting(pre: Vec<FlowAction>) -> NodeConfig {
+    let n = plain_node("first", [])
+    n.pre_actions = pre.clone()
+    n
+}
+
+test "speech that is interrupted still ends its action" {
+    let r = speaking_runner(FlowManager.new(ManagerConfig {}))
+    assert !r.initialize(.Some(acting([FlowAction.tts_say("Hello")])))?
+    r.advance(1_000_000_000)
+    assert r.manager.current_node().is_none() && r.manager.is_busy()
+    r.queue_frame(pipecat.Frame.new(.Interruption(pipecat.InterruptionFrame {})), .Downstream)
+    assert r.manager.current_node() == .Some("first") && !r.manager.is_busy()
+    assert r.worker.stage().inner.spoken.len() == 1
+}
+
+test "a function action behind interrupted speech still runs" {
+    let r = speaking_runner(FlowManager.new(ManagerConfig {}))
+    assert !r.initialize(.Some(acting([FlowAction.tts_say("Hello"), FlowAction.function("note")])))?
+    assert r.handler.seen.is_empty()
+    r.queue_frame(pipecat.Frame.new(.Interruption(pipecat.InterruptionFrame {})), .Downstream)
+    assert r.handler.seen.len() == 2
+    assert r.handler.seen[0].starts_with("note") && r.handler.seen[1] == "at first"
+}
+
+test "a function action ends when its handler fails, and the failure is told" {
+    let r = speaking_runner(FlowManager.new(ManagerConfig {}))
+    // The pipeline runs, so all of it is over before this returns, and yet the node was not set at once.
+    let _ = r.initialize(.Some(acting([FlowAction.function("break")])))?
+    assert r.manager.current_node() == .Some("first")
+    let failures: u64 = 0
+    for e in r.take_events() { if e is .Flow { event } && event is .Failed { .. } { failures += 1 } }
+    assert failures == 1
+}
+
+test "speech ends by itself, and what comes after the turn waits for it" {
+    let r = speaking_runner(FlowManager.new(ManagerConfig {}))
+    let n = acting([FlowAction.tts_say("Hello")])
+    n.post_actions = [FlowAction.custom("note", "note")]
+    n.respond_immediately = false
+    assert !r.initialize(.Some(move n))?
+    r.advance(9_999_000_000)
+    assert r.handler.seen.is_empty()
+    r.advance(1_000_000)
+    std.test.assert_eq_str("seen", std.text.join(r.handler.seen, ", "), "at first")
+    r.queue_frame(pipecat.Frame.new(.BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {})), .Downstream)
+    assert r.handler.seen.len() == 2 && r.handler.seen[1].starts_with("note")
+}
+
+test "an action the application finishes holds the node until then" {
+    let r = speaking_runner(FlowManager.new(ManagerConfig {}))
+    assert !r.initialize(.Some(acting([FlowAction.custom("wait", "wait")])))?
+    let id = std.num.parse_u64(r.handler.seen[0].split("#")[1])?
+    r.finish_action(id + 100, .None)
+    assert r.manager.current_node().is_none()
+    r.finish_action(id, .None)
+    assert r.manager.current_node() == .Some("first")
+}
+
+test "an action the application gives up on fails the node" {
+    let r = speaking_runner(FlowManager.new(ManagerConfig {}))
+    assert !r.initialize(.Some(acting([FlowAction.custom("wait", "wait")])))?
+    let id = std.num.parse_u64(r.handler.seen[0].split("#")[1])?
+    r.finish_action(id, .Some("lost"))
+    assert r.manager.current_node().is_none()
+    let told: str = ""
+    for e in r.take_events() { if e is .Flow { event } && event is .Failed { error } { told = error.message.clone() } }
+    std.test.assert_eq_str("error", told, "Failed to initialize flow: Failed to set node first: Failed to execute action wait: lost")
+}
+
+/// A model, a context, and functions of the flow's and of the application's.
+priv struct Weather { asked: u64 = 0 }
+
+impl pipecat.llm.ToolHandler for Weather {
+    fn call(mut h: Weather, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> pipecat.llm.ToolOutcome {
+        h.asked += 1
+        .Result(s_value("sunny"))
+    }
+    fn client_result(mut h: Weather, call: pipecat.FunctionCall, result: std.json.Value) -> pipecat.llm.ToolOutcome { .Result(result.clone()) }
+    fn cancelled(mut h: Weather, call: pipecat.FunctionCall) {}
+}
+
+priv fn talk_register(mut s: pipecat.Chain<pipecat.Node<Keeper>, pipecat.Node<pipecat.llm.LLMService<pipecat.llm.OpenAIDialect, FlowTools<Weather>>>>, move change: ToolChange) {
+    apply_tool_change(mut s.second.inner, change) catch { pipecat.llm.RegisterError { .. } => {} }
+}
+priv fn talk_context(s: pipecat.Chain<pipecat.Node<Keeper>, pipecat.Node<pipecat.llm.LLMService<pipecat.llm.OpenAIDialect, FlowTools<Weather>>>>) -> Option<Vec<std.json.Value>> {
+    .Some(s.first.inner.context.messages.clone())
+}
+
+priv fn talking_runner(move manager: FlowManager) -> FlowRunner<pipecat.Chain<pipecat.Node<Keeper>, pipecat.Node<pipecat.llm.LLMService<pipecat.llm.OpenAIDialect, FlowTools<Weather>>>>, pipecat.flow_control.NoObserver, Waiter> fails { pipecat.llm.RegisterError } {
+    let service = pipecat.llm.LLMService.new(pipecat.llm.OpenAIDialect { api_key: "k" }, FlowTools.new(Weather {}), pipecat.llm.openai_settings("m"), pipecat.llm.ServiceOptions {})
+    service.register_function("weather", pipecat.llm.FunctionOptions {})?
+    let stage = pipecat.chain(pipecat.Node.new(Keeper {}), pipecat.Node.new(move service))
+    let worker = pipecat.flow_control.PipelineWorker.new(move stage, pipecat.flow_control.NoObserver {}, pipecat.flow_control.WorkerConfig {})
+    let r = FlowRunner.new(move worker, move manager, Waiter {}, FlowHooks<pipecat.Chain<pipecat.Node<Keeper>, pipecat.Node<pipecat.llm.LLMService<pipecat.llm.OpenAIDialect, FlowTools<Weather>>>>> { register: talk_register, context: talk_context })
+    r.run()
+    r
+}
+
+/// Where the runner's last request went to: its node, its number and its body.
+priv fn asked<S: pipecat.Stage, O: pipecat.flow_control.Observer>(mut r: FlowRunner<S, O, Waiter>) -> (u64, u64, str) {
+    let out: (u64, u64, str) = (0, 0, "")
+    for q in r.take_io() { if q.command is .Http { op, request } { out = (q.node, op, str.from_utf8_lossy(request.body)) } }
+    out
+}
+
+/// The model calls `names`, each with its name after `call-` as its id.
+priv fn model_calls<S: pipecat.Stage, O: pipecat.flow_control.Observer>(mut r: FlowRunner<S, O, Waiter>, to: (u64, u64, str), names: Vec<str>) {
+    r.deliver(to.0, .HttpHead { op: to.1, status: 200, headers: [] })
+    for i in 0..names.len() {
+        let function = pipecat.context.object_value([("name", s_value(names[i])), ("arguments", s_value("{\"n\": 1}"))])
+        let call = pipecat.context.object_value([("index", std.json.Value.from_u64(i)), ("id", s_value("call-${names[i]}")), ("function", function)])
+        let choice = one_field("delta", one_field("tool_calls", row([call])))
+        r.deliver(to.0, .HttpChunk { op: to.1, data: std.bytes.of_str("data: ${one_field("choices", row([choice])).encode()}\n\n") })
+    }
+    r.deliver(to.0, .HttpChunk { op: to.1, data: std.bytes.of_str("data: [DONE]\n\n") })
+}
+
+/// The contents of the messages in a request, without what the service itself tells the model of its tools.
+priv fn said_to_model(body: str) -> str fails { std.json.Bad } {
+    std.text.join([at(m, "content").as_str() ?? "-" for m in list_of(at(std.json.Value.parse(body)?, "messages")) if !text_at(m, "content").starts_with("ASYNC TOOLS")], ", ")
+}
+
+test "a model moves a flow along, with the application's own functions beside it" {
+    let r = talking_runner(FlowManager.new(ManagerConfig {}))?
+    assert r.initialize(.Some(plain_node("first", ["leave"])))?
+    let one = asked(mut r)
+    std.test.assert_eq_str("messages", said_to_model(one.2)?, "first")
+    assert one.2.contains("\"leave\"")
+    model_calls(mut r, one, ["leave", "weather"])
+    assert r.worker.stage().second.inner.handler.inner.asked == 1
+    std.test.assert_eq_str("seen", std.text.join(r.handler.seen, ", "), "at first, leave({\"n\":1}), at second")
+    assert !r.worker.stage().second.inner.has_function("leave")
+    assert r.worker.stage().second.inner.has_function("weather")
+    // The model first responds to the weather, and then at the new node, with none of the tools of the first.
+    let two = asked(mut r)
+    model_calls(mut r, two, [])
+    let three = asked(mut r)
+    let said = said_to_model(three.2)?
+    assert said.contains("{\"from\":\"leave\"}") && said.contains("\"sunny\"") && said.ends_with("second")
+    assert !three.2.contains("\"tools\"")
+}
+
+priv fn told(id: str) -> pipecat.FrameKind {
+    .FunctionCallContextUpdated(pipecat.FunctionCallContextUpdatedFrame { function_name: "leave", tool_call_id: id.clone() })
+}
+priv fn send_up(mut m: FlowManager, mut h: Waiter, move kind: pipecat.FrameKind) { m.on_upstream(mut h, pipecat.Frame.new(move kind)) }
+
+test "a flow moves once the context has the last result, whichever call's it is" {
+    let m = FlowManager.new(ManagerConfig {})
+    let h = Waiter {}
+    let _ = m.initialize(mut h, .Some(plain_node("first", ["leave"])))?
+    for id in ["a", "b", "c"] { m.start_call(mut h, pipecat.FunctionCall { function_name: "leave", tool_call_id: id.clone(), arguments: no_fields() }) }
+    for id in ["a", "b", "c"] { send_up(mut m, mut h, .FunctionCallResult(pipecat.FunctionCallResultFrame { function_name: "leave", tool_call_id: id.clone() })) }
+    send_up(mut m, mut h, told("a"))
+    assert m.current_node() == .Some("first")
+    // The result of b never got into the context, or c's could not have come before it.
+    send_up(mut m, mut h, told("c"))
+    assert m.current_node() == .Some("second")
+}
+
+test "a flow stays for the calls that were announced and have not begun" {
+    let m = FlowManager.new(ManagerConfig {})
+    let h = Waiter {}
+    let _ = m.initialize(mut h, .Some(plain_node("first", ["leave"])))?
+    let calls = [pipecat.FunctionCall { function_name: "leave", tool_call_id: id.clone() } for id in ["a", "b", "c"]]
+    send_up(mut m, mut h, .FunctionCallsStarted(pipecat.FunctionCallsStartedFrame { function_calls: move calls }))
+    for id in ["a", "b"] {
+        m.start_call(mut h, pipecat.FunctionCall { function_name: "leave", tool_call_id: id.clone(), arguments: no_fields() })
+        send_up(mut m, mut h, .FunctionCallResult(pipecat.FunctionCallResultFrame { function_name: "leave", tool_call_id: id.clone() }))
+        send_up(mut m, mut h, told(id))
+        assert m.current_node() == .Some("first")
+    }
+    send_up(mut m, mut h, .FunctionCallCancel(pipecat.FunctionCallCancelFrame { function_name: "leave", tool_call_id: "c" }))
+    m.start_call(mut h, pipecat.FunctionCall { function_name: "leave", tool_call_id: "d", arguments: no_fields() })
+    send_up(mut m, mut h, .FunctionCallResult(pipecat.FunctionCallResultFrame { function_name: "leave", tool_call_id: "d" }))
+    send_up(mut m, mut h, told("d"))
+    assert m.current_node() == .Some("second")
+}
+
+test "a call the application finishes moves the flow then" {
+    let r = talking_runner(FlowManager.new(ManagerConfig {}))?
+    let _ = r.initialize(.Some(plain_node("first", ["wait"])))?
+    let one = asked(mut r)
+    model_calls(mut r, one, ["wait"])
+    assert r.manager.current_node() == .Some("first") && asked(mut r).1 == 0
+    r.advance(60_000_000_000)
+    r.finish_call("call-wait", .Then { result: .Some(s_value("done")), next: .Node(plain_node("third", [])) })
+    assert r.manager.current_node() == .Some("third")
+    std.test.assert_eq_str("messages", said_to_model(asked(mut r).2)?, "first, \"done\", third")
+}
+
+test "a call that times out leaves the flow where it is" {
+    let r = talking_runner(FlowManager.new(ManagerConfig {}))?
+    let n = plain_node("first", ["wait"])
+    n.functions[0].timeout_secs = .Some(5.0)
+    let _ = r.initialize(.Some(move n))?
+    let one = asked(mut r)
+    model_calls(mut r, one, ["wait"])
+    r.advance(5_000_000_000)
+    r.finish_call("call-wait", .Then { result: .None, next: .Node(plain_node("third", [])) })
+    assert r.manager.current_node() == .Some("first") && !r.manager.is_busy()
+}
+
+test "an interruption cancels a call only when its function says so" {
+    for cancels in [false, true] {
+        let r = talking_runner(FlowManager.new(ManagerConfig {}))?
+        let n = plain_node("first", ["wait"])
+        n.functions[0].cancel_on_interruption = cancels
+        let _ = r.initialize(.Some(move n))?
+        let one = asked(mut r)
+        model_calls(mut r, one, ["wait"])
+        r.queue_frame(pipecat.Frame.new(.Interruption(pipecat.InterruptionFrame {})), .Downstream)
+        r.finish_call("call-wait", .Then { result: .None, next: .Node(plain_node("third", [])) })
+        assert r.manager.current_node() == .Some(if cancels { "first" } else { "third" })
+    }
+}
+
+test "a summary takes the conversation's place, unless it takes too long" {
+    for late in [false, true] {
+        let r = talking_runner(FlowManager.new(ManagerConfig { context_strategy: .ResetWithSummary("Sum up.") }))?
+        // It is asked for at the first node too, for what the context may have in it by then.
+        let first = plain_node("first", ["leave"])
+        first.context_strategy = .Some(.Append)
+        let _ = r.initialize(.Some(move first))?
+        let one = asked(mut r)
+        model_calls(mut r, one, ["leave"])
+        let id: u64 = 0
+        for e in r.take_events() {
+            if e is .Flow { event } && event is .SummaryRequested { id: i, messages, prompt } {
+                id = i
+                assert prompt == "Sum up." && messages.len() == 1 && text_at(messages[0], "content").contains("{\"from\":\"leave\"}")
+            }
+        }
+        assert id != 0 && r.manager.current_node() == .Some("first")
+        if late { r.advance(SUMMARY_TIMEOUT_NS) }
+        r.finish_summary(id, .Some("They left."))
+        assert r.manager.current_node() == .Some("second")
+        let said = said_to_model(asked(mut r).2)?
+        std.test.assert_eq_str("messages", said, if late { "first, {\"from\":\"leave\"}, second" } else { "Here's a summary of the conversation:\nThey left., second" })
+    }
+}
+
+test "a function is registered with its own options, and again when its node changes" {
+    let r = talking_runner(FlowManager.new(ManagerConfig {}))?
+    let direct = FlowFunction.direct("city", "Do a thing.", [pipecat.context.ToolParam { name: "city", kind: .String, description: .Some("A city.") }])
+    direct.cancel_on_interruption = true
+    direct.timeout_secs = .Some(7.0)
+    assert direct.options().cancel_on_interruption && direct.options().timeout_secs == .Some(7.0)
+    assert !named_function("x").options().cancel_on_interruption && named_function("x").options().timeout_secs.is_none()
+    let n = plain_node("first", ["go"])
+    n.functions.push(move direct)
+    let _ = r.initialize(.Some(move n))?
+    assert r.worker.stage().second.inner.has_function("city")
+    // The same name with another handler: the new one runs.
+    let again = plain_node("second", ["go"])
+    again.functions[0].handler = .Some("wait")
+    let _ = r.set_node(move again)?
+    assert !r.worker.stage().second.inner.has_function("city")
+    let one = asked(mut r)
+    model_calls(mut r, one, ["go"])
+    std.test.assert_eq_str("seen", r.handler.seen[r.handler.seen.len() - 1], "wait({\"n\":1})")
+}
+
+test "the frames that change the context are not lost to an interruption" {
+    let m = FlowManager.new(ManagerConfig {})
+    let h = Waiter {}
+    let n = plain_node("first", ["leave"])
+    n.role_message = .Some("Be kind.")
+    let _ = m.initialize(mut h, .Some(move n))?
+    let kept: u64 = 0
+    for f in m.take_frames() {
+        if f.kind is .LLMMessagesAppend(_) | .LLMSetTools(_) {
+            assert !f.meta.interruptible
+            kept += 1
+        }
+    }
+    assert kept == 2
+}

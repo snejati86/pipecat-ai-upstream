@@ -1,0 +1,242 @@
+/// The parts of NVIDIA's Omni service that keep no connection: its content format, the split of its answers, and what of a
+/// context is still to be answered. Ports `nvidia_omni_adapter.py` and the helpers of `services/nvidia/omni/llm.py`.
+namespace pipecat.realtime_more
+
+const TRANSCRIPT_OPEN: str = "<transcript>"
+const TRANSCRIPT_CLOSE: str = "</transcript>"
+const RESPONSE_OPEN: str = "<response>"
+const RESPONSE_CLOSE: str = "</response>"
+const TOOL_IN_PROGRESS: str = "IN_PROGRESS"
+
+/// A context with its audio and video as Omni reads them: `input_audio` parts and `audio/*` files as `audio_url`, and
+/// `video/*` files as `video_url`, all of them data URLs. The context itself keeps its shape. Ports `NvidiaOmniLLMAdapter`.
+pub fn omni_context(context: pipecat.LLMContext) -> pipecat.LLMContext {
+    let out = context.clone()
+    out.messages = [omni_message(m) for m in context.messages]
+    out
+}
+
+priv fn omni_message(m: std.json.Value) -> std.json.Value {
+    let nested = field(m, "message")
+    if str_at(m, "llm").is_some() && nested.is_object() && m.len() == 2 { return pipecat.context.with_field(m, "message", omni_message(nested)) }
+    let content = field(m, "content")
+    if !content.is_array() { return m.clone() }
+    pipecat.context.with_field(m, "content", list([omni_part(p) for p in items(content)]))
+}
+
+/// A content part as Omni reads it. Ports `to_provider_content_parts` for one of them.
+pub fn omni_part(part: std.json.Value) -> std.json.Value {
+    match str_at(part, "type") ?? "" {
+        "input_audio" => {
+            let audio = field(part, "input_audio")
+            let format = str_at(audio, "format") ?? ""
+            media_part("audio_url", "data:audio/${if format.is_empty() { "wav" } else { format }};base64,${str_at(audio, "data") ?? ""}")
+        },
+        "file_base64" => {
+            let file = field(part, "file")
+            // One that lacks something is left for the conversion to complain about.
+            if str_at(file, "filename").is_none() { return part.clone() }
+            omni_file(part, file, "file_data")
+        },
+        "file_url" => {
+            let file = field(part, "file")
+            if !(str_at(file, "url") ?? "").starts_with("data:") { return part.clone() }
+            omni_file(part, file, "url")
+        },
+        _ => part.clone(),
+    }
+}
+
+priv fn omni_file(part: std.json.Value, file: std.json.Value, key: str) -> std.json.Value {
+    let .Some(url) = str_at(file, key) else { return part.clone() }
+    let mime = str_at(file, "mime_type") ?? ""
+    if mime.starts_with("audio/") { return media_part("audio_url", url) }
+    if mime.starts_with("video/") { return media_part("video_url", url) }
+    part.clone()
+}
+
+priv fn media_part(kind: str, url: str) -> std.json.Value { object([("type", text(kind)), (kind.clone(), object([("url", text(url))]))]) }
+
+/// The text of a message's content. Ports `_message_text`.
+fn content_text(content: std.json.Value) -> str {
+    if content is .Str(s) { return s.clone() }
+    std.text.join([str_at(p, "text") ?? "" for p in items(content) if str_at(p, "type") == .Some("text") && !(str_at(p, "text") ?? "").is_empty()], "\n")
+}
+
+fn latest_user_text(context: pipecat.LLMContext) -> str {
+    let i = context.messages.len()
+    while i > 0 {
+        i -= 1
+        if str_at(context.messages[i], "role") == .Some("user") { return pipecat.context.python_strip(content_text(field(context.messages[i], "content"))) }
+    }
+    ""
+}
+
+/// Why a context needs an answer.
+@derive(Copy, Eq, Show) enum CompletionTrigger { User, Tool }
+
+/// Decides which contexts still need an answer. Some arrive after what they record was answered: the user's aggregator writes
+/// a spoken turn once its transcript comes, and a tool's result can be in more than one of them. Ports `_CompletionTracker`.
+@derive(Default) struct CompletionTracker { priv answered_results: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>(), priv unrecorded_transcript: str = "" }
+
+/// Note a spoken turn that is being answered before a context shows it.
+fn CompletionTracker.transcript_reported(mut t: CompletionTracker, transcript: str) { t.unrecorded_transcript = transcript.clone() }
+
+/// Why the context needs an answer, if it does. Only what follows the last assistant message counts. Results wait for tools
+/// that still run.
+fn CompletionTracker.trigger(t: CompletionTracker, context: pipecat.LLMContext) -> Option<CompletionTrigger> {
+    let (new_result, running, user_turn) = (false, false, false)
+    let i = context.messages.len()
+    while i > 0 {
+        i -= 1
+        let m = context.messages[i]
+        match str_at(m, "role") ?? "" {
+            "assistant" => break,
+            "tool" => {
+                let content = field(m, "content")
+                if content == text(TOOL_IN_PROGRESS) { running = true }
+                else if !(t.answered_results.get_view(str_at(m, "tool_call_id") ?? "") is .Some(seen) && pipecat.context.values_equal(seen, content)) { new_result = true }
+            },
+            "user" | "developer" => if pipecat.context.python_truth(field(m, "content")) { user_turn = true },
+            _ => {},
+        }
+    }
+    if new_result && !running { return .Some(.Tool) }
+    if user_turn { .Some(.User) } else { .None }
+}
+
+/// Forget the spoken turn reported last if the context records it. True when that is all that is new in the context.
+fn CompletionTracker.consume_transcript_record(mut t: CompletionTracker, context: pipecat.LLMContext) -> bool {
+    if t.unrecorded_transcript.is_empty() || latest_user_text(context) != t.unrecorded_transcript { return false }
+    t.unrecorded_transcript = ""
+    let last = ""
+    for m in context.messages { if !pipecat.context.is_specific(m) { last = str_at(m, "role") ?? "" } }
+    last == "user"
+}
+
+/// Note the tools' results that an answer to the context answers.
+fn CompletionTracker.mark_answered(mut t: CompletionTracker, context: pipecat.LLMContext) {
+    for m in context.messages {
+        if str_at(m, "role") != .Some("tool") { continue }
+        let content = field(m, "content")
+        if content != text(TOOL_IN_PROGRESS) { let _ = t.answered_results.insert(str_at(m, "tool_call_id") ?? "", move content) }
+    }
+}
+
+@derive(Copy, Eq, Show) priv enum Section { Detecting, Transcript, Between, Response, Passthrough, Done }
+
+/// Splits an answer into what the user said and what to reply, as it streams. One that doesn't open with `<transcript>` is all
+/// reply. Ports `_TranscriptResponseExtractor`.
+struct TranscriptSplitter {
+    priv section: Section = .Detecting,
+    priv buffer: str = "",
+    priv pending: str = "",
+    /// What the user said, once that is known.
+    transcript: Option<str> = .None,
+}
+
+@derive(Copy) priv enum TagMatch { Whole, Partial, No }
+
+priv fn match_tag(t: str, tag: str) -> TagMatch {
+    if t.starts_with(tag) { .Whole } else if t.len() < tag.len() && tag.starts_with(t) { .Partial } else { .No }
+}
+
+/// Without the whitespace it starts with, as Python counts it.
+priv fn lstripped(s: str) -> str {
+    let core = pipecat.context.python_strip(s)
+    if core.is_empty() { return "" }
+    s[std.text.find(s, core) catch { std.NotFound { .. } => 0 }..].clone()
+}
+
+/// Where the last characters start that could belong to `tag`: all but one of its length.
+priv fn undecided_from(s: str, tag: str) -> u64 {
+    let (i, left) = (s.len(), tag.len() - 1)
+    while i > 0 && left > 0 {
+        i -= 1
+        if s.byte(i) & 0xc0 != 0x80 { left -= 1 }
+    }
+    i
+}
+
+priv fn split_off(mut s: str, at: u64) -> str {
+    let head = s[..at].clone()
+    s = s[at..].clone()
+    head
+}
+
+/// Take more of the answer. Returns what of the reply can go on.
+fn TranscriptSplitter.feed(mut x: TranscriptSplitter, more: str) -> str {
+    if x.section == .Done { return "" }
+    x.buffer.push(more)
+    let out = ""
+    while !x.buffer.is_empty() {
+        match x.section {
+            .Detecting | .Between => {
+                let rest = lstripped(x.buffer)
+                let between = x.section == .Between
+                if rest.is_empty() {
+                    if between { x.buffer = "" }
+                    break
+                }
+                let tag = if between { RESPONSE_OPEN } else { TRANSCRIPT_OPEN }
+                match match_tag(rest, tag) {
+                    .Partial => {
+                        if between { x.buffer = move rest }
+                        break
+                    },
+                    .Whole => {
+                        x.buffer = rest[tag.len()..].clone()
+                        x.section = if between { .Response } else { .Transcript }
+                    },
+                    .No => {
+                        x.buffer = move rest
+                        x.section = .Passthrough
+                    },
+                }
+            },
+            .Transcript => {
+                let end: Option<u64> = try std.text.find(x.buffer, TRANSCRIPT_CLOSE)
+                let .Some(i) = end else {
+                    let keep = undecided_from(x.buffer, TRANSCRIPT_CLOSE)
+                    x.pending.push(split_off(mut x.buffer, keep))
+                    break
+                }
+                x.pending.push(split_off(mut x.buffer, i))
+                x.transcript = .Some(pipecat.context.python_strip(x.pending))
+                x.buffer = x.buffer[TRANSCRIPT_CLOSE.len()..].clone()
+                x.section = .Between
+            },
+            .Passthrough => out.push(std.mem.take(mut x.buffer)),
+            .Response | .Done => {
+                let end: Option<u64> = try std.text.find(x.buffer, RESPONSE_CLOSE)
+                if end is .Some(i) {
+                    out.push(x.buffer[..i])
+                    x.buffer = ""
+                    x.section = .Done
+                    break
+                }
+                let keep = undecided_from(x.buffer, RESPONSE_CLOSE)
+                out.push(split_off(mut x.buffer, keep))
+                break
+            },
+        }
+    }
+    out
+}
+
+/// The answer is over. Returns what of the reply was still held back.
+fn TranscriptSplitter.finalize(mut x: TranscriptSplitter) -> str {
+    let rest = std.mem.take(mut x.buffer)
+    match x.section {
+        .Transcript => {
+            // The start of a tag that the stream cut off is no word of the user's.
+            let cut: Option<u64> = try std.text.rfind(rest, "<")
+            if cut is .Some(i) && match_tag(rest[i..].clone(), TRANSCRIPT_CLOSE) is .Partial { rest = rest[..i].clone() }
+            let whole = pipecat.context.python_strip("${x.pending}$rest")
+            if !whole.is_empty() { x.transcript = .Some(move whole) }
+            ""
+        },
+        .Done => "",
+        _ => rest,
+    }
+}

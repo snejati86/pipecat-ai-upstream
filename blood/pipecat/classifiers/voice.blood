@@ -1,0 +1,185 @@
+/// Pipecat Voice Reader: questions about how a clip of speech sounds.
+namespace pipecat.classifiers
+
+pub const VOICE_REPO: str = "pipecat-ai/voice-reader"
+pub const VOICE_REVISION: str = "rc6"
+pub const VOICE_SAMPLE_RATE: u64 = 16000
+/// The most audio the model hears.
+pub const VOICE_WINDOW_SECS: f64 = 8.0
+
+/// Samples in one frame of the model's features.
+priv const VOICE_HOP: u64 = 160
+priv const VOICE_WINDOW: u64 = 128_000
+/// The top of the `speech_rate` scale, in syllables per second.
+priv const MAX_SPEECH_RATE: u64 = 12
+
+/// The questions the voice classifier answers, each named after the output that answers it: the `tone` of voice,
+/// whether a listener would hear the turn as sarcastic (`sarcasm`), hear `laughter` in it or sadness (`sad`), how
+/// activated the voice is (`arousal`), how clearly the speaker is `upset`, and their `speech_rate`.
+pub fn voice_questions() -> Vec<(str, Question)> {
+    let tones: Vec<(str, Option<std.json.Value>)> = [
+        ("positive", .Some(str_json("warm, bright, pleased"))), ("neutral", .None), ("sad", .Some(str_json("low, deflated"))),
+        ("frustrated", .Some(str_json("tense, irritated, clipped"))),
+    ]
+    [
+        ("tone", .Choice(ChoiceQuestion { instructions: str_json("How does the voice sound?"), options: move tones })),
+        ("sarcasm", Question.yes_no("Would a listener hear the turn as sarcastic?")),
+        ("laughter", Question.yes_no("Is there laughter in the turn?")),
+        ("sad", Question.yes_no("Would a listener hear sadness in the turn?")),
+        ("arousal", Question.score("How activated does the voice sound?", ["flat, low energy", "highly animated"])),
+        ("upset", Question.score("How clearly is the speaker upset?", ["not at all", "unmistakably"])),
+        ("speech_rate", Question.score("How fast is the speech, in syllables per second?", ["$rate syllables per second" for rate in 0..MAX_SPEECH_RATE + 1])),
+    ]
+}
+
+/// The network of a Voice Reader release: its features and weights. Upstream computes Whisper's log-mel features of
+/// the window and runs an ONNX model.
+pub trait VoiceNetwork {
+    /// Read the first `frames` frames of 10 ms of an 8 second window at 16 kHz. Returns the values of each output, in
+    /// the configuration's order: one per tone for `tone`, and one for any other.
+    fn run(mut n: Self, window: Vec<f32>, frames: u64) -> Vec<Vec<f64>> fails { ClassifierError }
+}
+
+/// What a release's `config.json` says. Ports the reading of it in `PipecatVoiceReaderModel`.
+@derive(Eq, Show) pub struct VoiceConfig {
+    pub outputs: Vec<str>,
+    pub tones: Vec<str>,
+    /// The `sarcasm` probability from which the release counts a turn as sarcastic. It rarely passes 0.5, so compare
+    /// with this instead of asking `is_yes`.
+    pub sarcasm_threshold: f64,
+    /// The lengths the model reads, in frames, shortest first.
+    pub read_frames: Vec<u64>,
+}
+
+pub fn VoiceConfig.from_json(config: std.json.Value) -> VoiceConfig fails { ClassifierError } {
+    let outputs = config.get("outputs") ?? .Null
+    if !outputs.is_object() { fail ClassifierError { message: "a release before rc4, whose values need calibrating" } }
+    let window = if config.get_view("window_secs") is .Some(w) { python_float(w.to_owned())? } else { VOICE_WINDOW_SECS }
+    if window != VOICE_WINDOW_SECS {
+        fail ClassifierError { message: "the model reads ${pipecat.expressive.python_g(window)}s windows, and its features are computed over ${pipecat.expressive.python_g(VOICE_WINDOW_SECS)}s" }
+    }
+    let names: Vec<str> = []
+    if outputs is .Object { keys, .. } { for i in 0..keys.len() { names.push(keys[i].clone()) } }
+    let sarcasm = outputs.get("sarcasm") ?? (fail ClassifierError { message: "the configuration has no 'sarcasm' output" })
+    let threshold = if sarcasm.get_view("threshold") is .Some(t) { python_float(t.to_owned())? } else { 0.5 }
+    let read_secs = json_f64s(config.get("read_secs") ?? .Null)
+    if read_secs.is_empty() { read_secs.push(VOICE_WINDOW_SECS) }
+    let frames = [std.f64.round_ties_even(s * (VOICE_SAMPLE_RATE / VOICE_HOP).to_f64()).to_u64() for s in read_secs]
+    frames.sort()
+    VoiceConfig { outputs: move names, tones: json_strs(config.get("tones") ?? .Null), sarcasm_threshold: threshold, read_frames: move frames }
+}
+
+/// The clip as the model hears it: the last 8 seconds from the start of the window, without their mean, and silence
+/// after them. Returns the window and how many frames of it to read.
+priv fn voice_window(config: VoiceConfig, pcm: Vec<u8>) -> (Vec<f32>, u64) {
+    let n = pcm.len() / 2
+    let skip = if n > VOICE_WINDOW { n - VOICE_WINDOW } else { 0 }
+    let count = n - skip
+    let window: Vec<f32> = Vec.filled(VOICE_WINDOW, 0.0)
+    let sum = 0.0
+    for i in 0..count {
+        let raw = pcm[2 * (skip + i)].to_i64() + pcm[2 * (skip + i) + 1].to_i64() * 256
+        let x = (if raw >= 32768 { raw - 65536 } else { raw }).to_f64() / 32768.0
+        sum += x
+        window[i] = x.to_f32()
+    }
+    let mean = if count > 0 { sum / count.to_f64() } else { 0.0 }
+    for i in 0..count { window[i] = (window[i].to_f64() - mean).to_f32() }
+    // The shortest length that holds the clip costs the least.
+    let needed = std.num.max((count + VOICE_HOP - 1) / VOICE_HOP, 1)
+    let frames = config.read_frames[config.read_frames.len() - 1]
+    for f in config.read_frames {
+        if needed <= f {
+            frames = f
+            break
+        }
+    }
+    (move window, frames)
+}
+
+/// Answers `voice_questions` about one clip of speech, 0.8 to 8 seconds long. The state isn't read, and any other
+/// question is refused; its own can be asked under any name. Ports `PipecatVoiceClassifier`.
+pub struct VoiceReader<N> {
+    pub network: N,
+    pub config: VoiceConfig,
+    /// The release and variant.
+    pub model_name: str,
+    priv questions: Vec<(str, Question)>,
+}
+
+/// Fails if the release's tones aren't the options of the `tone` question.
+pub fn VoiceReader.new<N: VoiceNetwork>(move network: N, move config: VoiceConfig, model_name: str) -> VoiceReader<N> fails { ClassifierError } {
+    let questions = voice_questions()
+    let options = if questions[0].1 is .Choice(q) { option_names(q) } else { [] }
+    if config.tones != options {
+        fail ClassifierError { message: "the model's tones are ${str_list(config.tones)}, and the tone question's ${str_list(options)}" }
+    }
+    VoiceReader { network: move network, config: move config, model_name: model_name.clone(), questions: move questions }
+}
+
+pub fn VoiceReader.classifier<N: VoiceNetwork>(move m: VoiceReader<N>) -> Classifier<LocalBackend<VoiceReader<N>>> {
+    Classifier.new(LocalBackend<VoiceReader<N>> { model: move m })
+}
+
+priv fn str_list(xs: Vec<str>) -> str { pipecat.context.python_str(pipecat.context.list_value([str_json(x) for x in xs])) }
+
+impl<N: VoiceNetwork> LocalModel for VoiceReader<N> {
+    fn class_name(m: VoiceReader<N>) -> str { "PipecatVoiceClassifier" }
+    fn model(m: VoiceReader<N>) -> Option<str> { .Some(m.model_name.clone()) }
+    fn supports(m: VoiceReader<N>) -> Supports {
+        Supports { audio: .Some(AudioSupport { min_secs: 0.8, max_secs: .Some(VOICE_WINDOW_SECS), sample_rate: .Some(VOICE_SAMPLE_RATE) }) }
+    }
+
+    fn answer(mut m: VoiceReader<N>, name: str, state: std.json.Value, questions: Vec<(str, Question)>, inputs: Vec<Input>) -> Answers fails { ClassifierError } {
+        let at = only_clip(name, inputs)?
+        // Each question's place among the model's own, and among its outputs.
+        let heads: Vec<(u64, u64)> = []
+        for q in questions {
+            let own = own_question(name, "PipecatVoiceClassifier", m.questions, q.1)?
+            let head = m.questions[own].0.clone()
+            let .Some(output) = m.config.outputs.find_index({ o => o == head }) else {
+                fail ClassifierError { message: "$name: the model has no '$head' output" }
+            }
+            heads.push((own, output))
+        }
+        let values: Vec<Vec<f64>> = []
+        if inputs[at] is .Audio(clip) {
+            if clip.audio.len() % 2 != 0 { fail ClassifierError { message: "couldn't read the clip: ValueError('buffer size must be a multiple of element size')" } }
+            let heard = voice_window(m.config, clip.audio)
+            values = m.network.run(heard.0, heard.1) catch { ClassifierError { message } => fail ClassifierError { message: "couldn't read the clip: $message" } }
+        }
+        let items: Vec<(str, Answer)> = []
+        for i in 0..questions.len() {
+            let output = heads[i].1
+            if output >= values.len() || values[output].is_empty() { fail ClassifierError { message: "couldn't read the clip: the model gave too few values" } }
+            items.push((questions[i].0.clone(), voice_answer(m.questions[heads[i].0].1, m.config.tones, values[output])?))
+        }
+        Answers { items: move items }
+    }
+}
+
+priv fn voice_answer(question: Question, tones: Vec<str>, values: Vec<f64>) -> Answer fails { ClassifierError } {
+    match question {
+        .YesNo(_) => .YesNo(YesNoResult { probability: values[0] }),
+        .Score(q) => .Score(scale_answer(q, values[0])),
+        .Choice(_) => {
+            if values.len() != tones.len() { fail ClassifierError { message: "couldn't read the clip: the model gave ${values.len()} tones" } }
+            let best = place_of_largest(values)
+            let probabilities: Vec<(str, f64)> = []
+            for i in 0..tones.len() { probabilities.push((tones[i].clone(), values[i])) }
+            .Choice(ChoiceResult { choice: tones[best].clone(), probabilities: move probabilities, confidence: values[best] })
+        }
+    }
+}
+
+/// A value as a position on the question's scale, between the two levels around it.
+priv fn scale_answer(q: ScoreQuestion, value: f64) -> ScoreResult {
+    let score = std.f64.min(std.f64.max(value, 0.0), q.levels.len().to_f64() - 1.0)
+    let low = score.to_u64()
+    let above = score - low.to_f64()
+    let levels: Vec<ScoreLevel> = []
+    for i in 0..q.levels.len() {
+        levels.push(ScoreLevel { level: q.levels[i].clone(), probability: if i == low { 1.0 - above } else if i == low + 1 { above } else { 0.0 } })
+    }
+    ScoreResult { score, levels: move levels, confidence: std.f64.max(above, 1.0 - above) }
+}

@@ -1,0 +1,529 @@
+/// Ports `test_gemini_live_connection_errors.py`, `test_gemini_live_interaction_status.py`,
+/// `test_gemini_live_system_instruction.py`, `test_gemini_live_user_audio.py`, `test_gemini_live_language.py`, and the
+/// Live API's part of `test_realtime_context_edits.py`, `test_realtime_intermediate_results.py` and
+/// `test_llm_token_usage_live.py`. What only the kernel's time and events can bring about is tested here too.
+namespace pipecat.gemini_live
+
+/// A service in a pipeline, with a provider that accepts connections.
+struct Rig { p: pipecat.Pipeline<pipecat.Node<GeminiLive<Scripted>>>, w: FakeServer = FakeServer {} }
+
+fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad {..} => .Str("bad test input: $text") } }
+
+fn rig_of(move service: GeminiLive<Scripted>) -> Rig {
+    let r = Rig { p: pipecat.Pipeline.new(pipecat.Node.new(move service)) }
+    r.p.set_time(0, 1_798_000_000_000)
+    r
+}
+
+/// A running service, with the model and settings of a JSON object.
+fn started(settings: str) -> Rig { started_with(settings, LiveOptions { name: "live" }) }
+
+fn started_with(settings: str, move options: LiveOptions) -> Rig {
+    let r = rig_of(GeminiLive.new(Endpoint.api_key("key"), Scripted {}, settings_of(parsed(settings)), move options))
+    r.start()
+    r
+}
+
+fn Rig.start(mut r: Rig) {
+    r.p.setup(pipecat.Setup {})
+    r.w.serve(mut r.p)
+    r.p.send_kind(.Start(pipecat.StartFrame { enable_metrics: false }))
+    r.settle()
+    r.w.sent = []
+}
+
+/// Carry out what the service asks for, and forget what it pushed.
+fn Rig.settle(mut r: Rig) {
+    r.w.serve(mut r.p)
+    let _ = r.p.take_down()
+    let _ = r.p.take_up()
+}
+
+/// Do a step of the oracle's language. What the service pushes stays for `down` and `up`.
+fn Rig.step(mut r: Rig, text: str) {
+    let step = parsed(text)
+    if text_under(step, "op") == "finish" { finish_call(mut r.p.stage.inner, step) } else { take_step(step, mut r.w, mut r.p) }
+    r.p.advance(0)
+    r.w.serve(mut r.p)
+}
+
+/// Send a frame of the oracle's kinds.
+fn Rig.send(mut r: Rig, kind: str) { r.step("{\"op\":\"send\",\"frame\":\"$kind\"}") }
+
+/// The server says something.
+fn Rig.say(mut r: Rig, message: str) { r.step("{\"op\":\"say\",\"message\":$message}") }
+
+/// A context with one message of the user's.
+fn Rig.begin(mut r: Rig) {
+    r.step("{\"op\":\"send\",\"frame\":\"context\",\"context\":{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}}")
+    r.settle()
+    r.w.sent = []
+}
+
+fn Rig.down(mut r: Rig) -> str { pipecat.class_names(r.p.take_down()) }
+
+fn Rig.errors(mut r: Rig) -> str {
+    let out: Vec<str> = []
+    for f in r.p.take_up() { if f.kind is .Error(e) { out.push("${category_name(e.category ?? .Unknown)}: ${e.error}") } }
+    std.text.join(out, "; ")
+}
+
+/// What went to the provider since the last call, without the connections' numbers.
+fn Rig.sent(mut r: Rig) -> str {
+    std.text.join([items_of(m)[1].encode() for m in std.mem.take(mut r.w.sent)], " ")
+}
+
+const AUDIO_REPLY: str = "{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"data\":\"AQA=\",\"mimeType\":\"audio/pcm;rate=24000\"}}]}}}"
+const REPLY_ENDS: str = "TTSStoppedFrame LLMFullResponseEndFrame"
+const THINKING: str = "{\"model\":\"models/gemini-3.8-live-extended-thinking\"}"
+const MANUAL: str = "{\"vad\":{\"disabled\":true}}"
+
+fn wants(got: str, want: str) needs { std.test.Asserts } { std.test.assert_eq_str("got", got, want) }
+
+// Connections
+
+test "a session that fails to open is retried, then the service is unusable" {
+    let r = rig_of(GeminiLive.new(Endpoint.api_key("key"), Scripted {}, settings_of(.Null), LiveOptions { name: "live" }))
+    r.w.refusals = [500, 500, 500]
+    r.p.setup(pipecat.Setup {})
+    r.w.serve(mut r.p)
+    assert r.w.ops.len() == 3
+    wants(r.errors(), "SERVER: Max consecutive failures (3) reached, treating as fatal error")
+    assert !r.p.stage.inner.is_usable() && !r.p.stage.inner.is_connected()
+}
+
+test "a handshake that takes too long counts as a failure" {
+    let r = rig_of(GeminiLive.new(Endpoint.api_key("key"), Scripted {}, settings_of(.Null), LiveOptions { name: "live" }))
+    r.p.setup(pipecat.Setup {})
+    assert r.p.deadline() == .Some(10_000_000_000)
+    let _ = r.p.take_io()
+    r.p.advance(10_000_000_000)
+    // The attempt is closed and another made.
+    let io = r.p.take_io()
+    assert io.len() == 2 && io[0].command is .Close { .. } && io[1].command is .WsConnect { .. }
+    wants(std.text.join(r.p.stage.inner.take_warnings(), ";"), "Connection error (failure 1/3): timed out during opening handshake")
+}
+
+test "a service that was not set up connects with the start frame" {
+    let r = rig_of(GeminiLive.new(Endpoint.api_key("key"), Scripted {}, settings_of(.Null), LiveOptions { name: "live" }))
+    r.p.send_kind(.Start(pipecat.StartFrame {}))
+    r.w.serve(mut r.p)
+    assert r.p.stage.inner.is_connected() && r.w.ops.len() == 1
+}
+
+test "a drop in the middle of a reply ends the reply" {
+    let r = started("{}")
+    r.begin()
+    r.say(AUDIO_REPLY)
+    wants(r.down(), "TTSStartedFrame LLMFullResponseStartFrame TTSAudioRawFrame")
+    r.step("{\"op\":\"drop\",\"code\":1011,\"reason\":\"x\"}")
+    wants(r.down(), REPLY_ENDS)
+    assert r.w.ops.len() == 2 && r.p.stage.inner.is_connected()
+}
+
+test "an end frame held for a reply is released when the connection drops, and nothing reconnects" {
+    let r = started("{}")
+    r.begin()
+    r.say(AUDIO_REPLY)
+    let _ = r.p.take_down()
+    r.send("end")
+    wants(r.down(), "")
+    r.step("{\"op\":\"drop\",\"code\":1011,\"reason\":\"x\"}")
+    wants(r.down(), "$REPLY_ENDS EndFrame")
+    assert r.w.ops.len() == 1 && r.p.deadline().is_none()
+}
+
+test "an end frame waits half a minute for the reply" {
+    let r = started("{}")
+    r.begin()
+    r.say(AUDIO_REPLY)
+    let _ = r.p.take_down()
+    r.send("end")
+    r.p.advance(29_900_000_000)
+    wants(r.down(), "")
+    r.p.advance(100_000_000)
+    wants(r.down(), "EndFrame")
+    wants(std.text.join(r.p.stage.inner.take_warnings(), ";"), "EndFrame deferral timed out after 30.0s without receiving turn_complete — releasing EndFrame")
+}
+
+test "a message that cannot be read ends the connection" {
+    for (message, why) in [
+        ("not JSON", "Failed to parse response: 'not JSON'"), ("{\"error\":1}", "None None. {'error': 1}"),
+    ] {
+        let r = started("{}")
+        r.begin()
+        r.p.deliver(1, .WsText { op: r.w.last(), text: message.clone() })
+        r.w.serve(mut r.p)
+        wants(std.text.join(r.p.stage.inner.take_warnings(), ";"), "Connection error (failure 1/3): $why")
+        assert r.w.ops.len() == 2
+    }
+}
+
+test "events of an earlier connection are ignored" {
+    let r = started("{}")
+    r.begin()
+    let first = r.w.last()
+    r.step("{\"op\":\"drop\",\"code\":1011,\"reason\":\"x\"}")
+    r.p.deliver(1, .WsText { op: first, text: AUDIO_REPLY.clone() })
+    r.p.deliver(1, .WsClosed { op: first, code: 1000, reason: "" })
+    wants(r.down(), "")
+    assert r.p.stage.inner.is_connected() && r.w.ops.len() == 2
+}
+
+test "a Vertex AI session reconnects with the latest token" {
+    let r = rig_of(GeminiLive.new(Endpoint.vertex("old", "proj", "us-central1"), Scripted {}, settings_of(.Null), LiveOptions { name: "live" }))
+    r.start()
+    r.p.stage.inner.set_token("new")
+    r.step("{\"op\":\"drop\",\"code\":1011,\"reason\":\"x\"}")
+    assert pipecat.stt.header_value(r.w.asked[0].1, "Authorization") == .Some("Bearer old")
+    assert pipecat.stt.header_value(r.w.asked[1].1, "Authorization") == .Some("Bearer new")
+}
+
+// Interaction status
+
+test "a turn that completes while the model is busy stays open until it is idle" {
+    for idle in ["IDLE", "REQUIRES_ACTION"] {
+        let r = started(THINKING)
+        r.begin()
+        r.say(AUDIO_REPLY)
+        let _ = r.p.take_down()
+        r.say("{\"serverContent\":{\"turnComplete\":true,\"interactionStatus\":\"IN_PROGRESS\"}}")
+        wants(r.down(), "")
+        r.say("{\"serverContent\":{\"interactionStatus\":\"$idle\"}}")
+        wants(r.down(), REPLY_ENDS)
+        r.say("{\"serverContent\":{\"interactionStatus\":\"$idle\"}}")
+        wants(r.down(), "")
+    }
+}
+
+test "a turn that is held goes on while messages come, and ends when they stop" {
+    let r = started(THINKING)
+    r.begin()
+    r.say(AUDIO_REPLY)
+    r.say("{\"serverContent\":{\"turnComplete\":true,\"interactionStatus\":\"IN_PROGRESS\"}}")
+    let _ = r.p.take_down()
+    r.p.advance(20_000_000_000)
+    r.say(AUDIO_REPLY)
+    r.p.advance(20_000_000_000)
+    wants(r.down(), "TTSAudioRawFrame")
+    r.p.advance(10_000_000_000)
+    wants(r.down(), REPLY_ENDS)
+}
+
+test "an interruption discards a held turn" {
+    let r = started(THINKING)
+    r.begin()
+    r.say(AUDIO_REPLY)
+    r.say("{\"serverContent\":{\"turnComplete\":true,\"interactionStatus\":\"IN_PROGRESS\"}}")
+    let _ = r.p.take_down()
+    r.send("interruption")
+    wants(r.down(), "TTSStoppedFrame InterruptionFrame")
+    r.say("{\"serverContent\":{\"interactionStatus\":\"IDLE\"}}")
+    wants(r.down(), "")
+    assert r.p.deadline().is_none()
+}
+
+test "a second completion ends a turn that was held" {
+    for status in ["", ",\"interactionStatus\":\"IDLE\""] {
+        let r = started(THINKING)
+        r.begin()
+        r.say(AUDIO_REPLY)
+        r.say("{\"serverContent\":{\"turnComplete\":true,\"interactionStatus\":\"IN_PROGRESS\"}}")
+        let _ = r.p.take_down()
+        r.say("{\"serverContent\":{\"turnComplete\":true$status}}")
+        wants(r.down(), REPLY_ENDS)
+        assert r.p.deadline().is_none()
+    }
+}
+
+// Instructions and languages
+
+test "the first context reconnects only for another instruction" {
+    let r = started("{\"system_instruction\":\"Be brief.\"}")
+    r.begin()
+    assert r.w.ops.len() == 1
+    let s = started("{\"system_instruction\":\"Be brief.\"}")
+    s.p.stage.inner.append_system_instruction("And kind.")
+    s.step("{\"op\":\"send\",\"frame\":\"context\",\"context\":{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}}")
+    assert s.w.ops.len() == 2
+    assert s.sent().contains("\"systemInstruction\":{\"parts\":[{\"text\":\"Be brief.\\n\\nAnd kind.\"}],\"role\":\"user\"}")
+}
+
+test "a reconnect sends the instruction and conversation as they are by then" {
+    let r = started("{\"system_instruction\":\"Be brief.\"}")
+    r.begin()
+    r.p.send_kind(.LLMContextAssistantTurn(pipecat.LLMContextAssistantTurnFrame { text: "Hello!" }))
+    r.p.send_kind(.LLMContextUserTurn(pipecat.LLMContextUserTurnFrame { text: "guess", speculation: true }))
+    r.p.send_kind(.LLMContextUserTurn(pipecat.LLMContextUserTurnFrame { text: "Bye" }))
+    r.p.send_kind(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: parsed("{\"system_instruction\":\"Be long.\"}") }))
+    r.step("{\"op\":\"drop\",\"code\":1011,\"reason\":\"x\"}")
+    let sent = r.sent()
+    assert sent.contains("Be long.") && !sent.contains("guess")
+    assert sent.contains("{\"client_content\":{\"turns\":[{\"parts\":[{\"text\":\"Hi\"}],\"role\":\"user\"},{\"parts\":[{\"text\":\"Hello!\"}],\"role\":\"model\"},{\"parts\":[{\"text\":\"Bye\"}],\"role\":\"user\"}],\"turnComplete\":false}}")
+}
+
+test "languages become the API's codes, and unknown ones stay" {
+    let r = started("{\"language\":\"es\"}")
+    let s = r.p.stage.inner
+    assert s.settings().text("language") == .Some("es-ES")
+    r.p.send_kind(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: parsed("{\"language\":\"fr\"}") }))
+    assert r.p.stage.inner.settings().text("language") == .Some("fr-FR")
+    r.p.stage.inner.set_language("tlh")
+    assert r.p.stage.inner.settings().text("language") == .Some("tlh")
+}
+
+test "settings for another service are ignored" {
+    let r = started("{}")
+    r.p.send_kind(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: parsed("{\"voice\":\"Puck\"}"), service: .Some("other") }))
+    assert r.p.stage.inner.settings().text("voice") == .Some("Charon")
+}
+
+// The user's audio
+
+fn Rig.hear(mut r: Rig, bytes: u64, value: u8) {
+    r.p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: [value for _ in 0..bytes], sample_rate: 16000, num_channels: 1 }))
+    r.w.serve(mut r.p)
+}
+
+/// How many bytes of audio went to the provider since the last call, for each message.
+fn Rig.audio_sent(mut r: Rig) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in std.mem.take(mut r.w.sent) {
+        let input = value_at(items_of(m)[1], "realtime_input")
+        if given(input, "audio") is .Some(a) { out.push((pipecat.context.base64_decode_loose(text_under(a, "data")) ?? []).len()) }
+    }
+    out
+}
+
+test "without the API's turn detection, audio waits for the turn and what came just before goes first" {
+    let r = started(MANUAL)
+    r.begin()
+    r.hear(20000, 1)
+    r.hear(320, 2)
+    assert r.audio_sent().is_empty()
+    r.send("user_started")
+    wants(items_of(r.w.sent[0])[1].encode(), "{\"realtime_input\":{\"activityStart\":{}}}")
+    // Half a second.
+    assert r.audio_sent() == [16000]
+    r.hear(320, 1)
+    assert r.audio_sent() == [320]
+    r.send("user_stopped")
+    wants(r.sent(), "{\"realtime_input\":{\"activityEnd\":{}}}")
+    r.hear(320, 1)
+    assert r.audio_sent().is_empty()
+}
+
+test "the voice detector's delay sets how much came before, unless an option does" {
+    let r = started(MANUAL)
+    r.begin()
+    r.step("{\"op\":\"send\",\"frame\":\"speech_control\",\"start_secs\":0.2}")
+    r.hear(20000, 1)
+    r.send("user_started")
+    // 0.3 seconds, whatever 0.2 + 0.1 comes to.
+    assert r.audio_sent() == [9600]
+    for secs in [0.1f64, 0.0] {
+        let s = started_with(MANUAL, LiveOptions { name: "live", user_audio_preroll_secs: .Some(secs) })
+        s.begin()
+        s.step("{\"op\":\"send\",\"frame\":\"speech_control\",\"start_secs\":0.2}")
+        s.hear(20000, 1)
+        s.send("user_started")
+        assert s.audio_sent() == (if secs == 0.0 { [] } else { [3200] })
+    }
+}
+
+test "with the API's turn detection, audio goes out at once and turns are not marked" {
+    let r = started("{}")
+    r.hear(320, 1)
+    assert r.audio_sent().is_empty()
+    r.begin()
+    r.hear(320, 1)
+    assert r.audio_sent() == [320]
+    r.send("user_started")
+    r.send("user_stopped")
+    wants(r.sent(), "")
+    r.p.stage.inner.set_audio_input_paused(true)
+    r.hear(320, 1)
+    wants(r.sent(), "")
+}
+
+test "video goes out once a second, unless paused" {
+    let r = started("{}")
+    r.begin()
+    r.send("image")
+    r.send("image")
+    assert r.w.sent.len() == 1
+    r.p.advance(1_000_000_000)
+    r.send("image")
+    assert r.w.sent.len() == 2
+    r.p.stage.inner.set_video_input_paused(true)
+    r.p.advance(1_000_000_000)
+    r.send("image")
+    assert r.w.sent.len() == 2
+}
+
+// Changes to the context
+
+test "nothing is appended before the first context" {
+    let r = started("{}")
+    r.step("{\"op\":\"send\",\"frame\":\"append\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}")
+    wants(r.sent(), "")
+    r.step("{\"op\":\"send\",\"frame\":\"context\",\"context\":{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}}")
+    // It is in the session that the context starts.
+    assert r.sent().contains("{\"parts\":[{\"text\":\"x\"}],\"role\":\"user\"}")
+}
+
+test "appended messages are answered when the aggregator asks, or not after an interruption" {
+    for interrupted in [false, true] {
+        let r = started("{}")
+        r.begin()
+        r.step("{\"op\":\"send\",\"frame\":\"append\",\"messages\":[{\"role\":\"assistant\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"a\"}]}")
+        wants(r.sent(), "{\"client_content\":{\"turns\":[{\"parts\":[{\"text\":\"b\"}],\"role\":\"model\"},{\"parts\":[{\"text\":\"a\"}],\"role\":\"user\"}],\"turnComplete\":false}}")
+        if interrupted { r.send("interruption") }
+        r.step("{\"op\":\"send\",\"frame\":\"context\",\"dir\":\"up\",\"context\":{\"messages\":[]}}")
+        wants(r.sent(), if interrupted { "" } else { "{\"client_content\":{\"turnComplete\":true}} {\"realtime_input\":{\"text\":\" \"}}" })
+    }
+}
+
+// Functions
+
+fn calling(settings: str) -> Rig fails { pipecat.llm.RegisterError } {
+    let service = GeminiLive.new(Endpoint.api_key("key"), Scripted {}, settings_of(parsed(settings)), LiveOptions { name: "live", function_call_timeout_secs: .Some(5.0) })
+    service.register_function("weather", pipecat.llm.FunctionOptions {})?
+    service.register_function("search", pipecat.llm.FunctionOptions { cancel_on_interruption: false })?
+    let r = rig_of(move service)
+    r.start()
+    r.begin()
+    r
+}
+
+fn Rig.call(mut r: Rig, name: str) {
+    r.say("{\"toolCall\":{\"functionCalls\":[{\"id\":\"c1\",\"name\":\"$name\",\"args\":{}}]}}")
+    let _ = r.sent()
+}
+
+test "a call that times out is answered as cancelled, for the model to go on from" {
+    for (name, want) in [
+        ("weather", "{\"id\":\"c1\",\"name\":\"weather\",\"response\":{\"value\":\"CANCELLED\"}}"),
+        ("search", "{\"will_continue\":false,\"scheduling\":\"WHEN_IDLE\",\"id\":\"c1\",\"name\":\"search\",\"response\":{\"value\":\"CANCELLED\",\"scheduling\":\"WHEN_IDLE\"}}"),
+    ] {
+        let r = calling("{}")?
+        r.call(name)
+        assert r.p.stage.inner.running_calls().len() == 1
+        r.p.advance(5_000_000_000)
+        r.w.serve(mut r.p)
+        expect_json(name, parsed(r.sent()), parsed("{\"tool_response\":{\"functionResponses\":[$want]}}"))
+        assert r.p.stage.inner.running_calls().is_empty()
+    }
+}
+
+test "a failed call reports its error as the result" {
+    let r = calling("{}")?
+    r.call("weather")
+    r.p.stage.inner.fail_call("c1", "no signal")
+    r.p.advance(0)
+    r.w.serve(mut r.p)
+    wants(r.sent(), "{\"tool_response\":{\"functionResponses\":[{\"id\":\"c1\",\"name\":\"weather\",\"response\":{\"value\":\"The function `weather` failed and returned no result.\"}}]}}")
+    wants(r.errors(), "APPLICATION: Error executing function call [weather]: no signal")
+}
+
+test "a call waits for a result frame, which is consumed" {
+    let r = calling("{}")?
+    r.call("weather")
+    let _ = r.p.take_down()
+    r.p.send_kind(.DeferredFunctionCallResult(pipecat.DeferredFunctionCallResultFrame { tool_call_id: "c1", result: parsed("{\"temp\":3}") }))
+    r.w.serve(mut r.p)
+    wants(r.down(), "FunctionCallResultFrame")
+    wants(r.sent(), "{\"tool_response\":{\"functionResponses\":[{\"id\":\"c1\",\"name\":\"weather\",\"response\":{\"temp\":3}}]}}")
+}
+
+// Usage
+
+test "token usage counts tools and thoughts, and the audio among them" {
+    let u = token_usage(parsed("{\"promptTokenCount\":100,\"cachedContentTokenCount\":20,\"responseTokenCount\":50,\"toolUsePromptTokenCount\":7,\"thoughtsTokenCount\":5,\"promptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":60},{\"modality\":\"AUDIO\",\"tokenCount\":40}],\"responseTokensDetails\":[{\"modality\":\"AUDIO\",\"tokenCount\":50}]}"))
+    assert u.prompt_tokens == 107 && u.completion_tokens == 55 && u.total_tokens == 162
+    assert u.input_audio_tokens == .Some(40) && u.output_audio_tokens == .Some(50) && u.cache_read_input_tokens == .Some(20)
+}
+
+// Other frames
+
+test "a live service cannot summarise a context" {
+    let r = started("{}")
+    r.p.send_kind(.LLMContextSummaryRequest(pipecat.LLMContextSummaryRequestFrame { request_id: "r1" }))
+    let up = r.p.take_up()
+    let failure = "Error generating context summary: LLM service live does not implement run_inference"
+    assert up.any({ f => f.kind is .Error(e) && e.error == failure })
+    assert up.any({ f => f.kind is .LLMContextSummaryResult(s) && s.request_id == "r1" && s.last_summarized_index == -1 && s.error == .Some(failure.clone()) })
+}
+
+test "a service switcher gets the metadata again" {
+    let r = started("{}")
+    r.p.send_kind(.ServiceSwitcherRequestMetadata(pipecat.ServiceSwitcherRequestMetadataFrame {}))
+    assert r.p.take_up().any({ f => f.kind is .LLMServiceMetadata(m) && m.service_name == "live" && m.kind == .Some("realtime") })
+}
+
+test "a context the API cannot take is reported" {
+    let r = started("{}")
+    r.step("{\"op\":\"send\",\"frame\":\"context\",\"context\":{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://x.example/no-extension\"}}]}]}}")
+    assert r.errors().contains("Failed to determine mime type for file: https://x.example/no-extension")
+}
+
+// Hostile and unusual input
+
+test "token counts that do not fit are capped" {
+    let r = rig_of(GeminiLive.new(Endpoint.api_key("key"), Scripted {}, settings_of(.Null), LiveOptions { name: "live" }))
+    r.p.setup(pipecat.Setup { enable_metrics: true, enable_usage_metrics: true })
+    r.settle()
+    r.begin()
+    let most = "18446744073709551615"
+    r.say("{\"serverContent\":{\"turnComplete\":true},\"usageMetadata\":{\"promptTokenCount\":$most,\"toolUsePromptTokenCount\":2,\"responseTokenCount\":$most,\"thoughtsTokenCount\":3}}")
+    let usage: Vec<pipecat.TokenUsage> = []
+    for f in r.p.take_down() {
+        if f.kind is .Metrics(m) { for d in m.data { if d.value is .LlmUsage { usage: u } { usage.push(u) } } }
+    }
+    assert usage.len() == 1
+    assert usage[0].prompt_tokens == std.u64.MAX && usage[0].completion_tokens == std.u64.MAX && usage[0].total_tokens == std.u64.MAX
+}
+
+test "a microphone with an impossible rate does no harm" {
+    let r = started(MANUAL)
+    r.begin()
+    r.p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: [1u8, 2], sample_rate: std.u64.MAX, num_channels: std.u64.MAX }))
+    wants(r.down(), "InputAudioRawFrame")
+}
+
+test "an unusual data URL is read as upstream reads it" {
+    let adapter = GeminiLiveAdapter.new()
+    for (url, mime) in [("data:image/png;base64,AAEC,AAED", "image/png"), ("data:;base64,AAEC", ""), ("data:a:b;c,AAEC", "a"), ("data:image/png,AAEC", "image/png,AAEC")] {
+        let part = adapter.part(parsed("{\"type\":\"image_url\",\"image_url\":{\"url\":\"$url\"}}"))? ?? .Null
+        wants(value_at(part, "inlineData").encode(), "{\"data\":\"AAEC\",\"mime_type\":\"$mime\"}")
+    }
+}
+
+test "an empty thought signature marks nothing" {
+    let context = pipecat.LLMContext { messages: items_of(parsed("[{\"role\":\"assistant\",\"content\":\"hi\"},{\"llm\":\"gemini-live\",\"message\":{\"type\":\"thought_signature\",\"signature\":\"\",\"bookmark\":{\"text\":\"hi\"}}}]")) }
+    let adapter = GeminiLiveAdapter.new()
+    wants(list(adapter.conversation(context, .None)?.turns).encode(), "[{\"parts\":[{\"text\":\"hi\"}],\"role\":\"model\"}]")
+}
+
+test "a tool's member names may be in any script" {
+    wants(camel("a_élan_b"), "aÉlanB")
+    wants(snake("aÉlan"), "aÉlan")
+}
+
+test "audio without a format is left out, and said so in upstream's words" {
+    let r = started("{}")
+    r.begin()
+    let _ = r.p.stage.inner.take_warnings()
+    r.say("{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"data\":\"AQA=\"}}]}}}")
+    wants(r.down(), "")
+    wants(std.text.join(r.p.stage.inner.take_warnings(), ";"), "Unrecognized server_content format None")
+}
+
+test "a cancelled pipeline drops its calls, and one that ends does not" {
+    for (cancels, left) in [(true, 0u64), (false, 1)] {
+        let r = calling("{}")?
+        r.call("weather")
+        r.p.send_kind(if cancels { .Cancel(pipecat.CancelFrame {}) } else { .End(pipecat.EndFrame {}) })
+        std.test.assert_eq_str("cancels $cancels", "${r.p.stage.inner.running_calls().len()}", "$left")
+    }
+}

@@ -1,0 +1,724 @@
+/// The assistant half: replies, function calls and context edits.
+namespace pipecat.aggregators
+
+/// Marks the frame that closes an interrupted turn. Upstream has a frame class of its own for it.
+priv const INTERRUPTED_MARK: str = "assistant_turn_interrupted"
+
+/// A function call the LLM made and nothing has settled yet.
+priv struct CallInProgress {
+    /// `.None` when the call was announced and its in-progress frame hasn't arrived.
+    frame: Option<pipecat.FunctionCallInProgressFrame>,
+    /// The calls of one response. Its last one to settle runs the LLM.
+    group_id: Option<str>,
+}
+
+/// What a text frame holds for the context, whatever its class.
+priv struct ReplyText {
+    text: str,
+    append_to_context: bool,
+    spaced: bool,
+    item_id: Option<str>,
+    speaker: Option<pipecat.Speaker>,
+}
+
+/// Collects what the bot said and what its function calls returned in the context, and has the LLM run when a result
+/// or an edit needs an answer. Ports `LLMAssistantAggregator`.
+///
+/// Put it into a `Pair` with the user half, or on its own into an `AssistantNode`, which lets several queued results
+/// share one run. Set `record_events` to collect events for `take_events`.
+pub struct LLMAssistantAggregator {
+    pub conversation: Conversation,
+    pub record_events: bool,
+    /// Queued frames that will run the LLM if a run is still owed when they are handled. `AssistantNode` counts them.
+    priv queued_edits: u64,
+    /// Whether an `AssistantNode` runs this, and what it then queues: the frame that closes an interrupted turn.
+    priv has_node: bool,
+    priv close_due: bool,
+    priv announce_tools: bool,
+    priv summarizer: pipecat.context.Summarizer,
+    /// `.None` follows the LLM service's metadata.
+    priv realtime_mode: Option<bool>,
+    priv kind: LLMServiceKind,
+    priv expressive: bool,
+    /// A tagger after the LLM writes the replies' expression tags, and the LLM knows nothing of them.
+    priv tagged_after_llm: bool,
+    priv parts: Vec<pipecat.text.TextPart>,
+    priv item_ids: Vec<str>,
+    /// Whose words were added last, where a TTS service voices several speakers.
+    priv speaker: Option<pipecat.Speaker>,
+    priv calls: Map<str, CallInProgress>,
+    /// Cancels that overtook their call's in-progress frame.
+    priv early_cancels: Map<str, pipecat.FunctionCallCancelFrame>,
+    /// Images fetched for calls that haven't returned.
+    priv images: Map<str, pipecat.UserImageRawFrame>,
+    /// Turn-completion markers seen, which transcripts leave out.
+    priv markers: Vec<str>,
+    priv user_speaking: bool,
+    priv bot_speaking: bool,
+    /// A run that waits for the bot to stop speaking.
+    priv run_after_speech: bool,
+    /// A run that was asked for and hasn't happened. The next result or edit handled with the way clear makes it.
+    priv run_owed: bool,
+    /// When the open turn started, or "".
+    priv turn_started_at: str,
+    priv turn_interrupted: bool,
+    /// The provider the open thought goes into the context for.
+    priv thought_llm: Option<str>,
+    priv thought: Vec<pipecat.text.TextPart>,
+    priv thought_started_at: str,
+    priv events: Vec<AssistantAggregatorEvent>,
+}
+
+/// An aggregator that continues `context`.
+pub fn LLMAssistantAggregator.new(move context: pipecat.LLMContext, params: LLMAssistantAggregatorParams) -> LLMAssistantAggregator fails { pipecat.context.ConfigError } {
+    LLMAssistantAggregator.with_mode(move context, params, .None)?
+}
+
+fn LLMAssistantAggregator.with_mode(move context: pipecat.LLMContext, params: LLMAssistantAggregatorParams, realtime_mode: Option<bool>) -> LLMAssistantAggregator fails { pipecat.context.ConfigError } {
+    let config = params.auto_context_summarization_config.clone()
+    let summarizer = pipecat.context.Summarizer.new(move config, params.enable_auto_context_summarization)?
+    LLMAssistantAggregator {
+        conversation: Conversation.new(move context), record_events: false, queued_edits: 0, has_node: false, close_due: false,
+        announce_tools: params.add_tool_change_messages, summarizer: move summarizer, realtime_mode,
+        kind: if realtime_mode == .Some(true) { .Realtime } else { .Cascade }, expressive: false, tagged_after_llm: false,
+        parts: [], item_ids: [], speaker: .None, calls: Map.new(), early_cancels: Map.new(), images: Map.new(), markers: [],
+        user_speaking: false, bot_speaking: false, run_after_speech: false, run_owed: false, turn_started_at: "",
+        turn_interrupted: false, thought_llm: .None, thought: [], thought_started_at: "", events: [],
+    }
+}
+
+/// Take the events since the last call, in order.
+pub fn LLMAssistantAggregator.take_events(mut a: LLMAssistantAggregator) -> Vec<AssistantAggregatorEvent> { std.mem.take(mut a.events) }
+
+pub fn LLMAssistantAggregator.has_function_calls_in_progress(a: LLMAssistantAggregator) -> bool { !a.calls.is_empty() }
+
+/// Whether a call is in flight whose result the model waits for: one that an interruption cancels, or one that was
+/// announced and hasn't started. An asynchronous call has a placeholder in the context, and the model runs on.
+pub fn LLMAssistantAggregator.has_synchronous_function_calls_in_progress(a: LLMAssistantAggregator) -> bool {
+    a.calls.values().any({ c => if c.frame is .Some(f) { f.cancel_on_interruption } else { true } })
+}
+
+priv fn LLMAssistantAggregator.record(mut a: LLMAssistantAggregator, move event: AssistantAggregatorEvent) {
+    if a.record_events { a.events.push(move event) }
+}
+
+/// Forget the text and the thought collected so far.
+priv fn LLMAssistantAggregator.reset(mut a: LLMAssistantAggregator) {
+    a.parts = []
+    a.item_ids = []
+    a.speaker = .None
+    a.thought_llm = .None
+    a.thought = []
+}
+
+// The context
+
+/// Push the context. Upstream, it runs the LLM, which settles the runs that wait.
+priv fn LLMAssistantAggregator.push_context(mut a: LLMAssistantAggregator, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    ctx.push(a.conversation.frame(), dir)
+    if dir == .Upstream {
+        a.run_after_speech = false
+        a.run_owed = false
+    }
+}
+
+/// Write the text collected so far to the context, in the middle of a turn or at its end. Returns it. Ports
+/// `_add_aggregation_to_context`.
+priv fn LLMAssistantAggregator.write_text(mut a: LLMAssistantAggregator, mut ctx: pipecat.Ctx) -> str {
+    if a.parts.is_empty() { return "" }
+    let text = pipecat.text.concatenate_aggregated_text(a.parts.view_of())
+    let item_ids = std.mem.take(mut a.item_ids)
+    a.reset()
+    if a.expressive && a.tagged_after_llm {
+        text = pipecat.expressive.strip_expression_tags(text)
+        if text.is_empty() { return "" }
+    }
+    let message = pipecat.context.text_message("assistant", text)
+    a.conversation.context.messages.push(message.clone())
+    if !item_ids.is_empty() {
+        ctx.push(a.conversation.frame_of(.LLMContextRealtimeMessageWritten(pipecat.LLMContextRealtimeMessageWrittenFrame {
+            message: move message, provider_item_ids: move item_ids,
+        })), .Upstream)
+    }
+    text
+}
+
+/// Show those downstream the context as it is, with the time.
+priv fn LLMAssistantAggregator.push_written(mut a: LLMAssistantAggregator, mut ctx: pipecat.Ctx) {
+    a.push_context(.Downstream, mut ctx)
+    ctx.down(.LLMContextAssistantTimestamp(pipecat.LLMContextAssistantTimestampFrame { timestamp: pipecat.stt.iso_time(ctx) }))
+}
+
+/// Have the LLM run for a result or an edit, unless more of them are queued, which then share the run, or the bot is
+/// speaking. Ports `_maybe_push_context`.
+priv fn LLMAssistantAggregator.run_or_wait(mut a: LLMAssistantAggregator, mut ctx: pipecat.Ctx) {
+    if a.queued_edits > 0 { return }
+    if a.bot_speaking { a.run_after_speech = true } else { a.push_context(.Upstream, mut ctx) }
+}
+
+/// Make the run that `run_llm` or something before it asked for, once the user is done talking. Ports
+/// `_push_context_when_its_turn`.
+priv fn LLMAssistantAggregator.run_when_due(mut a: LLMAssistantAggregator, run_llm: bool, mut ctx: pipecat.Ctx) {
+    if run_llm { a.run_owed = true }
+    if a.run_owed && !a.user_speaking { a.run_or_wait(mut ctx) }
+}
+
+/// Apply the patch a realtime service put on an edit it has handled. False if there is none.
+priv fn LLMAssistantAggregator.apply_patch(mut a: LLMAssistantAggregator, name: str, patch: std.json.Value) -> bool {
+    if pipecat.context.RealtimePatch.from_json(patch) is .Some(p) {
+        a.conversation.patches.apply(p, mut a.conversation.context)
+        return true
+    }
+    if a.kind.keeps_own_conversation_history() {
+        a.record(.Warning("$name changes the context only: it carries no patch from the realtime LLM service. Either it didn't pass through the service, so the model still has the earlier messages, or the service doesn't handle context edits."))
+    }
+    false
+}
+
+priv fn LLMAssistantAggregator.edit(mut a: LLMAssistantAggregator, frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+    let before = a.conversation.pending_tool_call_ids()
+    let run_llm: Option<bool> = .None
+    match frame.kind {
+        .LLMMessagesAppend(f) => {
+            if !a.apply_patch(frame.name(), f.realtime_patch) { a.conversation.context.messages.append_cloned(f.messages) }
+            run_llm = f.run_llm
+        }
+        .LLMMessagesUpdate(f) => {
+            if !a.apply_patch(frame.name(), f.realtime_patch) { a.conversation.context.messages = f.messages.clone() }
+            run_llm = f.run_llm
+        }
+        .LLMMessagesTransform(f) => {
+            if !a.apply_patch(frame.name(), f.realtime_patch) { pipecat.context.transform_messages(mut a.conversation.context, f.transform) }
+            run_llm = f.run_llm
+        }
+        _ => {}
+    }
+    if !(frame.kind is .LLMMessagesAppend(_)) { a.conversation.cancel_removed_calls(before, .Upstream, mut ctx) }
+    a.run_when_due(run_llm == .Some(true), mut ctx)
+}
+
+// Turns
+
+priv fn LLMAssistantAggregator.start_turn(mut a: LLMAssistantAggregator, ctx: pipecat.Ctx) {
+    a.turn_started_at = pipecat.stt.iso_time(ctx)
+    a.record(.TurnStarted)
+}
+
+/// Close the open turn, if one is: write its text and report it. Ports `_trigger_assistant_turn_stopped`.
+priv fn LLMAssistantAggregator.stop_turn(mut a: LLMAssistantAggregator, interrupted: bool, mut ctx: pipecat.Ctx) {
+    if a.turn_started_at.is_empty() { return }
+    let cut = std.mem.replace(mut a.turn_interrupted, false) || interrupted
+    let text = a.write_text(mut ctx)
+    if !text.is_empty() {
+        a.push_written(mut ctx)
+        text = a.without_markers(text)
+    }
+    // The context keeps the expression tags the LLM wrote; the transcript is the words.
+    if a.expressive { text = pipecat.expressive.strip_expression_tags(text) }
+    let timestamp = std.mem.take(mut a.turn_started_at)
+    a.record(.TurnStopped { content: text.clone(), interrupted: cut, timestamp: timestamp.clone() })
+    if !text.is_empty() {
+        ctx.broadcast(.LLMContextAssistantTurn(pipecat.LLMContextAssistantTurnFrame { text: move text, timestamp: move timestamp }))
+    }
+}
+
+priv fn LLMAssistantAggregator.without_markers(a: LLMAssistantAggregator, text: str) -> str {
+    let out = text.clone()
+    let found = false
+    for m in a.markers {
+        if out.contains(m) {
+            out = std.text.replace(out, m, "")
+            found = true
+        }
+    }
+    if found { pipecat.text.strip(out).to_owned() } else { out }
+}
+
+priv fn LLMAssistantAggregator.on_interruption(mut a: LLMAssistantAggregator, mut ctx: pipecat.Ctx) {
+    // Whatever waits belongs to the response cut off here, and the user's new turn brings a run of its own.
+    a.run_after_speech = false
+    a.run_owed = false
+    if a.turn_started_at.is_empty() {
+        a.reset()
+        return
+    }
+    // This overtook text the user has already heard. Close the turn behind that text instead of now.
+    a.turn_interrupted = true
+    if a.has_node { a.close_due = true } else { ctx.queue_frame(closing_frame(), .Downstream) }
+}
+
+priv fn closing_frame() -> pipecat.Frame {
+    let close = pipecat.Frame.new(.LLMAssistantPushAggregation(pipecat.LLMAssistantPushAggregationFrame {}))
+    close.meta.metadata = pipecat.context.object_value([(INTERRUPTED_MARK, .Bool(true))])
+    close
+}
+
+/// Close the interrupted turn, unless its own end, waiting in the queue too, already has.
+priv fn LLMAssistantAggregator.close_interrupted(mut a: LLMAssistantAggregator, mut ctx: pipecat.Ctx) {
+    if !a.turn_interrupted { return }
+    a.stop_turn(true, mut ctx)
+    a.reset()
+}
+
+// Text
+
+priv fn reply_text(frame: pipecat.Frame) -> Option<ReplyText> {
+    match frame.kind {
+        .Text(f) => .Some(ReplyText { text: f.text.clone(), append_to_context: f.append_to_context, spaced: f.includes_inter_frame_spaces, item_id: f.llm_provider_item_id.clone(), speaker: .None }),
+        .LLMText(f) => .Some(ReplyText { text: f.text.clone(), append_to_context: f.append_to_context, spaced: f.includes_inter_frame_spaces, item_id: f.llm_provider_item_id.clone(), speaker: .None }),
+        .VisionText(f) => .Some(ReplyText { text: f.text.clone(), append_to_context: f.append_to_context, spaced: f.includes_inter_frame_spaces, item_id: f.llm_provider_item_id.clone(), speaker: .None }),
+        .InputTextRaw(f) => .Some(ReplyText { text: f.text.clone(), append_to_context: f.append_to_context, spaced: f.includes_inter_frame_spaces, item_id: f.llm_provider_item_id.clone(), speaker: .None }),
+        .AggregatedText(f) => .Some(ReplyText { text: as_written(f.raw_text, f.text), append_to_context: f.append_to_context, spaced: f.includes_inter_frame_spaces, item_id: f.llm_provider_item_id.clone(), speaker: f.speaker.clone() }),
+        .TTSText(f) => .Some(ReplyText { text: as_written(f.raw_text, f.text), append_to_context: f.append_to_context, spaced: f.includes_inter_frame_spaces, item_id: f.llm_provider_item_id.clone(), speaker: f.speaker.clone() }),
+        _ => .None,
+    }
+}
+
+/// The text as the LLM wrote it, tags included.
+priv fn as_written(raw: Option<str>, text: str) -> str {
+    match raw { .Some(r) if !r.is_empty() => r.clone(), _ => text.clone() }
+}
+
+priv fn LLMAssistantAggregator.on_text(mut a: LLMAssistantAggregator, frame: pipecat.Frame, ctx: pipecat.Ctx) {
+    // Reported once, by the segment about to be spoken.
+    if frame.kind is .AggregatedText(f) && f.text_type == pipecat.text.TEXT_TYPE_BACKCHANNEL && f.will_be_spoken {
+        a.record(.Backchannel { content: f.text.clone(), timestamp: pipecat.stt.iso_time(ctx) })
+    }
+    let .Some(r) = reply_text(frame) else { return }
+    if !r.append_to_context || r.text.is_empty() { return }
+    let text = r.text.clone()
+    // The TTS service took the speakers' tags out. Put one back where the speaker changes, so the LLM reads who spoke.
+    if r.speaker is .Some(s) && a.speaker != .Some(s.clone()) {
+        text = "<s${pipecat.text.speaker_index(s)}>$text"
+        a.speaker = .Some(s.clone())
+    }
+    a.parts.push(pipecat.text.TextPart { text: move text, includes_inter_part_spaces: r.spaced })
+    add_item(mut a.item_ids, r.item_id)
+}
+
+priv fn LLMAssistantAggregator.on_marker(mut a: LLMAssistantAggregator, f: pipecat.LLMMarkerFrame, mut ctx: pipecat.Ctx) {
+    if !a.markers.contains(f.marker) { a.markers.push(f.marker.clone()) }
+    if f.append_to_context_immediately {
+        // The marker is the whole reply, as when the user's turn was found incomplete.
+        a.conversation.context.messages.push(pipecat.context.text_message("assistant", f.marker))
+        a.push_written(mut ctx)
+    } else {
+        a.parts.push(pipecat.text.TextPart { text: f.marker.clone(), includes_inter_part_spaces: false })
+    }
+}
+
+priv fn LLMAssistantAggregator.on_thought_end(mut a: LLMAssistantAggregator, f: pipecat.LLMThoughtEndFrame) {
+    let text = pipecat.text.concatenate_aggregated_text(a.thought.view_of())
+    if a.thought_llm is .Some(llm) {
+        a.conversation.context.messages.push(pipecat.context.specific_message(llm, pipecat.context.object_value([
+            ("type", .Str("thought")), ("text", pipecat.context.str_value(text)), ("signature", f.signature.clone()),
+        ])))
+    }
+    a.thought_llm = .None
+    a.thought = []
+    a.record(.Thought { content: move text, timestamp: a.thought_started_at.clone() })
+}
+
+// Function calls
+
+/// Whether another call of the group is still running. One that a context edit removed settles without a run, so
+/// nothing waits for it. Ports `_has_pending_siblings`.
+priv fn LLMAssistantAggregator.has_pending_siblings(a: LLMAssistantAggregator, group_id: str, tool_call_id: str) -> bool {
+    let pending = a.conversation.pending_tool_call_ids()
+    let found = false
+    a.calls.for_each { id, call =>
+        if id != tool_call_id && call.group_id == .Some(group_id.clone()) && (call.frame.is_none() || pending.contains(id)) { found = true }
+    }
+    found
+}
+
+/// Stop tracking a call whose tool message a context edit removed. False if it is still there.
+priv fn LLMAssistantAggregator.forget_if_removed(mut a: LLMAssistantAggregator, tool_call_id: str) -> bool {
+    if a.conversation.pending_tool_call_ids().contains(tool_call_id) { return false }
+    let _ = a.calls.remove(tool_call_id)
+    true
+}
+
+/// Put a call's result into its tool message.
+priv fn LLMAssistantAggregator.settle_in_place(mut a: LLMAssistantAggregator, tool_call_id: str, content: str) {
+    for i in 0..a.conversation.context.messages.len() {
+        let m = a.conversation.context.messages[i].clone()
+        if pipecat.context.is_specific(m) || !pipecat.context.field_is(m, "role", "tool") { continue }
+        if tool_call_id.is_empty() || !pipecat.context.field_is(m, "tool_call_id", tool_call_id) { continue }
+        a.conversation.context.messages[i] = pipecat.context.with_field(m, "content", pipecat.context.str_value(content))
+    }
+}
+
+/// Whether an asynchronous call's result comes too late for its tool message, because the conversation moved on: the
+/// user, new instructions or the call itself said something after the placeholder. Ports `_is_deferred`.
+priv fn LLMAssistantAggregator.is_deferred(a: LLMAssistantAggregator, call: pipecat.FunctionCallInProgressFrame) -> bool {
+    if call.cancel_on_interruption { return false }
+    let seen = false
+    for m in a.conversation.context.messages {
+        if pipecat.context.is_specific(m) { continue }
+        let is_tool = pipecat.context.field_is(m, "role", "tool")
+        if !seen {
+            seen = is_tool && pipecat.context.field_is(m, "tool_call_id", call.tool_call_id)
+            continue
+        }
+        if is_tool || pipecat.context.field_is(m, "role", "assistant") { continue }
+        // Another call's update or result doesn't count.
+        if pipecat.context.parse_async_message(m) is .Some(p) && p.tool_call_id != call.tool_call_id { continue }
+        return true
+    }
+    !seen
+}
+
+priv fn LLMAssistantAggregator.on_call_started(mut a: LLMAssistantAggregator, f: pipecat.FunctionCallInProgressFrame, mut ctx: pipecat.Ctx) {
+    let id = f.tool_call_id.clone()
+    let arguments = if f.arguments is .Null { "{}" } else { pipecat.context.json_dumps(f.arguments, false) }
+    a.conversation.context.messages.push(pipecat.context.tool_call_message(id, f.function_name, arguments))
+    a.conversation.context.messages.push(if f.cancel_on_interruption {
+        pipecat.context.tool_message(id, "IN_PROGRESS")
+    } else {
+        pipecat.context.async_started_message(id)
+    })
+    a.calls.insert(id.clone(), CallInProgress { frame: .Some(f.clone()), group_id: f.group_id.clone() })
+    if move a.early_cancels.remove(id) is .Some(cancel) { a.on_call_cancelled(cancel, mut ctx) }
+}
+
+priv fn LLMAssistantAggregator.on_result(mut a: LLMAssistantAggregator, f: pipecat.FunctionCallResultFrame, mut ctx: pipecat.Ctx) {
+    let id = f.tool_call_id.clone()
+    let label = "${f.function_name}:$id"
+    let .Some(known) = a.calls.get_cloned(id) else {
+        a.record(.Warning("The result of [$label] is for a call that is not running"))
+        return
+    }
+    let .Some(call) = known.frame else {
+        a.record(.Warning("The result of [$label] is for a call that is not in progress"))
+        return
+    }
+    if call.function_name != f.function_name {
+        a.record(.Warning("The result of [$label] doesn't match the call in progress [${call.function_name}], ignoring it"))
+        return
+    }
+    if a.forget_if_removed(id) {
+        // A run owed to an earlier frame may have waited for this result.
+        a.run_when_due(false, mut ctx)
+        return
+    }
+    let properties = f.properties ?? pipecat.FunctionCallResultProperties {}
+    if properties.is_final {
+        let deferred = a.is_deferred(call)
+        let _ = a.calls.remove(id)
+        let result = if f.result is .Null { "COMPLETED" } else { pipecat.context.json_dumps(f.result, false) }
+        if deferred {
+            a.conversation.context.messages.push(pipecat.context.async_final_message(id, result))
+        } else {
+            a.settle_in_place(id, result)
+        }
+    } else if f.result is .Null {
+        a.record(.Warning("[$label] gave an intermediate result without a result"))
+    } else {
+        a.conversation.context.messages.push(pipecat.context.async_intermediate_message(id, pipecat.context.json_dumps(f.result, false)))
+    }
+
+    let run_llm = false
+    if move a.images.remove(id) is .Some(image) {
+        run_llm = a.append_image(image) catch {
+            pipecat.context.ImageError { reason } => {
+                fail_frame(reason, mut ctx)
+                return
+            }
+        }
+    }
+    // Any result but none at all needs an answer, unless told otherwise. A tool that spoke its answer returns none.
+    if !(f.result is .Null) {
+        run_llm = if properties.run_llm is .Some(on) {
+            on
+        } else if f.run_llm is .Some(on) {
+            on
+        } else if call.group_id is .Some(group) && !group.is_empty() {
+            !a.has_pending_siblings(group, id)
+        } else {
+            true
+        }
+    }
+    a.run_when_due(run_llm, mut ctx)
+    if properties.report_context_update {
+        ctx.up(.FunctionCallContextUpdated(pipecat.FunctionCallContextUpdatedFrame { function_name: f.function_name.clone(), tool_call_id: id.clone() }))
+    }
+    a.record(.FunctionResultRecorded { function_name: f.function_name.clone(), tool_call_id: move id })
+}
+
+priv fn LLMAssistantAggregator.on_call_cancelled(mut a: LLMAssistantAggregator, f: pipecat.FunctionCallCancelFrame, mut ctx: pipecat.Ctx) {
+    let id = f.tool_call_id.clone()
+    let .Some(known) = a.calls.get_cloned(id) else { return }
+    let .Some(call) = known.frame else {
+        // The in-progress frame may be waiting behind speech. It always arrives, and the cancel is settled then.
+        a.early_cancels.insert(move id, f.clone())
+        return
+    }
+    if a.forget_if_removed(id) { return }
+    if call.cancel_on_interruption {
+        a.settle_in_place(id, "CANCELLED")
+    } else {
+        a.conversation.context.messages.push(pipecat.context.async_cancelled_message(id))
+    }
+    let _ = a.calls.remove(id)
+    if !f.run_llm || a.user_speaking { return }
+    // The sibling that settles last runs the LLM, with this cancellation in the context.
+    if call.group_id is .Some(group) && !group.is_empty() && a.has_pending_siblings(group, id) { return }
+    a.run_owed = true
+    a.run_or_wait(mut ctx)
+}
+
+// Images and files
+
+/// What upstream's processor reports when handling a frame raises.
+priv fn fail_frame(reason: str, mut ctx: pipecat.Ctx) { ctx.push_error("Error processing frame: $reason", .Unknown) }
+
+/// Upstream asserts that an image has a format, so the reason is empty.
+priv fn no_format() -> pipecat.context.ImageError { pipecat.context.ImageError { reason: "" } }
+
+/// Add an image to the context if it is meant for it. False if not.
+priv fn LLMAssistantAggregator.append_image(mut a: LLMAssistantAggregator, f: pipecat.UserImageRawFrame) -> bool fails { pipecat.context.ImageError } {
+    if f.append_to_context != .Some(true) { return false }
+    if f.format.is_none() { fail no_format() }
+    let picture = pipecat.ImageData { image: f.image.clone(), size: f.size, format: f.format.clone() }
+    a.conversation.context.messages.push(pipecat.context.image_message(picture, pipecat.context.MessageOptions { text: f.text.clone() })?)
+    true
+}
+
+priv fn LLMAssistantAggregator.on_user_image(mut a: LLMAssistantAggregator, f: pipecat.UserImageRawFrame, mut ctx: pipecat.Ctx) {
+    if f.request is .Some(id) && !id.is_empty() && a.calls.contains(id) {
+        // The call can complete now, and the image goes into the context with its result.
+        a.images.insert(id.clone(), f.clone())
+        ctx.up(.DeferredFunctionCallResult(pipecat.DeferredFunctionCallResultFrame { tool_call_id: id.clone() }))
+        return
+    }
+    // Text said before the image goes ahead of it. The turn stays open.
+    let _ = a.write_text(mut ctx)
+    let appended = a.append_image(f) catch {
+        pipecat.context.ImageError { reason } => {
+            fail_frame(reason, mut ctx)
+            return
+        }
+    }
+    if appended && f.run_llm != .Some(false) { a.push_context(.Upstream, mut ctx) }
+}
+
+priv fn LLMAssistantAggregator.on_user_file(mut a: LLMAssistantAggregator, f: pipecat.UserFileRawFrame, mut ctx: pipecat.Ctx) {
+    if f.append_to_context != .Some(true) { return }
+    // A file before a later assistant message could not be taken out again if the provider rejects it.
+    let _ = a.write_text(mut ctx)
+    a.conversation.context.messages.push(pipecat.context.file_message(f.type, f.format, f.file, pipecat.context.MessageOptions {
+        text: .Some(f.text.clone()), name: f.filename.clone(),
+    }))
+    if f.run_llm != .Some(false) { a.push_context(.Upstream, mut ctx) }
+}
+
+priv fn LLMAssistantAggregator.on_assistant_image(mut a: LLMAssistantAggregator, f: pipecat.AssistantImageRawFrame, mut ctx: pipecat.Ctx) {
+    let picture = pipecat.ImageData { image: f.image.clone(), size: f.size, format: f.format.clone() }
+    if f.original_data is .Some(data) && !data.is_empty() && f.original_mime_type is .Some(mime) && !mime.is_empty() {
+        picture.image = data.clone()
+        picture.format = .Some(mime.clone())
+    } else if f.format.is_none() {
+        fail_frame(no_format().reason, mut ctx)
+        return
+    }
+    let message = pipecat.context.image_message(picture, pipecat.context.MessageOptions { role: "assistant" }) catch {
+        pipecat.context.ImageError { reason } => {
+            fail_frame(reason, mut ctx)
+            return
+        }
+    }
+    a.conversation.context.messages.push(move message)
+}
+
+// Frames
+
+/// Whether the user half that writes the user's messages is missing, which it must not be with a service that hears
+/// the user itself. Reports it if so. Ports `_require_paired_user_aggregator`.
+priv fn LLMAssistantAggregator.lacks_user_half(a: LLMAssistantAggregator, mut ctx: pipecat.Ctx) -> bool {
+    if !a.kind.user_transcript_can_arrive_after_turn_end() || a.conversation.paired { return false }
+    fail_frame("this assistant aggregator writes the user message when the assistant response starts, and has no paired user aggregator to write it. Build both with LLMContextAggregatorPair.", mut ctx)
+    true
+}
+
+/// Whether the frame goes on, or `.None` if handling it failed.
+priv fn LLMAssistantAggregator.handle(mut a: LLMAssistantAggregator, frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) -> Option<bool> {
+    if frame.is_a(.Text) {
+        a.on_text(frame, ctx)
+        return .Some(false)
+    }
+    match frame.kind {
+        .Start(s) => {
+            a.expressive = s.enable_expressive_conversation
+            ctx.push(frame.clone(), dir)
+            return if a.lacks_user_half(mut ctx) { .None } else { .Some(false) }
+        }
+        .Interruption(_) => {
+            a.on_interruption(mut ctx)
+            return .Some(true)
+        }
+        .End(_) | .Cancel(_) => {
+            a.stop_turn(frame.kind is .Cancel(_), mut ctx)
+            a.summarizer.clear()
+            return .Some(true)
+        }
+        .LLMAssistantPushAggregation(_) => {
+            if frame.meta.metadata.get_view(INTERRUPTED_MARK) is .Some(_) { a.close_interrupted(mut ctx) } else { a.stop_turn(false, mut ctx) }
+        }
+        .TTSStarted(f) => {
+            // Speech outside of any response, such as a `TTSSpeakFrame`'s, is a turn too.
+            if f.append_to_context && a.turn_started_at.is_empty() { a.start_turn(ctx) }
+            return .Some(true)
+        }
+        .LLMFullResponseStart(_) | .VisionFullResponseStart(_) => {
+            a.run_owed = false
+            a.run_after_speech = false
+            if a.kind.user_transcript_can_arrive_after_turn_end() { a.conversation.flush_later(ctx.now()) }
+            a.start_turn(ctx)
+        }
+        .LLMFullResponseEnd(_) | .VisionFullResponseEnd(_) => {
+            if a.kind.user_transcript_can_arrive_after_turn_end() { a.conversation.flush_now() }
+            a.stop_turn(false, mut ctx)
+        }
+        .LLMMarker(f) => a.on_marker(f, mut ctx),
+        .LLMMarkerResponse(f) => {
+            // A reply dropped as silent leaves no trace, not even a marker read before the silent mark.
+            if f.kind == .Some("silent") {
+                a.parts = []
+                a.item_ids = []
+                a.speaker = .None
+            }
+            return .Some(true)
+        }
+        .LLMThoughtStart(f) => {
+            a.thought = []
+            a.thought_llm = if f.append_to_context { .Some(if f.llm is .Some(llm) { llm.clone() } else { "" }) } else { .None }
+            a.thought_started_at = pipecat.stt.iso_time(ctx)
+        }
+        .LLMThoughtText(f) => if !f.text.is_empty() {
+            a.thought.push(pipecat.text.TextPart { text: f.text.clone(), includes_inter_part_spaces: f.includes_inter_frame_spaces })
+        },
+        .LLMThoughtEnd(f) => a.on_thought_end(f),
+        .LLMRun(_) => a.push_context(.Upstream, mut ctx),
+        .LLMMessagesAppend(_) | .LLMMessagesUpdate(_) | .LLMMessagesTransform(_) => a.edit(frame, mut ctx),
+        .LLMSetTools(f) => a.conversation.set_tools(f, a.announce_tools),
+        .LLMSetToolChoice(f) => a.conversation.context.tool_choice = f.tool_choice.clone(),
+        .ExpressionMetadata(_) => {
+            a.tagged_after_llm = true
+            return .Some(true)
+        }
+        .FunctionCallsStarted(f) => for c in f.function_calls {
+            a.calls.insert(c.tool_call_id.clone(), CallInProgress { frame: .None, group_id: f.group_id.clone() })
+        },
+        .FunctionCallInProgress(f) => a.on_call_started(f, mut ctx),
+        .FunctionCallResult(f) => a.on_result(f, mut ctx),
+        .FunctionCallCancel(f) => a.on_call_cancelled(f, mut ctx),
+        .UserImageRaw(f) => a.on_user_image(f, mut ctx),
+        .UserFileRaw(f) => a.on_user_file(f, mut ctx),
+        .AssistantImageRaw(f) => a.on_assistant_image(f, mut ctx),
+        .UserStartedSpeaking(_) => {
+            a.user_speaking = true
+            return .Some(true)
+        }
+        .UserStoppedSpeaking(_) => {
+            a.user_speaking = false
+            return .Some(true)
+        }
+        .BotStartedSpeaking(_) => {
+            a.bot_speaking = true
+            return .Some(true)
+        }
+        .BotStoppedSpeaking(_) => {
+            a.bot_speaking = false
+            ctx.push(frame.clone(), dir)
+            if a.run_after_speech && !a.user_speaking { a.push_context(.Upstream, mut ctx) }
+        }
+        .LLMServiceMetadata(f) => {
+            let kind = LLMServiceKind.parse(f.kind)
+            if a.realtime_mode.is_none() && kind != .Cascade {
+                a.kind = kind
+                a.conversation.kept_by_service = kind.keeps_own_conversation_history()
+                if a.lacks_user_half(mut ctx) { return .None }
+            }
+            return .Some(true)
+        }
+        // A service between the halves sends its proposal both ways. The user half decides on its copy.
+        .ProposedUserStartedSpeaking(_) => return .Some(!a.conversation.resolves_starts),
+        .ProposedUserStoppedSpeaking(_) => return .Some(!a.conversation.resolves_stops),
+        _ => return .Some(true),
+    }
+    .Some(false)
+}
+
+priv fn LLMAssistantAggregator.on_summarizer(mut a: LLMAssistantAggregator, move event: pipecat.context.SummarizerEvent, mut ctx: pipecat.Ctx) {
+    match move event {
+        .Request(f) => ctx.up(.LLMContextSummaryRequest(move f)),
+        .RequestFrom { llm, frame } => a.record(.SummaryRequested { llm: move llm, request: move frame }),
+        .Applied(counts) => a.record(.SummaryApplied(counts)),
+        .Failed(message) => a.record(.Warning(move message)),
+    }
+}
+
+impl pipecat.Processor for LLMAssistantAggregator {
+    fn name(a: LLMAssistantAggregator) -> str { "LLMAssistantAggregator" }
+
+    fn process(mut a: LLMAssistantAggregator, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let .Some(forward) = a.handle(frame, dir, mut ctx) else { return }
+        let event = a.summarizer.process_frame(frame, mut a.conversation.context, mut ctx)
+        if forward { ctx.push(move frame, dir) }
+        if move event is .Some(e) { a.on_summarizer(move e, mut ctx) }
+    }
+
+    fn on_io(mut a: LLMAssistantAggregator, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+
+    fn on_timer(mut a: LLMAssistantAggregator, mut ctx: pipecat.Ctx) {
+        if move a.summarizer.on_timer(ctx.now()) is .Some(e) { a.on_summarizer(move e, mut ctx) }
+    }
+
+    fn deadline(a: LLMAssistantAggregator) -> Option<u64> { a.summarizer.deadline() }
+}
+
+/// Whether this frame makes a run that is owed when it is handled.
+priv fn makes_owed_run(f: pipecat.Frame) -> bool {
+    f.kind is .FunctionCallResult(_) | .LLMMessagesAppend(_) | .LLMMessagesUpdate(_) | .LLMMessagesTransform(_)
+}
+
+/// The assistant half with its queue, which it looks into: results and edits already waiting share one LLM run.
+pub struct AssistantNode { node: pipecat.Node<LLMAssistantAggregator> }
+
+pub fn AssistantNode.new(move aggregator: LLMAssistantAggregator) -> AssistantNode {
+    aggregator.has_node = true
+    AssistantNode { node: pipecat.Node.new(move aggregator) }
+}
+
+impl pipecat.Stage for AssistantNode {
+    fn assign(mut s: AssistantNode, next: u64) -> u64 { s.node.assign(next) }
+    fn entry(s: AssistantNode, dir: pipecat.Direction) -> str { s.node.entry(dir) }
+    fn feed(mut s: AssistantNode, move frame: pipecat.Frame, dir: pipecat.Direction) { s.node.feed(move frame, dir) }
+    fn setup(mut s: AssistantNode, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) { s.node.setup(setup, mut ctx, mut edges) }
+    fn draining(s: AssistantNode) -> bool { s.node.draining() }
+    /// Left to `step`, which comes once the stages before this one are done: upstream they hand over a burst in one go,
+    /// interruption and all, so that it finds what came with it still arriving.
+    fn take_in(mut s: AssistantNode) {}
+    fn step(mut s: AssistantNode, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        // Not when the interruption comes: words that are on their way here with it still belong to the turn.
+        if !system && s.node.system.is_empty() {
+            if std.mem.replace(mut s.node.inner.close_due, false) { s.node.feed(closing_frame(), .Downstream) }
+            s.node.take_in()
+        }
+        let count: u64 = 0
+        // The first frame, if this step takes it, is no longer waiting.
+        let taken: u64 = if system || !s.node.system.is_empty() { 0 } else { 1 }
+        for i in taken..s.node.data.len() {
+            if s.node.data.get(i) is .Some(q) && makes_owed_run(q.frame) { count += 1 }
+        }
+        for i in 0..s.node.arrivals.len() { if s.node.arrivals.get(i) is .Some(q) && makes_owed_run(q.frame) { count += 1 } }
+        s.node.inner.queued_edits = count
+        s.node.step(system, mut ctx, mut edges)
+    }
+    fn tick(mut s: AssistantNode, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool { s.node.tick(mut ctx, mut edges) }
+    fn deadline(s: AssistantNode) -> Option<u64> { s.node.deadline() }
+    fn deliver(mut s: AssistantNode, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        s.node.deliver(node, move event, mut ctx, mut edges)
+    }
+}
