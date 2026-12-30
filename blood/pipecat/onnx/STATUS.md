@@ -24,8 +24,10 @@ upstream's tree: `continuous_speech_16k.wav`, `capital_question.wav`, `two_speak
 music for Silero. Upstream says that the first is synthesised, and not where the others come from. No noisy call is among them.
 
 - **Silero**: the confidence of 5957 windows at each rate is within 4e-6 of upstream's. In streams of noise, music and
-  speech, the states are the same after every 20 ms, and the model is reset after the same windows.
-- **Whisper features**: within 1e-5.
+  speech, the states are the same after every 20 ms, and the model is reset after the same windows. The same 4e-6, or 5e-6 at
+  most, holds for two speakers with loud noise, with music, clipped, very quiet, reversed, and with an offset.
+- **Whisper features**: within 1e-5. For nearly constant sound far from zero they are up to 4e-4 apart, because upstream takes
+  the mean off in 32-bit floats and this does it in 64-bit ones.
 - **Smart Turn, each operator with ONNX Runtime's inputs**: of the 78 quantised values inside, 74 to 76 are the same in every
   number, and the others differ in at most 6 of 960,000 numbers by one step.
 - **Smart Turn whole**: the first layers are the same too, but one step anywhere grows on the way through the network. The
@@ -38,12 +40,20 @@ music for Silero. Upstream says that the first is synthesised, and not where the
   | `speech-16k.wav` | 0.982 | 0.982 | 0.980 |
   | `capital_question.wav` | 0.510 | 0.568 | 0.758 |
 
-  The last shows that near the threshold of 0.5 the model itself is that sensitive: ONNX Runtime with other options is further
-  from upstream than this is. A turn there can be judged differently.
+  The last shows that near the threshold of 0.5 the model itself is that sensitive. **Some turns are judged differently**: of 60
+  random pieces of upstream's sound files, most of them speech (0.5 to 8 s, louder and softer, some with noise), 3 fell on the other side of 0.5. The
+  probabilities were 0.002 apart in the middle, 0.08 in the worst tenth, and 0.21 at most. ONNX Runtime without optimisation is
+  further from upstream than this is: 6 judged differently, and 0.32 at most.
+- **Operators with other numbers**: about 4000 random small models, with shapes, steps and attributes that the two do not have, give
+  the same as ONNX Runtime. Where floats cancel (a layer normalised over two numbers, say), the last digits differ.
 
-The tests in Blood have the recorded values: Silero whole and inside, streams, features, 89 small models that cover each
+The tests in Blood have the recorded values: Silero whole and inside, streams, features, 98 small models that cover each
 operator, with parts of Smart Turn's own weights, and the turn analyzer with a small model in the place of Smart Turn. The script
 above does the full comparison: `python tools/oracle/onnx_models.py compare BINARY file.wav`, with the program `bots.models.main`.
+
+Broken files fail and do not trap: 700 changed copies of the two models, and 40,000 of the small ones, each in a process of its
+own. A shape may have 2^26 numbers, also if it holds none because one axis is 0. All that is computed from constants may have as many,
+and a run may hold twice as many at once. A model has to say which operator set it uses.
 
 ## How fast it is
 

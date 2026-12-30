@@ -699,6 +699,20 @@ def record_plain() -> list[str]:
     m = Small()
     m.op("Identity", [m.dequantized(m.input("x", rng.integers(-128, 127, (2, 3, 4), "i1")), floats(3), np.array([0, 5, -7], "i1"), axis=1)], "y")
     lines.append(m.line("dequantize by row", ["y"]))
+    # Backwards from before the beginning is from the beginning.
+    one("slice back from before", "Slice", [i64(1, 2, 3, 4), i64(-6), i64(-9), i64(0), i64(-2)])
+    for end in (top, 2**31 - 1, 2**31):
+        one(f"slice back to {end}", "Slice", [i64(1, 2, 3, 4), i64(2), i64(end), i64(0), i64(-1)])
+    # An empty list of axes means all of them.
+    one("mean of all", "ReduceMean", [x], [np.zeros(0, "<i8")], keepdims=0)
+    one("mean of nothing", "ReduceMean", [np.zeros((0, 2), "f4")], [i64(0)], keepdims=0)
+    one("sum of none", "ReduceSum", [x], [np.zeros(0, "<i8")], noop_with_empty_axes=1)
+    # The whole is 1 / scale steps, cut off and not rounded: 18 of 18.8, and 255 of 255.8.
+    for scale in (0.05322393, 1 / 255.8):
+        m = Small()
+        at = m.dequantized(m.input("x", np.arange(0, 256, 15, dtype="u1").reshape(3, 6)), np.float32(0.3), np.uint8(75))
+        m.quantized(m.op("Softmax", [at], axis=-1), np.float32(scale), np.uint8(3), "y")
+        lines.append(m.line(f"softmax in steps of {scale:.4f}", ["y"]))
     return lines
 
 
