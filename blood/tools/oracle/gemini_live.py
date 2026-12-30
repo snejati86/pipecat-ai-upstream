@@ -56,6 +56,7 @@ from pipecat.services.google.gemini_live.stt import GeminiSTTService
 from pipecat.services.google.gemini_live.vertex.llm import GeminiLiveVertexLLMService
 from pipecat.services.google.stt import language_to_google_stt_language
 from pipecat.transcriptions.language import Language
+from pipecat.utils.async_tool_cancellation import ASYNC_TOOL_CANCELLATION_INSTRUCTIONS
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 # The server is local, whatever proxy the environment names.
@@ -134,7 +135,9 @@ def scrub(value):
     if isinstance(value, list):
         return [scrub(v) for v in value]
     if isinstance(value, str):
-        return UUID.sub("<id>", value).replace(ASYNC_TOOL_INSTRUCTIONS, "<async tools>")
+        return UUID.sub("<id>", value).replace(ASYNC_TOOL_INSTRUCTIONS, "<async tools>").replace(
+            ASYNC_TOOL_CANCELLATION_INSTRUCTIONS, "<async cancellation>"
+        )
     return value
 
 

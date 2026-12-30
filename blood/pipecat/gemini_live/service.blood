@@ -99,10 +99,12 @@ pub fn GeminiLive.new<H: pipecat.llm.ToolHandler>(move endpoint: Endpoint, move 
     if endpoint.is_vertex() { s.set("model", text_value(DEFAULT_VERTEX_MODEL)) }
     let _ = s.apply_update(with_live_language(settings))
     let manual = s.get("vad") is .Some(v) && is_set(v, "disabled")
+    let out = pipecat.llm.Output.new(options.name, s.model())
+    out.watch_calls()
     let warnings: Vec<str> = []
     if s.text("modalities") == .Some("TEXT") { warnings.push(text_modality_warning()) }
     GeminiLive<H> {
-        handler: move handler, endpoint: move endpoint, settings: s.clone(), out: pipecat.llm.Output.new(options.name, s.model()),
+        handler: move handler, endpoint: move endpoint, settings: s.clone(), out: move out,
         calls: pipecat.llm.Calls.new(options.run_in_parallel, true, options.function_call_timeout_secs),
         sync: ContextSync { name: options.name.clone() }, warnings: move warnings, manual_turns: manual,
         audio_paused: options.start_audio_paused, video_paused: options.start_video_paused,
@@ -388,7 +390,7 @@ fn GeminiLive.on_message<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, messa
     if s.held_until.is_some() { s.held_until = .Some(after(ctx.now(), HELD_TURN_TIMEOUT)) }
     if is_set(content, "interrupted") {
         s.out.stop_all(mut ctx)
-        ctx.broadcast_interruption()
+        s.out.broadcast_interruption(mut ctx)
     }
     let turn = given(content, "modelTurn")
     let transcript = given(content, "outputTranscription")
@@ -441,7 +443,7 @@ fn GeminiLive.on_model_turn<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, tu
             s.warnings.push("Sample rate not provided in mime type 'audio/pcm', assuming rate of $OUTPUT_SAMPLE_RATE")
         }
     } else if mime != "audio/pcm;rate=$OUTPUT_SAMPLE_RATE" {
-        s.warnings.push("Unrecognized server_content format $mime")
+        s.warnings.push("Unrecognized server_content format ${if mime.is_empty() { "None" } else { mime }}")
         return
     }
     let audio = pipecat.context.base64_decode_loose(text_under(data, "data")) ?? []
@@ -500,14 +502,16 @@ fn GeminiLive.on_tool_call<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, cal
 
 fn GeminiLive.tool_name<H: pipecat.llm.ToolHandler>(s: GeminiLive<H>, id: str) -> str { s.tool_names.get(id) ?? "tool_call_result" }
 
-/// Start the calls that may run, then tell the session how the calls ended whose frames went downstream since `from`.
-fn GeminiLive.settle<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, from: u64, mut ctx: pipecat.Ctx) {
-    let context = if s.sync.context is .Some(c) { c.clone() } else { pipecat.LLMContext {} }
-    s.calls.start(mut s.handler, context, mut s.out, mut ctx)
+/// Start the calls that may run, then tell the session how the calls ended whose frames went downstream.
+fn GeminiLive.settle<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, mut ctx: pipecat.Ctx) {
+    // This runs for every frame and message, and a long conversation takes long to copy.
+    if s.calls.has_queued() {
+        let context = if s.sync.context is .Some(c) { c.clone() } else { pipecat.LLMContext {} }
+        s.calls.start(mut s.handler, context, mut s.out, mut ctx)
+    }
     let messages: Vec<std.json.Value> = []
-    for e in ctx.emitted[from..ctx.emitted.len()] {
-        if e.dir != .Downstream { continue }
-        match e.frame.kind {
+    for ending in s.out.take_call_endings() {
+        match ending {
             .FunctionCallResult(f) => { if s.result_message(call_result(f), f.function_name) is .Some(m) { messages.push(move m) } },
             .FunctionCallCancel(f) => {
                 let name = s.tool_name(f.tool_call_id)
@@ -577,7 +581,7 @@ fn GeminiLive.on_audio<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, f: pipe
     if !s.manual_turns || s.user_speaking { return s.send(audio_input(f.audio, f.sample_rate), mut ctx) }
     // The API must not hear anything between turns, but the start of a turn is noticed late.
     s.preroll.append_cloned(f.audio)
-    let keep = ((f.sample_rate * f.num_channels * 2).to_f64() * s.preroll_secs).to_u64()
+    let keep = (f.sample_rate.to_f64() * f.num_channels.to_f64() * 2.0 * s.preroll_secs).to_u64()
     let have = s.preroll.len()
     if have > keep { s.preroll = s.preroll.slice(have - keep, have) }
     s.preroll_rate = f.sample_rate
@@ -633,7 +637,10 @@ fn GeminiLive.interrupt<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, mut ct
 fn GeminiLive.update_settings<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, f: pipecat.LLMUpdateSettingsFrame) {
     if f.service is .Some(n) && n != s.options.name { return }
     let delta = pipecat.llm.LLMSettings.from_json(if f.delta.is_null() { f.settings } else { f.delta })
+    // Upstream compares with the prompt it composed, so giving the plain one again can count as a change.
+    let is_new_prompt = delta.get("system_instruction") is .Some(p) && p.as_str() != s.instruction()
     let changed = s.settings.apply_update(with_live_language(delta))
+    if is_new_prompt && !changed.contains("system_instruction") { changed.push("system_instruction") }
     if changed.is_empty() { return }
     s.out.set_model(s.settings.model())
     changed.sort()
@@ -663,6 +670,11 @@ fn GeminiLive.act<H: pipecat.llm.ToolHandler>(mut s: GeminiLive<H>, frame: pipec
         .InputAudioRaw(f) => s.on_audio(f, mut ctx),
         .InputImageRaw(f) => s.on_video(f, mut ctx),
         .Interruption(_) => s.interrupt(mut ctx),
+        // The session goes on. What it says of a turn that was not over never leaves the service.
+        .UserTurnResponseCancel(_) => if s.out.is_speculating() {
+            ctx.drop_queued()
+            s.out.stop_all(mut ctx)
+        },
         .UserStartedSpeaking(_) => s.user_started(mut ctx),
         .UserStoppedSpeaking(_) => s.user_stopped(mut ctx),
         .SpeechControlParams(f) => {
@@ -691,14 +703,16 @@ impl<H: pipecat.llm.ToolHandler> pipecat.Processor for GeminiLive<H> {
     }
 
     fn process(mut s: GeminiLive<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
-        let from = ctx.emitted.len()
         if frame.kind is .End(_) && s.bot_responding {
             // Let the bot finish what it is saying.
             s.pending_end = .Some(move frame)
             s.end_at = .Some(after(ctx.now(), END_FRAME_DEFERRAL_TIMEOUT))
             return
         }
-        if frame.kind is .LLMContext(f) { s.check_async_tools(f.context, mut ctx) }
+        if frame.kind is .LLMContext(f) {
+            s.out.begin_inference(f.speculation)
+            s.check_async_tools(f.context, mut ctx)
+        }
         match s.sync.handle_frame(mut frame, dir, mut ctx) {
             .Nothing => {},
             .Seed => s.seed(mut ctx),
@@ -726,17 +740,15 @@ impl<H: pipecat.llm.ToolHandler> pipecat.Processor for GeminiLive<H> {
                 _ => {},
             }
         }
-        s.settle(from, mut ctx)
+        s.settle(mut ctx)
     }
 
     fn on_io(mut s: GeminiLive<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
-        let from = ctx.emitted.len()
         s.on_link(s.link.on_event(move event, mut ctx), mut ctx)
-        s.settle(from, mut ctx)
+        s.settle(mut ctx)
     }
 
     fn on_timer(mut s: GeminiLive<H>, mut ctx: pipecat.Ctx) {
-        let from = ctx.emitted.len()
         let now = ctx.now()
         if is_due(s.flush_at, now) {
             s.flush_at = .None
@@ -754,7 +766,7 @@ impl<H: pipecat.llm.ToolHandler> pipecat.Processor for GeminiLive<H> {
         s.on_link(s.link.on_timer(mut ctx), mut ctx)
         s.calls.flush(mut s.out, mut ctx)
         s.calls.expire(mut s.handler, mut s.out, mut ctx)
-        s.settle(from, mut ctx)
+        s.settle(mut ctx)
     }
 
     fn deadline(s: GeminiLive<H>) -> Option<u64> {

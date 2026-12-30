@@ -13,13 +13,14 @@ Ported: `services/google/gemini_live/{llm,stt,file_api}.py`, `services/google/ge
 
 `tools/oracle/gemini_live.py` runs upstream with the google-genai SDK (3.7.0) against a local WebSocket server and records
 all that goes in and out into `testdata/gemini_live/`. The tests replay it: setups, conversations, random conversations,
-speech to text, contexts, tables and file requests.
+speech to text, contexts, tables and file requests. `gemini_live_verify.py` adds speculative turns and the like, and given a
+number it writes that many random conversations to replay from elsewhere, as they would take too much room here.
 
 ## Not ported
 
 | Part | Reason |
 | --- | --- |
-| `LLMSearchResponseFrame` | The kernel has no such frame. `take_search_responses` gives the same data. |
+| `LLMSearchResponseFrame` | The kernel has no such frame. `take_search_responses` gives the same data. Upstream's frame waits with a speculative reply, and goes when that is withdrawn. Here the data is there at once. |
 | Loading Google credentials for Vertex AI | The core does no I/O. The caller gives a token, and later ones with `set_token`. |
 | Event handlers (`on_connected`, `on_disconnected`, `on_connection_error` of the speech-to-text service) | The kernel has no event handlers. |
 | Tracing (`traced_gemini_live`, `traced_stt`) | There is no tracing here yet. |
@@ -35,7 +36,9 @@ speech to text, contexts, tables and file requests.
   edits that the aggregators have yet to make. Upstream asks the context which edits it has. Here an edit counts as made
   once a new context has every message it added, as often as expected, and lacks what it removed. Of several edits, the
   latest that looks made settles those before it. An edit that changes nothing visible may be taken for made early, which
-  changes nothing.
+  changes nothing, unless it takes back part of an earlier one. Then the rest of the earlier one is missing from the copy until
+  the next context comes. What aggregators add without a turn frame, such as function calls and images, is missing from the copy until
+  the next context comes, so a session that has to be told its history anew before that will not hear of it.
 - Edits travel in the frame's `realtime_patch` as JSON, which `patch_from_json` reads back for an aggregator.
 - After the service has given up on connecting, upstream reports `Send error: ..` when something is sent. `WsSendText` has
   no failure event, so here such input is dropped. The recorded case for it is compared without that one error.
@@ -52,4 +55,11 @@ speech to text, contexts, tables and file requests.
 - `user_audio_preroll_secs` of zero keeps nothing. In upstream it keeps everything, by way of `buffer[-0:]`.
 - An image that cannot be encoded is reported and the frame goes on. Upstream drops the frame.
 - Calls the API gives no ID get `call_N`, where upstream makes a UUID.
+- A context that cannot be converted gives an error frame. Upstream only logs it, as an exception in an event handler.
+- MIME types come from Python's own table. Upstream also reads the host's `/etc/mime.types`, so that with such a
+  file a link to a `.webp` image works there. Here it is an error like any unknown type, unless sent as a `data:` URL.
+- A context with an empty list of tools counts as one without. Upstream reconnects for it once when it is the first context.
+- When a changed setting makes the speech-to-text service reconnect and that fails, it retries as for any lost connection and
+  keeps the user's audio. Upstream reports "reconnect failed" and stays without a session.
+- A `responseTokenCount` from Vertex AI is counted, though that API says `candidatesTokenCount`. The SDK ignores it there.
 - The File API's key is escaped in every URL. Upstream escapes it for a listing alone.
