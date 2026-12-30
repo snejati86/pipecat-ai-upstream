@@ -1,0 +1,163 @@
+/// One HTTP/2 request whose body and answer both stream, for services that talk both ways over HTTP/2.
+///
+/// It uses the commands and events of a WebSocket: `WsConnect` to `h2://host/path` starts the POST, `WsSendBinary`
+/// sends a piece of its body, at once and also before the answer has begun, and `Close` ends the body. The head of a
+/// good answer is `WsOpen`, its data `WsBinary`, its end `WsClosed` with 1000. Any other answer is `WsRefused`.
+namespace pipecat.live
+
+/// `WsConnect` to this opens an HTTP/2 stream over TLS.
+pub const H2_SCHEME: str = "h2://"
+/// The same in cleartext, for tests.
+pub const H2C_SCHEME: str = "h2c://"
+
+struct H2Side {
+    conn: Option<http.H2Conn> = .None,
+    /// The request's stream. 0 until it has been sent.
+    id: u32 = 0,
+    headers: Vec<pipecat.Header> = [],
+    opened: bool = false,
+    /// The answer was no, and its body is being collected.
+    refusal: Option<(u64, Vec<pipecat.Header>)> = .None,
+    body: Vec<u8> = [],
+    /// The peer has ended its side.
+    over: bool = false,
+}
+
+/// The address of an HTTP/2 stream as an HTTP one, if it is one.
+fn h2_address(url: str) -> Option<str> {
+    if url.starts_with(H2_SCHEME) { return .Some("https://${url[H2_SCHEME.len()..]}") }
+    if url.starts_with(H2C_SCHEME) { return .Some("http://${url[H2C_SCHEME.len()..]}") }
+    .None
+}
+
+fn Net.open_h2(mut n: Net, node: u64, op: u64, address: str, move headers: Vec<pipecat.Header>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let url = http.parse_url(address) catch { http.BadUrl { .. } => return n.emit(node, .Failed { op, message: "invalid URL: $address" }) }
+    let request = pipecat.HttpRequest { headers: headers.clone() }
+    if check_request(request) is .Some(why) { return n.emit(node, .Failed { op, message: why }) }
+    let i = n.add(Link { token: 0, kind: .H2, node, op, url: move url, h2: H2Side { headers: move headers } })
+    n.start(i)
+}
+
+priv fn h2_failure(e: http.H2Error) -> NetError { net_error("HTTP/2: ${e.code}") }
+
+/// Send the request's head, and what its owner has sent meanwhile.
+fn Net.greet_h2(mut n: Net, i: u64) needs { tls.Tls } fails { NetError } {
+    let out = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Client, http.H2Config.streaming(), mut out)
+    let url = n.links[i].url.clone()
+    let host = header_value(n.links[i].h2.headers, "Host") ?? host_header(url)
+    let own: Vec<http.H2Field> = [
+        h2_field(":method", "POST"), h2_field(":scheme", if url.scheme is .Https { "https" } else { "http" }),
+        h2_field(":authority", host), h2_field(":path", url.target),
+    ]
+    for h in n.links[i].h2.headers {
+        let name = std.text.ascii_lower_str(h.name.clone())
+        // The frames do what these are for.
+        if name is "host" | "connection" | "content-length" | "transfer-encoding" { continue }
+        own.push(h2_field(name, h.value))
+    }
+    let id = conn.open_stream(move own, false, mut out) catch { e => fail h2_failure(e) }
+    for m in move std.mem.take(mut n.links[i].backlog) {
+        if m is .Binary(data) { conn.send_data(id, data, false, mut out) catch { e => fail h2_failure(e) } }
+    }
+    n.links[i].h2.id = id
+    n.links[i].h2.conn = .Some(move conn)
+    n.links[i].wire.put(out)?
+}
+
+priv fn h2_field(name: str, value: str) -> http.H2Field { http.H2Field.new(std.bytes.of_str(name), std.bytes.of_str(value)) }
+
+/// Queue a piece of the request's body, or its end.
+fn Net.send_h2(mut n: Net, i: u64, data: Vec<u8>, end: bool) needs { tls.Tls } fails { NetError } {
+    let .Some(conn) = n.links[i].h2.conn.take() else { return }
+    let out = std.bytes.Bytes.new()
+    let sent = try conn.send_data(n.links[i].h2.id, data, end, mut out)
+    n.links[i].h2.conn = .Some(move conn)
+    if sent is .Err(e) { fail h2_failure(e) }
+    n.links[i].wire.put(out)?
+}
+
+/// Bytes the connection has not sent, for want of credit or of room in the socket.
+fn Net.unsent(n: Net, i: u64) -> u64 {
+    let held = if n.links[i].h2.conn is .Some(c) { c.queued_out(n.links[i].h2.id) } else { 0 }
+    n.links[i].wire.queued() + held
+}
+
+/// End the body, and give the peer a while to end its answer.
+fn Net.finish_h2(mut n: Net, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, tls.Tls } {
+    n.end_ws(i)
+    let sent = try n.send_h2(i, [], true)
+    if sent is .Err(e) { n.lose(i, e.message) } else { n.settle(i) }
+}
+
+fn Net.advance_h2(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, tls.Tls } fails { NetError } {
+    let .Some(conn) = n.links[i].h2.conn.take() else { return .Keep }
+    let data = std.mem.take(mut n.links[i].wire.plain)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let broken: Option<str> = .None
+    while !n.links[i].h2.over && broken.is_none() {
+        let got = try conn.receive_stream(data, mut at, mut out)
+        match move got {
+            .Err(e) => { broken = .Some("HTTP/2: ${e.code}") },
+            .Ok(.None) => break,
+            .Ok(.Some(event)) => {
+                if event is .Data { stream, bytes, .. } {
+                    conn.release_stream_capacity(stream, bytes.len(), mut out) catch { e => { broken = .Some("HTTP/2: ${e.code}") } }
+                }
+                if n.hear_h2(i, move event) is .Some(why) { broken = .Some(why) }
+            },
+        }
+    }
+    n.links[i].h2.conn = .Some(move conn)
+    n.links[i].wire.put(out)?
+    let side = n.links[i].h2.over
+    if side && n.links[i].stage != .Draining { n.conclude_h2(i) }
+    if broken is .Some(why) { fail net_error(why) }
+    if side { return .Remove }
+    if n.links[i].wire.eof { fail net_error("server disconnected") }
+    .Keep
+}
+
+/// Take in an event of the answer. Says why the stream broke, if it did.
+priv fn Net.hear_h2(mut n: Net, i: u64, move event: http.H2StreamEvent) -> Option<str> {
+    let (node, op) = (n.links[i].node, n.links[i].op)
+    match move event {
+        .Headers { headers, end_stream, .. } => {
+            let status: u64 = 0
+            let kept: Vec<pipecat.Header> = []
+            for f in headers {
+                let value = std.text.from_utf8_lossy(f.value)
+                if f.named(":status") { status = std.text.parse_u64(value) ?? 0 } else { kept.push(pipecat.Header { name: std.text.from_utf8_lossy(f.name), value: move value }) }
+            }
+            n.links[i].h2.over = end_stream
+            if status >= 200 && status < 300 {
+                n.links[i].h2.opened = true
+                if n.links[i].stage != .Draining { n.emit(node, .WsOpen { op, headers: move kept }) }
+            } else { n.links[i].h2.refusal = .Some((status, move kept)) }
+        },
+        .Data { bytes, end_stream, .. } => {
+            n.links[i].h2.over = end_stream
+            if n.links[i].h2.refusal.is_some() {
+                n.links[i].h2.body.append_copy(bytes)
+                if n.links[i].h2.body.len() >= MAX_REFUSAL { n.links[i].h2.over = true }
+            } else if !bytes.is_empty() && n.links[i].stage != .Draining { n.emit(node, .WsBinary { op, data: move bytes }) }
+        },
+        .Trailers { .. } => { n.links[i].h2.over = true },
+        .Reset { code, .. } => return .Some("the server reset the stream with code $code"),
+        .Informational { .. } | .GoAway { .. } => {},
+    }
+    .None
+}
+
+/// The answer is complete: tell its owner how it ended.
+priv fn Net.conclude_h2(mut n: Net, i: u64) {
+    let (node, op) = (n.links[i].node, n.links[i].op)
+    let body = std.mem.take(mut n.links[i].h2.body)
+    match n.links[i].h2.refusal.take() {
+        .Some((status, headers)) => n.emit(node, .WsRefused { op, status, headers, body: move body }),
+        .None => n.emit(node, .WsClosed { op, code: 1000, reason: "" }),
+    }
+}

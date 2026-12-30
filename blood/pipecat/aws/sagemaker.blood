@@ -1,0 +1,284 @@
+/// Models on SageMaker endpoints. Ports `services/aws/sagemaker/bidi_client.py`.
+///
+/// `SageMaker` runs a service written for a WebSocket over a stream to an endpoint. The service connects to
+/// `sagemaker_url`, sends text and binary messages, and hears those that the model's container sends back.
+namespace pipecat.aws
+
+/// Where the model runs.
+pub struct SageMakerOptions {
+    pub endpoint_name: str = "",
+    /// `resolve_credentials` fills in what the environment gives.
+    pub credentials: AwsCredentials = AwsCredentials {},
+    /// How often in all a session is tried when SageMaker throttles it or fails for the moment.
+    pub max_connect_attempts: u64 = 4,
+    /// How far into its range each wait before another try falls, from 0 to 1. `.None` draws it.
+    pub jitter: Option<f64> = .None,
+}
+
+/// The longest wait before the first further try, in seconds. It doubles with each.
+priv const BACKOFF_FIRST: f64 = 0.5
+priv const BACKOFF_MAX: f64 = 2.0
+
+/// The scheme of `sagemaker_url`.
+priv const SCHEME: str = "sagemaker:///"
+
+/// Headers that tell a service why its session did not start.
+priv const CATEGORY_HEADER: str = "category"
+priv const MESSAGE_HEADER: str = "message"
+
+/// The address of a path and a query of the model's container.
+pub fn sagemaker_url(path: str, query: str) -> str { if query.is_empty() { "$SCHEME$path" } else { "$SCHEME$path?$query" } }
+
+/// The category of a failure to start or to use a stream. Ports `classify_sagemaker_bidi_error`.
+pub fn sagemaker_category(f: AwsFailure) -> pipecat.ErrorCategory {
+    let status = f.status ?? 0
+    let server = status >= 500 && status < 600
+    if f.id == "ThrottlingException" || status == 429 { return .RateLimit }
+    // SageMaker reports any failure to open the stream to the container as a 424, a passing one too.
+    if f.id == "ModelError" { return if status == 424 || server { .Server } else { .InvalidRequest } }
+    if server { return .Server }
+    match f.id {
+        "InternalServerError" | "InternalStreamFailure" | "ServiceUnavailableError" => .Server,
+        // An expired credential, which a new session replaces.
+        _ if status == 401 || status == 403 => .Connectivity,
+        "InputValidationError" | "ValidationError" => .InvalidRequest,
+        _ => if f.unreachable { .Connectivity } else { .Unknown },
+    }
+}
+
+/// Whether trying again at once can help. Rejected credentials stay rejected.
+priv fn can_pass(f: AwsFailure) -> bool {
+    f.status != .Some(401) && f.status != .Some(403) && sagemaker_category(f) is .RateLimit | .Server | .Connectivity
+}
+
+/// What a service reports about a session that did not start.
+fn session_failure(error: pipecat.stt.ConnectError) -> str {
+    let why = pipecat.stt.header_value(error.headers, MESSAGE_HEADER) ?? error.message
+    "Unknown error occurred: Failed to start SageMaker BiDi session: $why"
+}
+
+fn session_category(error: pipecat.stt.ConnectError) -> pipecat.ErrorCategory {
+    if pipecat.stt.header_value(error.headers, CATEGORY_HEADER) is .Some(code) { return pipecat.stt.loss_category(std.text.parse_u64(code) ?? 0) }
+    // Upstream does not tell a network that is down from any other failure.
+    sagemaker_category(AwsFailure { status: error.status })
+}
+
+/// The link of a service that upstream does not reconnect. It hears of a session that ends, and stays down.
+fn session_link(move link: pipecat.stt.WsLinkOptions) -> pipecat.stt.WsLinkOptions {
+    link.reconnect_on_error = false
+    link.retry_first = false
+    link.normal_close_ends = true
+    stream_link(move link)
+}
+
+/// What the links of all services on SageMaker have in common.
+fn stream_link(move link: pipecat.stt.WsLinkOptions) -> pipecat.stt.WsLinkOptions {
+    link.lost_prefix = .Some("Unknown error occurred")
+    link.holds_back = false
+    link.coded_losses = true
+    // The tries and the waits between them count as one handshake.
+    link.open_timeout = std.f64.max(link.open_timeout, SESSION_TIMEOUT)
+    link.reconnect_open_timeout = std.f64.max(link.reconnect_open_timeout, SESSION_TIMEOUT)
+    link
+}
+
+/// Seconds after which a session that neither starts nor fails is given up. Upstream waits for good.
+priv const SESSION_TIMEOUT: f64 = 120.0
+
+/// A connection of the service's.
+priv struct Session {
+    /// What the service calls it.
+    op: u64,
+    path: str,
+    query: str,
+    attempt: u64 = 0,
+    stream: Option<DuplexStream> = .None,
+    /// When to try again.
+    retry_at: Option<u64> = .None,
+}
+
+/// A service whose connections are sessions of a SageMaker endpoint.
+pub struct SageMaker<P> {
+    pub service: P,
+    pub options: SageMakerOptions,
+    priv sessions: Vec<Session> = [],
+}
+
+/// Run `service` on the endpoint that `options` name.
+pub fn SageMaker.new<P: pipecat.Processor>(move service: P, move options: SageMakerOptions) -> SageMaker<P> {
+    SageMaker<P> { service: move service, options: move options }
+}
+
+priv fn SageMaker.dial<P: pipecat.Processor>(s: SageMaker<P>, mut session: Session, mut ctx: pipecat.Ctx) -> Option<pipecat.IoEvent> {
+    session.attempt += 1
+    session.retry_at = .None
+    if !s.options.credentials.is_complete() {
+        return .Some(refused(session.op, AwsFailure { message: "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required" }))
+    }
+    let request = sagemaker_request(s.options.credentials.region_name, s.options.endpoint_name, session.path, session.query)
+    session.stream = .Some(DuplexStream.start(sagemaker_operation(), Signer { credentials: s.options.credentials.clone(), service: "sagemaker" }, move request, mut ctx))
+    .None
+}
+
+priv fn refused(op: u64, f: AwsFailure) -> pipecat.IoEvent {
+    // The status would mislead: a throttled session has 400.
+    .WsRefused { op, status: 0, headers: [
+        pipecat.Header { name: MESSAGE_HEADER, value: f.message.clone() }, pipecat.Header { name: CATEGORY_HEADER, value: "${pipecat.stt.loss_code(sagemaker_category(AwsFailure { id: f.id.clone(), status: f.status }))}" },
+    ] }
+}
+
+/// A message of the container's. Without a type, what is no JSON is audio.
+priv fn heard(op: u64, m: EventMessage) -> Option<pipecat.IoEvent> {
+    if m.payload.is_empty() || m.text(":event-type") != "PayloadPart" { return .None }
+    let data = m.payload.clone()
+    if m.text("DataType") == "UTF8" { return .Some(.WsText { op, text: std.text.from_utf8_lossy(data) }) }
+    if m.text("DataType") != "BINARY" && std.text.trim(std.text.from_utf8_lossy(data.view_of()[0..std.num.min(data.len(), 16)].to_vec())).starts_with("{") {
+        let text = std.text.from_utf8_lossy(data)
+        if body_json(data).is_object() { return .Some(.WsText { op, text: move text }) }
+    }
+    .Some(.WsBinary { op, data: move data })
+}
+
+priv fn SageMaker.place<P: pipecat.Processor>(s: SageMaker<P>, op: u64) -> Option<u64> { s.sessions.find_index({ x => x.op == op }) }
+
+/// Send on session `i`, unless it is over.
+priv fn SageMaker.send<P: pipecat.Processor>(mut s: SageMaker<P>, i: u64, part: EventMessage, mut ctx: pipecat.Ctx) {
+    let .Some(stream) = std.mem.replace(mut s.sessions[i].stream, .None) else { return }
+    let own = move stream
+    own.send(part, mut ctx)
+    s.sessions[i].stream = .Some(move own)
+}
+
+/// Carry out what the service asked of its connections, and tell it what comes of that at once.
+priv fn SageMaker.settle<P: pipecat.Processor>(mut s: SageMaker<P>, mut ctx: pipecat.Ctx) {
+    let news: Vec<pipecat.IoEvent> = []
+    for request in move ctx.take_io() {
+        match move request.command {
+            .WsConnect { op, url, headers, protocol } => {
+                if !url.starts_with(SCHEME) {
+                    ctx.start_io(.WsConnect { op, url: move url, headers: move headers, protocol: move protocol })
+                    continue
+                }
+                let address = url[SCHEME.len()..].clone()
+                let mark = address.find("?") ?? address.len()
+                let query = if mark < address.len() { address[mark + 1..].clone() } else { "" }
+                let path = address[0..mark].clone()
+                let session = Session { op, path: move path, query: move query }
+                if s.dial(mut session, mut ctx) is .Some(failed) { news.push(failed.clone()) } else { s.sessions.push(move session) }
+            },
+            .WsSendText { op, text } => if s.place(op) is .Some(i) { s.send(i, payload_part(std.bytes.of_str(text), "UTF8"), mut ctx) },
+            .WsSendBinary { op, data } => if s.place(op) is .Some(i) { s.send(i, payload_part(move data, "BINARY"), mut ctx) },
+            .Close(op) => if s.place(op) is .Some(i) { s.forget(i, mut ctx) } else { ctx.start_io(.Close(op)) },
+            // The end of a session is the same however it comes.
+            .Abort(op) => if s.place(op) is .Some(i) { s.forget(i, mut ctx) } else { ctx.start_io(.Abort(op)) },
+            other => ctx.start_io(move other),
+        }
+    }
+    if news.is_empty() { return }
+    // What has been started for the streams is not the service's to be read again.
+    let started = ctx.take_io()
+    for e in move news { s.service.on_io(move e, mut ctx) }
+    s.settle(mut ctx)
+    started.append_move(ctx.take_io())
+    for r in move started { ctx.start_io(move r.command) }
+}
+
+/// Close session `i`.
+priv fn SageMaker.forget<P: pipecat.Processor>(mut s: SageMaker<P>, i: u64, mut ctx: pipecat.Ctx) {
+    let gone = s.sessions.remove(i) catch { std.NotFound {} => return }
+    if std.mem.replace(mut gone.stream, .None) is .Some(stream) {
+        let own = move stream
+        own.close(mut ctx)
+    }
+}
+
+/// Try session `i` again after a while, or give it up.
+priv fn SageMaker.failed<P: pipecat.Processor>(mut s: SageMaker<P>, i: u64, f: AwsFailure, mut ctx: pipecat.Ctx) -> Option<pipecat.IoEvent> {
+    s.sessions[i].stream = .None
+    let (op, attempt) = (s.sessions[i].op, s.sessions[i].attempt)
+    if attempt < s.options.max_connect_attempts && can_pass(f) {
+        let longest = pipecat.stt.exponential_backoff(attempt, 0.0, BACKOFF_MAX, BACKOFF_FIRST)
+        s.sessions[i].retry_at = .Some(ctx.now() + pipecat.stt.nanos(longest * (s.options.jitter ?? pipecat.stt.random_unit(ctx, op))))
+        return .None
+    }
+    s.sessions[i].op = 0
+    s.sessions.retain({ x => x.op != 0 })
+    .Some(refused(op, f))
+}
+
+/// What the service hears of an event of session `i`'s stream.
+priv fn SageMaker.hear<P: pipecat.Processor>(mut s: SageMaker<P>, i: u64, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Vec<pipecat.IoEvent> {
+    let .Some(stream) = std.mem.replace(mut s.sessions[i].stream, .None) else { return [] }
+    let own = move stream
+    let news = own.on_io(event, mut ctx)
+    s.sessions[i].stream = .Some(move own)
+    let op = s.sessions[i].op
+    let out: Vec<pipecat.IoEvent> = []
+    for e in move news {
+        match move e {
+            .Opened => out.push(.WsOpen { op, headers: [] }),
+            .Message(m) => if heard(op, m) is .Some(told) { out.push(told.clone()) },
+            .Refused(f) => if s.failed(i, f, mut ctx) is .Some(told) { out.push(told.clone()) },
+            .Broken(f) => {
+                s.sessions[i].stream = .None
+                out.push(.WsClosed { op, code: pipecat.stt.loss_code(sagemaker_category(f)), reason: f.message.clone() })
+            },
+            .Ended => {
+                s.sessions[i].stream = .None
+                out.push(.WsClosed { op, code: 1000, reason: "" })
+            },
+        }
+    }
+    s.sessions.retain({ x => x.stream.is_some() || x.retry_at.is_some() })
+    out
+}
+
+impl<P: pipecat.Processor> pipecat.Processor for SageMaker<P> {
+    fn name(s: SageMaker<P>) -> str { s.service.name() }
+    fn setup(mut s: SageMaker<P>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.service.setup(setup, mut ctx)
+        s.settle(mut ctx)
+    }
+    fn process(mut s: SageMaker<P>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        s.service.process(move frame, dir, mut ctx)
+        s.settle(mut ctx)
+    }
+    fn on_io(mut s: SageMaker<P>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let op = event.op()
+        let ours = s.sessions.find_index({ x => if x.stream is .Some(stream) { stream.op == op } else { false } })
+        let .Some(i) = ours else {
+            s.service.on_io(move event, mut ctx)
+            s.settle(mut ctx)
+            return
+        }
+        let news = s.hear(i, event, mut ctx)
+        let started = ctx.take_io()
+        for e in move news {
+            s.service.on_io(move e, mut ctx)
+            s.settle(mut ctx)
+            started.append_move(ctx.take_io())
+        }
+        for r in move started { ctx.start_io(move r.command) }
+    }
+    fn on_timer(mut s: SageMaker<P>, mut ctx: pipecat.Ctx) {
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].retry_at is .Some(at) && at <= ctx.now() {
+                let session = std.mem.replace(mut s.sessions[i], Session { op: 0, path: "", query: "" })
+                // Its credentials were complete before.
+                let _ = s.dial(mut session, mut ctx)
+                s.sessions[i] = move session
+            }
+        }
+        let started = ctx.take_io()
+        if s.service.deadline() is .Some(at) && at <= ctx.now() { s.service.on_timer(mut ctx) }
+        s.settle(mut ctx)
+        started.append_move(ctx.take_io())
+        for r in move started { ctx.start_io(move r.command) }
+    }
+    fn deadline(s: SageMaker<P>) -> Option<u64> {
+        let due = s.service.deadline()
+        for x in s.sessions { due = pipecat.earlier(due, x.retry_at) }
+        due
+    }
+    fn draining(s: SageMaker<P>) -> bool { s.service.draining() }
+}

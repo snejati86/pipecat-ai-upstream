@@ -31,6 +31,9 @@ pub struct WsLinkOptions {
     /// What comes before the reason when a lost connection is reported. `.None` says it as
     /// `WebsocketService` does.
     pub lost_prefix: Option<str> = .None,
+    /// Whether close codes come from `loss_code`, for a transport that knows the error of a lost connection. The loss is
+    /// then reported with that category, in the words of the close reason alone, after `lost_prefix`.
+    pub coded_losses: bool = false,
     /// The error a failed handshake raises, for a service that connects through a provider's SDK.
     /// Reconnecting then reports each failed attempt in these words, and failed handshakes hold
     /// nothing back, as only upstream's own connecting counts them.
@@ -54,8 +57,12 @@ pub struct WsLinkOptions {
     /// Seconds a handshake may take while reconnecting.
     pub reconnect_open_timeout: f64 = 5.0,
     pub max_retries: u64 = 5,
+    /// A 401 or a 403 can pass, as for an address that is signed for a moment. The service then stays usable.
+    pub forbidden_can_pass: bool = false,
     /// Failed handshakes in a row after which the link gives up: a first connect, then the retries.
     pub max_connect_failures: u64 = 6,
+    /// Whether they are counted at all, and hold back the next one. Not for a transport that spaces out tries itself.
+    pub holds_back: bool = true,
     /// The longest wait a refused handshake's `Retry-After` gets.
     pub max_retry_after: f64 = 30.0,
     /// How long a connection must last to count as stable.
@@ -65,6 +72,18 @@ pub struct WsLinkOptions {
     pub jitter: Option<f64> = .None,
     /// The number the connections' `op`s come after, for an owner that starts other I/O too and must tell it apart.
     pub ops_after: u64 = 0,
+}
+
+/// Close codes that name the category of a lost connection: this, and its place in `LOSSES`.
+priv const LOST: u64 = 4000
+priv const LOSSES: [pipecat.ErrorCategory; 5] = [.Unknown, .RateLimit, .Server, .Connectivity, .InvalidRequest]
+
+fn loss_category(code: u64) -> pipecat.ErrorCategory { if code >= LOST && code - LOST < LOSSES.len() { LOSSES[code - LOST] } else { .Unknown } }
+
+/// The close code for a connection lost to an error of category `c`. One that is not in `LOSSES` counts as unknown.
+fn loss_code(c: pipecat.ErrorCategory) -> u64 {
+    for i in 0..LOSSES.len() { if LOSSES[i] == c { return LOST + i } }
+    LOST
 }
 
 /// What a provider's SDK says when the server refuses the handshake, with `{status}` for its status.
@@ -140,7 +159,7 @@ pub fn QuickFailureTracker.record(mut t: QuickFailureTracker, duration: f64) -> 
 }
 
 /// A number from 0 to 1 that differs between sessions.
-priv fn random_unit(ctx: pipecat.Ctx, salt: u64) -> f64 {
+fn random_unit(ctx: pipecat.Ctx, salt: u64) -> f64 {
     let rng = std.rand.seeded(std.rand.splitmix_mix(ctx.now() ^ salt) ^ ctx.wall_time_ms())
     rng.unit()
 }
@@ -226,6 +245,8 @@ pub struct WsLink {
     priv confirm_by: Option<u64>,
     /// How the server closed the latest connection, if it did.
     priv closed: Option<(u64, str)>,
+    /// The category of the latest loss.
+    priv loss: pipecat.ErrorCategory,
     /// Failed handshakes in a row, and the time before which no other starts.
     priv handshake_failures: u64,
     priv not_before: u64,
@@ -237,7 +258,7 @@ pub fn WsLink.new(move name: str, move options: WsLinkOptions) -> WsLink {
     WsLink {
         opening: [], pause: 0,
         name: move name, options: move options, phase: .Down, op: first, attempt: 0, quick: move quick,
-        connected_at: 0, confirm_by: .None, closed: .None, handshake_failures: 0, not_before: 0,
+        connected_at: 0, confirm_by: .None, closed: .None, loss: .Unknown, handshake_failures: 0, not_before: 0,
     }
 }
 
@@ -429,7 +450,7 @@ priv fn WsLink.lost(mut l: WsLink, message: str, usable: bool, mut out: Vec<Link
         return
     }
     if !l.options.reconnect_on_error {
-        out.push(.Error { message: message.clone(), category: .Unknown, permanent: false })
+        out.push(.Error { message: message.clone(), category: l.loss, permanent: false })
         out.push(.Stopped)
         return
     }
@@ -476,6 +497,7 @@ priv fn WsLink.handshake_failed(
     let status: Option<u64> = if refusal is .Some(r) { .Some(r.status) } else { .None }
     let (headers, body): (Vec<pipecat.Header>, str) = if refusal is .Some(r) { (r.headers.clone(), r.body.clone()) } else { ([], "") }
     let category = if status is .Some(s) { classify_http_status(s) } else { pipecat.ErrorCategory.Connectivity }
+    if l.options.forbidden_can_pass && (category == .Authentication || category == .Authorization) { category = .Connectivity }
     let still = usable && !category.is_permanent()
     if l.options.sdk_error is .Some(explain) {
         let why = if status is .Some(s) { explain.text(s) } else { text }
@@ -484,7 +506,7 @@ priv fn WsLink.handshake_failed(
         l.connect_failed(still, why, category, mut out, mut ctx)
         return out
     }
-    l.handshake_failures += 1
+    if l.options.holds_back { l.handshake_failures += 1 }
     if l.handshake_failures >= l.options.max_connect_failures {
         out.push(.Error {
             message: "${l.name} failed to connect ${l.handshake_failures} times in a row: $text",
@@ -492,8 +514,8 @@ priv fn WsLink.handshake_failed(
         })
         still = false
     } else {
-        let wait = if l.handshake_failures == 1 { 0.0f64 } else { l.backoff(l.handshake_failures - 1) }
-        if status.is_some() && retry_after(headers) is .Some(asked) {
+        let wait = if l.handshake_failures <= 1 { 0.0f64 } else { l.backoff(l.handshake_failures - 1) }
+        if l.options.holds_back && status.is_some() && retry_after(headers) is .Some(asked) {
             wait = std.f64.max(wait, std.f64.min(asked, l.options.max_retry_after))
         }
         l.not_before = ctx.now() + nanos(wait)
@@ -586,7 +608,10 @@ pub fn WsLink.on_io(mut l: WsLink, move event: pipecat.IoEvent, usable: bool, mu
                 l.confirm_by = .None
                 return [.Stopped]
             }
-            let how = if normal {
+            l.loss = if l.options.coded_losses { loss_category(code) } else { .Unknown }
+            let how = if l.options.coded_losses {
+                l.lost_text(reason)
+            } else if normal {
                 "${l.name} connection closed by server"
             } else if code == 0 || code == 1006 {
                 l.lost_text("no close frame received or sent")

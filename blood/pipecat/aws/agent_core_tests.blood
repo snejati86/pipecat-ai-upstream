@@ -1,0 +1,99 @@
+/// Replays what upstream's AgentCore processor did, as recorded by `tools/oracle/aws_agent_core.py`.
+namespace pipecat.aws
+
+priv fn agent_at(arn: str, keys: std.json.Value) -> pipecat.Pipeline<pipecat.Node<AgentCoreProcessor<PromptFormat>>> {
+    let credentials = example_credentials(at(keys, "aws_region").as_str() ?? "us-east-1", text_at(keys, "aws_session_token"))
+    let p = pipecat.Pipeline.new(pipecat.Node.new(agent_core(AgentCoreOptions { name: "agent", agent_arn: arn.clone(), credentials })))
+    p.set_time(0, EXAMPLE_TIME)
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p
+}
+
+test "the agent is asked as upstream asks it" {
+    provide { std.sys.Host } {
+        let all = recorded("agent_core")?
+        for r in list_at(all, "requests") {
+            let p = agent_at(text_at(all, "arn"), at(r, "keys"))
+            p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: pipecat.llm.context_of(at(r, "context")) }))
+            let sent: Vec<pipecat.HttpRequest> = []
+            for io in move p.take_io() { if move io.command is .Http { op: _, request } { sent.push(move request) } }
+            assert sent.len() == 1
+            std.test.assert_eq_str("address", "${sent[0].method} ${sent[0].url}", "${text_at(r, "method")} ${text_at(r, "url")}")
+            // The recorded session took the place of ours, so the signature has to be made again.
+            let want = headers_at(r, "headers")
+            let session = pipecat.stt.header_value(want, "x-amzn-bedrock-agentcore-runtime-session-id") ?? ""
+            for h in mut sent[0].headers {
+                if h.name.starts_with("X-Amzn-Bedrock") {
+                    assert h.value.len() == 36 && h.value != session
+                    h.value = session.clone()
+                }
+            }
+            let keys = at(r, "keys")
+            Signer { credentials: example_credentials(at(keys, "aws_region").as_str() ?? "us-east-1", text_at(keys, "aws_session_token")), service: "bedrock-agentcore" }.sign(mut sent[0], EXAMPLE_TIME)
+            std.test.assert_eq_str("headers", header_lines(sent[0].headers), header_lines(want))
+            std.test.assert_eq_str("body", std.text.from_utf8_lossy(sent[0].body), text_at(r, "body"))
+        }
+    }
+}
+
+/// This port's words where upstream has Python's own.
+priv fn agent_words(v: std.json.Value) -> std.json.Value {
+    let e = text_at(v, "error")
+    if e.contains("(char ") { return pipecat.context.with_field(v, "error", text("Error processing frame: The agent's answer is not JSON")) }
+    if e.contains("object has no attribute") { return pipecat.context.with_field(v, "error", text("Error processing frame: The agent's answer is not an object")) }
+    if e.contains("response stream: ") { return pipecat.context.with_field(v, "error", text("Error processing frame: reset")) }
+    v.clone()
+}
+
+test "answers come as upstream pushes them" {
+    provide { std.sys.Host } {
+        let all = recorded("agent_core")?
+        let wrong: Vec<str> = []
+        for s in list_at(all, "scripts") {
+            let p = agent_at("arn", .Null)
+            let ops: Vec<u64> = []
+            // An answer in one piece counts once it is there, where upstream takes it as it comes.
+            let is_whole = false
+            let got: Vec<std.json.Value> = []
+            let want: Vec<std.json.Value> = []
+            for r in list_at(s, "record") {
+                let step = at(r, "step")
+                let i = index_at(step, "request")
+                let op: u64 = if i < ops.len() { ops[i] } else { 0 }
+                match text_at(step, "op") {
+                    "send" => p.send_kind(pipecat.llm.frame_of(step)),
+                    "head" => {
+                        is_whole = text_at(at(step, "headers"), "content-type") == "application/json"
+                        p.deliver(1, .HttpHead { op, status: at(step, "status").as_u64() ?? 200, headers: headers_at(step, "headers") })
+                    },
+                    "chunk" => p.deliver(1, .HttpChunk { op, data: std.bytes.of_str(text_at(step, "data")) }),
+                    "close" => p.deliver(1, .HttpDone { op }),
+                    "fail" => p.deliver(1, .Failed { op, message: "reset" }),
+                    "sleep" => p.advance((((at(step, "secs").as_f64() ?? 0.0) + 0.02) * 1_000_000_000.0).to_u64()),
+                    _ => {},
+                }
+                for io in p.take_io() { if io.command is .Http { op: own, request: _ } { ops.push(own) } }
+                for f in p.take_down() { got.push(pipecat.llm.describe(f)) }
+                for f in p.take_up() { got.push(pipecat.llm.describe(f)) }
+                for side in ["down", "up"] { for f in list_at(r, side) { want.push(agent_words(f)) } }
+                if is_whole && text_at(step, "op") == "chunk" { continue }
+                let (mine, theirs) = (list(std.mem.take(mut got)), list(std.mem.take(mut want)))
+                if !pipecat.context.values_equal(mine, theirs) { wrong.push("${text_at(s, "name")} ${step.encode()}\n got  ${mine.encode()}\n want ${theirs.encode()}") }
+            }
+        }
+        for l in wrong { std.sys.Stdio.eprintln(l) }
+        assert wrong.is_empty()
+    }
+}
+
+test "an event that comes in pieces is read whole" {
+    let p = agent_at("arn", .Null)
+    p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Hi")] } }))
+    let op: u64 = 0
+    for io in p.take_io() { op = io.command.op() }
+    p.deliver(1, .HttpHead { op, status: 200, headers: [pipecat.Header { name: "Content-Type", value: "text/event-stream" }] })
+    for part in ["da", "ta: {\"respon", "se\": \"Hello\"}"] { p.deliver(1, .HttpChunk { op, data: std.bytes.of_str(part) }) }
+    p.deliver(1, .HttpDone { op })
+    let said = [t.text.clone() for f in p.take_down() if f.kind is .LLMText(t)]
+    std.test.assert_eq_str("text", std.text.join(said, "|"), "Hello")
+}

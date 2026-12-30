@@ -7,7 +7,7 @@ pub const SECOND_NS: u64 = 1_000_000_000
 /// Longest response head accepted.
 priv const MAX_HEAD: u64 = 65_536
 /// Longest body kept of a server's refusal to open a WebSocket, as in `websockets`.
-priv const MAX_REFUSAL: u64 = 1_048_576
+const MAX_REFUSAL: u64 = 1_048_576
 /// How long to wait for the peer to close its side after everything has been said.
 priv const LINGER_NS: u64 = 1_000_000_000
 /// Unsent bytes above which sending on a WebSocket blocks, and below which it no longer does, as in `websockets`.
@@ -67,9 +67,9 @@ pub enum NetEvent { Io { node: u64, event: pipecat.IoEvent }, Server { event: Se
 /// A host name whose addresses are wanted. Answer with `Net.resolved`.
 pub struct Lookup { pub token: u64, pub host: str }
 
-@derive(Copy, Eq) priv enum LinkKind { Http, Ws, Peer, Listener }
+@derive(Copy, Eq) enum LinkKind { Http, Ws, H2, Peer, Listener }
 
-@derive(Copy, Eq) priv enum LinkStage {
+@derive(Copy, Eq) enum LinkStage {
     Resolving, Connecting, Handshaking, Live,
     /// Only unsent bytes or a closing handshake remain; its owner hears nothing more.
     Draining,
@@ -78,12 +78,12 @@ pub struct Lookup { pub token: u64, pub host: str }
 }
 
 /// What to do with a link after it has made progress.
-@derive(Copy, Eq) priv enum Verdict { Keep, Remove, Park, Redial }
+@derive(Copy, Eq) enum Verdict { Keep, Remove, Park, Redial }
 
-@derive(Copy, Eq) priv enum Body { Empty, Chunked, Sized { left: u64 }, UntilClose }
+@derive(Copy, Eq) enum Body { Empty, Chunked, Sized { left: u64 }, UntilClose }
 
 /// One HTTP request and how far its response has come.
-priv struct Exchange {
+struct Exchange {
     request: pipecat.HttpRequest = pipecat.HttpRequest {},
     redirects: u64 = 0,
     /// Already repeated on a new connection after the first went away without an answer.
@@ -94,7 +94,7 @@ priv struct Exchange {
     keep: bool = false,
 }
 
-priv struct Link {
+struct Link {
     token: u64,
     kind: LinkKind,
     stage: LinkStage = .Resolving,
@@ -117,6 +117,7 @@ priv struct Link {
     /// Messages sent before the WebSocket opened.
     backlog: Vec<pipecat.serializers.Wire> = [],
     peer: WsPeer = WsPeer {},
+    h2: H2Side = H2Side {},
     ping_at: Option<u64> = .None,
     pong_by: Option<u64> = .None,
     /// When a server that stopped reading is given up on.
@@ -207,7 +208,7 @@ priv fn Link.release(move l: Link) needs { std.sys.Net, tls.Tls } {
     wire.close()
 }
 
-priv fn Net.add(mut n: Net, move l: Link) -> u64 {
+fn Net.add(mut n: Net, move l: Link) -> u64 {
     l.token = n.next_token
     n.next_token += 1
     n.links.push_linear(move l)
@@ -335,10 +336,10 @@ priv fn Net.drive(mut n: Net, i: u64)
 }
 
 /// Send what is queued and go back to waiting.
-priv fn Net.settle(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, tls.Tls } {
+fn Net.settle(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, tls.Tls } {
     // A request body was all in memory already, so holding it is no worse.
-    if n.links[i].kind != .Http && n.links[i].wire.queued() > n.config.max_queued {
-        n.lose(i, "the peer is not reading: ${n.links[i].wire.queued()} bytes unsent")
+    if n.links[i].kind != .Http && n.unsent(i) > n.config.max_queued {
+        n.lose(i, "the peer is not reading: ${n.unsent(i)} bytes unsent")
         return
     }
     let sent = try n.links[i].wire.flush()
@@ -379,12 +380,13 @@ priv fn Net.said_goodbye(n: Net, i: u64) -> bool {
     match n.links[i].kind {
         .Ws => n.links[i].ws.phase() is .Closed,
         .Peer => n.links[i].peer.phase() is .Closed,
+        .H2 => n.links[i].h2.over,
         _ => true,
     }
 }
 
 /// The connection failed: tell its owner, unless it already heard the end, and drop it.
-priv fn Net.lose(mut n: Net, i: u64, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, tls.Tls } {
+fn Net.lose(mut n: Net, i: u64, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, tls.Tls } {
     let opening = n.links[i].stage is .Resolving | .Connecting | .Handshaking
     n.give_up(i, message, if opening { .NotOpened } else { .Dropped })
 }
@@ -399,6 +401,11 @@ priv fn Net.report_loss(mut n: Net, i: u64, message: str, why: pipecat.IoFailure
     match n.links[i].kind {
         .Http => n.emit(node, .Failed { op, message: message.clone(), why }),
         .Ws => if n.links[i].stage is .Live {
+            n.emit(node, .WsClosed { op, code: 1006, reason: message.clone() })
+        } else {
+            n.emit(node, .Failed { op, message: message.clone(), why })
+        },
+        .H2 => if n.links[i].h2.opened {
             n.emit(node, .WsClosed { op, code: 1006, reason: message.clone() })
         } else {
             n.emit(node, .Failed { op, message: message.clone(), why })
@@ -459,6 +466,7 @@ pub fn Net.perform(mut n: Net, move job: pipecat.IoRequest)
         .WsConnect { op, url, headers, protocol } => {
             if url.starts_with(LISTEN_SCHEME) { return n.serve(node, op, url[LISTEN_SCHEME.len()..], headers) }
             if url.starts_with(ACCEPTED_SCHEME) { return n.assign_client(node, op, url[ACCEPTED_SCHEME.len()..]) }
+            if h2_address(url) is .Some(address) { return n.open_h2(node, op, address, move headers) }
             let parsed = http.ws_parse_url(url) catch { e => return n.emit(node, .Failed { op, message: "invalid WebSocket URL: $url: $e" }) }
             let extra = [(h.name.clone(), h.value.clone()) for h in headers]
             let c = n.config
@@ -496,7 +504,7 @@ pub fn Net.perform(mut n: Net, move job: pipecat.IoRequest)
             if n.find_program(node, op) is .Some(i) { n.drop_program(i) }
             // A server's or client's own closing says all there is to say.
             if n.find(node, op) is .Some(i) {
-                if n.links[i].kind is .Http | .Ws { n.remove(i) } else { n.perform(pipecat.IoRequest { node, command: .Close { op } }) }
+                if n.links[i].kind is .Http | .Ws | .H2 { n.remove(i) } else { n.perform(pipecat.IoRequest { node, command: .Close { op } }) }
             }
         },
         .Close { op } => {
@@ -511,6 +519,8 @@ pub fn Net.perform(mut n: Net, move job: pipecat.IoRequest)
             } else if n.links[i].kind is .Ws && n.links[i].stage is .Live && n.links[i].ws.phase() is .Open {
                 n.links[i].stage = .Draining
                 n.hang_up(i, 1000, "")
+            } else if n.links[i].kind is .H2 && n.links[i].stage is .Live {
+                n.finish_h2(i)
             } else {
                 n.remove(i)
             }
@@ -542,7 +552,7 @@ priv fn Net.forget(mut n: Net, node: u64, op: u64) {
 }
 
 /// Why `r` cannot be sent, if it cannot.
-priv fn check_request(r: pipecat.HttpRequest) -> Option<str> {
+fn check_request(r: pipecat.HttpRequest) -> Option<str> {
     if (try http.validate_header_name(r.method)).is_err() { return .Some("invalid HTTP method: ${r.method}") }
     for h in r.headers {
         if (try http.validate_header_name(h.name)).is_err() { return .Some("invalid header name: ${h.name}") }
@@ -559,7 +569,7 @@ priv fn open_ws(url: http.Url, extra: Vec<(str, str)>, protocol: Option<str>, li
     http.WsClient.connect(host_header(url), url.target, nonce, extra, protocol, limits) catch { e => fail net_error("WebSocket: $e") }
 }
 
-priv fn host_header(u: http.Url) -> str {
+fn host_header(u: http.Url) -> str {
     if u.port == http.default_port(u.scheme) { u.host.clone() } else { "${u.host}:${u.port}" }
 }
 
@@ -569,7 +579,7 @@ priv fn new_mask() -> [u8; 4] needs { std.sys.Random } fails { NetError } {
 }
 
 /// Begin, or begin again, on a fresh or an idle connection.
-priv fn Net.start(mut n: Net, i: u64)
+fn Net.start(mut n: Net, i: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     n.unwatch(i)
     std.mem.replace(mut n.links[i].wire, Wire {}).close()
@@ -719,12 +729,14 @@ priv fn Net.greet(mut n: Net, i: u64) needs { std.sys.Clock, std.sys.Random, std
     if n.links[i].url.scheme is .Https && n.links[i].wire.tls.is_none() {
         n.load_roots()?
         let host = n.links[i].url.host.replace("[", "").replace("]", "")
-        if n.roots is .Some(r) { n.links[i].wire.start_tls(host, r)? }
+        if n.roots is .Some(r) { n.links[i].wire.start_tls(host, [if n.links[i].kind is .H2 { "h2" } else { "http/1.1" }], r)? }
     }
     if n.links[i].kind is .Http {
         let head = request_head(n.links[i].exchange.request, n.links[i].url)
         n.links[i].wire.put(head)?
         n.links[i].wire.put(n.links[i].exchange.request.body)?
+    } else if n.links[i].kind is .H2 {
+        n.greet_h2(i)?
     } else {
         n.pump_ws(i)?
     }
@@ -738,9 +750,10 @@ priv fn Net.load_roots(mut n: Net) needs { std.sys.TlsRoots } fails { NetError }
 
 /// Leave the handshaking stage once TLS, if any, is up. A WebSocket stays there until it opens.
 priv fn Net.promote(mut n: Net, i: u64) needs { std.sys.Clock } {
-    if n.links[i].stage is .Handshaking && n.links[i].wire.ready && n.links[i].kind is .Http {
+    if n.links[i].stage is .Handshaking && n.links[i].wire.ready && n.links[i].kind is .Http | .H2 {
         n.links[i].stage = .Live
-        n.links[i].deadline = .Some(std.sys.Clock.now() + n.config.http_idle_timeout_ns)
+        // A service that is talked to both ways may take its time to answer.
+        n.links[i].deadline = if n.links[i].kind is .H2 { .None } else { .Some(std.sys.Clock.now() + n.config.http_idle_timeout_ns) }
     }
 }
 
@@ -753,6 +766,10 @@ priv fn Net.advance(mut n: Net, i: u64) -> Verdict
             n.advance_http(i)?
         },
         .Ws => n.advance_ws(i)?,
+        .H2 => {
+            n.promote(i)
+            n.advance_h2(i)?
+        },
         .Peer => n.advance_peer(i)?,
         .Listener => .Keep,
     }
@@ -932,7 +949,12 @@ priv fn Net.ws_send(mut n: Net, node: u64, op: u64, move message: pipecat.serial
         let _ = n.send_client(n.links[i].token, message)
         return
     }
-    if n.links[i].kind != .Ws { return }
+    if n.links[i].kind is .H2 && n.links[i].h2.id != 0 && message is .Binary(data) {
+        let sent = try n.send_h2(i, data, false)
+        if sent is .Err(e) { n.lose(i, e.message) } else { n.settle(i) }
+        return
+    }
+    if !(n.links[i].kind is .Ws | .H2) { return }
     if n.links[i].stage != .Live {
         n.links[i].backlog.push(move message)
         return
@@ -1100,7 +1122,7 @@ priv fn Net.take_reply(mut n: Net, i: u64) -> Option<(u64, Vec<pipecat.Header>)>
 }
 
 /// The conversation is over; only queued bytes are left to send.
-priv fn Net.end_ws(mut n: Net, i: u64) needs { std.sys.Clock } {
+fn Net.end_ws(mut n: Net, i: u64) needs { std.sys.Clock } {
     n.links[i].stage = .Draining
     n.links[i].ping_at = .None
     n.links[i].pong_by = .None

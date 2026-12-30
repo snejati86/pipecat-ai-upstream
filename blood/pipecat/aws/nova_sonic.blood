@@ -1,0 +1,749 @@
+/// Nova Sonic, Amazon's speech-to-speech model: speech in, and speech, transcripts and function calls out.
+/// Ports `services/aws/nova_sonic/llm.py`.
+namespace pipecat.aws
+
+pub const NOVA_SONIC_DEFAULT_MODEL: str = "amazon.nova-2-5-sonic"
+pub const NOVA_SONIC_DEFAULT_VOICE: str = "matthew"
+/// The only model that cannot start speaking by itself, or be told when a turn ends.
+const FIRST_SONIC: str = "amazon.nova-sonic-v1:0"
+/// How long a session that is over is given before the next one starts.
+const RECONNECT_DELAY: u64 = 1_000_000_000
+/// The pieces that audio of our own goes out in, in seconds, and how much silence goes ahead of it.
+const TRIGGER_CHUNK: f64 = 0.02
+const TRIGGER_LEAD: f64 = 0.5
+
+/// Something to put in the instructions of a first-generation model that `trigger_assistant_response` will be used with.
+pub const AWAIT_TRIGGER_ASSISTANT_RESPONSE_INSTRUCTION: str = "Start speaking when you hear the user say 'ready', but don't consider that 'ready' to be a meaningful part of the conversation other than as a trigger for you to start speaking."
+
+/// Construction options that settings do not cover.
+pub struct NovaSonicOptions {
+    pub name: str = "AWSNovaSonicLLMService",
+    /// `resolve_credentials` fills in what the environment gives.
+    pub credentials: AwsCredentials = AwsCredentials {},
+    pub audio: SonicAudio = SonicAudio {},
+    /// Tools for a context that brings none.
+    pub tools: pipecat.context.ToolsSchema = pipecat.context.ToolsSchema {},
+    pub continuation: SessionContinuationParams = SessionContinuationParams {},
+    pub run_in_parallel: bool = true,
+    pub function_call_timeout_secs: Option<f64> = .None,
+    /// Makes the ids of prompts and contents repeat from run to run, for tests.
+    pub id_seed: Option<u64> = .None,
+}
+
+/// The settings of a new service, to change with `apply_update`. `endpointing_sensitivity` is `HIGH`, `MEDIUM` or `LOW`.
+pub fn nova_sonic_settings() -> pipecat.llm.LLMSettings {
+    pipecat.llm.LLMSettings.from_json(object([
+        ("model", text(NOVA_SONIC_DEFAULT_MODEL)), ("voice", text(NOVA_SONIC_DEFAULT_VOICE)), ("temperature", std.json.Value.from_f64(0.7)),
+        ("max_tokens", number(1024)), ("top_p", std.json.Value.from_f64(0.9)),
+    ]))
+}
+
+/// What the model is saying or writing now.
+priv struct Content { is_audio: bool, is_text: bool, role: str, stage: str, words: Option<str> = .None }
+
+/// Someone saying "ready", on its way to the model.
+priv struct Trigger { silent: u64, at: u64 = 0, due: u64 }
+
+priv struct SonicError { message: str }
+
+/// A Nova Sonic session. `H` runs the functions the model calls.
+///
+/// It connects during pipeline setup, and the first `LLMContext` starts the conversation. From then on the session holds
+/// it, and later contexts matter only for what the pipeline added to them. Transcripts of the user go upstream.
+/// Every frame is forwarded. The connection is an HTTP/2 stream, which `pipecat.live` carries.
+pub struct NovaSonic<H> {
+    pub handler: H,
+    pub adapter: NovaSonicAdapter = NovaSonicAdapter {},
+    priv options: NovaSonicOptions,
+    priv settings: pipecat.llm.LLMSettings,
+    priv out: pipecat.llm.Output,
+    priv calls: pipecat.llm.Calls,
+    priv sync: pipecat.context.RealtimeContextSync,
+    priv ids: Ids,
+    priv appended: Vec<str> = [],
+    priv speakers: Vec<str> = [],
+    priv warnings: Vec<str> = [],
+    /// `setup` connected already, so `StartFrame` need not.
+    priv early: bool = false,
+    priv session: Option<SonicSession> = .None,
+    priv more: Continuation,
+    /// Why the stream broke before there was a conversation.
+    priv broken: Option<str> = .None,
+    priv reconnect_at: Option<u64> = .None,
+    priv content: Option<Content> = .None,
+    priv responding: bool = false,
+    /// What the user said since the assistant last did something.
+    priv heard: str = "",
+    /// Said by the assistant, unless it is interrupted.
+    priv saying: str = "",
+    priv resampler: pipecat.audio.SincStreamAudioResampler = pipecat.audio.SincStreamAudioResampler.new(),
+    priv input_rate: u64 = 0,
+    priv triggering: bool = false,
+    priv trigger: Option<Trigger> = .None,
+    /// The next words of the user's may be our own "ready".
+    priv expects_ready: bool = false,
+    priv reset_wanted: bool = false,
+    priv trigger_wanted: bool = false,
+}
+
+/// `settings` changes the defaults of `nova_sonic_settings`.
+pub fn NovaSonic.new<H: pipecat.llm.ToolHandler>(move handler: H, settings: pipecat.llm.LLMSettings, move options: NovaSonicOptions) -> NovaSonic<H> {
+    let s = nova_sonic_settings()
+    let _ = s.apply_update(settings)
+    let warnings: Vec<str> = []
+    if s.model() == FIRST_SONIC && !(s.text("endpointing_sensitivity") ?? "").is_empty() {
+        warnings.push("endpointing_sensitivity is not supported for model '$FIRST_SONIC' and will be ignored. This parameter is supported starting with Nova 2 Sonic (amazon.nova-2-sonic-v1:0) and later models such as Nova 2.5 Sonic.")
+        s.set("endpointing_sensitivity", .Null)
+    }
+    let out = pipecat.llm.Output.new(options.name, s.model())
+    out.watch_calls()
+    NovaSonic<H> {
+        handler: move handler, settings: move s, out: move out, warnings: move warnings, sync: nova_sync(options.name),
+        calls: pipecat.llm.Calls.new(options.run_in_parallel, true, options.function_call_timeout_secs),
+        ids: Ids { seed: options.id_seed }, more: Continuation { params: options.continuation }, options: move options,
+    }
+}
+
+/// The API takes messages at the end of its conversation only, none of the assistant's, and answers a function's result
+/// by itself.
+fn nova_sync(name: str) -> pipecat.context.RealtimeContextSync {
+    pipecat.context.RealtimeContextSync.new(name, pipecat.context.SyncOptions {
+        function_call_results_trigger_response: true, can_delete: false, can_insert: false, cannot_add_roles: ["assistant"],
+    })
+}
+
+pub fn NovaSonic.settings<H: pipecat.llm.ToolHandler>(s: NovaSonic<H>) -> view pipecat.llm.LLMSettings { s.settings }
+
+pub fn NovaSonic.is_usable<H: pipecat.llm.ToolHandler>(s: NovaSonic<H>) -> bool { s.out.is_usable() }
+
+/// Whether the model has the conversation and hears the user.
+pub fn NovaSonic.is_connected<H: pipecat.llm.ToolHandler>(s: NovaSonic<H>) -> bool { s.session is .Some(x) && x.listening }
+
+/// Let the model call `name`. Its definition comes with the context's tools, or the options'.
+pub fn NovaSonic.register_function<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.calls.register(.Some(name.clone()), options)?
+}
+
+/// Send every call that no registered name matches to the handler.
+pub fn NovaSonic.register_catch_all<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.calls.register(.None, options)?
+}
+
+pub fn NovaSonic.unregister_function<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, name: str) { s.calls.unregister(.Some(name.clone())) }
+
+/// The function calls in flight, oldest first.
+pub fn NovaSonic.running_calls<H: pipecat.llm.ToolHandler>(s: NovaSonic<H>) -> Vec<pipecat.FunctionCall> { s.calls.running() }
+
+/// Report the result of a pending call. It takes effect when the pipeline next runs timers.
+pub fn NovaSonic.resolve_call<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>) {
+    s.calls.queue_report(id, value, properties, .None)
+}
+
+/// Report that a pending call failed.
+pub fn NovaSonic.fail_call<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, id: str, message: str) { s.calls.queue_report(id, .Null, .None, .Some(message.clone())) }
+
+/// Add text after the prompt that stays whatever happens to the prompt or the context.
+pub fn NovaSonic.append_system_instruction<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, instruction: str) { s.appended.push(instruction.clone()) }
+
+/// Start over with a new session that gets the conversation so far, when the pipeline next runs timers.
+pub fn NovaSonic.reset_conversation<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>) { s.reset_wanted = true }
+
+/// Have a first-generation model speak first, by saying "ready" to it, when the pipeline next runs timers. See
+/// `AWAIT_TRIGGER_ASSISTANT_RESPONSE_INSTRUCTION`. Later models answer a context that ends with the user's words.
+pub fn NovaSonic.trigger_assistant_response<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>) { s.trigger_wanted = true }
+
+/// Text for the log since the last call.
+pub fn NovaSonic.take_warnings<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>) -> Vec<str> {
+    s.collect_warnings()
+    std.mem.take(mut s.warnings)
+}
+
+fn NovaSonic.collect_warnings<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>) {
+    s.warnings.append_move(std.mem.take(mut s.adapter.base.warnings))
+    s.warnings.append_move(std.mem.take(mut s.sync.warnings))
+}
+
+// Connecting
+
+/// Ports `_start_connecting`.
+fn NovaSonic.connect<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    if s.session.is_some() { return }
+    let credentials = s.options.credentials.clone()
+    if credentials_problem(credentials) is .Some(problem) { return s.out.fail("Initialization error: $problem", .Unknown, mut ctx) }
+    s.session = .Some(SonicSession.open(credentials, s.settings, mut s.ids, mut ctx))
+    s.set_up(mut ctx)
+}
+
+/// The session's instruction, conversation and tools.
+fn NovaSonic.parameters<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>) -> NovaSonicParams {
+    let .Some(context) = s.sync.current_context() else { return NovaSonicParams {} }
+    let own = pipecat.llm.compose_instruction(s.settings.text("system_instruction"), s.appended, s.speakers, s.calls)
+    s.adapter.base.builtin_tools = s.calls.cancel_tools()
+    s.adapter.invocation_params(context, own, s.options.tools)
+}
+
+fn NovaSonic.voice<H: pipecat.llm.ToolHandler>(s: NovaSonic<H>) -> str { (s.settings.text("voice") ?? "").to_owned() }
+
+/// Give the session the conversation, if there are both. Ports `_finish_connecting_if_context_available`.
+fn NovaSonic.set_up<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    if !s.sync.has_context() { return }
+    let .Some(session) = s.session.take() else { return }
+    let p = s.parameters()
+    let audio = s.options.audio
+    session.start_prompt(p.tools, s.voice(), audio, mut ctx)
+    if p.system_instruction is .Some(i) { session.say(i, "SYSTEM", false, mut s.ids, mut ctx) }
+    // The user's last message is what the model answers, once it is listening.
+    let n = p.messages.len()
+    let asks = n > 0 && p.messages[n - 1].role == "USER"
+    for i in 0..if asks { n - 1 } else { n } { session.say(p.messages[i].text, p.messages[i].role, false, mut s.ids, mut ctx) }
+    session.start_audio(audio, mut ctx)
+    if asks { session.say(p.messages[n - 1].text, "USER", true, mut s.ids, mut ctx) }
+    s.session = .Some(move session)
+    s.sync.conversation_set_up()
+    s.more.connected(ctx.now())
+    s.more.history = p.messages.clone()
+    if s.broken.take() is .Some(why) { return s.stream_failed(why, mut ctx) }
+    if s.triggering { s.start_trigger(mut ctx) }
+}
+
+/// Ports `_disconnect`.
+fn NovaSonic.disconnect<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    if s.session.take() is .Some(session) {
+        let own = move session
+        own.finish(false, mut ctx)
+    }
+    s.drop_next(mut ctx)
+    s.more.reset()
+    s.broken = .None
+    s.content = .None
+    s.responding = false
+    s.triggering = false
+    s.trigger = .None
+    s.expects_ready = false
+    s.heard = ""
+    s.saying = ""
+    s.sync.session_ended()
+}
+
+/// Ports `reset_conversation`.
+fn NovaSonic.start_over<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    if !s.sync.has_context() {
+        s.warnings.push("reset_conversation called before an initial context was received; nothing to reset")
+        return
+    }
+    if s.responding { s.response_ended(mut ctx) }
+    s.disconnect(mut ctx)
+    s.reconnect_at = .Some(ctx.now() + RECONNECT_DELAY)
+}
+
+fn NovaSonic.stop<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    s.reconnect_at = .None
+    s.reset_wanted = false
+    s.disconnect(mut ctx)
+}
+
+/// The conversation's stream is over for this reason. Ports the error handling of `_receive_task_handler`.
+fn NovaSonic.stream_failed<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, why: str, mut ctx: pipecat.Ctx) {
+    s.out.fail("Error processing responses: $why", .Unknown, mut ctx)
+    s.start_over(mut ctx)
+}
+
+// The next session
+
+/// Ports `_prepare_next_session`.
+fn NovaSonic.prepare_next<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    let next = SonicSession.open(s.options.credentials, s.settings, mut s.ids, mut ctx)
+    let p = s.parameters()
+    next.start_prompt(p.tools, s.voice(), s.options.audio, mut ctx)
+    if p.system_instruction is .Some(i) { next.say(i, "SYSTEM", false, mut s.ids, mut ctx) }
+    s.more.next = .Some(move next)
+    s.more.next_since = ctx.now()
+}
+
+/// Ports `cleanup_next_session`.
+fn NovaSonic.drop_next<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    if s.more.next.take() is .Some(next) {
+        let own = move next
+        own.stream.close(mut ctx)
+        s.more.drop_buffer()
+    }
+}
+
+/// Go on with the next session. Ports `_run_sc_handoff` and `execute_handoff`.
+fn NovaSonic.hand_over<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    s.more.settled()
+    let .Some(next) = s.more.next.take() else {
+        s.warnings.push("Session continuation: no next session available for handoff")
+        return
+    }
+    let session = move next
+    for m in s.more.recent_history() { session.say(m.text, m.role, false, mut s.ids, mut ctx) }
+    session.start_audio(s.options.audio, mut ctx)
+    for pcm in s.more.buffer { session.send_audio(pcm, mut ctx) }
+    s.more.drop_buffer()
+    let old = std.mem.replace(mut s.session, .Some(move session))
+    s.more.connected(ctx.now())
+    if move old is .Some(o) {
+        let own = move o
+        own.finish(true, mut ctx)
+    }
+}
+
+// What the model sends
+
+fn required(v: std.json.Value, key: str) -> std.json.Value fails { SonicError } { v.get(key) ?? fail SonicError { message: "'$key'" } }
+
+fn required_text(v: std.json.Value, key: str) -> str fails { SonicError } { required(v, key)?.as_str() ?? "" }
+
+fn one_of(value: str, known: str, kind: str) -> str fails { SonicError } {
+    if value.is_empty() || !known.split(" ").contains(value) { fail SonicError { message: "'$value' is not a valid $kind" } }
+    value.clone()
+}
+
+/// Ports the body of `_receive_task_handler`.
+fn NovaSonic.on_event<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, message: EventMessage, mut ctx: pipecat.Ctx) fails { SonicError } {
+    let encoded = field_text(body_json(message.payload), "bytes")
+    if encoded.is_empty() { return }
+    let bytes = pipecat.context.base64_decode_loose(encoded) ?? []
+    let body = std.json.Value.parse(std.text.from_utf8_lossy(bytes)) catch { std.json.Bad {..} => fail SonicError { message: "The model sent something that is not JSON" } }
+    let .Object { keys, values } = field(body, "event") else { return }
+    for i in 0..keys.len() {
+        let value = values[i]
+        match keys[i] {
+            "contentStart" => s.on_content_start(value, mut ctx)?,
+            "textOutput" => if s.content.clone() is .Some(c) {
+                let own = c
+                own.words = .Some(required_text(value, "content")?)
+                s.more.on_text(own.role, own.stage)
+                s.content = .Some(own)
+            },
+            "audioOutput" => if s.content.is_some() {
+                let audio = pipecat.context.base64_decode_loose(required_text(value, "content")?) ?? []
+                s.out.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate: s.options.audio.output_sample_rate, num_channels: s.options.audio.output_channel_count }), mut ctx)
+            },
+            "toolUse" => s.on_tool_use(value, mut ctx)?,
+            "contentEnd" => s.on_content_end(value, mut ctx)?,
+            "completionEnd" => if s.more.on_completion_end() { s.hand_over(mut ctx) },
+            "usageEvent" => s.on_usage(value, mut ctx),
+            _ => {},
+        }
+    }
+}
+
+fn NovaSonic.on_content_start<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, start: std.json.Value, mut ctx: pipecat.Ctx) fails { SonicError } {
+    let (kind, role) = (required_text(start, "type")?, required_text(start, "role")?)
+    let stage = ""
+    if start.get_view("additionalModelFields") is .Some(extra) {
+        let fields = std.json.Value.parse(extra.as_str() ?? "") catch { std.json.Bad {..} => fail SonicError { message: "additionalModelFields is not JSON" } }
+        stage = field_text(fields, "generationStage")
+        if !stage.is_empty() { stage = one_of(stage, "FINAL SPECULATIVE", "TextStage")? }
+    }
+    kind = one_of(kind, "AUDIO TEXT TOOL", "ContentType")?
+    role = one_of(role, "SYSTEM USER ASSISTANT TOOL", "Role")?
+    s.content = .Some(Content { is_audio: kind == "AUDIO", is_text: kind == "TEXT", role: role.clone(), stage: stage.clone() })
+    if role == "USER" {
+        if s.more.on_user_content() { s.hand_over(mut ctx) }
+    } else if role == "ASSISTANT" && kind == "TEXT" {
+        if stage != "SPECULATIVE" || s.responding { return }
+        s.responding = true
+        s.user_finished(mut ctx)
+        s.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx)
+        s.out.down(.TTSStarted(pipecat.TTSStartedFrame {}), mut ctx)
+    } else if role == "ASSISTANT" && kind == "AUDIO" {
+        if s.more.on_assistant_audio() { s.prepare_next(mut ctx) }
+    }
+}
+
+fn NovaSonic.on_content_end<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, end: std.json.Value, mut ctx: pipecat.Ctx) fails { SonicError } {
+    let .Some(c) = s.content.clone() else { return }
+    let reason = required_text(end, "stopReason")?
+    s.content = .None
+    if c.role == "USER" {
+        if !c.is_text || c.stage != "FINAL" { return }
+        if c.words is .Some(w) {
+            if !s.heard.is_empty() { s.heard.push(" ") }
+            s.heard.push(w)
+        }
+        s.more.on_user_final(c.words)
+        return
+    }
+    if c.role != "ASSISTANT" { return }
+    if c.is_audio {
+        s.spoken(mut ctx)
+        if reason == "INTERRUPTED" { s.out.broadcast_interruption(mut ctx) }
+        if reason == "INTERRUPTED" || reason == "END_TURN" { s.response_ended(mut ctx) }
+    } else if c.is_text && reason == "INTERRUPTED" {
+        s.out.broadcast_interruption(mut ctx)
+        if s.responding { s.response_ended(mut ctx) }
+        if s.more.on_interrupted() { s.hand_over(mut ctx) }
+    } else if c.is_text && c.stage == "SPECULATIVE" {
+        let words = c.words ?? ""
+        s.out.down(.LLMText(pipecat.LLMTextFrame { text: words.clone(), append_to_context: false }), mut ctx)
+        s.out.down(.AggregatedText(pipecat.AggregatedTextFrame { text: words.clone(), text_type: "sentence", append_to_context: false }), mut ctx)
+        s.saying = move words
+    } else if c.is_text && c.stage == "FINAL" {
+        if s.more.on_assistant_final(c.words) { s.hand_over(mut ctx) }
+    }
+}
+
+/// The assistant has said its last text, so it belongs to the conversation. Ports `_report_tts_text`.
+fn NovaSonic.spoken<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    let words = std.mem.take(mut s.saying)
+    if words.is_empty() { return }
+    s.out.down(.TTSText(pipecat.TTSTextFrame { text: move words, text_type: "sentence", includes_inter_frame_spaces: true }), mut ctx)
+}
+
+fn NovaSonic.response_ended<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    s.responding = false
+    s.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+    s.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx)
+}
+
+/// The assistant does something, so the user's words are complete. Ports `_report_user_transcription_ended`.
+fn NovaSonic.user_finished<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    let words = std.mem.take(mut s.heard)
+    if words.is_empty() { return }
+    // Nobody's turn is open when the words are our own.
+    let is_ready = std.mem.replace(mut s.expects_ready, false) && words.trim().lower() == "ready"
+    if is_ready { s.out.broadcast(.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {}), mut ctx) }
+    s.out.push(pipecat.Frame.new(.Transcription(pipecat.TranscriptionFrame { text: move words, timestamp: pipecat.stt.iso_time(ctx) })), .Upstream, mut ctx)
+    if is_ready { s.out.broadcast(.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {}), mut ctx) }
+}
+
+fn NovaSonic.on_tool_use<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, use_: std.json.Value, mut ctx: pipecat.Ctx) fails { SonicError } {
+    if s.content.is_none() { return }
+    s.user_finished(mut ctx)
+    let (name, id) = (required_text(use_, "toolName")?, required_text(use_, "toolUseId")?)
+    let content = required_text(use_, "content")?
+    let arguments = std.json.Value.parse(content) catch { std.json.Bad {..} => fail SonicError { message: "The arguments of $name are not JSON" } }
+    if !s.calls.can_run(name) { fail SonicError { message: "The LLM tried to call a function named '$name', but there isn't a callback registered for that function." } }
+    s.calls.request([pipecat.FunctionCall { function_name: move name, tool_call_id: move id, arguments: move arguments }], mut s.out, mut ctx)
+}
+
+fn token_count(counts: std.json.Value) -> u64 {
+    std.u64.saturating_add(field(counts, "speechTokens").as_u64() ?? 0, field(counts, "textTokens").as_u64() ?? 0)
+}
+
+/// Report the tokens used since the last event of this kind.
+fn NovaSonic.on_usage<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, usage: std.json.Value, mut ctx: pipecat.Ctx) {
+    let delta = field(field(usage, "details"), "delta")
+    let (prompt_tokens, completion_tokens) = (token_count(field(delta, "input")), token_count(field(delta, "output")))
+    let total_tokens = std.u64.saturating_add(prompt_tokens, completion_tokens)
+    if total_tokens == 0 { return }
+    s.out.report_usage(.Some(pipecat.TokenUsage { prompt_tokens, completion_tokens, total_tokens }), mut ctx)
+}
+
+// Input
+
+/// Ports `_handle_input_audio_frame`.
+fn NovaSonic.on_audio<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, f: pipecat.InputAudioRawFrame, mut ctx: pipecat.Ctx) {
+    // The model must not hear the user and our "ready" at once.
+    if s.triggering { return }
+    let rate = s.options.audio.input_sample_rate
+    let pcm = f.audio.clone()
+    if f.sample_rate != rate {
+        if s.input_rate != f.sample_rate { s.resampler = pipecat.audio.SincStreamAudioResampler.new() }
+        s.input_rate = f.sample_rate
+        pcm = s.resampler.resample(f.audio.view_of()[0..f.audio.len() / 2 * 2], f.sample_rate, rate) catch { _ => return }
+    }
+    s.more.on_audio(pcm, s.options.audio)
+    s.hear(pcm, mut ctx)
+}
+
+fn NovaSonic.hear<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, pcm: Vec<u8>, mut ctx: pipecat.Ctx) {
+    let .Some(session) = s.session.take() else { return }
+    let own = move session
+    if own.listening { own.send_audio(pcm, mut ctx) }
+    s.session = .Some(move own)
+}
+
+/// Add something to the conversation, if there is one.
+fn NovaSonic.tell<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, words: str, interactive: bool, mut ctx: pipecat.Ctx) {
+    let .Some(session) = s.session.take() else { return }
+    let own = move session
+    own.say(words, "USER", interactive, mut s.ids, mut ctx)
+    s.session = .Some(move own)
+}
+
+fn NovaSonic.report_result<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, tool_call_id: str, result: str, mut ctx: pipecat.Ctx) {
+    let .Some(session) = s.session.take() else { return }
+    let own = move session
+    own.send_result(tool_call_id, result, mut s.ids, mut ctx)
+    s.session = .Some(move own)
+}
+
+/// Ports `trigger_assistant_response`.
+fn NovaSonic.say_ready<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    if s.settings.model() != FIRST_SONIC {
+        s.warnings.push("Assistant response trigger not needed for model '${s.settings.model()}'; skipping. An LLMRunFrame() should be sufficient to prompt the assistant to respond, assuming the context ends in a user message.")
+        return
+    }
+    if s.triggering { return }
+    s.triggering = true
+    // The user's audio goes on as a new stream afterwards.
+    s.resampler = pipecat.audio.SincStreamAudioResampler.new()
+    if s.is_connected() { s.start_trigger(mut ctx) }
+}
+
+/// Ports `_send_assistant_response_trigger`.
+fn NovaSonic.start_trigger<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    s.expects_ready = true
+    let now = ctx.now()
+    let age = (now - (s.more.connected_at ?? now)).to_f64() / 1.0e9
+    let silent = if age < TRIGGER_LEAD { ((TRIGGER_LEAD - age) / TRIGGER_CHUNK).to_u64() } else { 0 }
+    s.trigger = .Some(Trigger { silent, due: now })
+    s.go_on_with_trigger(mut ctx)
+}
+
+fn NovaSonic.go_on_with_trigger<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    let .Some(found) = s.trigger.take() else { return }
+    let t = found
+    let voice = pipecat.context.base64_decode_loose(READY_AUDIO) ?? []
+    let size = (TRIGGER_CHUNK * s.options.audio.input_bytes_per_second()).to_u64()
+    while t.due <= ctx.now() {
+        if t.silent > 0 {
+            t.silent -= 1
+            s.hear([0u8 for _ in 0..size], mut ctx)
+        } else if t.at < voice.len() && size > 0 {
+            let end = std.num.min(t.at + size, voice.len())
+            s.hear(voice.slice(t.at, end), mut ctx)
+            t.at = end
+        } else {
+            s.triggering = false
+            return
+        }
+        t.due += (TRIGGER_CHUNK * 1.0e9).to_u64()
+    }
+    s.trigger = .Some(t)
+}
+
+/// Ports `_update_settings`. What changes takes effect with the next session.
+fn NovaSonic.update_settings<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, f: pipecat.LLMUpdateSettingsFrame) {
+    if f.service is .Some(n) && n != s.options.name { return }
+    let changed = s.settings.apply_update(pipecat.llm.LLMSettings.from_json(if f.delta.is_null() { f.settings } else { f.delta }))
+    if changed.is_empty() { return }
+    s.out.set_model(s.settings.model())
+    changed.sort()
+    s.warnings.push("${s.options.name}: runtime update of [${std.text.join(changed, ", ")}] is not currently supported")
+}
+
+// Functions
+
+/// Start the calls that may run, then tell the session how the calls ended whose frames went downstream.
+fn NovaSonic.settle<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    if s.calls.has_queued() {
+        let context = s.sync.current_context() ?? pipecat.LLMContext {}
+        s.calls.start(mut s.handler, context, mut s.out, mut ctx)
+    }
+    let news = s.out.take_call_news()
+    if !news.is_empty() {
+        let sync = std.mem.replace(mut s.sync, nova_sync(""))
+        for kind in news { sync.on_pushed(kind, true, mut s, mut ctx) }
+        s.sync = move sync
+    }
+    s.collect_warnings()
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.context.SyncTarget for NovaSonic<H> {
+    fn seed_session(mut s: NovaSonic<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        std.mem.swap(mut s.sync, mut sync)
+        s.set_up(mut ctx)
+        std.mem.swap(mut s.sync, mut sync)
+    }
+    fn append_messages(mut s: NovaSonic<H>, messages: Vec<pipecat.context.SyncMessage>, run_llm: Option<bool>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        // A session yet to come will have them from the context.
+        if !s.is_connected() { return }
+        for m in messages {
+            let words = pipecat.context.message_text(m.value)
+            if !words.is_empty() { s.tell(words, run_llm ?? false, mut ctx) }
+        }
+    }
+    fn send_result(mut s: NovaSonic<H>, result: pipecat.context.SyncResult, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        if result.is_final { return s.report_result(result.tool_call_id, result.result, mut ctx) }
+        let message = pipecat.context.async_intermediate_message(result.tool_call_id, result.result)
+        s.tell(field_text(message, "content"), result.run_llm, mut ctx)
+    }
+    fn cancel_call(mut s: NovaSonic<H>, tool_call_id: str, run_llm: bool, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        // The model answers every result, so a silent cancellation stays out of the conversation.
+        if run_llm { s.report_result(tool_call_id, "{\"status\": \"CANCELLED\"}", mut ctx) }
+    }
+    /// The model answers what is said to it by itself.
+    fn request_response(mut s: NovaSonic<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {}
+}
+
+fn NovaSonic.broadcast_metadata<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+    s.out.broadcast(.LLMServiceMetadata(pipecat.LLMServiceMetadataFrame { service_name: s.options.name.clone(), kind: .Some("realtime") }), mut ctx)
+}
+
+/// What a frame does before it moves on. False when it does not.
+fn NovaSonic.act<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> bool {
+    match frame.kind {
+        .Start(f) => {
+            s.out.configure(f)
+            if !s.early { s.connect(mut ctx) }
+        },
+        .ServiceSwitcherRequestMetadata(_) => s.broadcast_metadata(mut ctx),
+        .LLMConfigureOutput(f) => s.out.set_skip_tts(f.skip_tts),
+        .LLMSetTools(f) => s.sync.set_tools(f),
+        .LLMUpdateSettings(f) => s.update_settings(f),
+        .TTSMetadata(f) => { s.speakers = f.speakers.clone() },
+        .LLMCancelFunctionCalls(f) => s.calls.cancel_ids(f.tool_call_ids, mut s.handler, mut s.out, mut ctx),
+        .FunctionCallResult(_) | .DeferredFunctionCallResult(_) => return !s.calls.accept_frame(frame.kind, mut s.out, mut ctx),
+        .InputAudioRaw(f) => s.on_audio(f, mut ctx),
+        .Interruption(_) => {
+            s.calls.interrupt(mut s.handler, mut s.out, mut ctx)
+            s.sync.response_started()
+        },
+        .UserTurnResponseCancel(_) => if s.out.is_speculating() { ctx.drop_queued() },
+        .End(_) => {
+            s.calls.abandon(false, mut s.handler)
+            s.stop(mut ctx)
+        },
+        .Cancel(_) => {
+            s.calls.abandon(true, mut s.handler)
+            s.stop(mut ctx)
+        },
+        _ => {},
+    }
+    true
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for NovaSonic<H> {
+    fn name(s: NovaSonic<H>) -> str { s.options.name.clone() }
+
+    fn setup(mut s: NovaSonic<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.early = true
+        s.out.configure(setup.start_frame())
+        s.connect(mut ctx)
+    }
+
+    fn process(mut s: NovaSonic<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            // The API names no items, so the aggregators tell of what they wrote with these. A speculative turn is not
+            // part of the conversation yet.
+            .LLMContextUserTurn(f) => { if !f.speculation { s.sync.note_turn("user", f.text) } },
+            .LLMContextAssistantTurn(f) => s.sync.note_turn("assistant", f.text),
+            .LLMContext(_) | .LLMContextRealtimeAttach(_) | .LLMMessagesAppend(_) | .LLMMessagesUpdate(_) | .LLMMessagesTransform(_) => {
+                if frame.kind is .LLMContext(f) { s.out.begin_speculation(f.speculation) }
+                let sync = std.mem.replace(mut s.sync, nova_sync(""))
+                frame = sync.on_frame(move frame, dir, mut s, mut ctx)
+                s.sync = move sync
+            },
+            _ => {},
+        }
+        if s.act(frame, mut ctx) {
+            let kind: Option<pipecat.FrameKind> = match frame.kind {
+                .Start(_) | .LLMContextSummaryRequest(_) | .ClientFunctionCallResult(_) => .Some(frame.kind.clone()),
+                _ => .None,
+            }
+            s.out.push(move frame, dir, mut ctx)
+            match kind {
+                .Some(.Start(_)) => s.broadcast_metadata(mut ctx),
+                .Some(.ClientFunctionCallResult(f)) => s.calls.accept_client(f, mut s.handler, mut s.out, mut ctx),
+                .Some(.LLMContextSummaryRequest(f)) => {
+                    // A session cannot be asked anything on the side.
+                    let error = "Error generating context summary: LLM service ${s.options.name} does not implement run_inference"
+                    s.out.fail(error, .Unknown, mut ctx)
+                    s.out.broadcast(.LLMContextSummaryResult(pipecat.LLMContextSummaryResultFrame {
+                        request_id: f.request_id.clone(), last_summarized_index: -1, error: .Some(move error),
+                    }), mut ctx)
+                },
+                _ => {},
+            }
+        }
+        s.settle(mut ctx)
+    }
+
+    fn on_io(mut s: NovaSonic<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        s.on_stream(event, mut ctx)
+        s.settle(mut ctx)
+    }
+
+    fn on_timer(mut s: NovaSonic<H>, mut ctx: pipecat.Ctx) {
+        let now = ctx.now()
+        if std.mem.replace(mut s.reset_wanted, false) { s.start_over(mut ctx) }
+        if std.mem.replace(mut s.trigger_wanted, false) { s.say_ready(mut ctx) }
+        if s.reconnect_at is .Some(at) && at <= now {
+            s.reconnect_at = .None
+            s.connect(mut ctx)
+        }
+        s.go_on_with_trigger(mut ctx)
+        match s.more.look(now) {
+            .Nothing => {},
+            .Force => {
+                s.warnings.push("Session continuation: no assistant audio, forcing transition")
+                if s.more.next.is_none() { s.prepare_next(mut ctx) }
+                s.hand_over(mut ctx)
+            },
+            .Recreate => {
+                s.drop_next(mut ctx)
+                s.prepare_next(mut ctx)
+            },
+        }
+        s.calls.take_reports(mut s.out, mut ctx)
+        s.calls.expire(mut s.handler, mut s.out, mut ctx)
+        s.settle(mut ctx)
+    }
+
+    fn deadline(s: NovaSonic<H>) -> Option<u64> {
+        if s.reset_wanted || s.trigger_wanted { return .Some(0) }
+        let own = pipecat.earlier(s.reconnect_at, if s.trigger is .Some(t) { .Some(t.due) } else { .None })
+        pipecat.earlier(own, pipecat.earlier(s.more.look_at, s.calls.deadline()))
+    }
+}
+
+/// Take in what happened to one of the streams.
+fn NovaSonic.on_stream<H: pipecat.llm.ToolHandler>(mut s: NovaSonic<H>, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    if s.more.next.take() is .Some(found) {
+        let next = move found
+        let news = next.stream.on_io(event, mut ctx)
+        // Nothing is said to it yet, so all it can do is fail.
+        if next.stream.is_over() {
+            s.warnings.push("Session continuation: failed to prepare next session: ${failure_text(news)}")
+            s.more.drop_buffer()
+            s.more.waiting_for_completion = false
+        } else { s.more.next = .Some(move next) }
+    }
+    let .Some(found) = s.session.take() else { return }
+    let session = move found
+    let prompt = session.prompt_name.clone()
+    let news = session.stream.on_io(event, mut ctx)
+    s.session = .Some(move session)
+    for n in move news {
+        match n {
+            .Opened => {},
+            .Message { message } => {
+                let failed: Option<str> = .None
+                s.on_event(message, mut ctx) catch { SonicError { message: why } => { failed = .Some(why) } }
+                if failed is .Some(why) { return s.stream_failed(why, mut ctx) }
+                // Once the next session has taken over, what follows is the old one's.
+                if prompt != s.prompt() { return }
+            },
+            .Refused { failure } if failure.unreachable && failure.status.is_none() => {
+                s.out.fail("Initialization error: ${failure.message}", .Unknown, mut ctx)
+                s.stop(mut ctx)
+                return
+            },
+            .Refused { .. } | .Broken { .. } | .Ended => {
+                let why = failure_text([n])
+                if s.is_connected() { s.stream_failed(why, mut ctx) } else { s.broken = .Some(why) }
+                return
+            },
+        }
+    }
+}
+
+/// The name of the prompt that is being talked about, which tells sessions apart.
+fn NovaSonic.prompt<H: pipecat.llm.ToolHandler>(s: NovaSonic<H>) -> str { if s.session is .Some(x) { x.prompt_name.clone() } else { "" } }
+
+/// How a stream ended, in words.
+fn failure_text(news: Vec<DuplexEvent>) -> str {
+    for n in news {
+        match n {
+            .Refused { failure } => return failure.message.clone(),
+            .Broken { failure } => return if failure.modeled { "AWS Bedrock stream reported: ${failure.id}: ${failure.message}" } else { failure.message.clone() },
+            _ => {},
+        }
+    }
+    "AWS Bedrock ended the response stream"
+}

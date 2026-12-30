@@ -1,0 +1,355 @@
+/// Contexts and tools in the format of Bedrock's Converse API. Ports `adapters/llm/services/bedrock_adapter.py`.
+namespace pipecat.aws
+
+/// Ports `AWSBedrockLLMAdapter`. Bedrock fetches only `s3://` files itself; put any other in `base.files` first, as
+/// `pipecat.context.pending_files` asks.
+pub struct BedrockAdapter { pub base: pipecat.context.AdapterState = with_files(pipecat.context.FileCache.new()) }
+
+priv fn with_files(move files: pipecat.context.FileCache) -> pipecat.context.AdapterState {
+    let s = pipecat.context.AdapterState.new()
+    s.files = .Some(move files)
+    s
+}
+
+impl pipecat.context.LLMAdapter for BedrockAdapter {
+    fn state(a: BedrockAdapter) -> view pipecat.context.AdapterState { a.base }
+    fn specific_id(a: BedrockAdapter) -> str { "aws" }
+    /// Custom tools have no Bedrock kind.
+    fn to_provider_tools(a: BedrockAdapter, tools: pipecat.context.ToolsSchema) -> Vec<std.json.Value> {
+        [tool_spec(t.name, t.description, t.properties, t.required) for t in tools.standard]
+    }
+    fn supports_file_url(a: BedrockAdapter, url: str, mime_type: str) -> bool { url.starts_with("s3://") }
+    fn prefers_raw_file_bytes(a: BedrockAdapter) -> bool { true }
+}
+
+fn tool_spec(name: str, description: str, properties: std.json.Value, required: Vec<str>) -> std.json.Value {
+    let schema = object([
+        ("type", text("object")), ("properties", if properties.is_null() { object([]) } else { properties.clone() }),
+        ("required", list([text(r) for r in required])),
+    ])
+    wrapped("toolSpec", object([("name", text(name)), ("description", text(description)), ("inputSchema", wrapped("json", schema))]))
+}
+
+/// Ports `AWSBedrockLLMInvocationParams`.
+pub struct BedrockParams {
+    /// Null to leave it out.
+    pub system: std.json.Value = .Null,
+    pub messages: Vec<std.json.Value> = [],
+    pub tools: Vec<std.json.Value> = [],
+}
+
+/// The context's part of a request. With `ends_with_user`, a last message of the assistant's is followed by a minimal
+/// one of the user's, for a model that cannot go on from its own words. Ports `get_llm_invocation_params`.
+pub fn BedrockAdapter.invocation_params(mut a: BedrockAdapter, context: pipecat.LLMContext, system_instruction: Option<str>, ends_with_user: bool) -> BedrockParams fails { pipecat.llm.ConversionError } {
+    let (messages, from_context) = a.convert(context, system_instruction)?
+    if ends_with_user && !messages.is_empty() && pipecat.context.field_is(messages[messages.len() - 1], "role", "assistant") {
+        messages.push(turn("user", [wrapped("text", text("."))]))
+    }
+    let system: std.json.Value = .Null
+    if a.base.resolve_system_instruction(from_context, system_instruction, true) is .Some(s) && !s.is_empty() { system = list([wrapped("text", text(s))]) }
+    let tools = pipecat.context.ToolsSchema { standard: context.tools.clone(), custom: context.custom_tools.clone() }
+    BedrockParams { system: move system, messages: move messages, tools: pipecat.context.provider_tools(a, tools) ?? [] }
+}
+
+/// The messages as Bedrock gets them, without file contents and signatures. Ports `get_messages_for_logging`.
+pub fn BedrockAdapter.messages_for_logging(mut a: BedrockAdapter, context: pipecat.LLMContext) -> Vec<std.json.Value> fails { pipecat.llm.ConversionError } {
+    let hidden = text("...")
+    let out: Vec<std.json.Value> = []
+    for m in a.convert(context, .None)?.0 {
+        let .Some(content) = m.get_view("content") else {
+            out.push(m.clone())
+            continue
+        }
+        let .List { items } = content else {
+            out.push(m.clone())
+            continue
+        }
+        let parts: Vec<std.json.Value> = []
+        for item in items.view_of() {
+            let part = item.clone()
+            for kind in ["image", "document", "video"] {
+                let .Some(media) = item.get_view(kind) else { continue }
+                // A file in S3 gets the field too, as upstream has it.
+                let source = pipecat.context.with_field(field(media, "source"), "bytes", hidden)
+                part = pipecat.context.with_field(part, kind, pipecat.context.with_field(media, "source", source))
+            }
+            let thought = field(field(item, "reasoningContent"), "reasoningText")
+            if pipecat.context.python_truth(field(thought, "signature")) {
+                part = wrapped("reasoningContent", wrapped("reasoningText", pipecat.context.with_field(thought, "signature", hidden)))
+            }
+            parts.push(move part)
+        }
+        out.push(pipecat.context.with_field(m, "content", list(move parts)))
+    }
+    out
+}
+
+/// The converted messages and the initial system message. Ports `_from_universal_context_messages`.
+priv fn BedrockAdapter.convert(mut a: BedrockAdapter, context: pipecat.LLMContext, system_instruction: Option<str>) -> (Vec<std.json.Value>, Option<str>) fails { pipecat.llm.ConversionError } {
+    let own = pipecat.context.messages_for(context, "aws").0
+    let system = a.base.extract_initial_system(mut own, system_instruction)
+    // First every message by itself: what is wrong with one is a conversion error, whatever is wrong between them.
+    let all: Vec<std.json.Value> = []
+    for m in own {
+        if pipecat.context.is_specific(m) {
+            if specific_message(m.get("message") ?? .Null) is .Some(c) { all.push(move c) }
+        } else {
+            all.push(a.standard_message(m)?)
+        }
+    }
+    let turns: Vec<Turn> = []
+    for m in move all {
+        let role = pipecat.context.python_str(m.get("role") catch { NotFound { .. } => fail oversight("'role'") })
+        if role == "system" || role == "developer" {
+            role = "user"
+            m = pipecat.context.with_field(m, "role", text(role))
+        }
+        if !turns.is_empty() && turns[turns.len() - 1].role == role {
+            let at = turns.len() - 1
+            turns[at].join(m)?
+        } else {
+            turns.push(Turn { role: move role, message: move m })
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for t in turns { out.push(t.finish()?) }
+    (move out, move system)
+}
+
+/// A message, with the content of those after it in the same role.
+priv struct Turn { role: str, message: std.json.Value, parts: Option<Vec<std.json.Value>> = .None }
+
+/// Merge the content of `next`.
+priv fn Turn.join(mut t: Turn, next: std.json.Value) fails { pipecat.llm.ConversionError } {
+    let parts = t.parts.take() ?? content_parts(t.message)?
+    parts.append_move(content_parts(next)?)
+    t.parts = .Some(move parts)
+}
+
+/// The message with its content, which must not be empty.
+priv fn Turn.finish(t: Turn) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    let content = if t.parts is .Some(parts) { list(parts.clone()) } else {
+        t.message.get("content") catch { NotFound { .. } => fail oversight("'content'") }
+    }
+    match content {
+        .Str(s) if s.is_empty() => { content = text("(empty)") },
+        .List { items } if items.len() == 0 => { content = list([marked_text("(empty)")]) },
+        _ => {},
+    }
+    pipecat.context.with_field(t.message, "content", content)
+}
+
+/// The content as a list of parts, to be merged with another.
+priv fn content_parts(message: std.json.Value) -> Vec<std.json.Value> fails { pipecat.llm.ConversionError } {
+    let .Some(content) = message.get_view("content") else { fail oversight("'content'") }
+    match content {
+        .Str(s) => [marked_text(s)],
+        .List { items } => [x.clone() for x in items.view_of()],
+        _ => fail oversight("Message content is neither text nor a list"),
+    }
+}
+
+/// Upstream writes a text it adds while merging the way other providers want it. `bedrock_body` takes the mark away,
+/// which Bedrock does not accept.
+priv fn marked_text(s: str) -> std.json.Value { object([("type", text("text")), ("text", text(s))]) }
+
+/// An error upstream did not foresee, reported with its cause alone.
+priv fn oversight(cause: str) -> pipecat.llm.ConversionError { pipecat.llm.ConversionError { cause: cause.clone(), missing: true } }
+
+priv fn invalid(cause: str) -> pipecat.llm.ConversionError { pipecat.llm.ConversionError { cause: cause.clone() } }
+
+priv fn need(v: std.json.Value, key: str) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    v.get(key) catch { NotFound { .. } => fail invalid("'$key'") }
+}
+
+priv fn need_text(v: std.json.Value, key: str) -> str fails { pipecat.llm.ConversionError } { pipecat.context.python_str(need(v, key)?) }
+
+/// A message kept for Bedrock alone: a thought, or one in its own format already. `.None` for a thought without a
+/// signature, which the model would not take back. Ports `_from_bedrock_specific_message`.
+priv fn specific_message(message: std.json.Value) -> Option<std.json.Value> {
+    if !pipecat.context.field_is(message, "type", "thought") { return .Some(message.clone()) }
+    let signature = field(message, "signature")
+    if !pipecat.context.python_truth(signature) { return .None }
+    let thought = field(message, "text")
+    if !pipecat.context.python_truth(thought) { thought = text("") }
+    .Some(turn("assistant", [wrapped("reasoningContent", wrapped("reasoningText", object([("text", move thought), ("signature", move signature)])))]))
+}
+
+/// Ports `_from_standard_message`.
+priv fn BedrockAdapter.standard_message(a: BedrockAdapter, message: std.json.Value) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    let role = need(message, "role")?
+    if role.as_str() == .Some("tool") {
+        let content = need(message, "content")?
+        let result = object([("toolUseId", need(message, "tool_call_id")?), ("content", list([tool_result(content)]))])
+        return turn("user", [wrapped("toolResult", result)])
+    }
+    let calls = field(message, "tool_calls")
+    if pipecat.context.python_truth(calls) {
+        let uses: Vec<std.json.Value> = []
+        for i in 0..calls.len() {
+            let call = calls.at(i) ?? .Null
+            let function = need(call, "function")?
+            let source = need_text(function, "arguments")?
+            let arguments = pipecat.llm.parse_json(source) catch {
+                std.json.Bad {..} => fail invalid("The arguments of a tool call are not JSON"),
+            }
+            uses.push(wrapped("toolUse", object([("toolUseId", need(call, "id")?), ("name", need(function, "name")?), ("input", move arguments)])))
+        }
+        return turn("assistant", move uses)
+    }
+    let .Some(content) = message.get_view("content") else { return message.clone() }
+    match content {
+        .Str(s) => {
+            let said = if s.is_empty() { "(empty)" } else { s.clone() }
+            object([("role", move role), ("content", list([wrapped("text", text(said))]))])
+        },
+        .List { items } => {
+            let parts: Vec<std.json.Value> = []
+            for item in items.view_of() {
+                if a.convert_part(item)? is .Some(p) { parts.push(move p) }
+            }
+            for kind in ["image", "document", "video"] { put_before_text(mut parts, kind) }
+            object([("role", move role), ("content", list(move parts))])
+        },
+        _ => message.clone(),
+    }
+}
+
+/// The result of a function as JSON when it is an object, and else as text.
+priv fn tool_result(content: std.json.Value) -> std.json.Value {
+    if content is .Str(s) {
+        let bare = pipecat.context.python_strip(s)
+        if bare.starts_with("{") && bare.ends_with("}") {
+            let value = pipecat.llm.parse_json(s) catch { std.json.Bad {..} => return wrapped("text", content) }
+            return wrapped("json", value)
+        }
+    }
+    wrapped("text", content)
+}
+
+/// Put a lone file of a kind before the text, as the models want it.
+priv fn put_before_text(mut parts: Vec<std.json.Value>, kind: str) {
+    let media = [i for i in 0..parts.len() if parts[i].get_view(kind).is_some()]
+    let first_text = parts.find_index { p => p.get_view("text").is_some() }
+    if media.len() != 1 { return }
+    let .Some(at) = first_text else { return }
+    if media[0] <= at { return }
+    let own = parts[media[0]].clone()
+    for i in 0..media[0] - at { parts[media[0] - i] = parts[media[0] - i - 1].clone() }
+    parts[at] = move own
+}
+
+/// One content item, or `.None` for one that Bedrock has no place for, such as an image on the web.
+priv fn BedrockAdapter.convert_part(a: BedrockAdapter, item: std.json.Value) -> Option<std.json.Value> fails { pipecat.llm.ConversionError } {
+    match need_text(item, "type")? {
+        "text" => {
+            let own = need(item, "text")?
+            .Some(wrapped("text", if own.as_str() == .Some("") { text("(empty)") } else { own }))
+        },
+        "image_url" => {
+            let url = need_text(need(item, "image_url")?, "url")?
+            if !url.starts_with("data:") { return .None }
+            let mime = url.split(":")[1].split(";")[0].clone()
+            let kind = mime.split("/")
+            let data = url.split(",")
+            if kind.len() < 2 || data.len() < 2 { fail invalid("list index out of range") }
+            let raw = pipecat.context.base64_decode_loose(data[1]) ?? (fail invalid("The data of an image is not base64"))
+            .Some(wrapped("image", object([("format", text(kind[1])), ("source", bytes_source(raw))])))
+        },
+        "file_base64" => {
+            let file = need(item, "file")?
+            let raw = pipecat.context.decoded_file_bytes(a, file) catch { e => fail invalid(e.cause) }
+            let name = need(file, "filename")?
+            .Some(file_block("Unsupported 'file' MIME type for Bedrock: ", name, need_text(file, "mime_type")?, bytes_source(raw))?)
+        },
+        "file_url" => {
+            let file = need(item, "file")?
+            let url = need_text(file, "url")?
+            let mime = need_text(file, "mime_type")?
+            let inlined = pipecat.context.inlined_file_bytes(a, url, mime) catch { e => fail invalid(e.cause) }
+            let name = field(file, "filename")
+            if inlined is .Some(raw) { return .Some(file_block("Unsupported 'file' MIME type for Bedrock: ", name, mime, bytes_source(raw))?) }
+            .Some(file_block("Unsupported MIME type for Bedrock S3 URI: ", name, mime, wrapped("s3Location", wrapped("uri", text(url))))?)
+        },
+        _ => .None,
+    }
+}
+
+priv fn bytes_source(raw: Vec<u8>) -> std.json.Value { wrapped("bytes", .Str(std.enc.base64_str(raw, .Standard))) }
+
+/// A file as an image, a video or a document. Ports `_inline_file_item` and `_s3_file_item`.
+priv fn file_block(refusal: str, filename: std.json.Value, mime: str, source: std.json.Value) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    let name = filename.as_str() ?? ""
+    if image_format(mime) is .Some(f) { return wrapped("image", object([("format", text(f)), ("source", source.clone())])) }
+    if video_format(mime, name) is .Some(f) { return wrapped("video", object([("format", text(f)), ("source", source.clone())])) }
+    let kind = document_format(mime) ?? (fail invalid("$refusal$mime"))
+    wrapped("document", object([("name", text(document_name(if name.is_empty() { "document" } else { name }))), ("format", text(kind)), ("source", source.clone())]))
+}
+
+priv fn image_format(mime: str) -> Option<str> {
+    match mime {
+        "image/png" => .Some("png"),
+        "image/jpeg" => .Some("jpeg"),
+        "image/gif" => .Some("gif"),
+        "image/webp" => .Some("webp"),
+        _ => .None,
+    }
+}
+
+priv fn video_format(mime: str, filename: str) -> Option<str> {
+    match mime {
+        "video/x-flv" => .Some("flv"),
+        "video/x-matroska" => .Some("mkv"),
+        "video/quicktime" => .Some("mov"),
+        "video/mpeg" => .Some(if std.text.ascii_lower_str(filename).ends_with(".mpg") { "mpg" } else { "mpeg" }),
+        "video/mp4" => .Some("mp4"),
+        "video/3gpp" => .Some("three_gp"),
+        "video/webm" => .Some("webm"),
+        "video/x-ms-wmv" => .Some("wmv"),
+        _ => .None,
+    }
+}
+
+priv fn document_format(mime: str) -> Option<str> {
+    match mime {
+        "application/pdf" => .Some("pdf"),
+        "text/csv" => .Some("csv"),
+        "application/msword" => .Some("doc"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => .Some("docx"),
+        "application/vnd.ms-excel" => .Some("xls"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => .Some("xlsx"),
+        "text/html" => .Some("html"),
+        "text/plain" => .Some("txt"),
+        "text/markdown" => .Some("md"),
+        _ => .None,
+    }
+}
+
+/// `name` with what Bedrock does not allow in a document's name as single spaces. Ports `_sanitize_bedrock_document_name`.
+fn document_name(name: str) -> str {
+    let out = ""
+    let gap = false
+    for c in name.chars() {
+        let n: u32 = c
+        let plain = (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') || (n >= '0' && n <= '9') || n == '-' || n == '(' || n == ')' || n == '[' || n == ']'
+        if !plain {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        out.push_char(c)
+    }
+    if out.is_empty() { "document" } else { out }
+}
+
+fn text(s: str) -> std.json.Value { pipecat.context.str_value(s) }
+
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { pipecat.context.list_value(items) }
+
+fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value { pipecat.context.object_value(move fields) }
+
+/// An object with one field.
+fn wrapped(key: str, value: std.json.Value) -> std.json.Value { object([(key.clone(), value.clone())]) }
+
+fn turn(role: str, move content: Vec<std.json.Value>) -> std.json.Value { object([("role", text(role)), ("content", list(move content))]) }
