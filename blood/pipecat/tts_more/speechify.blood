@@ -1,0 +1,182 @@
+/// Speechify, over server-sent events that time the words. Ports `services/speechify/tts.py`.
+///
+/// Settings: `model`, `voice`, `language`, `loudness_normalization`, `text_normalization`, `safety_identifier`,
+/// `pronunciations` (a list of objects, passed on).
+namespace pipecat.tts_more
+
+pub struct SpeechifyOptions {
+    pub api_key: str = "",
+    pub base_url: str = "https://api.speechify.ai",
+    pub settings: std.json.Value = .Null,
+}
+
+/// The API version the service is written against.
+priv const SPEECHIFY_VERSION: str = "2026-09-30"
+
+/// Ports `SpeechifyHttpTTSService`'s requests.
+pub struct SpeechifyDialect {
+    pub options: SpeechifyOptions,
+    priv lines: Lines = Lines {},
+    /// The lines of the event so far.
+    priv event: Vec<str> = [],
+    priv marks: SpeechMarks = SpeechMarks {},
+    /// Seconds the event `speech.done` gives the text.
+    priv duration: f64 = 0.0,
+    /// Seconds of the texts before this one in the utterance.
+    priv spoken: f64 = 0.0,
+}
+
+pub fn speechify_tts(move options: SpeechifyOptions, move tts: pipecat.tts.TtsOptions = pipecat.tts.TtsOptions {}) -> pipecat.tts.TtsService<pipecat.tts.HttpBackend<SpeechifyDialect>> {
+    let settings = settings_with([
+        ("model", .Str("simba-3.5")), ("voice", .Str("geffen_32")), ("language", .Null), ("loudness_normalization", .Null), ("text_normalization", .Null),
+        ("safety_identifier", .Null), ("pronunciations", .Null),
+    ], options.settings)
+    pipecat.tts.tts_http(SpeechifyDialect { options: move options }, move tts, move settings)
+}
+
+/// Ports `language_to_speechify_language`.
+pub fn speechify_language(code: str) -> str { full_language(code, SPEECHIFY_LANGUAGES) }
+
+/// The rate to ask for: the pipeline's if Speechify has it. Ports `_output_format_from_sample_rate`.
+pub fn speechify_rate(sample_rate: u64) -> u64 {
+    match sample_rate { 8000 | 16000 | 22050 | 24000 | 44100 | 48000 => sample_rate, _ => 24000 }
+}
+
+/// Joins marks that touch, such as a word and its comma, into the text's words. Ports `_SpeechMarkAccumulator`.
+struct SpeechMarks {
+    text: str = "",
+    /// Where each character of the text starts, and its end.
+    starts: Vec<u64> = [],
+    offset: f64 = 0.0,
+    /// The characters and the time of a word that may go on.
+    pending: Option<(u64, u64, f64)> = .None,
+    end_time: f64 = 0.0,
+}
+
+fn SpeechMarks.new(text: str, offset: f64) -> SpeechMarks {
+    let starts: Vec<u64> = []
+    for i in 0..=text.len() { if std.text.is_char_boundary(text, i) { starts.push(i) } }
+    SpeechMarks { text: text.clone(), starts: move starts, offset }
+}
+
+fn SpeechMarks.flush(mut s: SpeechMarks) -> Vec<pipecat.text.WordTime> {
+    let .Some((start, end, at)) = s.pending.take() else { return [] }
+    let text = s.text[s.starts[start]..s.starts[end]].clone()
+    let word = pipecat.stt.strip(text).clone()
+    if word == "" { [] } else { [pipecat.text.WordTime { word: move word, start: at, end: .None }] }
+}
+
+fn SpeechMarks.add(mut s: SpeechMarks, marks: std.json.Value) -> Vec<pipecat.text.WordTime> {
+    let out: Vec<pipecat.text.WordTime> = []
+    let length = s.starts.len() - 1
+    for mark in pipecat.stt.json_items(marks) {
+        if py_member(mark, "type", "word") != "word" { continue }
+        s.end_time = std.f64.max(s.end_time, (member(mark, "end_time").as_f64() ?? 0.0) / 1000.0)
+        let at = s.offset + (member(mark, "start_time").as_f64() ?? 0.0) / 1000.0
+        let span: Option<(u64, u64)> = .None
+        if member(mark, "start").as_u64() is .Some(start) && member(mark, "end").as_u64() is .Some(end) && start < end && end <= length { span = .Some((start, end)) }
+        let .Some((start, end)) = span else {
+            out.append_move(s.flush())
+            let word = pipecat.stt.strip(member_text(mark, "value"))
+            if word != "" { out.push(pipecat.text.WordTime { word: move word, start: at, end: .None }) }
+            continue
+        }
+        if s.pending is .Some((first, last, since)) && last == start {
+            s.pending = .Some((first, end, since))
+        } else {
+            out.append_move(s.flush())
+            s.pending = .Some((start, end, at))
+        }
+        if end >= length || pipecat.text.is_space(std.text.decode_char(s.text, s.starts[end]).c) { out.append_move(s.flush()) }
+    }
+    out
+}
+
+/// The name and data of an event, or `.None` if it has none that can be read. Ports `_parse_sse_event`.
+priv fn speechify_event(lines: Vec<str>) -> Option<(str, std.json.Value)> {
+    let name = ""
+    let data: Vec<str> = []
+    for line in lines {
+        let colon = line.find(":") catch { NotFound => line.len() }
+        let value = if colon < line.len() { line[colon + 1..].clone() } else { "" }
+        if value.starts_with(" ") { value = value[1..].clone() }
+        if line[0..colon] == "event" { name = move value } else if line[0..colon] == "data" { data.push(move value) }
+    }
+    if data.is_empty() { return .None }
+    let whole = std.json.Value.parse(std.text.join(data, "\n")) catch { std.json.Bad { .. } => return .None }
+    .Some((move name, move whole))
+}
+
+priv fn SpeechifyDialect.close_event(mut d: SpeechifyDialect, r: pipecat.tts.TtsRequest, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let lines = std.mem.take(mut d.event)
+    let .Some((name, data)) = speechify_event(lines) else { return }
+    match name {
+        "speech.chunk" => {
+            let audio = member_text(data, "audio")
+            if audio != "" {
+                if pipecat.context.base64_decode_loose(audio) is .Some(bytes) {
+                    core.stop_ttfb(mut ctx)
+                    core.append_audio(r.context_id, bytes.clone(), speechify_rate(core.sample_rate), mut ctx)
+                } else {
+                    core.error("Unknown error occurred: Incorrect padding", .Unknown, false, mut ctx)
+                }
+            }
+            let words = d.marks.add(member(data, "speech_marks"))
+            core.add_words(words, .Some(r.context_id.clone()), false, mut ctx)
+        }
+        "speech.done" => d.duration = std.f64.max(d.duration, (member(data, "audio_duration_ms").as_f64() ?? 0.0) / 1000.0),
+        "speech.error" => {
+            let error = member(data, "error")
+            core.error("Speechify API error (${py_member(error, "code", "unknown")}): ${py_member(error, "message", py_str(data))}", .Unknown, false, mut ctx)
+        }
+        _ => {}
+    }
+}
+
+priv fn SpeechifyDialect.take(mut d: SpeechifyDialect, line: str, r: pipecat.tts.TtsRequest, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let end = line.len()
+    while end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+    if end > 0 { d.event.push(line[0..end].clone()) } else if !d.event.is_empty() { d.close_event(r, mut core, mut ctx) }
+}
+
+impl pipecat.tts.TtsHttpDialect for SpeechifyDialect {
+    fn label(d: SpeechifyDialect) -> str { "SpeechifyHttpTTSService" }
+    fn behavior(d: SpeechifyDialect) -> pipecat.tts.TtsBehavior { pipecat.tts.TtsBehavior { push_text_frames: false, push_stop_frames: true, push_start_frame: true } }
+    fn language(d: SpeechifyDialect, code: str) -> Option<str> { .Some(speechify_language(code)) }
+
+    fn request(mut d: SpeechifyDialect, r: pipecat.tts.TtsRequest, core: pipecat.tts.TtsCore) -> Result<pipecat.HttpRequest, str> {
+        d.lines = Lines {}
+        d.event = []
+        d.marks = SpeechMarks.new(r.text, d.spoken)
+        d.duration = 0.0
+        let s = core.settings
+        let o: Vec<(str, std.json.Value)> = [
+            ("input", .Str(r.text.clone())), ("voice_id", s.value("voice")), ("model", s.value("model")),
+            ("output_format", .Str("pcm_${speechify_rate(core.sample_rate)}")),
+        ]
+        for name in ["language", "safety_identifier", "pronunciations"] { if truthy(s.value(name)) { o.push((name.clone(), s.value(name))) } }
+        let options: Vec<(str, std.json.Value)> = []
+        add_given(mut options, core, ["loudness_normalization", "text_normalization"])
+        if !options.is_empty() { o.push(("options", object(move options))) }
+        .Ok(post("${d.options.base_url}/v1/audio/stream/with-timestamps", [
+            bearer(d.options.api_key), json_type(), header("Speechify-Version", SPEECHIFY_VERSION), header("Speechify-Caller", "pipecat"),
+            header("Speechify-Caller-Version", "0.1.0"),
+        ], move o))
+    }
+    fn describe_status(d: SpeechifyDialect, status: u64, body: str) -> str { "Speechify API error: $body" }
+    fn on_failed(mut d: SpeechifyDialect, failure: pipecat.llm.HttpFailure, r: pipecat.tts.TtsRequest, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        core.error(d.describe_failure(failure), .Unknown, false, mut ctx)
+    }
+    fn on_chunk(mut d: SpeechifyDialect, move data: Vec<u8>, r: pipecat.tts.TtsRequest, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        for line in d.lines.push(data) { d.take(line, r, mut core, mut ctx) }
+    }
+    fn on_end(mut d: SpeechifyDialect, r: pipecat.tts.TtsRequest, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        if d.lines.finish() is .Some(line) { d.take(line, r, mut core, mut ctx) }
+        if !d.event.is_empty() { d.close_event(r, mut core, mut ctx) }
+        let words = d.marks.flush()
+        core.add_words(words, .Some(r.context_id.clone()), false, mut ctx)
+        d.spoken += std.f64.max(d.duration, d.marks.end_time)
+    }
+    fn on_closed(mut d: SpeechifyDialect, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) { core.stop_metrics(mut ctx) }
+    fn on_pushed(mut d: SpeechifyDialect, frame: pipecat.FrameClass) { if frame == .Interruption || frame == .TTSStopped { d.spoken = 0.0 } }
+}

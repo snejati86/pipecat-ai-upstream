@@ -27,7 +27,10 @@ import httpx2 as httpx
 from loguru import logger
 from openai import DefaultAsyncHttpxClient
 from websockets.exceptions import ConnectionClosedError
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
 from websockets.frames import Close
+from websockets.http11 import Response as Handshake
 from websockets.protocol import State
 
 import pipecat.frames.frames as F
@@ -150,6 +153,10 @@ class World:
         self.wire: list[str] = []
         self.socket: Socket | None = None
         self.refusal: str | None = None
+        # The status and body that handshakes are refused with.
+        self.refused: tuple[int, str] | None = None
+        # What the server says right after the handshake.
+        self.greeting: list[str] = []
         self.call: asyncio.Queue | None = None
 
     async def connect(self, uri, **kwargs):
@@ -159,7 +166,11 @@ class World:
         await asyncio.sleep(0.005)
         if self.refusal is not None:
             raise ConnectionRefusedError(self.refusal)
+        if self.refused is not None:
+            raise InvalidStatus(Handshake(self.refused[0], "", Headers(), self.refused[1].encode()))
         self.socket = Socket(self.wire, self)
+        for message in self.greeting:
+            self.socket.inbox.put_nowait(message)
         return self.socket
 
     def request(self, method, url, headers, body) -> asyncio.Queue:
@@ -543,10 +554,15 @@ def answer(step: dict, said: list, names: dict) -> dict:
     return server(**message)
 
 
+def step_error(step: dict) -> Exception:
+    return OSError(step["message"])
+
+
 async def play(provider: str, config: dict, steps: list) -> list:
     world = World()
     websocket_service.websocket_connect = world.connect
     world.refusal = config.get("refusal")
+    world.greeting = config.get("greeting", [])
     service = make(world, provider, config)
     up_frames: list = []
     down_frames: list = []
@@ -605,8 +621,11 @@ async def play(provider: str, config: dict, steps: list) -> list:
             world.socket.inbox.put_nowait(fill(step["text"]))
         elif kind == "drop":
             world.socket.inbox.put_nowait(None)
+        elif kind == "server_binary":
+            world.socket.inbox.put_nowait(fill(step.get("prefix", "")).encode() + base64.b64decode(expand(step["b64"])))
         elif kind == "refuse":
             world.refusal = step.get("message")
+            world.refused = (step["status"], step.get("body", "")) if "status" in step else None
         elif kind == "wait":
             await asyncio.sleep(step["secs"])
             clock.now += round(step["secs"] * 1e9)
@@ -619,7 +638,7 @@ async def play(provider: str, config: dict, steps: list) -> list:
         elif kind == "done":
             world.call.put_nowait(None)
         elif kind == "fail":
-            world.call.put_nowait(OSError(step["message"]))
+            world.call.put_nowait(step_error(step))
         elif kind == "update":
             await service.queue_frame(F.TTSUpdateSettingsFrame(delta=type(service._settings)(**step["delta"]), service=service if step.get("service") is None else SimpleNamespace(name="other")))
         else:
@@ -963,4 +982,5 @@ async def main():
             print(file, len(recorded), len(text))
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

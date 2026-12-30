@@ -120,12 +120,24 @@ to `tools/oracle/tts.py` and its constructor to `differences` in `testkit_tests.
 frame pushed after each step, and `oracle_tests.blood` compares all of it. The recordings hold the base class with mock
 providers, each provider here, what each adapter offers, random delivery markup, and random series of input for the base class.
 
+## Hooks for odd providers
+
+| Hook | For |
+| --- | --- |
+| `TtsHttpDialect.before_request` | Usage that counts even if the request fails |
+| `on_refused`, `on_failed`, `reads_refusal` | Errors that are not simply queued in the context, or need no body |
+| `follow_up` | Long texts asked for in pieces |
+| `opening`, `on_opened` | A request when the pipeline starts, which holds back `StartFrame` |
+| `client` | The retries and errors of a provider's SDK |
+| `TtsWsDialect.goodbye`, `on_lost` | A last message before a close, and the time between a loss and the next handshake |
+| `on_greeting`, `on_greeted` | A server that accepts a session before it is used, on a link that `greets` |
+
 ## Not ported
 
 | Part | Reason |
 | --- | --- |
 | `services/elevenlabs/dialogue/tts.py` | It is another protocol on top of `tts_base.py`, for a later provider wave. |
-| Adapters of other providers | They come with their providers. |
+| Adapters of other providers | They come with their providers. `pipecat.tts_more` has five. |
 | Event handlers (`on_tts_request`, `on_connected` and the like) | The kernel has no event handlers. |
 | Tracing | There is no tracing here yet. |
 | Logging, with its warnings about languages, pronunciations and markup that cannot be used | The core does no I/O. |
