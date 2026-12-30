@@ -1,0 +1,208 @@
+namespace pipecat.flow_control
+
+/// The order `SyncParallel` releases what its branches made of one frame. Ports `FrameOrder`.
+@derive(Copy, Eq, Show) pub enum FrameOrder {
+    /// As the frames arrived, from any branch.
+    Arrival,
+    /// All of the first branch's frames, then all of the second's, and so on.
+    Pipeline,
+}
+
+/// A round: the frame every branch has to finish with before the next one goes in.
+priv struct Round {
+    /// `.None` between rounds.
+    frame: Option<pipecat.Frame>,
+    is_end: bool,
+    interruptible: bool,
+    dir: pipecat.Direction,
+    /// Id of the sentinel queued behind the frame in each branch. An EndFrame is its own sentinel.
+    sentinels: Vec<u64>,
+    /// Whether each branch has let its sentinel out.
+    done: Vec<bool>,
+    /// What each branch let out, for `FrameOrder.Pipeline`.
+    output: Vec<Vec<pipecat.Frame>>,
+}
+
+priv fn Round.idle() -> Round {
+    Round { frame: .None, is_end: false, interruptible: true, dir: .Downstream, sentinels: [], done: [], output: [] }
+}
+
+/// Fans each frame out to its branches and holds what comes back until every branch has finished
+/// with that frame. System frames pass straight through; EndFrame leaves after all other output.
+/// Ports `SyncParallelPipeline`.
+///
+/// As upstream, frames a branch pushes outside such a round (upstream while a downstream frame is
+/// being processed, or on its own) stay in the stage until the next round in their direction.
+pub struct SyncParallel<B> {
+    pub name: str,
+    priv order: FrameOrder,
+    priv gate: Gate,
+    priv branches: B,
+    priv seen: SeenIds,
+    /// The StartFrame on its way through the branches, and the branches it is still in.
+    priv starting: Option<pipecat.Frame>,
+    priv start_pending: Vec<bool>,
+    priv round: Round,
+    /// Frames each branch pushed that no round has collected yet.
+    priv down_left: Vec<Vec<pipecat.Frame>>,
+    priv up_left: Vec<Vec<pipecat.Frame>>,
+    /// Frames in arrival order. They outlive a round an interruption cuts short.
+    priv arrived: Vec<Waiting>,
+}
+
+pub fn sync_parallel<B: Branches>(move branches: B, order: FrameOrder) -> SyncParallel<B> {
+    let n = branches.count()
+    SyncParallel<B> {
+        name: "SyncParallelPipeline", order, gate: Gate.new(), branches: move branches, seen: SeenIds.new(seen_limit()),
+        starting: .None, start_pending: Vec.filled(n, false), round: Round.idle(),
+        down_left: [[] for i in 0..n], up_left: [[] for i in 0..n], arrived: [],
+    }
+}
+
+pub fn SyncParallel.branches<B: Branches>(s: SyncParallel<B>) -> view B { s.branches }
+
+priv fn SyncParallel.feed_branch<B: Branches>(mut s: SyncParallel<B>, i: u64, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    pipecat.note_push(mut ctx, s.name.clone(), s.branches.entry(i, dir), frame, dir)
+    s.branches.feed(i, move frame, dir)
+}
+
+priv fn SyncParallel.push_once<B: Branches>(mut s: SyncParallel<B>, move frame: pipecat.Frame, dir: pipecat.Direction, mut edges: pipecat.Edges) {
+    if s.seen.add(frame.meta.id) { leave(mut edges, move frame, dir) }
+}
+
+/// The frame queued behind `frame` to tell when a branch is done with it: upstream's `SyncFrame`.
+/// Every processor passes a flush probe on, and an interruption drops this one like a `SyncFrame`.
+priv fn sentinel(mut ctx: pipecat.Ctx) -> pipecat.Frame {
+    let probe = pipecat.Frame.new(.PipelineFlush(pipecat.PipelineFlushFrame {}))
+    probe.meta.interruptible = true
+    probe.meta.id = ctx.next_id()
+    probe
+}
+
+/// Send a frame through every branch, and start waiting for all of them.
+priv fn SyncParallel.begin<B: Branches>(mut s: SyncParallel<B>, move w: Waiting, mut ctx: pipecat.Ctx) {
+    let Waiting { frame, dir } = move w
+    let n = s.branches.count()
+    let is_end = frame.kind is .End(_)
+    let sentinels: Vec<u64> = []
+    for i in 0..n {
+        s.feed_branch(i, frame.clone(), dir, mut ctx)
+        if is_end {
+            sentinels.push(frame.meta.id)
+        } else {
+            let mark = sentinel(mut ctx)
+            sentinels.push(mark.meta.id)
+            s.feed_branch(i, move mark, dir, mut ctx)
+        }
+    }
+    let interruptible = frame.meta.interruptible
+    s.round = Round {
+        frame: .Some(move frame), is_end, interruptible, dir,
+        sentinels: move sentinels, done: Vec.filled(n, false), output: [[] for i in 0..n],
+    }
+    // What the branches pushed since the last round goes out with this one.
+    for i in 0..n {
+        let left = match dir {
+            .Downstream => std.mem.replace(mut s.down_left[i], []),
+            .Upstream => std.mem.replace(mut s.up_left[i], []),
+        }
+        for f in move left { s.collect(i, move f, dir) }
+    }
+}
+
+/// Add a frame to the current round's output, or keep it for a later one.
+priv fn SyncParallel.collect<B: Branches>(mut s: SyncParallel<B>, i: u64, move frame: pipecat.Frame, dir: pipecat.Direction) {
+    if s.round.frame.is_some() && s.round.dir == dir && !s.round.done[i] {
+        if frame.meta.id == s.round.sentinels[i] || (s.round.is_end && frame.kind is .End(_)) {
+            s.round.done[i] = true
+        } else if s.order == .Pipeline {
+            s.round.output[i].push(move frame)
+        } else {
+            s.arrived.push(Waiting { frame: move frame, dir })
+        }
+        return
+    }
+    match dir {
+        .Downstream => s.down_left[i].push(move frame),
+        .Upstream => s.up_left[i].push(move frame),
+    }
+}
+
+/// Take what the branches let out, then release the round's output if every branch is done.
+priv fn SyncParallel.settle<B: Branches>(mut s: SyncParallel<B>, move out: Vec<Exit>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+    for e in move out {
+        let Exit { branch, frame, dir } = move e
+        pipecat.note_push(mut ctx, s.branches.entry(branch, dir.flip()), s.name.clone(), frame, dir)
+        if s.starting.is_some() && dir == .Downstream && s.start_pending[branch] {
+            s.start_pending[branch] = false
+        } else {
+            s.collect(branch, move frame, dir)
+        }
+    }
+    if s.starting.is_some() && !s.start_pending.contains(true) {
+        if s.starting.take() is .Some(start) { edges.down.push(move start) }
+    }
+    s.finish_round(mut edges)
+}
+
+priv fn SyncParallel.finish_round<B: Branches>(mut s: SyncParallel<B>, mut edges: pipecat.Edges) {
+    if s.round.frame.is_none() || s.round.done.contains(false) { return }
+    let Round { frame: held, dir, output, .. } = std.mem.replace(mut s.round, Round.idle())
+    for frames in move output {
+        for f in move frames { s.push_once(move f, dir, mut edges) }
+    }
+    for a in move std.mem.take(mut s.arrived) {
+        let Waiting { frame: f, dir: d } = move a
+        s.push_once(move f, d, mut edges)
+    }
+    if held is .Some(frame) && frame.kind is .End(_) { leave(mut edges, frame.clone(), dir) }
+}
+
+impl<B: Branches> pipecat.Stage for SyncParallel<B> {
+    fn assign(mut s: SyncParallel<B>, next: u64) -> u64 { s.branches.assign(next) }
+    fn entry(s: SyncParallel<B>, dir: pipecat.Direction) -> str { s.name.clone() }
+    fn feed(mut s: SyncParallel<B>, move frame: pipecat.Frame, dir: pipecat.Direction) { s.gate.feed(move frame, dir) }
+    fn step(mut s: SyncParallel<B>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let out: Vec<Exit> = []
+        if s.branches.step(system, mut ctx, mut out) {
+            s.settle(move out, mut ctx, mut edges)
+            return true
+        }
+        let hold = s.starting.is_some()
+        let hold_data = hold || s.round.frame.is_some()
+        let .Some(w) = s.gate.next(system, hold, hold_data, s.name) else { return false }
+        pipecat.note_process(mut ctx, s.name.clone(), w.frame, w.dir)
+        if w.frame.kind is .Start(_) && w.dir == .Downstream {
+            for i in 0..s.branches.count() {
+                s.start_pending[i] = true
+                s.feed_branch(i, w.frame.clone(), w.dir, mut ctx)
+            }
+            s.starting = .Some(move w.frame)
+            return true
+        }
+        if !w.frame.is_system() {
+            s.begin(move w, mut ctx)
+            s.finish_round(mut edges)
+            return true
+        }
+        // An interruption cuts the round short unless its frame is uninterruptible; a cancel always does.
+        if w.frame.kind is .Cancel(_) || (w.frame.kind is .Interruption(_) && s.round.interruptible) { s.round = Round.idle() }
+        for i in 0..s.branches.count() { s.feed_branch(i, w.frame.clone(), w.dir, mut ctx) }
+        let Waiting { frame, dir } = move w
+        s.push_once(move frame, dir, mut edges)
+        true
+    }
+    fn tick(mut s: SyncParallel<B>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let out: Vec<Exit> = []
+        let ran = s.branches.tick(mut ctx, mut out)
+        s.settle(move out, mut ctx, mut edges)
+        ran
+    }
+    fn deadline(s: SyncParallel<B>) -> Option<u64> { s.branches.deadline() }
+    fn deliver(mut s: SyncParallel<B>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        let out: Vec<Exit> = []
+        let left = s.branches.deliver(node, move event, mut ctx, mut out)
+        s.settle(move out, mut ctx, mut edges)
+        left
+    }
+}

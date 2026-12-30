@@ -1,0 +1,284 @@
+/// Differential tests: replays the scenarios `tools/oracle/flow_control.py` ran through upstream.
+namespace pipecat.flow_control
+
+@derive(Copy, Eq) priv enum Mode { Pass, Drop, Tag, Echo, Greet, Hiccup, Fail, Llm }
+
+/// The scenarios' processor: does something with a text frame `delay_ns` after it arrives.
+priv struct Actor {
+    label: str,
+    mode: Mode = .Pass,
+    delay_ns: u64 = 0,
+    fails: bool = false,
+    until: Option<u64> = .None,
+    pending: Option<Waiting> = .None,
+}
+
+priv fn words(s: str) -> pipecat.FrameKind { .Text(pipecat.TextFrame { text: s.clone() }) }
+
+priv fn Actor.act(mut p: Actor, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    let text = if frame.kind is .Text(t) { t.text.clone() } else { "" }
+    match p.mode {
+        .Drop => return,
+        .Tag => {
+            ctx.push(pipecat.Frame.new(words("${p.label}($text)")), dir)
+            return
+        }
+        .Echo => { if dir == .Downstream { ctx.up(words("${p.label}^$text")) } }
+        .Fail => push_permanent_error(p, "broken", .Unknown, mut ctx),
+        .Hiccup => ctx.push_error("hiccup", .Unknown),
+        .Pass | .Greet | .Llm => {}
+    }
+    ctx.push(move frame, dir)
+}
+
+impl pipecat.Processor for Actor {
+    fn name(p: Actor) -> str { p.label.clone() }
+    fn process(mut p: Actor, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.kind is .Interruption(_) | .Cancel(_) {
+            p.until = .None
+            p.pending = .None
+        }
+        if p.mode == .Greet && frame.kind is .Start(_) {
+            ctx.push(move frame, dir)
+            ctx.down(words("${p.label}:start"))
+            return
+        }
+        if p.mode == .Llm && frame.kind is .LLMContext(_) {
+            ctx.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}))
+            if !p.fails {
+                ctx.down(.LLMText(pipecat.LLMTextFrame { text: p.label.clone() }))
+                ctx.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}))
+                return
+            }
+            push_permanent_error(p, "lost", .Unknown, mut ctx)
+            p.until = .Some(ctx.now() + p.delay_ns)
+            ctx.hold_frames()
+            return
+        }
+        if p.mode == .Llm || !(frame.kind is .Text(_)) {
+            ctx.push(move frame, dir)
+        } else if p.delay_ns == 0 {
+            p.act(move frame, dir, mut ctx)
+        } else {
+            p.until = .Some(ctx.now() + p.delay_ns)
+            p.pending = .Some(Waiting { frame: move frame, dir })
+            ctx.hold_frames()
+        }
+    }
+    fn on_io(mut p: Actor, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Actor, mut ctx: pipecat.Ctx) {
+        p.until = .None
+        ctx.release_frames()
+        if p.mode == .Llm {
+            ctx.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}))
+        } else if p.pending.take() is .Some(w) {
+            let Waiting { frame, dir } = move w
+            p.act(move frame, dir, mut ctx)
+        }
+    }
+    fn deadline(p: Actor) -> Option<u64> { p.until }
+}
+
+priv fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn get_str(v: std.json.Value, key: str) -> str { get(v, key).as_str() ?? "" }
+priv fn get_u64(v: std.json.Value, key: str) -> u64 { get(v, key).as_u64() ?? 0 }
+/// Milliseconds, as nanoseconds.
+priv fn get_ns(v: std.json.Value, key: str) -> u64 { ((get(v, key).as_f64() ?? 0.0) * 1_000_000.0 + 0.5).to_u64() }
+priv fn get_bool(v: std.json.Value, key: str) -> bool { get(v, key).as_bool() ?? false }
+
+priv fn actor(sc: std.json.Value, i: u64) -> pipecat.Node<Actor> {
+    let a = get(sc, "actors").at(i) ?? .Null
+    let mode: Mode = match get_str(a, "mode") {
+        "drop" => .Drop, "tag" => .Tag, "echo" => .Echo, "greet" => .Greet,
+        "hiccup" => .Hiccup, "fail" => .Fail, "llm" => .Llm, _ => .Pass,
+    }
+    pipecat.Node.new(Actor { label: get_str(a, "name"), mode, delay_ns: get_ns(a, "delay"), fails: get_bool(a, "fails") })
+}
+
+/// Either strategy, chosen by the scenario.
+@derive(Copy) priv enum Chosen { Manual, Failover }
+
+impl SwitchStrategy for Chosen {
+    fn on_frame(mut s: Chosen, frame: pipecat.Frame, dir: pipecat.Direction, members: Members) -> Option<u64> {
+        let manual = Manual {}
+        manual.on_frame(frame, dir, members)
+    }
+    fn on_error(mut s: Chosen, error: pipecat.ErrorFrame, members: Members) -> Option<u64> {
+        let failover = Failover {}
+        match s { .Manual => .None, .Failover => failover.on_error(error, members) }
+    }
+}
+
+priv fn describe(frame: pipecat.Frame) -> str {
+    let detail = match frame.kind {
+        .Error(e) => "${e.processor ?? "?"} ${if leaves_unusable(frame) { "unusable" } else { "usable" }}: ${e.error}",
+        .ServiceMetadata(v) => v.service_name.clone(),
+        .End(v) => v.reason.clone() ?? "",
+        .Cancel(v) => v.reason.clone() ?? "",
+        _ => if frame.text_of() is .Some(t) { t.to_owned() } else { "" },
+    }
+    "${frame.kind.class_name()}:$detail"
+}
+
+priv fn PipelineWorker.trace<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, mut out: Vec<str>) {
+    let at = (w.now() + 5_000) / 10_000
+    for e in move w.take_events() {
+        let what = match e {
+            .Started { .. } => "started",
+            .Finished { frame } => "finished ${describe(frame)}",
+            .Timeout { frame } => "timeout ${frame.kind.class_name()}",
+            .Error { frame } => "error ${describe(frame)}",
+            .ReachedUpstream { frame } => "up ${describe(frame)}",
+            .ReachedDownstream { frame } => "down ${describe(frame)}",
+            .HeartbeatTimeout => "heartbeat missed",
+            .IdleTimeout => "idle",
+            .Flushed { .. } => "flushed",
+            .FlushGaveUp { .. } | .FlushProgress { .. } | .CancelRunner { .. } => continue,
+        }
+        out.push("$at $what")
+    }
+}
+
+/// Move to `at_ns`, noting what happens at each timer on the way.
+priv fn PipelineWorker.trace_until<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, at_ns: u64, mut out: Vec<str>) {
+    while w.deadline() is .Some(at) && at <= at_ns {
+        w.advance(at - std.num.min(at, w.now()))
+        w.trace(mut out)
+    }
+    if at_ns > w.now() { w.advance(at_ns - w.now()) }
+}
+
+priv fn replay<S: pipecat.Stage>(sc: std.json.Value, move stage: S) -> Vec<str> {
+    let config = get(sc, "config")
+    let idle = get_ns(config, "idle_ms")
+    let policy: UnusablePolicy = match get_str(config, "policy") { "end" => .End, "cancel" => .Cancel, _ => .Continue }
+    let w = PipelineWorker.new(move stage, NoObserver {}, WorkerConfig {
+        enable_metrics: false, enable_usage_metrics: false,
+        enable_heartbeats: get_bool(config, "heartbeats"), heartbeats_period_secs: 0.04053, heartbeats_monitor_secs: 0.05517,
+        idle_timeout_secs: if idle > 0 { .Some(idle.to_f64() / 1_000_000_000.0) } else { .None },
+        cancel_on_idle_timeout: get_bool(config, "cancel_on_idle"), idle_timeout_frames: [.Text],
+        cancel_timeout_secs: 0.5, unusable_policy: policy,
+    })
+    let watched: Vec<pipecat.FrameClass> = [
+        .Text, .UserSpeaking, .Interruption, .Error, .ServiceMetadata, .End, .Stop, .LLMUpdateSettings,
+        .ManuallySwitchService, .LLMFullResponseStart, .LLMFullResponseEnd, .Start,
+    ]
+    w.set_reached_upstream_filter(watched.clone())
+    w.set_reached_downstream_filter(move watched)
+    let out: Vec<str> = []
+    w.run()
+    w.trace(mut out)
+    let ops = get(sc, "ops")
+    for i in 0..ops.len() {
+        let op = ops.at(i) ?? .Null
+        w.trace_until(get_u64(op, "at") * 1_000_000, mut out)
+        let arg = get_str(op, "arg")
+        let dir: pipecat.Direction = if get_bool(op, "up") { .Upstream } else { .Downstream }
+        let kind: Option<pipecat.FrameKind> = match get_str(op, "kind") {
+            "text" => .Some(words(arg)),
+            "system" => .Some(.UserSpeaking(pipecat.UserSpeakingFrame {})),
+            "interrupt" => .Some(.Interruption(pipecat.InterruptionFrame {})),
+            "switch" => .Some(.ManuallySwitchService(pipecat.ManuallySwitchServiceFrame { service: .Some(arg.clone()) })),
+            "metadata" => .Some(.ServiceMetadata(pipecat.ServiceMetadataFrame { service_name: arg.clone() })),
+            "update" => .Some(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { reach_inactive_services: arg == "all" })),
+            "context" => .Some(.LLMContext(pipecat.LLMContextFrame {})),
+            "end" => .Some(.End(pipecat.EndFrame {})),
+            "stop" => .Some(.Stop(pipecat.StopFrame {})),
+            "end_worker" => .Some(.EndWorker(pipecat.EndWorkerFrame { reason: .Some("up") })),
+            "cancel_worker" => .Some(.CancelWorker(pipecat.CancelWorkerFrame { reason: .Some("up") })),
+            _ => .None,
+        }
+        if kind is .Some(k) {
+            w.queue_frame(pipecat.Frame.new(k.clone()), dir)
+        } else if get_str(op, "kind") == "flush" {
+            let _ = w.flush(5.0)
+        } else {
+            w.cancel(.Some("op"))
+        }
+        w.trace(mut out)
+        if w.has_finished() { break }
+    }
+    if !w.has_finished() { w.trace_until(w.now() + 60_000_000_000, mut out) }
+    out
+}
+
+priv fn run_scenario(sc: std.json.Value) -> Vec<str> {
+    let a = actor(sc, 0)
+    let b = actor(sc, 1)
+    let c = actor(sc, 2)
+    let strategy: Chosen = if get_bool(sc, "failover") { .Failover } else { .Manual }
+    match get_str(sc, "topology") {
+        "chain" => replay(sc, pipecat.chain(move a, pipecat.chain(move b, move c))),
+        "parallel2" => replay(sc, parallel(fork(branch(move a), branch(pipecat.chain(move b, move c))))),
+        "parallel3" => replay(sc, parallel(fork(branch(move a), fork(branch(move b), branch(move c))))),
+        "sync2" => {
+            let order: FrameOrder = if get_bool(sc, "pipeline_order") { .Pipeline } else { .Arrival }
+            replay(sc, sync_parallel(fork(branch(move a), branch(pipecat.chain(move b, move c))), order))
+        }
+        "switcher3" => replay(sc, switcher(fork(branch(move a), fork(branch(move b), branch(move c))), strategy)),
+        "nested" => replay(sc, parallel(fork(branch(switcher(fork(branch(move a), branch(move b)), strategy)), branch(move c)))),
+        _ => replay(sc, llm_switcher(fork(branch(move a), fork(branch(move b), branch(move c))), strategy, true)),
+    }
+}
+
+/// One direction's part of a trace. The order between what comes out of the two ends at the same
+/// instant is up to upstream's event loop; the order at each end is not. So is what else gets
+/// anywhere at the instant the worker finishes: if by a cancel, anything; otherwise, what goes up,
+/// which a flush does too.
+priv fn lane(trace: Vec<str>, up: bool) -> str {
+    let out: Vec<str> = []
+    let finish = "none"
+    let cancelled = trace.any({ line => line.contains(" finished CancelFrame") })
+    for line in trace {
+        if line.contains(" finished ") { finish = line[0..(line.find(" ") ?? 0)] }
+    }
+    for line in trace {
+        let is_up = line.contains(" up ") || line.contains(" error ")
+        let raced = is_up || line.ends_with(" flushed") || (cancelled && !line.contains(" finished "))
+        if is_up == up && !(raced && line.starts_with("$finish ")) { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n  ")
+}
+
+/// Upstream's trace, without the moment `run` returned.
+priv fn expected(sc: std.json.Value) -> Vec<str> {
+    let t = get(sc, "trace")
+    let out: Vec<str> = []
+    for i in 0..t.len() {
+        let row = t.at(i) ?? .Null
+        let at = (row.at(0) ?? .Null).as_u64() ?? 0
+        let what = (row.at(1) ?? .Null).as_str() ?? ""
+        if what != "over" { out.push("$at $what") }
+    }
+    out
+}
+
+priv fn check_topology(topology: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = std.json.Value.parse(std.sys.Fs.read_text("testdata/flow_control/scenarios.json")?)?
+    let ran: u64 = 0
+    let wrong: u64 = 0
+    for i in 0..all.len() {
+        let sc = all.at(i) ?? .Null
+        if get_str(sc, "topology") != topology { continue }
+        ran += 1
+        let want = expected(sc)
+        let got = run_scenario(sc)
+        if lane(want, false) != lane(got, false) || lane(want, true) != lane(got, true) {
+            wrong += 1
+            if wrong <= 2 {
+                std.sys.Stdio.eprintln("scenario $i ${get(sc, "actors")} ${get(sc, "config")} failover=${get(sc, "failover")} order=${get(sc, "pipeline_order")}\n${get(sc, "ops")}\nupstream:\n  ${std.text.join(want, "\n  ")}\nhere:\n  ${std.text.join(got, "\n  ")}")
+            }
+        }
+    }
+    if wrong > 0 { std.sys.Stdio.eprintln("$topology: $wrong of $ran differ") }
+    assert ran == 60
+    assert wrong == 0
+}
+
+test "scenarios: chain" { provide { std.sys.Host } { check_topology("chain")? } }
+test "scenarios: two-way parallel" { provide { std.sys.Host } { check_topology("parallel2")? } }
+test "scenarios: three-way parallel" { provide { std.sys.Host } { check_topology("parallel3")? } }
+test "scenarios: sync parallel" { provide { std.sys.Host } { check_topology("sync2")? } }
+test "scenarios: switcher" { provide { std.sys.Host } { check_topology("switcher3")? } }
+test "scenarios: switcher in a parallel" { provide { std.sys.Host } { check_topology("nested")? } }
+test "scenarios: LLM switcher with retry" { provide { std.sys.Host } { check_topology("llm3")? } }
