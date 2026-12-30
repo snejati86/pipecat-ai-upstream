@@ -16,7 +16,7 @@ import warnings
 from pathlib import Path
 from unittest.mock import patch
 
-from meta_realtime import ExactLoop, counted
+from meta_realtime import ExactLoop, counted, written
 from loguru import logger
 from openai_realtime import CONTEXT, CREATED, DONE, INTERRUPT, OPENING, READY, STARTED, STOPPED, USAGE, USER, added, append, audio, call, done, error, frame, heard, random_script, say, settings, text, words
 from realtime_harness import Connection, Server, World, play, schema
@@ -268,7 +268,7 @@ def main():
         cases = list(random_cases(int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 0))
     else:
         cases = [{"name": k, **v} for k, v in scripted().items()] + list(random_cases(12, 7))
-    out = "[\n" + ",\n".join(json.dumps({**c, "want": record(c)}, ensure_ascii=False, separators=(",", ":")) for c in cases) + "\n]\n"
+    out = written([{**c, "want": record(c)} for c in cases])
     if len(sys.argv) > 1:
         print(out)
     else:

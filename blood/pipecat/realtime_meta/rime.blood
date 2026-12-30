@@ -88,7 +88,7 @@ priv struct RimeOperation {
     answers_content: bool = false,
 }
 
-priv enum RimeStage { Choice, Delete, Insert, Write, Note, Tools, Delta, Reply }
+@derive(Copy) priv enum RimeStage { Choice, Delete, Insert, Write, Note, Tools, Delta, Reply }
 
 /// The operation under way.
 priv struct RimeRunning {
@@ -147,13 +147,26 @@ priv enum ReplyStage {
     RestoringTools { request: Option<u64> },
 }
 
+/// An interruption to tell Prism about. Ports `_interrupt`.
+priv struct Interrupting {
+    /// The replies there were that are not dealt with yet.
+    left: Vec<str>,
+    /// The first of them is being stopped here.
+    stopping: bool = false,
+    request: Option<u64> = .None,
+    /// The message that played, and how much of it did.
+    playing: Option<(str, str)>,
+    heard_ms: Option<u64> = .None,
+    truncating: Option<u64> = .None,
+}
+
 priv enum RimeJob {
     Reply { reply: RimeReply },
     Cancel { id: str, request: Option<u64> },
-    Interrupt { left: Vec<str>, request: Option<u64>, playing: Option<(str, str)>, truncating: Option<u64> },
+    Interrupt { interruption: Interrupting },
 }
 
-priv enum Opening {
+@derive(Copy) priv enum Opening {
     /// No context yet.
     Idle,
     Connecting { attempt_ends: u64 },
@@ -194,8 +207,6 @@ priv struct RimeCore<H> {
     jobs: Vec<RimeJob> = [],
     /// Who changes the settings.
     settings_busy: bool = false,
-    /// Replies an interruption has yet to see the end of.
-    stopping: Vec<str> = [],
 
     calls: Vec<RimeCall> = [],
     /// Calls whose results no reply took in, and the replies they are from.
@@ -389,6 +400,7 @@ priv fn RimeCore.report<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, p: RimeP
 priv fn RimeCore.give_up<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, p: RimeProblem, mut ctx: pipecat.Ctx) {
     c.opening = .Settled
     if std.mem.replace(mut c.failed, true) { return }
+    c.stop_ttfb(mut ctx)
     c.base.out.broadcast_interruption(mut ctx)
     c.base.fail(p.message, p.category, true, mut ctx)
     c.queue.clear()
@@ -478,6 +490,7 @@ priv fn RimeCore.refused<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, status:
         c.session.lost(problem, mut ctx)
         return c.check_session(mut ctx)
     }
+    c.session.op = 0
     c.session.phase = .Down
     c.opening = .Retrying { at: ctx.now() + pipecat.stt.nanos(wait) }
 }
@@ -515,7 +528,8 @@ priv fn RimeCore.note<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, move event
 
 priv fn RimeCore.enqueue<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, move op: RimeOperation, mut ctx: pipecat.Ctx) {
     if !c.is_live() { return }
-    if c.queue.len() >= MAX_PENDING { return c.give_up(broken("Prism pending operation limit exceeded"), mut ctx) }
+    // The first of those that wait for the session is as good as under way.
+    if c.queue.len() + (if c.running.is_some() { 1 } else { 0 }) > MAX_PENDING { return c.give_up(broken("Prism pending operation limit exceeded"), mut ctx) }
     if op.answerable { c.content_queued += 1 }
     c.queue.push_back(move op)
 }
@@ -911,15 +925,15 @@ priv fn RimeCore.work<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: p
                 if p != .Finished { waiting.push(.Cancel { id: move id, request }) }
                 p
             },
-            .Interrupt { left, request, playing, truncating } => {
-                let p: Progress = match try c.interrupt(mut left, mut request, playing, mut truncating, mut ctx) {
+            .Interrupt { interruption } => {
+                let p: Progress = match try c.interrupt(mut interruption, mut ctx) {
                     .Ok(done) => done,
                     .Err(e) => {
                         c.report(e, mut ctx)
                         .Finished
                     },
                 }
-                if p != .Finished { waiting.push(.Interrupt { left: move left, request, playing: move playing, truncating }) }
+                if p != .Finished { waiting.push(.Interrupt { interruption: move interruption }) }
                 p
             },
         }
@@ -941,48 +955,39 @@ priv fn RimeCore.stop<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, id: str, m
     false
 }
 
-/// Ports `_interrupt`.
-priv fn RimeCore.interrupt<H: pipecat.llm.ToolHandler>(
-    mut c: RimeCore<H>, mut left: Vec<str>, mut request: Option<u64>, playing: Option<(str, str)>, mut truncating: Option<u64>, mut ctx: pipecat.Ctx,
-) -> Progress fails { RimeProblem } {
-    while !left.is_empty() {
-        let id = left[0].clone()
+/// Stop the replies an interruption is about, one after another, and then say how much of the one that played was heard.
+priv fn RimeCore.interrupt<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut n: Interrupting, mut ctx: pipecat.Ctx) -> Progress fails { RimeProblem } {
+    while !n.left.is_empty() {
+        let id = n.left[0].clone()
         let .Some(i) = c.session.find(id) else {
-            left.drop_front(1)
+            n.left.drop_front(1)
             continue
         }
-        if request.is_none() {
+        if !n.stopping {
             let r = c.session.responses[i]
-            let plays = playing is .Some(p) && p.0 == id
-            if r.stopped && !c.stopping.contains(id) || (r.ended && r.open_calls.is_empty() && !plays) {
-                left.drop_front(1)
+            let plays = n.playing is .Some(p) && p.0 == id
+            if r.stopped || (r.ended && r.open_calls.is_empty() && !plays) {
+                n.left.drop_front(1)
                 continue
             }
             c.session.responses[i].stopped = true
-            if !c.stopping.contains(id) { c.stopping.push(id.clone()) }
+            n.stopping = true
         }
-        match try c.stop(id, mut request, mut ctx) {
-            .Ok(true) => {},
-            .Ok(false) => return .Waiting,
-            .Err(p) => {
-                c.stopping.retain { s => s != id }
-                fail p.clone()
-            },
-        }
-        c.stopping.retain { s => s != id }
+        if !c.stop(id, mut n.request, mut ctx)? { return .Waiting }
+        n.stopping = false
         c.end_outputs(id, mut ctx)
-        left.drop_front(1)
+        n.left.drop_front(1)
     }
-    let .Some((response, context)) = playing else { return .Finished }
-    if truncating.is_some() { return if c.is_answered(mut truncating)? { .Finished } else { .Waiting } }
+    let .Some((response, context)) = n.playing else { return .Finished }
+    if n.truncating.is_some() { return if c.is_answered(mut n.truncating)? { .Finished } else { .Waiting } }
     let .Some(i) = c.session.find(response) else { fail input_problem("Unknown or expired response reference") }
     for o in c.session.responses[i].outputs {
         if o.context_id != context { continue }
         // Transports don't say what they played, so this is an estimate.
         let .Some(since) = o.started_at else { return .Finished }
-        if c.session.awaits(.Truncate, .None) { return .Waiting }
-        let elapsed = (seconds_now(ctx) - since) * 1000.0
-        truncating = .Some(c.session.truncate(o.item_id.clone(), std.num.min(elapsed, o.audio_ms).to_u64(), mut ctx))
+        let heard = n.heard_ms ?? std.num.min((ctx.now() - since).to_f64() / 1_000_000.0, o.audio_ms).to_u64()
+        n.heard_ms = .Some(heard)
+        if !c.session.awaits(.Truncate, .None) { n.truncating = .Some(c.session.truncate(o.item_id.clone(), heard, mut ctx)) }
         return .Waiting
     }
     .Finished
@@ -1318,7 +1323,7 @@ priv fn RimeCore.speak<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, i: u64, k
     let context_id = this.1.clone()
     if !(c.playing.len() > 0 && c.playing[c.playing.len() - 1] == this) { c.playing.push(move this) }
     c.session.responses[i].outputs[k].audio_ms += (audio.len() * 1000).to_f64() / (PRISM_OUTPUT_RATE * 2).to_f64()
-    if c.session.responses[i].outputs[k].started_at.is_none() { c.session.responses[i].outputs[k].started_at = .Some(seconds_now(ctx)) }
+    if c.session.responses[i].outputs[k].started_at.is_none() { c.session.responses[i].outputs[k].started_at = .Some(ctx.now()) }
     c.stop_ttfb(mut ctx)
     if c.speech_clock.process_ttfa(audio.view_of(), PRISM_OUTPUT_RATE, 1) is .Some(m) { c.base.out.metric(m.value, mut ctx) }
     c.base.out.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: audio.clone(), sample_rate: PRISM_OUTPUT_RATE, num_channels: 1, context_id: .Some(move context_id) }), mut ctx)
@@ -1548,8 +1553,8 @@ priv fn RimeRealtimeLLMService.settle<H: pipecat.llm.ToolHandler>(mut s: RimeRea
             continue
         }
         s.core.send_audio(mut ctx)
-        if s.core.operate(mut ctx) { moved = true }
         if s.core.work(mut ctx) { moved = true }
+        if s.core.operate(mut ctx) { moved = true }
         if !moved { break }
     }
     s.drain(mut ctx)
@@ -1707,7 +1712,7 @@ impl<H: pipecat.llm.ToolHandler> pipecat.Processor for RimeRealtimeLLMService<H>
                 s.core.interruptions += 1
                 let playing: Option<(str, str)> = if s.core.playing.is_empty() { .None } else { .Some(s.core.playing[0].clone()) }
                 s.core.playing = []
-                if s.core.session.is_open() { s.core.spawn(.Interrupt { left: [r.id.clone() for r in s.core.session.responses], request: .None, playing: move playing, truncating: .None }, mut ctx) }
+                if s.core.session.is_open() { s.core.spawn(.Interrupt { interruption: Interrupting { left: [r.id.clone() for r in s.core.session.responses], playing: move playing } }, mut ctx) }
             },
             _ => {},
         }
@@ -1770,7 +1775,7 @@ priv fn RimeCore.played<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, ctx: pip
     if c.playing.is_empty() { return }
     let (response, context) = c.playing[0].clone()
     let .Some(i) = c.session.find(response) else { return }
-    for o in mut c.session.responses[i].outputs { if o.context_id == context { o.started_at = .Some(seconds_now(ctx)) } }
+    for o in mut c.session.responses[i].outputs { if o.context_id == context { o.started_at = .Some(ctx.now()) } }
 }
 
 /// Whether all of a message came. One that isn't known any more is over.

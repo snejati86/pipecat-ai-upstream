@@ -407,9 +407,33 @@ def random_cases(count, seed):
         yield case
 
 
+def shortened(cases):
+    """The cases with a number for each step, message and frame that comes up more than once, and what they stand for."""
+    seen = {}
+
+    def visit(use):
+        for c in cases:
+            c["script"] = [use(x) for x in c["script"]]
+            c["want"] = [[[use(x) for x in part] for part in w] for w in c["want"]]
+
+    def count(x):
+        key = json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+        seen[key] = seen.get(key, 0) + 1
+        return x
+
+    visit(count)
+    table = {k: i for i, k in enumerate(k for k, n in seen.items() if n > 1 and len(k) > 5)}
+    visit(lambda x: table.get(json.dumps(x, ensure_ascii=False, separators=(",", ":")), x))
+    return list(map(json.loads, table)), cases
+
+
+def written(cases):
+    table, cases = shortened(cases)
+    return '{"table":' + json.dumps(table, ensure_ascii=False, separators=(",", ":")) + ',"cases":[\n' + ",\n".join(json.dumps(c, ensure_ascii=False, separators=(",", ":")) for c in cases) + "\n]}\n"
+
+
 def write(cases, name):
-    lines = [json.dumps({**c, "want": record(c)}, ensure_ascii=False, separators=(",", ":")) for c in cases]
-    out = "[\n" + ",\n".join(lines) + "\n]\n"
+    out = written([{**c, "want": record(c)} for c in cases])
     if len(sys.argv) > 1:
         print(out)
     else:
