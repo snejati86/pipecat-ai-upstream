@@ -1,0 +1,217 @@
+/// End-of-turn analysis: the analyzer interface, and the buffering shared by smart turn models.
+namespace pipecat.audio
+
+/// Whether the user has finished their turn. Ports `EndOfTurnState`.
+@derive(Copy, Eq, Show) pub enum EndOfTurnState { Complete, Incomplete }
+
+/// One prediction's metrics. Ports `TurnMetricsData`.
+pub struct TurnMetrics {
+    pub processor: str = "BaseSmartTurn",
+    pub is_complete: bool = false,
+    pub probability: f64 = 0.0,
+    pub e2e_processing_time_ms: f64 = 0.0,
+}
+
+/// Decides when the user's turn ends. Ports `BaseTurnAnalyzer`. Times are monotonic nanoseconds.
+pub trait TurnAnalyzer {
+    fn sample_rate(a: Self) -> u64
+    /// Use `sample_rate` unless the analyzer was built with its own.
+    fn set_sample_rate(mut a: Self, sample_rate: u64)
+    /// Whether speech has been heard in this turn.
+    fn speech_triggered(a: Self) -> bool
+    /// Parameters as JSON, for `SpeechControlParamsFrame.turn_params`.
+    fn params(a: Self) -> std.json.Value
+    fn append_audio(mut a: Self, audio: [u8], is_speech: bool, now: u64) -> EndOfTurnState
+    fn analyze_end_of_turn(mut a: Self, now: u64) -> (EndOfTurnState, Option<TurnMetrics>)
+    /// Tell the analyzer how much speech the VAD needs before it reports it.
+    fn update_vad_start_secs(mut a: Self, secs: f64)
+    fn clear(mut a: Self)
+}
+
+/// Smart turn settings, with upstream's defaults. Ports `SmartTurnParams`.
+@derive(Copy) pub struct SmartTurnParams {
+    /// Silence that ends the turn whatever the model says.
+    pub stop_secs: f64 = 3.0,
+    /// Audio kept from before speech starts.
+    pub pre_speech_ms: f64 = 500.0,
+    /// The most audio given to the model, its last part.
+    pub max_duration_secs: f64 = 8.0,
+}
+
+/// What a smart turn model answered.
+@derive(Copy, Show) pub enum EndpointResult {
+    Predicted { complete: bool, probability: f64 },
+    /// The model took longer than `stop_secs`, which ends the turn.
+    TimedOut,
+}
+
+/// A model that predicts, from mono samples in -1..1, whether the speaker has finished.
+pub trait EndpointModel { fn predict(mut m: Self, samples: [f32], sample_rate: u64) -> EndpointResult }
+
+priv struct TurnChunk { at: u64, samples: Vec<i16> }
+
+/// Buffers a turn's audio and asks a model about it. Ports `BaseSmartTurn`.
+///
+/// `analyze_end_of_turn` runs the model at once. For a remote one, send `segment()` off and give
+/// the answer to `finish_analysis`.
+pub struct SmartTurn<M> {
+    pub model: M,
+    priv fixed_rate: Option<u64>,
+    priv sample_rate: u64,
+    priv params: SmartTurnParams,
+    priv chunks: Vec<TurnChunk>,
+    priv triggered: bool,
+    priv silence_ms: f64,
+    priv speech_start: Option<u64>,
+    priv vad_start_secs: f64,
+}
+
+/// An analyzer over `model`. A `sample_rate` given here overrides the pipeline's.
+pub fn SmartTurn.new<M: EndpointModel>(move model: M, sample_rate: Option<u64>, params: SmartTurnParams) -> SmartTurn<M> {
+    SmartTurn<M> {
+        model: move model, fixed_rate: sample_rate, sample_rate: 0, params, chunks: [], triggered: false,
+        silence_ms: 0.0, speech_start: .None, vad_start_secs: 0.0,
+    }
+}
+
+priv fn SmartTurn.reset<M: EndpointModel>(mut t: SmartTurn<M>) {
+    t.triggered = false
+    t.chunks.clear()
+    t.speech_start = .None
+    t.silence_ms = 0.0
+}
+
+/// The audio to analyze: from just before speech started, at most the last `max_duration_secs`.
+pub fn SmartTurn.segment<M: EndpointModel>(t: SmartTurn<M>) -> Vec<f32> {
+    let first: u64 = 0
+    if t.speech_start is .Some(s) {
+        let lead = secs_to_ns(t.params.pre_speech_ms / 1000.0 + t.vad_start_secs)
+        for i in 0..t.chunks.len() {
+            if t.chunks[i].at + lead >= s {
+                first = i
+                break
+            }
+        }
+    }
+    let total: u64 = 0
+    for i in first..t.chunks.len() { total += t.chunks[i].samples.len() }
+    let most = (t.params.max_duration_secs * t.sample_rate.to_f64()).to_u64()
+    let skip = if total > most { total - most } else { 0 }
+    let out = Vec.with_capacity<f32>(total - skip)
+    let seen: u64 = 0
+    for i in first..t.chunks.len() {
+        for s in t.chunks[i].samples {
+            if seen >= skip { out.push(s.to_f32() / 32768.0) }
+            seen += 1
+        }
+    }
+    out
+}
+
+/// Apply a model's answer. `elapsed_ns` is how long the model took.
+pub fn SmartTurn.finish_analysis<M: EndpointModel>(
+    mut t: SmartTurn<M>, result: EndpointResult, elapsed_ns: u64,
+) -> (EndOfTurnState, Option<TurnMetrics>) {
+    match result {
+        .TimedOut => {
+            t.reset()
+            (.Complete, .None)
+        }
+        .Predicted { complete, probability } => {
+            if complete { t.reset() }
+            let state: EndOfTurnState = if complete { .Complete } else { .Incomplete }
+            (state, .Some(TurnMetrics {
+                is_complete: complete, probability, e2e_processing_time_ms: elapsed_ns.to_f64() / 1.0e6,
+            }))
+        }
+    }
+}
+
+impl<M: EndpointModel> TurnAnalyzer for SmartTurn<M> {
+    fn sample_rate(a: SmartTurn<M>) -> u64 { a.sample_rate }
+    fn set_sample_rate(mut a: SmartTurn<M>, sample_rate: u64) { a.sample_rate = a.fixed_rate ?? sample_rate }
+    fn speech_triggered(a: SmartTurn<M>) -> bool { a.triggered }
+    fn params(a: SmartTurn<M>) -> std.json.Value {
+        let o = std.json.object()
+        o.push("stop_secs", std.json.Value.from_f64(a.params.stop_secs))
+        o.push("pre_speech_ms", std.json.Value.from_f64(a.params.pre_speech_ms))
+        o.push("max_duration_secs", std.json.Value.from_f64(a.params.max_duration_secs))
+        std.json.ObjectBuilder.finish(move o)
+    }
+    fn append_audio(mut a: SmartTurn<M>, audio: [u8], is_speech: bool, now: u64) -> EndOfTurnState {
+        let samples = samples_of(audio)
+        let count = samples.len()
+        a.chunks.push(TurnChunk { at: now, samples: move samples })
+        if is_speech {
+            a.silence_ms = 0.0
+            a.triggered = true
+            if a.speech_start.is_none() { a.speech_start = .Some(now) }
+            return .Incomplete
+        }
+        if a.triggered {
+            a.silence_ms += count.to_f64() / (a.sample_rate.to_f64() / 1000.0)
+            if a.silence_ms >= a.params.stop_secs * 1000.0 {
+                a.reset()
+                return .Complete
+            }
+            return .Incomplete
+        }
+        // Without speech, keep only as much as a segment could use.
+        let keep = secs_to_ns(a.params.pre_speech_ms / 1000.0 + a.params.stop_secs + a.params.max_duration_secs)
+        let old: u64 = 0
+        while old < a.chunks.len() && a.chunks[old].at + keep < now { old += 1 }
+        if old > 0 { a.chunks.drop_front(old) }
+        .Incomplete
+    }
+    fn analyze_end_of_turn(mut a: SmartTurn<M>, now: u64) -> (EndOfTurnState, Option<TurnMetrics>) {
+        let segment = a.segment()
+        if segment.len() == 0 { return (.Incomplete, .None) }
+        let rate = a.sample_rate
+        let result = a.model.predict(segment, rate)
+        a.finish_analysis(result, 0)
+    }
+    fn update_vad_start_secs(mut a: SmartTurn<M>, secs: f64) { a.vad_start_secs = secs }
+    fn clear(mut a: SmartTurn<M>) { a.reset() }
+}
+
+/// Samples as a NumPy `.npy` file of float32, the body the smart turn service takes.
+pub fn npy_of(samples: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128 + samples.len() * 4)
+    let shape = "{'descr': '<f4', 'fortran_order': False, 'shape': (${samples.len()},), }"
+    // Magic, version and length take 10 bytes; spaces and a newline pad the header to 64.
+    let used = 10 + shape.len() + 1
+    let pad = (64 - used % 64) % 64
+    b.push_byte(0x93)
+    b.push_str("NUMPY")
+    b.push_byte(1)
+    b.push_byte(0)
+    b.push_u16_le((shape.len() + pad + 1).to_u16())
+    b.push_str(shape)
+    for _ in 0..pad { b.push_byte(' ') }
+    b.push_byte('\n')
+    for s in samples { b.push_u32_le(s.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The request `HttpSmartTurnAnalyzer` sends for a segment. The caller must turn a wait longer
+/// than `stop_secs` into `EndpointResult.TimedOut`. `headers` override the content type.
+pub fn smart_turn_request(url: str, headers: Vec<pipecat.Header>, samples: [f32]) -> pipecat.HttpRequest {
+    let all: Vec<pipecat.Header> = []
+    let typed = false
+    for h in headers {
+        if h.name == "Content-Type" { typed = true }
+        all.push(h.clone())
+    }
+    if !typed { all.push(pipecat.Header { name: "Content-Type", value: "application/octet-stream" }) }
+    pipecat.HttpRequest { method: "POST", url: url.clone(), headers: move all, body: npy_of(samples) }
+}
+
+/// Read the service's answer. Any failure counts as an incomplete turn, as upstream has it.
+pub fn smart_turn_response(status: u64, body: [u8]) -> EndpointResult {
+    let failed: EndpointResult = .Predicted { complete: false, probability: 0.0 }
+    if status != 200 { return failed }
+    let v = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => return failed }
+    let .Some(p) = v.get_view("prediction") else { return failed }
+    let .Some(q) = v.get_view("probability") else { return failed }
+    .Predicted { complete: p.as_f64() == .Some(1.0), probability: q.as_f64() ?? 0.0 }
+}
