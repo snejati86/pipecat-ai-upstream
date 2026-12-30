@@ -1,0 +1,168 @@
+/// Sessions with everything in place: an `RTVIProcessor` and an `RTVIObserver` in a `PipelineWorker`, as upstream's
+/// worker sets them up. Ports the behaviours of `tests/test_rtvi_conformance.py`.
+namespace pipecat.rtvi
+
+/// Stands for the app and its output transport: answers client messages, and says back text that runs the LLM.
+priv struct App { label: str = "FakeOutputTransport", answer: std.json.Value = .Null, error: Option<str> = .None, log: Vec<str> = [] }
+
+impl pipecat.Processor for App {
+    fn name(p: App) -> str { p.label.clone() }
+    fn process(mut p: App, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        p.log.push(rtvi_class(frame) ?? frame.kind.class_name())
+        if rtvi_frame(frame) is .Some(f) && f is .ClientMessage { msg_id, type, .. } {
+            ctx.push(RtviFrame.frame(.ServerResponse { msg_id, type, data: p.answer.clone(), error: p.error.clone() }), .Downstream)
+        }
+        if frame.kind is .LLMMessagesAppend(m) && m.run_llm == .Some(true) {
+            for x in m.messages { ctx.down(.LLMText(pipecat.LLMTextFrame { text: text_in(x, "content") })) }
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: App, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: App, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: App) -> Option<u64> { .None }
+}
+
+priv struct Session { w: pipecat.flow_control.PipelineWorker<pipecat.Chain<pipecat.Node<RTVIProcessor>, pipecat.Node<App>>, RTVIObserver> }
+
+priv fn session(move params: RtviObserverParams, move app: App) -> Session {
+    let stages = pipecat.chain(pipecat.Node.new(RTVIProcessor.new(RtviConfig {})), pipecat.Node.new(move app))
+    let w = pipecat.flow_control.PipelineWorker.new(move stages, RTVIObserver.new(move params), pipecat.flow_control.WorkerConfig {})
+    w.set_reached_downstream_filter([.OutputTransportMessageUrgent])
+    w.run()
+    let s = Session { w: move w }
+    let _ = s.sent()
+    s
+}
+
+/// The messages that reached the end since the last call, without the label.
+priv fn Session.sent(mut s: Session) -> str {
+    let out: Vec<str> = []
+    for e in move s.w.take_events() {
+        if e is .ReachedDownstream { frame } && frame.kind is .OutputTransportMessageUrgent(m) { out.push(unlabelled(m.message).encode()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Send a client message and give what came back.
+priv fn Session.ask(mut s: Session, message: str) -> str {
+    s.w.queue_frame(from_client(message), .Downstream)
+    s.sent()
+}
+
+/// `message` without its label, as a frame from the transport.
+priv fn from_client(message: str) -> pipecat.Frame {
+    let text = "{\"label\":\"rtvi-ai\",${message[1..message.len()]}"
+    pipecat.Frame.new(.InputTransportMessage(pipecat.InputTransportMessageFrame { message: parsed(text) }))
+}
+
+priv const READY: str = "{\"type\":\"client-ready\",\"id\":\"r\",\"data\":{\"version\":\"2.5.0\",\"about\":{\"library\":\"t\"}}}"
+
+test "the handshake ends with bot-ready" {
+    let s = session(RtviObserverParams {}, App {})
+    assert s.ask(READY) == "{\"type\":\"bot-ready\",\"id\":\"r\",\"data\":{\"version\":\"2.5.0\",\"about\":{\"library\":\"pipecat-ai\",\"library_version\":\"0.1.0\"},\"capabilities\":{\"metrics\":true}}}"
+    s.w.queue_frame(RtviFrame.frame(.BotReady(parsed("{\"library\":\"mine\"}"))), .Downstream)
+    assert s.sent() == "{\"type\":\"bot-ready\",\"id\":\"r\",\"data\":{\"version\":\"2.5.0\",\"about\":{\"library\":\"mine\"},\"capabilities\":{\"metrics\":true}}}"
+}
+
+test "a client message is answered, or fails" {
+    let ask = "{\"type\":\"client-message\",\"id\":\"7\",\"data\":{\"t\":\"weather\",\"d\":{\"city\":\"Lisbon\"}}}"
+    let s = session(RtviObserverParams {}, App { answer: parsed("{\"temperature\":21}") })
+    assert s.ask(ask) == "{\"type\":\"server-response\",\"id\":\"7\",\"data\":{\"t\":\"weather\",\"d\":{\"temperature\":21}}}"
+    let failing = session(RtviObserverParams {}, App { error: .Some("no such city") })
+    assert failing.ask(ask) == "{\"type\":\"error-response\",\"id\":\"7\",\"data\":{\"error\":\"no such city\"}}"
+}
+
+test "an invalid message gets an error" {
+    let s = session(RtviObserverParams {}, App {})
+    assert s.ask("{\"type\":\"nope\",\"id\":\"1\"}") == "{\"type\":\"error-response\",\"id\":\"1\",\"data\":{\"error\":\"Unsupported type nope\"}}"
+    assert s.ask("{\"type\":\"send-text\",\"id\":\"2\"}").starts_with("{\"type\":\"error-response\",\"id\":\"2\",\"data\":{\"error\":\"Invalid message: 1 validation error for SendTextData")
+    assert s.ask("{\"type\":\"send-text\"}").starts_with("{\"type\":\"error\",\"data\":{\"error\":\"Invalid RTVI transport message: 1 validation error for Message")
+}
+
+test "disconnect-bot ends the session" {
+    let s = session(RtviObserverParams {}, App {})
+    let _ = s.ask("{\"type\":\"disconnect-bot\",\"id\":\"1\"}")
+    assert s.w.has_finished()
+}
+
+test "text is added behind the flush of what it interrupts" {
+    let s = session(RtviObserverParams { bot_llm_enabled: false, llm_raw_text_enabled: true }, App {})
+    s.w.set_time(s.w.now(), 1_767_323_045_678)
+    s.w.with_stage({ x => x.second.inner.log.clear() })
+    let got = s.ask("{\"type\":\"send-text\",\"id\":\"t1\",\"data\":{\"content\":\"Hi\"}}")
+    assert got == "{\"type\":\"bot-interrupted\"}\n{\"type\":\"user-input\",\"data\":{\"text\":\"Hi\",\"input_type\":\"chat\",\"timestamp\":\"2026-01-02T03:04:05.678+00:00\",\"final\":true,\"msg_id\":\"t1\"}}\n{\"type\":\"llm-raw-text\",\"data\":{\"text\":\"Hi\"}}"
+    let log = std.text.join(s.w.stage().second.inner.log, " ")
+    // The probe goes down, up and down again before the text.
+    assert log.starts_with("InterruptionFrame ")
+    let before = log.split("LLMMessagesAppendFrame")
+    assert before.len() == 2 && before[0].split("PipelineFlushFrame").len() == 4
+}
+
+test "a file that interrupts isn't lost to its own interruption" {
+    let s = session(RtviObserverParams {}, App {})
+    s.w.with_stage({ x => x.second.inner.log.clear() })
+    let _ = s.ask("{\"type\":\"send-file\",\"id\":\"f\",\"data\":{\"content\":\"See\",\"file\":{\"format\":\"text/plain\",\"source\":{\"type\":\"url\",\"url\":\"https://x/y\"}}}}")
+    let log = std.text.join(s.w.stage().second.inner.log, " ")
+    assert log.starts_with("InterruptionFrame ") && log.ends_with("UserFileRawFrame")
+}
+
+test "messages can be turned off" {
+    let off = RtviObserverParams { bot_llm_enabled: false, user_input_enabled: false, bot_speaking_enabled: false }
+    let s = session(move off, App {})
+    assert s.ask("{\"type\":\"send-text\",\"id\":\"t1\",\"data\":{\"content\":\"Hi\"}}") == ""
+}
+
+priv fn segment(text: str) -> pipecat.FrameKind { .AggregatedText(pipecat.AggregatedTextFrame { text: text.clone(), text_type: "sentence", will_be_spoken: true }) }
+
+test "spoken output waits for speech, and an interruption drops it" {
+    let s = session(RtviObserverParams {}, App {})
+    s.w.queue_kind(segment("One."))
+    assert s.sent() == ""
+    s.w.queue_kind(.BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}))
+    let got = s.sent()
+    assert got.starts_with("{\"type\":\"bot-started-speaking\"}\n{\"type\":\"bot-output\",\"data\":{\"text\":\"One.\"")
+    s.w.queue_kind(.BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}))
+    assert s.sent() == "{\"type\":\"bot-stopped-speaking\"}"
+    s.w.queue_kind(segment("Two."))
+    s.w.queue_kind(.Interruption(pipecat.InterruptionFrame {}))
+    s.w.queue_kind(.BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}))
+    assert s.sent() == "{\"type\":\"bot-interrupted\"}\n{\"type\":\"bot-started-speaking\"}"
+}
+
+/// A segment as the client gets it, by version.
+priv fn output_for(version: str) -> str {
+    let s = session(RtviObserverParams { bot_speaking_enabled: false }, App {})
+    if version != "" { let _ = s.ask("{\"type\":\"client-ready\",\"id\":\"r\",\"data\":{\"version\":\"$version\",\"about\":{}}}") }
+    s.w.queue_kind(.BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}))
+    s.w.queue_kind(.AggregatedText(pipecat.AggregatedTextFrame { text: "Hm", text_type: "backchannel", will_be_spoken: true, speaker: .Some(pipecat.Speaker { label: "A", number: 1 }) }))
+    s.sent()
+}
+
+test "the client's version decides what it gets, and until it says it gets the current one" {
+    assert output_for("").contains("\"speaker\"")
+    assert output_for("2.5.0").contains("\"speaker\"")
+    assert output_for("2.4.0").contains("\"text\":\"Hm\"") && !output_for("2.4.0").contains("\"speaker\"")
+    assert output_for("2.1.0") == ""
+}
+
+test "the client leaving takes its version with it" {
+    let s = session(RtviObserverParams { bot_speaking_enabled: false }, App {})
+    let _ = s.ask("{\"type\":\"client-ready\",\"id\":\"r\",\"data\":{\"version\":\"1.4.0\",\"about\":{}}}")
+    assert s.w.observer().client_version[0] == 1
+    s.w.queue_frame(pipecat.Frame.new(.ClientDisconnected(pipecat.ClientDisconnectedFrame {})), .Upstream)
+    assert s.w.observer().client_version[0] == 0 && s.w.stage().first.inner.client_version() == [0, 0, 0]
+}
+
+test "a pipeline without a worker is pumped" {
+    let stages = pipecat.chain(pipecat.Node.new(RTVIProcessor.new(RtviConfig { flush: false })), pipecat.Node.new(App {}))
+    let p = pipecat.Pipeline.new(move stages)
+    let o = RTVIObserver.new(RtviObserverParams { user_input_enabled: false })
+    p.observe(true)
+    p.setup(pipecat.Setup {})
+    p.enqueue(pipecat.Frame.new(.Start(pipecat.StartFrame {})), .Downstream)
+    p.enqueue(from_client("{\"type\":\"send-text\",\"id\":\"t1\",\"data\":{\"content\":\"Hi.\"}}"), .Downstream)
+    pump(mut p, mut o)
+    let types: Vec<str> = []
+    for f in p.take_down() { if f.kind is .OutputTransportMessageUrgent(m) { types.push(text_in(m.message, "type")) } }
+    assert std.text.join(types, " ") == "bot-interrupted bot-llm-text bot-transcription"
+}

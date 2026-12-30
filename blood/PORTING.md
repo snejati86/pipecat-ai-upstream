@@ -75,6 +75,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Contexts and tools in a provider's format | `pipecat.context`: `LLMAdapter`, `OpenAIAdapter`, `provider_tools`, `tool_to_json`, `FileCache` |
 | Cutting streamed text into sentences | `pipecat.text`: `SimpleTextAggregator`, `SkipTagsAggregator`, `PatternPairAggregator`, `match_endofsentence` |
 | Following spoken words | `pipecat.textctx.AggregatedFrameSequencer`, with `SentenceMatcher.standard()` |
+| Talking to a client | `pipecat.rtvi`: `RTVIProcessor` first in the pipeline and an `RTVIObserver` on its `PipelineWorker`. Push `RtviFrame.ServerMessage(data).frame()` to tell the client something; recognise RTVI frames with `rtvi_frame(frame)` |
 
 ## Checks
 
