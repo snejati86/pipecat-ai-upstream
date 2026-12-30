@@ -102,6 +102,8 @@ a default: a literal works only inside its own namespace, so give yours one.
 | A conversation as a graph of nodes | `pipecat.flows`: `FlowManager` with a `FlowHandler`, `FlowRunner` to run it on a `PipelineWorker`, `FlowConfig` and `Flow` for one written in JSON or YAML. An action of the app is a `FunctionActionFrame` |
 | Talking to a client | `pipecat.rtvi`: `RTVIProcessor` first in the pipeline and an `RTVIObserver` on its `PipelineWorker`. Push an `RTVIServerMessageFrame` to tell the client something, and an `RTVIBotReadyFrame` when the bot is ready if `auto_bot_ready` is off. RTVI frames are kinds like all others |
 | Running a pipeline as upstream's worker does | `pipecat.flow_control.PipelineWorker`; `pipecat.workers` for several on a bus |
+| Several LLM workers, or a UI worker, in one session | `pipecat.llm_workers`: a `Session` of `Member`s, each a `PipelineHost` with a `WorkerApp`. `llm_context_worker`, `backend_worker` and `ui_worker` build the usual ones; `WebSocketProxyClient` and `WebSocketProxyServer` join two processes |
+| A voice LLM backed by a stronger one | `pipecat.llm_workers.LLMWithBackend` with a `BackendConnector`, and a `backend_worker` in the same session |
 | Cutting streamed text into sentences | `pipecat.text`: `SimpleTextAggregator`, `SkipTagsAggregator`, `PatternPairAggregator`, `match_endofsentence` |
 | Following spoken words | `pipecat.textctx.AggregatedFrameSequencer`, with `SentenceMatcher.standard()` |
 

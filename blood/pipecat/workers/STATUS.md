@@ -30,8 +30,10 @@ Ports `bus/`, `registry/`, `pipeline/job_context.py`, `pipeline/job_decorator.py
 - **Signal handling, garbage collection, setup files, dangling-task warnings** of `WorkerRunner`. They belong to the
   Python process.
 - **Deprecated arguments and aliases.**
-- **`PipelineWorker` with its `stop_when_done`, and `workers/llm`, `workers/ui`, `workers/proxy`.** They are not part of
-  this area. `BusBridge`, `BusEdge` and `bridged_frame` are the parts such a worker needs of the bus.
+
+`PipelineWorker` on the bus, `workers/llm`, `workers/ui` and `workers/proxy` are in `pipecat.llm_workers`. For such
+workers `JobHandler` has `starts_itself`, `on_run`, `on_shutdown`, `overhear` and `on_job_group_cancelled`, and
+`WorkerRunner.lend_core` gives out a worker's core for a while.
 
 ## Lost on the wire
 
@@ -48,6 +50,8 @@ Ports `bus/`, `registry/`, `pipeline/job_context.py`, `pipeline/job_decorator.py
 
 ## Differences
 
+- `FlushSettled` is a message upstream doesn't have. It never leaves the process, and stands for the event that a flush
+  probe carries.
 - `request_job` and `request_job_group` return an id at once, and outcomes arrive as `WorkerEvent`s or through
   `next_job_event`, since nothing here can await.
 - A second job request with the id of one still active gets a task of its own. A cancel stops the later one, as upstream.

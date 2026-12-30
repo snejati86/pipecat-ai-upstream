@@ -1,0 +1,359 @@
+/// What joins the two layers of an LLM with a backend: the tool the frontend calls, the request it becomes, and what
+/// the frontend's conversation takes in of the backend's work. Ports `pipeline/llm_with_backend/connector.py` and
+/// `request_strategies.py`.
+namespace pipecat.llm_workers
+
+pub const DELEGATE_TOOL_NAME: str = "delegate"
+
+/// Defines the `delegate` tool and turns a call into the request the backend receives. Ports
+/// `BackendRequestStrategy`. Change the fields for another wording, or give a `compose` of your own.
+pub struct BackendRequestStrategy {
+    /// Upstream's class name, for errors.
+    pub name: str,
+    /// JSON schema properties of the tool.
+    pub tool_parameters: std.json.Value,
+    pub tool_required: Vec<str> = [],
+    /// Guidance to the frontend's model on how the request is worded.
+    pub frontend_instruction: Option<str> = .None,
+    pub tool_description: str = "",
+    /// What the backend should do with the request, placed after it.
+    pub request_instruction: str = "",
+    /// Whether it reads the conversation from the frontend's context, which then has to be current when the tool runs.
+    pub requires_context: bool = false,
+    /// Whether a request can't be built from a call without arguments. Predictive delegation makes such calls.
+    pub delegate_needs_arguments: bool = true,
+    /// Turns a call into the request. `.None` if there is nothing new for the backend.
+    pub compose: Option<fn(pipecat.FunctionCall, pipecat.LLMContext) -> Option<str>> = .None,
+    /// How many of the context's messages the previous delegations read.
+    priv delegated_through: u64 = 0,
+}
+
+/// Hand over what was said since the previous delegation and let the backend work out the request. For a text
+/// frontend. Ports `TranscriptBackendRequestStrategy`.
+pub fn transcript_strategy() -> BackendRequestStrategy {
+    BackendRequestStrategy {
+        name: "TranscriptBackendRequestStrategy", tool_parameters: std.json.object().finish(),
+        frontend_instruction: .Some(TRANSCRIPT_FRONTEND_INSTRUCTION), tool_description: TRANSCRIPT_TOOL_DESCRIPTION,
+        request_instruction: TRANSCRIPT_REQUEST_INSTRUCTION, requires_context: true, delegate_needs_arguments: false,
+    }
+}
+
+/// Have the frontend's model word the request. For a frontend that hears the user's audio itself, whose context may
+/// lack what the user just said. Ports `ExplicitBackendRequestStrategy`.
+pub fn explicit_strategy() -> BackendRequestStrategy {
+    let request = pipecat.context.object_value([("type", .Str("string")), ("description", .Str(EXPLICIT_REQUEST_DESCRIPTION))])
+    BackendRequestStrategy {
+        name: "ExplicitBackendRequestStrategy", tool_parameters: pipecat.context.object_value([("request", move request)]),
+        tool_required: ["request"], frontend_instruction: .Some(EXPLICIT_FRONTEND_INSTRUCTION),
+        tool_description: EXPLICIT_TOOL_DESCRIPTION, request_instruction: EXPLICIT_REQUEST_INSTRUCTION,
+    }
+}
+
+/// Whether a message of the conversation is one the backend sent. Ports `_is_backend_message`.
+fn is_backend_message(message: std.json.Value) -> bool {
+    if pipecat.context.is_specific(message) || !pipecat.context.field_is(message, "role", "developer") { return false }
+    let .Some(text) = pipecat.context.str_field(message, "content") else { return false }
+    [BACKEND_MESSAGE_PREFIX, BACKEND_THOUGHT_PREFIX, BACKEND_NOTE_PREFIX, BACKEND_WORKING_PREFIX].any({ p => text.starts_with(p) })
+}
+
+/// The text to put to the backend for a call of the tool, or `.None` if the call carries nothing new.
+pub fn BackendRequestStrategy.compose_request(mut s: BackendRequestStrategy, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> Option<str> {
+    if s.compose is .Some(compose) {
+        let own = compose(call.clone(), context.clone())
+        return own.clone()
+    }
+    if !s.requires_context {
+        let given = call.arguments.get("request") catch { _ => .Null }
+        let request = if pipecat.context.python_truth(given) { pipecat.context.python_strip(pipecat.context.python_str(given)) } else { "" }
+        return if request.is_empty() { .None } else { .Some(render_explicit_request(request, s.request_instruction)) }
+    }
+    let n = context.messages.len()
+    // With fewer messages than were read before, the context was reset since.
+    if s.delegated_through > n { s.delegated_through = 0 }
+    let conversation = [m.clone() for m in context.messages[s.delegated_through..n] if !pipecat.context.is_specific(m) && !is_backend_message(m)]
+    let first = s.delegated_through == 0
+    s.delegated_through = n
+    if !conversation.any({ m => pipecat.context.field_is(m, "role", "user") || pipecat.context.field_is(m, "role", "assistant") }) { return .None }
+    .Some(render_transcript_request(conversation, s.request_instruction, first))
+}
+
+/// How the layers are joined. Ports the arguments of `BackendConnector`.
+pub struct ConnectorOptions {
+    /// `.None` picks one by the kind of frontend.
+    pub request_strategy: Option<BackendRequestStrategy> = .None,
+    /// How the frontend's model works with a backend, appended to its system instruction. The strategy's guidance goes
+    /// where `PAIRING_INSTRUCTION_STRATEGY_PLACEHOLDER` stands, or after the text.
+    pub frontend_pairing_instruction: str = FRONTEND_PAIRING_INSTRUCTION,
+    /// Whether the frontend runs again as soon as a delegation is sent, which is where its acknowledgement comes from.
+    pub respond_on_delegate: bool = true,
+    /// How long the backend may take to acknowledge a message, and to become ready before that.
+    pub timeout_secs: Option<f64> = .Some(30.0),
+    /// Send every exchange with the backend to the client as an RTVI server message, for debugging.
+    pub client_trace: bool = false,
+    /// The message the frontend's conversation takes in for an output, or `.None` to deliver nothing. By default
+    /// `render_output`.
+    pub render_output: Option<fn(BackendOutput) -> Option<std.json.Value>> = .None,
+    /// The message it takes in, silently, for a phase of a call that the backend makes. By default `render_tool_call`.
+    pub render_tool_call: Option<fn(BackendToolCall) -> Option<std.json.Value>> = .None,
+}
+
+/// Ports `BackendConnector.render_output`: a message marked as the backend's, by whether it is to be relayed.
+pub fn render_output(output: BackendOutput) -> Option<std.json.Value> {
+    if output.text.is_empty() { return .None }
+    let text = if output.is_thought {
+        "$BACKEND_THOUGHT_PREFIX${output.text}"
+    } else if !output.prefers_spoken {
+        "$BACKEND_NOTE_PREFIX${output.text}"
+    } else {
+        "$BACKEND_MESSAGE_PREFIX${output.text}\n\n$BACKEND_MESSAGE_RELAY_INSTRUCTION"
+    }
+    .Some(pipecat.context.text_message("developer", text))
+}
+
+/// Python's `repr` of a value.
+fn repr_of(value: std.json.Value) -> str { if value is .Str(text) { pipecat.context.python_repr(text) } else { pipecat.context.python_str(value) } }
+
+/// Ports `BackendConnector.render_tool_call`: a record of each call as it starts, so the frontend can say what the
+/// backend is doing.
+pub fn render_tool_call(call: BackendToolCall) -> Option<std.json.Value> {
+    if call.phase != .InProgress { return .None }
+    let arguments: Vec<str> = []
+    if call.arguments is .Object { keys, values } {
+        for i in 0..keys.len() { arguments.push("${keys[i]}=${repr_of(values[i])}") }
+    }
+    .Some(pipecat.context.text_message("developer", "$BACKEND_WORKING_PREFIX${call.function_name}(${std.text.join(arguments, ", ")})"))
+}
+
+/// Why the layers can't be joined, or predictive delegation can't be used.
+@derive(Eq, Show) pub struct ConnectorError { pub message: str }
+
+/// Joins the two layers: `LLMWithBackend` takes its tool and instruction from it, and `BackendLink` runs it. Ports
+/// `BackendConnector`, bound.
+pub struct BackendConnector {
+    pub options: ConnectorOptions,
+    pub request_strategy: BackendRequestStrategy,
+    pub backend_name: str,
+    pub frontend_kind: pipecat.aggregators.LLMServiceKind,
+    pub session: BackendSession,
+    /// The backend has work, as far as the pipeline was told.
+    priv backend_working: bool = false,
+    /// Delegations that wait for the backend to be there, and for how long.
+    priv waiting: Vec<Waiting> = [],
+    /// Those that were sent: the message's id, the call and the request.
+    priv sent: Vec<(str, str, str)> = [],
+}
+
+priv struct Waiting { tool_call_id: str, request: str, until: Option<u64> }
+
+/// Join a frontend of `frontend_kind` to the backend worker of this name, wherever that runs.
+pub fn BackendConnector.new(backend_name: str, frontend_kind: pipecat.aggregators.LLMServiceKind, move options: ConnectorOptions) -> BackendConnector fails { ConnectorError } {
+    let lags = frontend_kind.user_transcript_can_arrive_after_turn_end()
+    let strategy = if options.request_strategy is .Some(s) { s.clone() } else if lags { explicit_strategy() } else { transcript_strategy() }
+    if lags && strategy.requires_context {
+        fail ConnectorError { message: "${strategy.name} reads the conversation from the frontend's context, which can lag the user's audio on a frontend that hears the audio itself. Use a request strategy that doesn't read the context, such as ExplicitBackendRequestStrategy." }
+    }
+    BackendConnector {
+        session: BackendSession.new(backend_name, options.timeout_secs), request_strategy: move strategy, options: move options,
+        backend_name: backend_name.clone(), frontend_kind,
+    }
+}
+
+/// The `delegate` tool.
+pub fn BackendConnector.tool(c: BackendConnector) -> pipecat.ToolSchema {
+    let s = c.request_strategy
+    pipecat.ToolSchema { name: DELEGATE_TOOL_NAME, description: s.tool_description.clone(), properties: s.tool_parameters.clone(), required: s.tool_required.clone() }
+}
+
+/// What is appended to the frontend's system instruction.
+pub fn BackendConnector.frontend_instruction(c: BackendConnector) -> Option<str> {
+    let pairing = c.options.frontend_pairing_instruction
+    let guidance = c.request_strategy.frontend_instruction ?? ""
+    let text = if pairing.contains(PAIRING_INSTRUCTION_STRATEGY_PLACEHOLDER) {
+        return .Some(pipecat.context.python_strip(pairing.replace(PAIRING_INSTRUCTION_STRATEGY_PLACEHOLDER, guidance).replace(" \n", "\n")))
+    } else if pairing.is_empty() || guidance.is_empty() { "$pairing$guidance" } else { "$pairing\n\n$guidance" }
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn act(mut desk: Desk, move what: FrontendAct) { desk.note(.Frontend(move what)) }
+
+/// Queue a message into the frontend's conversation, past any interruption on the way.
+priv fn append(mut desk: Desk, message: std.json.Value, run_llm: bool) {
+    let frame = pipecat.Frame.new(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [message.clone()], run_llm: .Some(run_llm) }))
+    frame.meta.interruptible = false
+    act(mut desk, .Queue(move frame))
+}
+
+/// Send one exchange with the backend to the client, when tracing is on.
+priv fn BackendConnector.trace(c: BackendConnector, event: str, details: Vec<(str, std.json.Value)>, mut desk: Desk) {
+    if !c.options.client_trace { return }
+    let fields: Vec<(str, std.json.Value)> = [("type", .Str("llm-with-backend")), ("event", .Str(event.clone()))]
+    for d in details { fields.push(d.clone()) }
+    act(mut desk, .Push(.RTVIServerMessage(pipecat.RTVIServerMessageFrame { data: pipecat.context.object_value(move fields) })))
+}
+
+/// Tell the pipeline that the backend's work has started, once per lull.
+priv fn BackendConnector.start_work(mut c: BackendConnector, mut desk: Desk) {
+    if c.backend_working { return }
+    c.backend_working = true
+    act(mut desk, .Broadcast(.BackgroundWorkStarted(pipecat.BackgroundWorkStartedFrame { work_id: c.backend_name.clone() })))
+}
+
+priv fn BackendConnector.finish_work(mut c: BackendConnector, mut desk: Desk) {
+    if !c.backend_working { return }
+    c.backend_working = false
+    act(mut desk, .Broadcast(.BackgroundWorkFinished(pipecat.BackgroundWorkFinishedFrame { work_id: c.backend_name.clone() })))
+}
+
+priv fn settle(tool_call_id: str, move value: Vec<(str, std.json.Value)>, run_llm: bool, mut desk: Desk) {
+    let properties = pipecat.FunctionCallResultProperties { run_llm: .Some(run_llm) }
+    act(mut desk, .Settle { tool_call_id: tool_call_id.clone(), outcome: .ResultWith { value: pipecat.context.object_value(move value), properties } })
+}
+
+priv fn settle_failed(tool_call_id: str, error: str, mut desk: Desk) { act(mut desk, .Settle { tool_call_id: tool_call_id.clone(), outcome: .Failed(error.clone()) }) }
+
+/// Put the request a `delegate` call carries to the backend. The call is settled once the backend has acknowledged it.
+pub fn BackendConnector.delegate(mut c: BackendConnector, call: pipecat.FunctionCall, context: pipecat.LLMContext, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+    let .Some(request) = c.request_strategy.compose_request(call, context) else {
+        return settle(call.tool_call_id, [("status", .Str("already_delegated"))], false, mut desk)
+    }
+    if c.session.is_ready() { return c.send(call.tool_call_id, request, mut core) }
+    let until: Option<u64> = if c.options.timeout_secs is .Some(t) { .Some(core.now() + pipecat.stt.nanos(t)) } else { .None }
+    c.waiting.push(Waiting { tool_call_id: call.tool_call_id.clone(), request, until })
+}
+
+priv fn BackendConnector.send(mut c: BackendConnector, tool_call_id: str, request: str, mut core: pipecat.workers.WorkerCore) {
+    c.sent.push((c.session.send(request, mut core), tool_call_id.clone(), request.clone()))
+}
+
+/// Take a sent message off the list by its id.
+priv fn BackendConnector.take_sent(mut c: BackendConnector, job_id: str) -> Option<(str, str, str)> {
+    let .Some(i) = c.sent.find_index({ x => x.0 == job_id }) else { return .None }
+    c.sent.try_remove(i)
+}
+
+priv fn BackendConnector.message_for_output(c: BackendConnector, output: BackendOutput) -> Option<std.json.Value> {
+    let .Some(render) = c.options.render_output else { return render_output(output) }
+    let message = render(output.clone())
+    message.clone()
+}
+
+priv fn BackendConnector.message_for_tool_call(c: BackendConnector, call: BackendToolCall) -> Option<std.json.Value> {
+    let .Some(render) = c.options.render_tool_call else { return render_tool_call(call) }
+    let message = render(call.clone())
+    message.clone()
+}
+
+/// Deliver one thing the backend produced to the frontend. An output becomes a message of the conversation, which runs
+/// the frontend when the output asks to be spoken. A call is reported to the pipeline as external.
+pub fn BackendConnector.deliver(mut c: BackendConnector, event: BackendEvent, mut desk: Desk) {
+    match event {
+        .Output(o) => {
+            c.trace("output", [("text", .Str(o.text.clone())), ("spoken", .Bool(o.prefers_spoken)), ("thought", .Bool(o.is_thought))], mut desk)
+            if c.message_for_output(o) is .Some(m) { append(mut desk, m, o.prefers_spoken) }
+        }
+        .ToolCall(call) => {
+            c.trace("tool_call", [
+                ("phase", .Str(call.phase.value())), ("name", .Str(call.function_name.clone())), ("arguments", call.arguments.clone()), ("result", call.result.clone()),
+            ], mut desk)
+            act(mut desk, .Push(call.to_frame()))
+            if c.message_for_tool_call(call) is .Some(m) { append(mut desk, m, false) }
+        }
+        .Error(error) => {
+            c.trace("error", [("error", .Str(error.clone()))], mut desk)
+            c.finish_work(mut desk)
+            let text = "${BACKEND_MESSAGE_PREFIX}The work could not be completed.\n\n$BACKEND_MESSAGE_RELAY_INSTRUCTION"
+            append(mut desk, pipecat.context.text_message("developer", text), true)
+        }
+        .Idle => {
+            c.trace("idle", [], mut desk)
+            c.finish_work(mut desk)
+        }
+    }
+}
+
+/// Follow the session with the backend.
+priv fn BackendConnector.on_event(mut c: BackendConnector, event: pipecat.workers.WorkerEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+    for news in c.session.on_event(event, mut core) {
+        match news {
+            .Produced(e) => c.deliver(e, mut desk),
+            .Answered { job_id, status } => if c.take_sent(job_id) is .Some(message) {
+                c.trace("request", [("text", .Str(message.2.clone())), ("backend", .Str(status.clone()))], mut desk)
+                settle(message.1, [("status", .Str("delegated")), ("backend", .Str(status.clone()))], c.options.respond_on_delegate, mut desk)
+                c.start_work(mut desk)
+            },
+            .Refused { job_id, error } => if c.take_sent(job_id) is .Some(message) { settle_failed(message.1, error, mut desk) },
+            // The frontend goes on without it, and what it was in the middle of is over.
+            .Ended { .. } => c.finish_work(mut desk),
+        }
+    }
+    if c.session.is_ready() { for w in std.mem.take(mut c.waiting) { c.send(w.tool_call_id, w.request, mut core) } }
+}
+
+priv fn BackendConnector.deadline(c: BackendConnector) -> Option<u64> {
+    let best: Option<u64> = .None
+    for w in c.waiting { best = pipecat.earlier(best, w.until) }
+    best
+}
+
+priv fn BackendConnector.on_timer(mut c: BackendConnector, mut desk: Desk, now: u64) {
+    let due = [w.tool_call_id.clone() for w in c.waiting if w.until is .Some(at) && at <= now]
+    c.waiting.retain { w => !due.contains(w.tool_call_id) }
+    for id in due { settle_failed(id, "the backend is not attached", mut desk) }
+}
+
+/// The behaviour of a worker whose pipeline holds an `LLMWithBackend`: `app`'s, with the session with the backend held
+/// for the worker's life. Ports `LLMWithBackend.setup` and `cleanup`, and `BackendConnector.run_session`.
+pub struct BackendLink<A> {
+    pub app: A,
+    pub connector: BackendConnector,
+    /// Whether to make the backend a child of this worker, for one of the same runner.
+    pub adopts_backend: bool,
+}
+
+pub fn BackendLink.new<A: WorkerApp>(move app: A, move connector: BackendConnector, adopts_backend: bool) -> BackendLink<A> {
+    BackendLink<A> { app: move app, connector: move connector, adopts_backend }
+}
+
+impl<A: WorkerApp> WorkerApp for BackendLink<A> {
+    fn tools(b: BackendLink<A>) -> Vec<WorkerTool> { b.app.tools() }
+    fn on_tool(mut b: BackendLink<A>, call: pipecat.FunctionCall, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.llm.ToolOutcome { b.app.on_tool(call, mut desk, mut core) }
+    fn on_tool_cancelled(mut b: BackendLink<A>, tool_call_id: str, mut desk: Desk, mut core: pipecat.workers.WorkerCore) { b.app.on_tool_cancelled(tool_call_id, mut desk, mut core) }
+    fn process_deferred_tool_frames(mut b: BackendLink<A>, move frames: Vec<(pipecat.Frame, pipecat.Direction)>) -> Vec<(pipecat.Frame, pipecat.Direction)> {
+        b.app.process_deferred_tool_frames(move frames)
+    }
+    fn job_routes(b: BackendLink<A>) -> Vec<pipecat.workers.JobRoute> { b.app.job_routes() }
+    fn watched_workers(b: BackendLink<A>) -> Vec<str> { b.app.watched_workers() }
+    fn on_job(mut b: BackendLink<A>, request: pipecat.workers.JobRequest, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        b.app.on_job(request, mut desk, mut core)?
+    }
+    fn on_job_request(mut b: BackendLink<A>, request: pipecat.workers.JobRequest, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        b.app.on_job_request(request, mut desk, mut core)?
+    }
+    fn on_event(mut b: BackendLink<A>, event: pipecat.workers.WorkerEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        b.connector.on_event(event, mut desk, mut core)
+        b.app.on_event(event, mut desk, mut core)
+    }
+    fn on_pipeline_event(mut b: BackendLink<A>, event: pipecat.flow_control.WorkerEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        if event is .Started { .. } {
+            if b.adopts_backend { core.add_workers([pipecat.workers.WorkerOptions { name: b.connector.backend_name.clone() }], false) }
+            b.connector.session.open(mut core)
+        }
+        if event is .Finished { .. } { b.connector.session.close(mut core) }
+        b.app.on_pipeline_event(event, mut desk, mut core)
+    }
+    fn on_seen(mut b: BackendLink<A>, seen: Seen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        if seen is .Delegated { call, context } { b.connector.delegate(call, context, mut desk, mut core) }
+        b.app.on_seen(seen, mut desk, mut core)
+    }
+    fn on_client_event(mut b: BackendLink<A>, event: pipecat.rtvi.RtviEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) { b.app.on_client_event(event, mut desk, mut core) }
+    fn on_job_group_cancelled(mut b: BackendLink<A>, group: pipecat.workers.JobGroup, reason: Option<str>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        b.app.on_job_group_cancelled(group, reason, mut desk, mut core)
+    }
+    fn take_io(mut b: BackendLink<A>) -> Vec<pipecat.IoCommand> { b.app.take_io() }
+    fn on_io(mut b: BackendLink<A>, move event: pipecat.IoEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) { b.app.on_io(move event, mut desk, mut core) }
+    fn deadline(b: BackendLink<A>) -> Option<u64> { pipecat.earlier(b.connector.deadline(), b.app.deadline()) }
+    fn on_timer(mut b: BackendLink<A>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        b.connector.on_timer(mut desk, core.now())
+        if b.app.deadline() is .Some(at) && at <= core.now() { b.app.on_timer(mut desk, mut core) }
+    }
+}

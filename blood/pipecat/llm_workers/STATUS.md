@@ -1,0 +1,64 @@
+# llm_workers: status
+
+Ports `workers/llm/`, `workers/ui/`, `workers/base_ui_worker.py`, `workers/proxy/websocket/`,
+`pipeline/llm_with_backend/`, and what `pipeline/worker.py` adds to `BaseWorker`: the worker bus, `end`,
+`activate_worker`, bridged pipelines and the bridge between an RTVI client and the bus.
+
+## How it fits together
+
+- `Session` runs workers of different types on one `WorkerRunner`: each is a `Member`, and `team(a, b)` joins them. It
+  holds the clock, gives out the workers' I/O with `take_io` and takes the results with `deliver`.
+- `PipelineHost` is a worker with a pipeline: stages, an observer and a `WorkerApp`, the behaviour that upstream puts
+  into a subclass. A behaviour asks things of its pipeline through the `Desk` it is given.
+- `llm_context_worker`, `backend_worker` and `ui_worker` build upstream's ready-made workers. A UI worker's behaviour
+  is a `UIWorkerApp`, which is given the `Screen` too. `BaseUIWorker` wraps any `JobHandler`.
+- `LLMWithBackend` is a stage; give its worker a `BackendLink` with the same `BackendConnector`.
+- `WebSocketProxyClient` and `WebSocketProxyServer` are workers too.
+
+## How it is checked
+
+- Tests ported from `test_llm_worker.py`, `test_backend_llm_worker.py`, `test_llm_with_backend.py`,
+  `test_pipeline_worker_ui_bridge.py`, `test_ui_worker.py`, `test_ui_tools.py`, `test_ui_commands.py`,
+  `test_ui_job_lifecycle.py` and `test_websocket_proxy.py`. They run whole sessions with a real LLM service, whose
+  HTTP answers the tests write. `bridged_tests.blood` joins pipelines over the bus.
+- `testdata/llm_workers/oracle.json`, recorded from upstream by `tools/oracle/llm_workers.py`, replayed by
+  `oracle_tests.blood`: every prompt, how text is split at the mark, delegation requests from random conversations, what
+  the classifier sees, tool call and output messages, and 60 random screens rendered and searched.
+- No provider and no real WebSocket has been used. The proxies are tested against their I/O commands, and joined to each
+  other in one test.
+- Only the pure functions are compared with upstream directly. No recorded upstream session is replayed here.
+
+## Different here
+
+- **Tools carry an explicit schema** (`tool(schema, ..)`). Upstream reads it from a method's signature and docstring.
+  They all run through `WorkerApp.on_tool`, `@job` methods through `on_job`, `@ui_event` methods through
+  `UIWorkerApp.on_ui_event`, so two handlers of one name can't be declared.
+- **Questions about the screen have an id**, and `on_answer` gets the answer. Upstream awaits it.
+- **`UIWorkerApp.render_ui_state` is called for each snapshot**, not each inference. Call `Screen.refresh` when what it
+  adds changes in between.
+- **`ui_worker` needs a classifier.** Upstream asks the worker's own LLM if none is given. For that, pass a
+  `pipecat.classifiers.LLMBackend` around a second service with the same settings.
+- **A delegation strategy** of the application's own is `BackendRequestStrategy.compose`, a function, not a subclass. It
+  can hold no state.
+- **`LLMWithBackend` has no frames of its own.** Upstream passes news of the race for a turn in private frames; here the
+  stage carries it between its parts.
+- **A worker is told that its flush came through another pipeline** by a `FlushSettled` message, which stays in the
+  process. Upstream sets an event the frame carries, which doesn't cross a network either: there a flush through a
+  remote pipeline ends by giving up.
+- **The client proxy holds messages that come while it connects.** Upstream's worker reads none meanwhile. Activated
+  again, it closes the connection it had; upstream leaves it open. It reports any close as `Disconnected`, upstream a
+  clean one only once the next message can't be sent. The proxies' events are taken with `take_events`.
+- **`forward_messages` of the proxies are class names**, so a base class doesn't stand for the classes below it.
+- **The server proxy doesn't accept connections.** It is given the number by which the program that did calls one.
+- Job groups are cancelled and answered at one instant, so a requester can't be cancelled halfway through sending one
+  out (upstream `TestJobGroupCancelledWhileDispatching`).
+
+## Not ported
+
+| Upstream | Reason |
+|---|---|
+| Realtime (speech to speech) frontends of `LLMWithBackend`, and `llm_with_backend_role_objection` | `LLMWithBackend` hosts an `LLMService`; the `live` services are processors of another kind. `BackendConnector.new` words its instruction for either, as upstream. Only realtime services object to a role |
+| Extensions of the application's own on a `UIWorker`'s or `BackendLLMWorker`'s LLM | These workers host a plain `LLMService`. The parts of `UIStateLLMExtension` and of the backend's pairing extension are in the workers themselves |
+| Deprecated arguments and names: `messages` and `result_callback` of `end` and `activate_worker`, `@tool(timeout=..)`, `ui_job_group` and `UIJobGroupContext`, `*Task` aliases | Nothing to be compatible with. Upstream's deprecated `BaseUIWorker` and `ReplyToolMixin` are ported |
+| `capabilities`, `app_resources` | They describe Python processors to other Python code |
+| Custom serializers for the proxies | `pipecat.workers.serialize_message` knows a closed set of types |

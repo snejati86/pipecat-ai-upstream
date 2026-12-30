@@ -85,6 +85,20 @@ pub trait JobHandler {
     /// When `on_timer` is due, on `WorkerCore.now`'s clock. `on_timer` must move it on or clear it.
     fn deadline(s: Self) -> Option<u64> { .None }
     fn on_timer(mut s: Self, mut core: WorkerCore) {}
+    /// Whether the worker is ready only once it calls `WorkerCore.start`, rather than as soon as it runs. For one with
+    /// a runtime of its own, as `PipelineWorker` is upstream: the runner calls `on_run`.
+    fn starts_itself(s: Self) -> bool { false }
+    /// Begin to run, for a worker that starts itself. Upstream `BaseWorker.run`.
+    fn on_run(mut s: Self, mut core: WorkerCore) {}
+    /// The worker is told to end or, with `cancel`, to stop at once. Its children were told, and those of an ending
+    /// worker are done. Return true to wind down first and then call `WorkerCore.stop`. Upstream overrides
+    /// `_handle_worker_end` and `_handle_worker_cancel`.
+    fn on_shutdown(mut s: Self, cancel: bool, reason: Option<str>, mut core: WorkerCore) -> bool { false }
+    /// Any message the bus delivers, frames and messages to other workers included, once `BaseWorker` has handled it.
+    fn overhear(mut s: Self, message: BusMessage, mut core: WorkerCore) {}
+    /// A group was cancelled: by this worker, a timeout, an error or the worker's stop. Upstream overrides
+    /// `cancel_job_group`.
+    fn on_job_group_cancelled(mut s: Self, group: JobGroup, reason: Option<str>, mut core: WorkerCore) {}
 }
 
 /// What a worker asks of its runner.
@@ -113,6 +127,9 @@ pub struct WorkerCore {
     waits: Vec<JobWait>,
     ops: Vec<WorkerOp>,
     ended_jobs: Vec<(str, Option<str>)>,
+    cancelled_groups: Vec<(JobGroup, Option<str>)>,
+    /// `start` was called.
+    ready: bool,
     news: Vec<WorkerEvent>,
     now_ns: u64,
     wall_ms: u64,
@@ -124,7 +141,7 @@ fn WorkerCore.new(options: WorkerOptions) -> WorkerCore {
         name: options.name.clone(), bridged: options.bridged, active: options.active,
         pending_activation: options.active, activation_args: .Null, parent: .None, children: [], started_at: .None,
         finished: false, stopping: false, active_jobs: Map.new(), groups: Map.new(), contexts: Map.new(), waits: [], ops: [],
-        ended_jobs: [], news: [], now_ns: 0, wall_ms: 0, rng: std.rand.seeded(0),
+        ended_jobs: [], cancelled_groups: [], ready: false, news: [], now_ns: 0, wall_ms: 0, rng: std.rand.seeded(0),
     }
 }
 
@@ -143,6 +160,9 @@ pub fn WorkerCore.started_at(c: WorkerCore) -> Option<f64> { c.started_at }
 /// Finish this worker, once the running hook returns: its groups are cancelled, and the jobs it has yet to answer are
 /// answered `Cancelled`. Upstream `BaseWorker.stop`.
 pub fn WorkerCore.stop(mut c: WorkerCore) { c.stopping = true }
+
+/// Report a worker that starts itself as ready, once the running hook returns. Upstream `BaseWorker.start`.
+pub fn WorkerCore.start(mut c: WorkerCore) { c.ready = true }
 
 pub fn WorkerCore.finished(c: WorkerCore) -> bool { c.finished }
 
@@ -299,6 +319,7 @@ pub fn WorkerCore.cancel_job_group(mut c: WorkerCore, job_id: str, reason: Optio
     if c.groups.shift_remove(job_id) is .Some(group) {
         for name in group.worker_names { c.tell(name, .JobCancel { job_id: job_id.clone(), reason: reason.clone() }) }
         c.settle_context(job_id, group.responses, reason)
+        c.cancelled_groups.push((move group, reason.clone()))
     } else {
         c.settle_context(job_id, Map.new(), reason)
     }
@@ -439,7 +460,8 @@ fn Worker.emit<H: JobHandler>(mut w: Worker<H>, move event: WorkerEvent) {
 
 /// Do what the last hook asked for: end handlers, and the worker itself.
 fn Worker.follow_up<H: JobHandler>(mut w: Worker<H>) {
-    while !w.core.ended_jobs.is_empty() || w.core.stopping {
+    while !w.core.ended_jobs.is_empty() || !w.core.cancelled_groups.is_empty() || w.core.stopping {
+        w.report_cancelled_groups()
         if w.core.stopping {
             w.core.stopping = false
             w.stop()
@@ -451,6 +473,10 @@ fn Worker.follow_up<H: JobHandler>(mut w: Worker<H>) {
             w.release(running[0])
         }
     }
+}
+
+fn Worker.report_cancelled_groups<H: JobHandler>(mut w: Worker<H>) {
+    for (group, reason) in move std.mem.take(mut w.core.cancelled_groups) { w.handler.on_job_group_cancelled(group, reason, mut w.core) }
 }
 
 /// Announce the contexts that have an outcome. Upstream the code inside a context goes on once the worker has
@@ -470,8 +496,14 @@ fn Worker.maybe_activate<H: JobHandler>(mut w: Worker<H>) {
     w.emit(.Activated(move args))
 }
 
-/// Handle one message from the bus. Upstream `BaseWorker.on_bus_message`.
+/// Handle one message from the bus, and let the worker look at it.
 fn Worker.on_bus_message<H: JobHandler>(mut w: Worker<H>, move message: BusMessage) {
+    w.take_message(message.clone())
+    w.handler.overhear(message, mut w.core)
+}
+
+/// Upstream `BaseWorker.on_bus_message`.
+priv fn Worker.take_message<H: JobHandler>(mut w: Worker<H>, move message: BusMessage) {
     if message.body is .Frame { .. } { return }
     if message.target is .Some(target) && !target.is_empty() && target != w.core.name { return }
     let source = message.source.clone()
@@ -496,7 +528,7 @@ fn Worker.on_bus_message<H: JobHandler>(mut w: Worker<H>, move message: BusMessa
         }
         .CancelWorker(reason) => {
             for child in w.core.children.clone() { w.core.tell(child, .CancelWorker(reason.clone())) }
-            w.stop()
+            if !w.handler.on_shutdown(true, reason, mut w.core) { w.stop() }
         }
         .JobRequest { job_id, job_name, payload } => w.on_job_request(JobRequest { job_id, job_name, payload, source })
         .JobResponse { job_id, status, response } | .JobResponseUrgent { job_id, status, response } => {
@@ -543,7 +575,8 @@ fn Worker.on_bus_message<H: JobHandler>(mut w: Worker<H>, move message: BusMessa
 /// Finish a graceful end, once the children are done.
 fn Worker.complete_end<H: JobHandler>(mut w: Worker<H>) {
     let .Some(message) = w.ending.take() else { return }
-    w.stop()
+    let reason: Option<str> = if message.body is .EndWorker(r) { r.clone() } else { .None }
+    if !w.handler.on_shutdown(false, reason, mut w.core) { w.stop() }
     w.emit(.Message(move message))
 }
 
@@ -551,6 +584,7 @@ fn Worker.complete_end<H: JobHandler>(mut w: Worker<H>) {
 fn Worker.stop<H: JobHandler>(mut w: Worker<H>) {
     let reason = "worker '${w.core.name}' stopped"
     for job_id in w.core.groups.keys() { w.core.cancel_job_group(job_id, .Some(reason.clone())) }
+    w.report_cancelled_groups()
     for job_id in w.core.active_jobs.keys() { w.answer(job_id, .Null, .Cancelled) }
     w.announce()
     while !w.tasks.is_empty() { 

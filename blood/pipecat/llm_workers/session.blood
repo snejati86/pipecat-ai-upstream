@@ -1,0 +1,238 @@
+/// Running workers of different kinds in one session.
+///
+/// A `pipecat.workers.WorkerRunner` runs workers of one type, which it must be able to store. A worker with a pipeline
+/// holds functions, so it can't be stored there, and each has a type of its own. Here a `Seat` stands in the runner for
+/// each worker and notes what happens to it. The workers themselves are a `Staff`, which follows up on those notes.
+namespace pipecat.llm_workers
+
+/// A worker that has I/O to perform: its pipeline's, or that of a connection of its own.
+pub trait WorkerIo {
+    fn take_io(mut w: Self) -> Vec<pipecat.IoRequest> { [] }
+    /// Hand over an event of a command that `take_io` gave out for `node`.
+    fn deliver_io(mut w: Self, node: u64, move event: pipecat.IoEvent, mut core: pipecat.workers.WorkerCore) {}
+}
+
+/// A call of one of the hooks of a `pipecat.workers.JobHandler`.
+priv enum Note {
+    Run,
+    Job { request: pipecat.workers.JobRequest, routed: bool },
+    Event { event: pipecat.workers.WorkerEvent },
+    Shutdown { cancel: bool, reason: Option<str> },
+    Heard { message: pipecat.workers.BusMessage },
+    GroupCancelled { group: pipecat.workers.JobGroup, reason: Option<str> },
+}
+
+/// A worker's place in the runner.
+pub struct Seat {
+    priv routes: Vec<pipecat.workers.JobRoute> = [],
+    priv watched: Vec<str> = [],
+    priv notes: Vec<Note> = [],
+}
+
+impl pipecat.workers.JobHandler for Seat {
+    fn job_routes(s: Seat) -> Vec<pipecat.workers.JobRoute> { s.routes.clone() }
+    fn watched_workers(s: Seat) -> Vec<str> { s.watched.clone() }
+    fn on_job(mut s: Seat, request: pipecat.workers.JobRequest, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        s.notes.push(.Job { request: request.clone(), routed: true })
+        .Running
+    }
+    fn on_job_request(mut s: Seat, request: pipecat.workers.JobRequest, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        s.notes.push(.Job { request: request.clone(), routed: false })
+        .Running
+    }
+    fn on_event(mut s: Seat, move event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) { s.notes.push(.Event(move event)) }
+    fn starts_itself(s: Seat) -> bool { true }
+    fn on_run(mut s: Seat, mut core: pipecat.workers.WorkerCore) { s.notes.push(.Run) }
+    fn on_shutdown(mut s: Seat, cancel: bool, reason: Option<str>, mut core: pipecat.workers.WorkerCore) -> bool {
+        s.notes.push(.Shutdown { cancel, reason: reason.clone() })
+        true
+    }
+    fn overhear(mut s: Seat, message: pipecat.workers.BusMessage, mut core: pipecat.workers.WorkerCore) { s.notes.push(.Heard(message.clone())) }
+    fn on_job_group_cancelled(mut s: Seat, group: pipecat.workers.JobGroup, reason: Option<str>, mut core: pipecat.workers.WorkerCore) {
+        s.notes.push(.GroupCancelled { group: group.clone(), reason: reason.clone() })
+    }
+}
+
+/// The workers of a session: a `Member`, or a `Team` of two staffs.
+pub trait Staff {
+    /// Give each worker its seat. Fails when a worker has two handlers for one job.
+    fn enlist(mut s: Self, mut runner: pipecat.workers.WorkerRunner<Seat>) fails { pipecat.workers.DuplicateRoute }
+    /// Follow up on what was noted. False if there was nothing.
+    fn serve(mut s: Self, mut runner: pipecat.workers.WorkerRunner<Seat>) -> bool
+    fn deadline(s: Self) -> Option<u64>
+    /// Run what is due.
+    fn on_time(mut s: Self, mut runner: pipecat.workers.WorkerRunner<Seat>)
+    /// The I/O to perform, with the name of the worker that wants it.
+    fn take_worker_io(mut s: Self) -> Vec<(str, pipecat.IoRequest)>
+    /// Give an event to the worker with that name. It comes back if there is none.
+    fn deliver_worker_io(mut s: Self, mut runner: pipecat.workers.WorkerRunner<Seat>, worker_name: str, node: u64, move event: pipecat.IoEvent) -> Option<pipecat.IoEvent>
+}
+
+/// One worker.
+pub struct Member<H> { pub options: pipecat.workers.WorkerOptions, pub worker: H }
+
+pub fn member<H: pipecat.workers.JobHandler + WorkerIo>(options: pipecat.workers.WorkerOptions, move worker: H) -> Member<H> { Member<H> { options: options.clone(), worker: move worker } }
+
+priv fn Member.follow<H: pipecat.workers.JobHandler + WorkerIo>(mut m: Member<H>, note: Note, mut core: pipecat.workers.WorkerCore) {
+    match note {
+        .Run => if m.worker.starts_itself() { m.worker.on_run(mut core) } else { core.start() },
+        .Job { request, routed } => {
+            let failure: Option<str> = .None
+            let flow: pipecat.workers.JobFlow = .Done
+            try {
+                flow = if routed { m.worker.on_job(request, mut core)? } else { m.worker.on_job_request(request, mut core)? }
+            } catch { e => failure = .Some(e.message) }
+            if failure is .Some(message) { core.fail_job(request.job_id, message) } else if flow == .Done { core.finish_job(request.job_id) }
+        }
+        .Event(event) => m.worker.on_event(event.clone(), mut core),
+        .Shutdown { cancel, reason } => if !m.worker.on_shutdown(cancel, reason, mut core) { core.stop() },
+        .Heard(message) => m.worker.overhear(message, mut core),
+        .GroupCancelled { group, reason } => m.worker.on_job_group_cancelled(group, reason, mut core),
+    }
+}
+
+/// Follow up on the oldest note. False if there is none.
+priv fn Member.attend<H: pipecat.workers.JobHandler + WorkerIo>(mut m: Member<H>, mut runner: pipecat.workers.WorkerRunner<Seat>) -> bool {
+    let note = take_note(mut runner, m.options.name)
+    let .Some(found) = note else { return false }
+    let .Some(core) = runner.lend_core(m.options.name) else { return false }
+    m.follow(found, mut core)
+    runner.return_core(move core)
+    true
+}
+
+priv fn take_note(mut runner: pipecat.workers.WorkerRunner<Seat>, worker_name: str) -> Option<Note> {
+    if runner.get_worker(worker_name) is .Some(w) && w.handler.notes.is_empty() { return .None }
+    let out: Vec<Note> = []
+    let _ = runner.with_worker(worker_name, { mut seat, mut _core => if seat.notes.try_remove(0) is .Some(n) { out.push(move n) } })
+    out.try_remove(0)
+}
+
+impl<H: pipecat.workers.JobHandler + WorkerIo> Staff for Member<H> {
+    fn enlist(mut m: Member<H>, mut runner: pipecat.workers.WorkerRunner<Seat>) fails { pipecat.workers.DuplicateRoute } {
+        runner.add_worker(pipecat.workers.Worker.new(m.options, Seat { routes: m.worker.job_routes(), watched: m.worker.watched_workers() })?)
+    }
+    fn serve(mut m: Member<H>, mut runner: pipecat.workers.WorkerRunner<Seat>) -> bool {
+        // One at a time: the runner carries out what the worker asks before the next.
+        let any = false
+        while m.attend(mut runner) { any = true }
+        any
+    }
+    fn deadline(m: Member<H>) -> Option<u64> { m.worker.deadline() }
+    fn on_time(mut m: Member<H>, mut runner: pipecat.workers.WorkerRunner<Seat>) {
+        if !(m.worker.deadline() is .Some(at) && at <= runner.now()) { return }
+        let name = m.options.name.clone()
+        let .Some(core) = runner.lend_core(name) else { return }
+        m.worker.on_timer(mut core)
+        runner.return_core(move core)
+    }
+    fn take_worker_io(mut m: Member<H>) -> Vec<(str, pipecat.IoRequest)> {
+        let out: Vec<(str, pipecat.IoRequest)> = []
+        for r in move m.worker.take_io() { out.push((m.options.name.clone(), move r)) }
+        out
+    }
+    fn deliver_worker_io(mut m: Member<H>, mut runner: pipecat.workers.WorkerRunner<Seat>, worker_name: str, node: u64, move event: pipecat.IoEvent) -> Option<pipecat.IoEvent> {
+        if worker_name != m.options.name { return .Some(move event) }
+        let .Some(core) = runner.lend_core(worker_name) else { return .None }
+        m.worker.deliver_io(node, move event, mut core)
+        runner.return_core(move core)
+        .None
+    }
+}
+
+/// Two staffs as one. Nest for more.
+pub struct Team<A, B> { pub first: A, pub second: B }
+
+pub fn team<A: Staff, B: Staff>(move first: A, move second: B) -> Team<A, B> { Team<A, B> { first: move first, second: move second } }
+
+impl<A: Staff, B: Staff> Staff for Team<A, B> {
+    fn enlist(mut t: Team<A, B>, mut runner: pipecat.workers.WorkerRunner<Seat>) fails { pipecat.workers.DuplicateRoute } {
+        t.first.enlist(mut runner)?
+        t.second.enlist(mut runner)?
+    }
+    fn serve(mut t: Team<A, B>, mut runner: pipecat.workers.WorkerRunner<Seat>) -> bool {
+        let any = t.first.serve(mut runner)
+        if t.second.serve(mut runner) { any = true }
+        any
+    }
+    fn deadline(t: Team<A, B>) -> Option<u64> { pipecat.earlier(t.first.deadline(), t.second.deadline()) }
+    fn on_time(mut t: Team<A, B>, mut runner: pipecat.workers.WorkerRunner<Seat>) {
+        t.first.on_time(mut runner)
+        t.second.on_time(mut runner)
+    }
+    fn take_worker_io(mut t: Team<A, B>) -> Vec<(str, pipecat.IoRequest)> {
+        let out = t.first.take_worker_io()
+        out.append_move(t.second.take_worker_io())
+        out
+    }
+    fn deliver_worker_io(mut t: Team<A, B>, mut runner: pipecat.workers.WorkerRunner<Seat>, worker_name: str, node: u64, move event: pipecat.IoEvent) -> Option<pipecat.IoEvent> {
+        let .Some(rest) = t.first.deliver_worker_io(mut runner, worker_name, node, move event) else { return .None }
+        t.second.deliver_worker_io(mut runner, worker_name, node, move rest)
+    }
+}
+
+/// A runner and its workers. Ports what `WorkerRunner` does with workers that have pipelines.
+///
+/// As elsewhere, nothing waits: every call runs until nothing is left to do now. `advance` moves time on. Perform what
+/// `take_io` returns, and hand the results to `deliver`.
+pub struct Session<T> { pub runner: pipecat.workers.WorkerRunner<Seat>, pub staff: T }
+
+pub fn Session.new<T: Staff>(move runner: pipecat.workers.WorkerRunner<Seat>, move staff: T) -> Session<T> fails { pipecat.workers.DuplicateRoute } {
+    staff.enlist(mut runner)?
+    Session<T> { runner: move runner, staff: move staff }
+}
+
+/// Start the workers. With `auto_end` the session ends with its last root worker.
+pub fn Session.run<T: Staff>(mut s: Session<T>, auto_end: bool) {
+    s.runner.run(auto_end)
+    s.settle()
+}
+
+/// Run the workers until nothing is left to do now. Call it after using `runner` directly.
+pub fn Session.settle<T: Staff>(mut s: Session<T>) {
+    while s.staff.serve(mut s.runner) {}
+}
+
+pub fn Session.end<T: Staff>(mut s: Session<T>, reason: Option<str>) {
+    s.runner.end(reason)
+    s.settle()
+}
+
+pub fn Session.cancel<T: Staff>(mut s: Session<T>, reason: Option<str>) {
+    s.runner.cancel(reason)
+    s.settle()
+}
+
+/// When time next matters.
+pub fn Session.deadline<T: Staff>(s: Session<T>) -> Option<u64> { pipecat.earlier(s.runner.deadline(), s.staff.deadline()) }
+
+/// Move time on by `ns`, stopping at each timer on the way.
+pub fn Session.advance<T: Staff>(mut s: Session<T>, ns: u64) {
+    let end = s.runner.now() + ns
+    while s.runner.is_running() && s.deadline() is .Some(at) && at <= end {
+        s.runner.advance(std.num.max(at, s.runner.now()) - s.runner.now())
+        s.staff.on_time(mut s.runner)
+        s.settle()
+    }
+    s.runner.advance(end - s.runner.now())
+    s.settle()
+}
+
+/// The I/O to perform, with the name of the worker that wants it.
+pub fn Session.take_io<T: Staff>(mut s: Session<T>) -> Vec<(str, pipecat.IoRequest)> { s.staff.take_worker_io() }
+
+pub fn Session.deliver<T: Staff>(mut s: Session<T>, worker_name: str, node: u64, move event: pipecat.IoEvent) {
+    let _ = s.staff.deliver_worker_io(mut s.runner, worker_name, node, move event)
+    s.settle()
+}
+
+/// Do something with a worker's core and then run the workers. The closure captures nothing: it is given `with`, and
+/// its result is returned, or `.None` when there is no such worker.
+/// `s.with_core("main", { mut staff, mut core, move text => staff.first.worker.say(text, mut core) }, "Hi")`.
+pub fn Session.with_core<T: Staff, A, R>(mut s: Session<T>, worker_name: str, act: fn(mut T, mut pipecat.workers.WorkerCore, move A) -> R, move with: A) -> Option<R> {
+    let .Some(core) = s.runner.lend_core(worker_name) else { return .None }
+    let out = act(mut s.staff, mut core, move with)
+    s.runner.return_core(move core)
+    s.settle()
+    .Some(move out)
+}

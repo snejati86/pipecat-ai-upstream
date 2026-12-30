@@ -193,7 +193,7 @@ for _, c in classes:
     for f in fs:
         w(f'            o.push("{f}", {codec_of(c, f)}_json({f}))')
     w("        }")
-w("        " + " | ".join("." + b for b in bare) + " | .AddWorker { .. } | .WorkerLocalError { .. } => {}")
+w("        " + " | ".join("." + b for b in bare) + " | .AddWorker { .. } | .WorkerLocalError { .. } | .FlushSettled { .. } => {}")
 w("    }\n}\n")
 w("/// Rebuild a message body. `.None` for a class Blood does not know, or a frame message whose frame it does not.")
 w("fn read_body(name: str, o: std.json.Value) -> Option<BusBody> {\n    .Some(match name {")

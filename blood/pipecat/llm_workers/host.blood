@@ -1,0 +1,504 @@
+/// `PipelineWorker` on the worker bus. Ports what `pipeline/worker.py` adds to `BaseWorker`, and `workers/llm/llm_worker.py`.
+namespace pipecat.llm_workers
+
+/// Where a behaviour's own I/O stands among the pipeline's nodes.
+pub const APP_NODE: u64 = std.u64.MAX
+
+/// How long a drain waits without a sign of life. Upstream `flush_pipeline`'s default.
+priv const DRAIN_SECS: f64 = 5.0
+
+/// What `PipelineWorker.__init__` takes that concerns the bus. `llm_options` gives `LLMWorker`'s defaults.
+pub struct HostOptions {
+    pub name: str,
+    pub active: bool = true,
+    /// `.None` for a pipeline that is not bridged. A bridged one exchanges frames with the bridges named, or with
+    /// every bridge if the list is empty.
+    pub bridged: Option<Vec<str>> = .None,
+    /// Frames to keep off the bus.
+    pub exclude_frames: Vec<pipecat.FrameClass> = [],
+    /// Whether the worker talks to an RTVI client. By default a worker does unless it is bridged.
+    pub enable_rtvi: Option<bool> = .None,
+    pub rtvi: pipecat.rtvi.RtviConfig = pipecat.rtvi.RtviConfig {},
+    pub rtvi_observer: pipecat.rtvi.RtviObserverParams = pipecat.rtvi.RtviObserverParams {},
+    /// Whether flushes turn around at this pipeline's end. By default they do unless the pipeline is bridged.
+    pub handle_flush_frame: Option<bool> = .None,
+    /// `name` and `handle_flush_frame` are taken from here instead.
+    pub config: pipecat.flow_control.WorkerConfig = pipecat.flow_control.WorkerConfig {},
+    /// Picks the frames that `WorkerApp.on_seen` gets to see.
+    pub watch: Option<fn(pipecat.FrameEvent) -> bool> = .None,
+    /// Whether activation sets the LLM's tools and adds messages, as in an `LLMWorker`.
+    pub activates_llm: bool = false,
+    /// Hold the frames a tool queues until the last running tool is done.
+    pub defer_tool_frames: bool = true,
+}
+
+/// The defaults of `LLMWorker`: it starts inactive and never times out for being idle.
+pub fn llm_options(name: str) -> HostOptions {
+    HostOptions {
+        name: name.clone(), active: false, activates_llm: true,
+        config: pipecat.flow_control.WorkerConfig { idle_timeout_secs: .None },
+    }
+}
+
+/// The arguments of an activation. Ports `LLMWorkerActivationArgs`.
+pub struct LLMActivationArgs {
+    pub metadata: std.json.Value = .Null,
+    /// Messages to add to the LLM's context.
+    pub messages: Vec<std.json.Value> = [],
+    /// Whether the LLM answers them. By default it does.
+    pub run_llm: Option<bool> = .None,
+}
+
+pub fn LLMActivationArgs.from_dict(data: std.json.Value) -> LLMActivationArgs {
+    let messages: Vec<std.json.Value> = []
+    if data.get_view("messages") is .Some(list) { for i in 0..list.len() { messages.push(list.at(i) ?? .Null) } }
+    LLMActivationArgs {
+        metadata: pipecat.workers.WorkerActivationArgs.from_dict(data).metadata, messages: move messages,
+        run_llm: if data.get_view("run_llm") is .Some(.Bool(on)) { .Some(on) } else { .None },
+    }
+}
+
+/// The fields that are set.
+pub fn LLMActivationArgs.to_dict(a: LLMActivationArgs) -> std.json.Value {
+    let o = std.json.object()
+    if !(a.metadata is .Null) { o.push("metadata", a.metadata.clone()) }
+    if !a.messages.is_empty() { o.push("messages", pipecat.context.list_value(a.messages)) }
+    if a.run_llm is .Some(on) { o.push("run_llm", .Bool(on)) }
+    o.finish()
+}
+
+priv struct RunningTool { id: str, reported: bool }
+
+/// What waits for the tools to be done.
+priv enum Handover { End { reason: Option<str> }, Activate { worker_name: str, args: std.json.Value, deactivate_self: bool } }
+
+priv enum Step {
+    Drain,
+    Deliver { frames: Vec<(pipecat.Frame, pipecat.Direction)> },
+    Hand { handover: Handover },
+}
+
+/// Something that takes several steps, with waiting between them. Upstream a coroutine.
+priv struct Routine { steps: std.VecDeque<Step>, flush: Option<u64> }
+
+/// Runs a pipeline as a worker on the bus. Ports `PipelineWorker`'s side of the bus and `LLMWorker`.
+///
+/// Make it a `member` of a `Session`, which runs it, advances its clock and gives out its I/O. `S` is the application's stages, `O` its observer.
+pub struct PipelineHost<S, O, A> {
+    pub options: HostOptions,
+    pub app: A,
+    pub pipeline: pipecat.flow_control.PipelineWorker<
+        pipecat.Chain<pipecat.Node<Maybe<pipecat.rtvi.RTVIProcessor>>, pipecat.Chain<pipecat.Node<Maybe<pipecat.workers.BusEdge>>, pipecat.Chain<Watched<S>, pipecat.Node<Maybe<pipecat.workers.BusEdge>>>>>,
+        pipecat.flow_control.Both<ClientObserver, O>,
+    >,
+    priv has_rtvi: bool,
+    priv desk: Desk,
+    priv tool_names: Vec<str>,
+    priv ran: bool,
+    /// The pipeline is over, and the worker with it.
+    priv over: bool,
+    /// The worker was asked to end the session, so what tools hold is not delivered any more.
+    priv closing: bool,
+    priv tools: Vec<RunningTool>,
+    /// Calls whose tools are about to run.
+    priv calls: Vec<pipecat.FunctionCall>,
+    priv deferred: Vec<(pipecat.Frame, pipecat.Direction)>,
+    priv handover: Option<Handover>,
+    priv routines: Vec<Routine>,
+}
+
+priv fn edge(options: HostOptions, label: str, direction: pipecat.Direction) -> Maybe<pipecat.workers.BusEdge> {
+    let full = "${options.name}::$label"
+    if options.bridged.is_none() { return Maybe<pipecat.workers.BusEdge> { inner: [], label: full } }
+    let e = pipecat.workers.BusEdge.new(options.name, direction)
+    e.label = full.clone()
+    e.exclude_frames = options.exclude_frames.clone()
+    Maybe<pipecat.workers.BusEdge> { inner: [move e], label: full }
+}
+
+/// A worker that runs `stage`, with `app` as its behaviour. Wrap a stage that is no `HostedStage` with `inlet`.
+pub fn PipelineHost.new<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(move stage: S, move observer: O, move app: A, move options: HostOptions) -> PipelineHost<S, O, A> {
+    stage.prepare()
+    let bridged = options.bridged.is_some()
+    let has_rtvi = options.enable_rtvi ?? !bridged
+    options.config.name = options.name.clone()
+    options.config.handle_flush_frame = options.handle_flush_frame ?? !bridged
+    let slot = ClientObserver { inner: [] }
+    let rtvi: Vec<pipecat.rtvi.RTVIProcessor> = []
+    if has_rtvi {
+        rtvi.push(pipecat.rtvi.RTVIProcessor.new(options.rtvi.clone()))
+        slot.inner.push(pipecat.rtvi.RTVIObserver.new(options.rtvi_observer.clone()))
+    }
+    let stages = pipecat.chain(
+        pipecat.Node.new(Maybe<pipecat.rtvi.RTVIProcessor> { inner: move rtvi, label: "RTVI" }),
+        pipecat.chain(
+            pipecat.Node.new(edge(options, "EdgeSource", .Upstream)),
+            pipecat.chain(watched(move stage, options.watch ?? watch_nothing), pipecat.Node.new(edge(options, "EdgeSink", .Downstream))),
+        ),
+    )
+    let pipeline = pipecat.flow_control.PipelineWorker.new(move stages, pipecat.flow_control.both(move slot, move observer), options.config.clone())
+    let names = [t.schema.name.clone() for t in app.tools()]
+    PipelineHost<S, O, A> {
+        desk: Desk { name: options.name.clone() }, options: move options, app: move app, pipeline: move pipeline, has_rtvi, tool_names: move names,
+        ran: false, over: false, closing: false, tools: [], calls: [], deferred: [], handover: .None, routines: [],
+    }
+}
+
+/// The worker as a `Member` of a session's staff.
+pub fn PipelineHost.member<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(move h: PipelineHost<S, O, A>) -> Member<PipelineHost<S, O, A>> {
+    let options = h.worker_options()
+    member(options, move h)
+}
+
+pub fn PipelineHost.worker_options<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(h: PipelineHost<S, O, A>) -> pipecat.workers.WorkerOptions {
+    pipecat.workers.WorkerOptions { name: h.options.name.clone(), active: h.options.active, bridged: h.options.bridged.is_some() }
+}
+
+/// The application's stages.
+pub fn PipelineHost.stage<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(h: PipelineHost<S, O, A>) -> view S { h.pipeline.stage().second.second.first.stage }
+
+pub fn PipelineHost.observer<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(h: PipelineHost<S, O, A>) -> view O { h.pipeline.observer().second }
+
+/// Whether the worker talks to an RTVI client.
+pub fn PipelineHost.has_rtvi<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(h: PipelineHost<S, O, A>) -> bool { h.has_rtvi }
+
+/// Whether any of the worker's tools is running.
+pub fn PipelineHost.tool_call_active<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(h: PipelineHost<S, O, A>) -> bool { !h.tools.is_empty() }
+
+/// Do something with the worker's behaviour from outside its hooks, such as in `Session.with_core`. The closure captures
+/// nothing: it is given `with`.
+pub fn PipelineHost.act<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp, X, R>(
+    mut h: PipelineHost<S, O, A>, mut core: pipecat.workers.WorkerCore, change: fn(mut A, mut Desk, mut pipecat.workers.WorkerCore, move X) -> R, move with: X,
+) -> R {
+    h.sync(core)
+    let out = change(mut h.app, mut h.desk, mut core, move with)
+    h.pump(mut core)
+    out
+}
+
+/// Queue a frame at the beginning of the pipeline, or its end when it goes upstream.
+pub fn PipelineHost.queue_frame<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, mut core: pipecat.workers.WorkerCore, move frame: pipecat.Frame, direction: pipecat.Direction) {
+    h.sync(core)
+    h.pipeline.queue_frame(move frame, direction)
+    h.pump(mut core)
+}
+
+/// Bring the pipeline's clock to the runner's.
+priv fn PipelineHost.sync<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, core: pipecat.workers.WorkerCore) {
+    h.desk.running_tools = h.tools.len()
+    if !h.ran { return }
+    let now = h.pipeline.now()
+    if core.now() >= now { h.pipeline.advance(core.now() - now) }
+}
+
+/// Carry out what was asked and pass on what the pipeline did, until nothing is left to do now.
+priv fn PipelineHost.pump<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, mut core: pipecat.workers.WorkerCore) {
+    while true {
+        let any = h.follow_pipeline(mut core)
+        for op in move std.mem.take(mut h.desk.ops) {
+            any = true
+            h.carry_out(move op)
+            while h.follow_pipeline(mut core) {}
+        }
+        if h.run_routines(mut core) { any = true }
+        if !any { break }
+    }
+    h.desk.running_tools = h.tools.len()
+    if h.pipeline.has_finished() && !h.pipeline.is_draining() && !h.over {
+        h.over = true
+        // A pipeline that ends on its own was never told to, so its children weren't either.
+        for child in core.children() {
+            core.send_bus_message(pipecat.workers.BusMessage.to(h.options.name, child, .CancelWorker(.Some("${h.options.name} finished"))))
+        }
+        core.stop()
+    }
+}
+
+priv fn PipelineHost.carry_out<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, move op: DeskOp) {
+    match move op {
+        .Queue { frame, direction, from_tool } => {
+            if from_tool && h.options.defer_tool_frames && !h.closing && !h.tools.is_empty() {
+                h.deferred.push((move frame, direction))
+            } else {
+                h.pipeline.queue_frame(move frame, direction)
+            }
+        }
+        .Note(note) => {
+            h.pipeline.apply_to_stage({ mut s, move n => s.second.second.first.stage.note(n) }, move note)
+            h.pipeline.advance(0)
+        }
+        .Report { tool_call_id, outcome } => h.report(tool_call_id, outcome),
+        .Finish { tool_call_id, outcome } => {
+            h.report(tool_call_id, outcome)
+            h.end_tool(tool_call_id)
+        }
+        .End(reason) => {
+            h.closing = true
+            h.after_tools(.End(reason))
+        }
+        .Activate { worker_name, args, deactivate_self } => h.after_tools(.Activate { worker_name, args, deactivate_self }),
+        .Cancel(reason) => h.pipeline.cancel(reason),
+    }
+}
+
+/// Send a tool's result to the LLM service that waits for it.
+priv fn PipelineHost.report<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, tool_call_id: str, outcome: pipecat.llm.ToolOutcome) {
+    let f = pipecat.DeferredFunctionCallResultFrame { tool_call_id: tool_call_id.clone() }
+    match outcome {
+        .Result(value) => { f.result = value.clone() },
+        .ResultWith { value, properties } => {
+            f.result = value.clone()
+            f.properties = .Some(properties)
+        },
+        .Failed(message) => { f.error = .Some(message.clone()) },
+        .Pending | .Detached => return,
+    }
+    for t in mut h.tools { if t.id == tool_call_id { t.reported = true } }
+    h.pipeline.queue_kind(.DeferredFunctionCallResult(move f))
+}
+
+/// A tool is done. After the last one, what the tools held goes out. Ports the end of `_track_tool_call`'s wrapper.
+priv fn PipelineHost.end_tool<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, tool_call_id: str) {
+    let before = h.tools.len()
+    h.tools.retain { t => t.id != tool_call_id }
+    h.desk.running_tools = h.tools.len()
+    if before == 0 || !h.tools.is_empty() { return }
+    let steps = std.VecDeque.new<Step>()
+    if !h.closing && !h.deferred.is_empty() {
+        // Behind the result, which is on its way.
+        steps.push_back(.Drain)
+        steps.push_back(.Deliver(std.mem.take(mut h.deferred)))
+    }
+    if move h.handover.take() is .Some(x) {
+        if x.drains() { steps.push_back(.Drain) }
+        steps.push_back(.Hand(move x))
+    }
+    if !steps.is_empty() { h.routines.push(Routine { steps: move steps, flush: .None }) }
+}
+
+priv fn Handover.drains(x: Handover) -> bool { if x is .Activate { deactivate_self, .. } { deactivate_self } else { true } }
+
+/// Hand over once no tool is running. Ports `_after_tool_calls`.
+priv fn PipelineHost.after_tools<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, move x: Handover) {
+    if !h.tools.is_empty() {
+        h.handover = .Some(move x)
+        return
+    }
+    let steps = std.VecDeque.new<Step>()
+    if x.drains() { steps.push_back(.Drain) }
+    steps.push_back(.Hand(move x))
+    h.routines.push(Routine { steps: move steps, flush: .None })
+}
+
+/// Take the routines as far as they go now.
+priv fn PipelineHost.run_routines<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, mut core: pipecat.workers.WorkerCore) -> bool {
+    let any = false
+    for r in move std.mem.take(mut h.routines) {
+        while r.flush.is_none() {
+            let .Some(step) = r.steps.pop_front() else { break }
+            any = true
+            match move step {
+                // A pipeline that isn't running has no one to turn the probe around.
+                .Drain => if h.ran && !h.pipeline.has_finished() {
+                    r.flush = .Some(h.pipeline.flush(DRAIN_SECS))
+                },
+                .Deliver(frames) => {
+                    for (frame, direction) in move h.app.process_deferred_tool_frames(move frames) { h.pipeline.queue_frame(move frame, direction) }
+                }
+                .Hand(.End(reason)) => core.end(reason),
+                .Hand(.Activate { worker_name, args, deactivate_self }) => core.activate_worker(worker_name, args, deactivate_self),
+            }
+        }
+        if r.flush.is_some() || !r.steps.is_empty() { h.routines.push(move r) }
+    }
+    any
+}
+
+/// What the stages have for the worker.
+priv struct Gathered {
+    messages: Vec<pipecat.workers.BusMessage> = [],
+    seen: Vec<Seen> = [],
+    probes: Vec<(u64, Option<str>)> = [],
+    client: Vec<pipecat.rtvi.RtviEvent> = [],
+}
+
+/// Pass on what the pipeline did. False if there was nothing.
+priv fn PipelineHost.follow_pipeline<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, mut core: pipecat.workers.WorkerCore) -> bool {
+    let Gathered { messages, seen, probes, client } = h.pipeline.ask_stage({ mut s, move start =>
+        let g: Gathered = move start
+        for x in mut s.first.inner.inner { g.client = x.take_events() }
+        for e in mut s.second.first.inner.inner { g.messages.append_move(e.take_messages()) }
+        g.messages.append_move(s.second.second.first.stage.take_bus_messages())
+        for e in mut s.second.second.second.inner.inner { g.messages.append_move(e.take_messages()) }
+        g.probes = s.second.second.first.stage.take_flush_probes()
+        g.seen = s.second.second.first.take_seen()
+        g
+    }, Gathered {})
+    let events = h.pipeline.take_events()
+    let any = !messages.is_empty() || !seen.is_empty() || !client.is_empty() || !events.is_empty()
+    for (id, origin) in probes { h.pipeline.track_flush_probe(pipecat.PipelineFlushFrame { origin: origin.clone(), flush_id: id }) }
+    for m in move messages { core.send_bus_message(move m) }
+    for x in seen { h.on_seen(x, mut core) }
+    for e in client {
+        if pipecat.rtvi.ui_event_for_bus(e, h.options.name) is .Some(m) { core.send_bus_message(m) }
+        h.app.on_client_event(e, mut h.desk, mut core)
+    }
+    for e in events { h.on_pipeline_event(e, mut core) }
+    h.start_tools(mut core)
+    any
+}
+
+/// Run the tools that were called, now that everyone has heard of the calls.
+priv fn PipelineHost.start_tools<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, mut core: pipecat.workers.WorkerCore) {
+    for call in std.mem.take(mut h.calls) {
+        // It may have been cancelled meanwhile.
+        if !h.tools.any({ t => t.id == call.tool_call_id }) { continue }
+        h.desk.in_tool = true
+        let outcome = h.app.on_tool(call, mut h.desk, mut core)
+        h.desk.in_tool = false
+        if !(outcome is .Pending) { h.desk.finish_tool(call.tool_call_id, move outcome) }
+    }
+}
+
+priv fn PipelineHost.on_seen<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, seen: Seen, mut core: pipecat.workers.WorkerCore) {
+    h.app.on_seen(seen, mut h.desk, mut core)
+    let .Frame { event: e, .. } = seen else { return }
+    if e.destination.is_none() || e.direction != .Downstream { return }
+    let over: Option<str> = .None
+    match e.frame.kind {
+        .FunctionCallInProgress(f) => if h.tool_names.contains(f.function_name) && !h.tools.any({ t => t.id == f.tool_call_id }) {
+            h.tools.push(RunningTool { id: f.tool_call_id.clone(), reported: false })
+            h.desk.running_tools = h.tools.len()
+            h.calls.push(pipecat.FunctionCall { function_name: f.function_name.clone(), tool_call_id: f.tool_call_id.clone(), arguments: f.arguments.clone() })
+        },
+        // A result that the worker didn't give is the service's: the tool ran out of time.
+        .FunctionCallResult(f) => if h.tools.any({ t => t.id == f.tool_call_id && !t.reported }) { over = .Some(f.tool_call_id.clone()) },
+        .FunctionCallCancel(f) => if h.tools.any({ t => t.id == f.tool_call_id }) { over = .Some(f.tool_call_id.clone()) },
+        _ => {}
+    }
+    if over is .Some(id) {
+        let began = !h.calls.any({ c => c.tool_call_id == id })
+        h.calls.retain { c => c.tool_call_id != id }
+        if began { h.app.on_tool_cancelled(id, mut h.desk, mut core) }
+        h.end_tool(id)
+    }
+}
+
+priv fn PipelineHost.on_pipeline_event<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, event: pipecat.flow_control.WorkerEvent, mut core: pipecat.workers.WorkerCore) {
+    match event {
+        .Started { .. } => core.start(),
+        .Flushed { origin, flush_id } => if origin == .Some(h.options.name.clone()) { h.flush_done(flush_id) } else if origin is .Some(other) {
+            core.send_bus_message(pipecat.workers.BusMessage.to(h.options.name, other, .FlushSettled(flush_id)))
+        },
+        .FlushGaveUp(flush_id) => h.flush_done(flush_id),
+        .FlushProgress { origin, flush_id } => core.send_bus_message(pipecat.workers.BusMessage.to(h.options.name, origin, .FlushProgress(flush_id))),
+        .CancelRunner(reason) => core.cancel(.Some(reason.clone())),
+        _ => {}
+    }
+    h.app.on_pipeline_event(event, mut h.desk, mut core)
+}
+
+priv fn PipelineHost.flush_done<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, flush_id: u64) {
+    for r in mut h.routines { if r.flush == .Some(flush_id) { r.flush = .None } }
+}
+
+/// Set the LLM up when the worker becomes active. Ports `LLMWorker.on_activated`.
+priv fn PipelineHost.activate_llm<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, args: std.json.Value) {
+    let tools = [t.schema.clone() for t in h.app.tools()]
+    if !tools.is_empty() { h.pipeline.queue_kind(.LLMSetTools(pipecat.LLMSetToolsFrame { tools: move tools })) }
+    let a = LLMActivationArgs.from_dict(args)
+    if !a.messages.is_empty() {
+        h.pipeline.queue_kind(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: a.messages, run_llm: .Some(a.run_llm ?? true) }))
+    }
+}
+
+impl<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp> pipecat.workers.JobHandler for PipelineHost<S, O, A> {
+    fn job_routes(h: PipelineHost<S, O, A>) -> Vec<pipecat.workers.JobRoute> { h.app.job_routes() }
+    fn watched_workers(h: PipelineHost<S, O, A>) -> Vec<str> { h.app.watched_workers() }
+    fn on_job(mut h: PipelineHost<S, O, A>, request: pipecat.workers.JobRequest, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        h.sync(core)
+        let flow = h.app.on_job(request, mut h.desk, mut core) catch { e => {
+            h.pump(mut core)
+            fail e
+        } }
+        h.pump(mut core)
+        flow
+    }
+    fn on_job_request(mut h: PipelineHost<S, O, A>, request: pipecat.workers.JobRequest, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        h.sync(core)
+        let flow = h.app.on_job_request(request, mut h.desk, mut core) catch { e => {
+            h.pump(mut core)
+            fail e
+        } }
+        h.pump(mut core)
+        flow
+    }
+    fn on_event(mut h: PipelineHost<S, O, A>, move event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) {
+        h.sync(core)
+        h.app.on_event(event, mut h.desk, mut core)
+        if event is .Activated(args) && h.options.activates_llm { h.activate_llm(args) }
+        h.pump(mut core)
+    }
+    fn deadline(h: PipelineHost<S, O, A>) -> Option<u64> {
+        if h.over { return .None }
+        pipecat.earlier(if h.ran { h.pipeline.deadline() } else { .None }, h.app.deadline())
+    }
+    fn on_timer(mut h: PipelineHost<S, O, A>, mut core: pipecat.workers.WorkerCore) {
+        h.sync(core)
+        if h.app.deadline() is .Some(at) && at <= core.now() { h.app.on_timer(mut h.desk, mut core) }
+        h.pump(mut core)
+    }
+    fn starts_itself(h: PipelineHost<S, O, A>) -> bool { true }
+    fn on_run(mut h: PipelineHost<S, O, A>, mut core: pipecat.workers.WorkerCore) {
+        h.pipeline.set_time(core.now(), core.wall_time_ms())
+        h.ran = true
+        h.pipeline.run()
+        h.pump(mut core)
+    }
+    fn on_shutdown(mut h: PipelineHost<S, O, A>, cancel: bool, reason: Option<str>, mut core: pipecat.workers.WorkerCore) -> bool {
+        h.sync(core)
+        if h.over { core.stop() } else if cancel { h.pipeline.cancel(reason) } else { h.pipeline.queue_kind(.End(pipecat.EndFrame { reason: reason.clone() })) }
+        h.pump(mut core)
+        true
+    }
+    fn overhear(mut h: PipelineHost<S, O, A>, message: pipecat.workers.BusMessage, mut core: pipecat.workers.WorkerCore) {
+        if h.over || !h.ran { return }
+        h.sync(core)
+        h.hear(message)
+        h.pump(mut core)
+    }
+    fn on_job_group_cancelled(mut h: PipelineHost<S, O, A>, group: pipecat.workers.JobGroup, reason: Option<str>, mut core: pipecat.workers.WorkerCore) {
+        h.app.on_job_group_cancelled(group, reason, mut h.desk, mut core)
+        h.pump(mut core)
+    }
+}
+
+/// Take a message of the bus into the pipeline. Ports `PipelineWorker.on_bus_message`.
+priv fn PipelineHost.hear<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp>(mut h: PipelineHost<S, O, A>, message: pipecat.workers.BusMessage) {
+    h.pipeline.apply_to_stage({ mut s, move m => s.second.second.first.stage.hear_bus(m) }, message.clone())
+    h.pipeline.advance(0)
+    if message.target is .Some(target) && !target.is_empty() && target != h.options.name { return }
+    match message.body {
+        .Frame { .. } => if pipecat.workers.bridged_frame(h.options.name, h.options.bridged, message) is .Some(got) {
+            let (frame, direction) = got
+            h.pipeline.queue_frame(frame, direction)
+        },
+        .FlushProgress(flush_id) => h.pipeline.flush_progressed(flush_id),
+        .FlushSettled(flush_id) => h.pipeline.flush_settled(flush_id),
+        .TTSSpeak { text, append_to_context } => h.pipeline.queue_kind(.TTSSpeak(pipecat.TTSSpeakFrame { text: text.clone(), append_to_context })),
+        _ => if h.has_rtvi && pipecat.rtvi.frame_from_bus(message) is .Some(frame) { h.pipeline.queue_frame(frame, .Downstream) },
+    }
+}
+
+impl<S: pipecat.Stage + HostedStage, O: pipecat.flow_control.Observer, A: WorkerApp> WorkerIo for PipelineHost<S, O, A> {
+    fn take_io(mut h: PipelineHost<S, O, A>) -> Vec<pipecat.IoRequest> {
+        let out = h.pipeline.take_io()
+        for command in move h.app.take_io() { out.push(pipecat.IoRequest { node: APP_NODE, command: move command }) }
+        out
+    }
+    fn deliver_io(mut h: PipelineHost<S, O, A>, node: u64, move event: pipecat.IoEvent, mut core: pipecat.workers.WorkerCore) {
+        h.sync(core)
+        if node == APP_NODE { h.app.on_io(move event, mut h.desk, mut core) } else { h.pipeline.deliver(node, move event) }
+        h.pump(mut core)
+    }
+}

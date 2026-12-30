@@ -1,0 +1,281 @@
+/// The pipeline of a worker on the bus: what stands around the application's stages, and how a worker looks into them.
+namespace pipecat.llm_workers
+
+/// What a worker tells the stages of its pipeline outside the frame path.
+pub enum StageNote {
+    /// Put a frame into the LLM's own queue, past what precedes the LLM.
+    FeedLLM { frame: pipecat.Frame },
+    /// The developer message to add to the context of each inference that answers a user turn, or "" for none.
+    UIState { content: str },
+    /// Something for the frontend of an `LLMWithBackend` to do.
+    Frontend { act: FrontendAct },
+}
+
+/// Something a worker's pipeline did that its behaviour may want to know.
+pub enum Seen {
+    /// A processor (`event.source`) processed or pushed a frame that the worker's `watch` picked.
+    /// `context_len` counts the messages of the aggregators' context right after.
+    Frame { event: pipecat.FrameEvent, context_len: u64 },
+    User { event: pipecat.aggregators.UserAggregatorEvent },
+    Assistant { event: pipecat.aggregators.AssistantAggregatorEvent },
+    /// The frontend of an `LLMWithBackend` called one of the pairing's tools. The call waits for `FrontendAct.Settle`.
+    Delegated { call: pipecat.FunctionCall, context: pipecat.LLMContext },
+}
+
+/// A stage that a worker can host. Wrap any other stage with `inlet`.
+pub trait HostedStage {
+    /// Called once, before the pipeline runs.
+    fn prepare(mut s: Self) {}
+    fn note(mut s: Self, note: StageNote) {}
+    /// Messages added to a context on its way to the LLM since the last call, for the conversation it came from.
+    fn take_added(mut s: Self) -> Vec<std.json.Value> { [] }
+    /// The turns of the aggregators since the last call.
+    fn take_turns(mut s: Self) -> Vec<Seen> { [] }
+    /// How many messages the aggregators' context has.
+    fn context_len(s: Self) -> u64 { 0 }
+    /// Hear a message of the bus, for a `BusBridge` among the stages.
+    fn hear_bus(mut s: Self, message: pipecat.workers.BusMessage) {}
+    /// What the stages have for the bus.
+    fn take_bus_messages(mut s: Self) -> Vec<pipecat.workers.BusMessage> { [] }
+    /// The flush probes that came in over the bus: the flush, and the worker it is from.
+    fn take_flush_probes(mut s: Self) -> Vec<(u64, Option<str>)> { [] }
+}
+
+impl HostedStage for pipecat.Node<pipecat.workers.BusBridge> {
+    fn hear_bus(mut s: pipecat.Node<pipecat.workers.BusBridge>, message: pipecat.workers.BusMessage) { s.inner.receive(message) }
+    fn take_bus_messages(mut s: pipecat.Node<pipecat.workers.BusBridge>) -> Vec<pipecat.workers.BusMessage> { s.inner.take_messages() }
+    fn take_flush_probes(mut s: pipecat.Node<pipecat.workers.BusBridge>) -> Vec<(u64, Option<str>)> { s.inner.take_flush_probes() }
+}
+
+impl<A: HostedStage, B: HostedStage> HostedStage for pipecat.Chain<A, B> {
+    fn prepare(mut s: pipecat.Chain<A, B>) {
+        s.first.prepare()
+        s.second.prepare()
+    }
+    fn note(mut s: pipecat.Chain<A, B>, note: StageNote) {
+        s.first.note(note)
+        s.second.note(note)
+    }
+    fn take_added(mut s: pipecat.Chain<A, B>) -> Vec<std.json.Value> {
+        let out = s.first.take_added()
+        out.append_move(s.second.take_added())
+        out
+    }
+    fn take_turns(mut s: pipecat.Chain<A, B>) -> Vec<Seen> {
+        let out = s.first.take_turns()
+        out.append_move(s.second.take_turns())
+        out
+    }
+    fn context_len(s: pipecat.Chain<A, B>) -> u64 { std.num.max(s.first.context_len(), s.second.context_len()) }
+    fn hear_bus(mut s: pipecat.Chain<A, B>, message: pipecat.workers.BusMessage) {
+        s.first.hear_bus(message)
+        s.second.hear_bus(message)
+    }
+    fn take_bus_messages(mut s: pipecat.Chain<A, B>) -> Vec<pipecat.workers.BusMessage> {
+        let out = s.first.take_bus_messages()
+        out.append_move(s.second.take_bus_messages())
+        out
+    }
+    fn take_flush_probes(mut s: pipecat.Chain<A, B>) -> Vec<(u64, Option<str>)> {
+        let out = s.first.take_flush_probes()
+        out.append_move(s.second.take_flush_probes())
+        out
+    }
+}
+
+// An inlet
+
+/// The LLM, or a stage with it at its head, with an inlet for the worker: takes the frames that `StageNote.FeedLLM`
+/// brings, and adds the state of the client's UI to the contexts that pass, as upstream's `UIStateLLMExtension` does.
+pub struct Inlet<M> {
+    pub stage: M,
+    priv mail: Vec<pipecat.Frame> = [],
+    priv ui_state: str = "",
+    priv added: Vec<std.json.Value> = [],
+}
+
+pub fn inlet<M: pipecat.Stage>(move stage: M) -> Inlet<M> { Inlet<M> { stage: move stage } }
+
+impl<M: pipecat.Stage> HostedStage for Inlet<M> {
+    fn note(mut s: Inlet<M>, note: StageNote) {
+        match note {
+            .FeedLLM(frame) => s.mail.push(frame.clone()),
+            .UIState(content) => { s.ui_state = content.clone() },
+            .Frontend(_) => {}
+        }
+    }
+    fn take_added(mut s: Inlet<M>) -> Vec<std.json.Value> { std.mem.take(mut s.added) }
+}
+
+/// Whether the context ends with what the user said, rather than with a tool's result. Upstream `_is_user_turn`.
+fn is_user_turn(context: pipecat.LLMContext) -> bool {
+    let n = context.messages.len()
+    n > 0 && context.messages[n - 1].get_view("role") is .Some(role) && role.as_str_view() == .Some("user")
+}
+
+impl<M: pipecat.Stage> pipecat.Stage for Inlet<M> {
+    fn assign(mut s: Inlet<M>, next: u64) -> u64 { s.stage.assign(next) }
+    fn entry(s: Inlet<M>, dir: pipecat.Direction) -> str { s.stage.entry(dir) }
+    fn feed(mut s: Inlet<M>, move frame: pipecat.Frame, dir: pipecat.Direction) {
+        if !s.ui_state.is_empty() {
+            let message = pipecat.context.text_message("developer", s.ui_state)
+            let adds = false
+            if frame.kind is .LLMContext(f) && is_user_turn(f.context) { adds = true }
+            if adds {
+                let meta = frame.meta.clone()
+                if frame.kind is .LLMContext(f) {
+                    let context = f.context.clone()
+                    context.messages.push(message.clone())
+                    frame = pipecat.Frame { meta, kind: .LLMContext(pipecat.LLMContextFrame { context, ..f.clone() }) }
+                }
+                s.added.push(move message)
+            }
+        }
+        s.stage.feed(move frame, dir)
+    }
+    fn setup(mut s: Inlet<M>, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) { s.stage.setup(setup, mut ctx, mut edges) }
+    fn draining(s: Inlet<M>) -> bool { s.stage.draining() }
+    fn take_in(mut s: Inlet<M>) { s.stage.take_in() }
+    fn step(mut s: Inlet<M>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool { s.stage.step(system, mut ctx, mut edges) }
+    fn tick(mut s: Inlet<M>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let any = !s.mail.is_empty()
+        for f in move std.mem.take(mut s.mail) {
+            if f.meta.id == 0 { f.meta.id = ctx.next_id() }
+            s.stage.feed(move f, .Downstream)
+        }
+        if s.stage.tick(mut ctx, mut edges) { any = true }
+        any
+    }
+    fn deadline(s: Inlet<M>) -> Option<u64> { if s.mail.is_empty() { s.stage.deadline() } else { .Some(0) } }
+    fn deliver(mut s: Inlet<M>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        s.stage.deliver(node, move event, mut ctx, mut edges)
+    }
+}
+
+impl<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier, M: pipecat.Stage + HostedStage> HostedStage for pipecat.aggregators.Pair<D, A, C, M> {
+    fn prepare(mut s: pipecat.aggregators.Pair<D, A, C, M>) {
+        s.user.inner.record_events = true
+        s.assistant.node.inner.record_events = true
+        s.middle.prepare()
+    }
+    fn note(mut s: pipecat.aggregators.Pair<D, A, C, M>, note: StageNote) { s.middle.note(note) }
+    fn take_added(mut s: pipecat.aggregators.Pair<D, A, C, M>) -> Vec<std.json.Value> {
+        for m in move s.middle.take_added() { s.user.inner.conversation.context.messages.push(move m) }
+        []
+    }
+    fn take_turns(mut s: pipecat.aggregators.Pair<D, A, C, M>) -> Vec<Seen> {
+        let out: Vec<Seen> = []
+        for e in move s.take_user_events() { out.push(.User(move e)) }
+        for e in move s.take_assistant_events() { out.push(.Assistant(move e)) }
+        out.append_move(s.middle.take_turns())
+        out
+    }
+    fn context_len(s: pipecat.aggregators.Pair<D, A, C, M>) -> u64 { s.context().messages.len() }
+}
+
+// Watching
+
+/// How many frames an event can come back within and still be taken for a repeat.
+priv const RECENT: u64 = 64
+
+/// A stage and what happened in it, in order.
+pub struct Watched<S> {
+    pub stage: S,
+    priv watch: fn(pipecat.FrameEvent) -> bool,
+    priv seen: Vec<Seen> = [],
+    /// The function call frames noted last, which every processor pushes on.
+    priv recent: Vec<u64> = [],
+}
+
+/// Watch for the frames `watch` picks. Function call frames that go downstream are always noted, once each.
+fn watched<S: pipecat.Stage + HostedStage>(move stage: S, watch: fn(pipecat.FrameEvent) -> bool) -> Watched<S> { Watched<S> { stage: move stage, watch } }
+
+/// Pick no frames.
+pub fn watch_nothing(event: pipecat.FrameEvent) -> bool { false }
+
+fn is_call_frame(kind: pipecat.FrameKind) -> bool {
+    kind is .FunctionCallsStarted(_) | .FunctionCallInProgress(_) | .FunctionCallResult(_) | .FunctionCallCancel(_)
+}
+
+priv fn Watched.gather<S: pipecat.Stage + HostedStage>(mut s: Watched<S>, from: u64, ctx: pipecat.Ctx) {
+    let _ = s.stage.take_added()
+    let pick = s.watch
+    for i in from..ctx.events.len() {
+        let e = ctx.events[i]
+        let call = e.destination.is_some() && e.direction == .Downstream && is_call_frame(e.frame.kind) && !s.recent.contains(e.frame.meta.id)
+        if call {
+            if s.recent.len() >= RECENT { let _ = s.recent.try_remove(0) }
+            s.recent.push(e.frame.meta.id)
+        }
+        if call || pick(e) { s.seen.push(.Frame { event: e.clone(), context_len: s.stage.context_len() }) }
+    }
+    s.seen.append_move(s.stage.take_turns())
+}
+
+fn Watched.take_seen<S: pipecat.Stage + HostedStage>(mut s: Watched<S>) -> Vec<Seen> { std.mem.take(mut s.seen) }
+
+impl<S: pipecat.Stage + HostedStage> pipecat.Stage for Watched<S> {
+    fn assign(mut s: Watched<S>, next: u64) -> u64 { s.stage.assign(next) }
+    fn entry(s: Watched<S>, dir: pipecat.Direction) -> str { s.stage.entry(dir) }
+    fn feed(mut s: Watched<S>, move frame: pipecat.Frame, dir: pipecat.Direction) { s.stage.feed(move frame, dir) }
+    fn setup(mut s: Watched<S>, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) { s.stage.setup(setup, mut ctx, mut edges) }
+    fn draining(s: Watched<S>) -> bool { s.stage.draining() }
+    fn take_in(mut s: Watched<S>) { s.stage.take_in() }
+    fn step(mut s: Watched<S>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let from = ctx.events.len()
+        let ran = s.stage.step(system, mut ctx, mut edges)
+        if ran { s.gather(from, ctx) }
+        ran
+    }
+    fn tick(mut s: Watched<S>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let from = ctx.events.len()
+        let ran = s.stage.tick(mut ctx, mut edges)
+        if ran { s.gather(from, ctx) }
+        ran
+    }
+    fn deadline(s: Watched<S>) -> Option<u64> { s.stage.deadline() }
+    fn deliver(mut s: Watched<S>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        let from = ctx.events.len()
+        let left = s.stage.deliver(node, move event, mut ctx, mut edges)
+        if left.is_none() { s.gather(from, ctx) }
+        left
+    }
+}
+
+// The ends
+
+/// A processor that may be absent, when frames pass by.
+pub struct Maybe<P> {
+    /// The processor, if there is one.
+    pub inner: Vec<P>,
+    pub label: str,
+}
+
+impl<P: pipecat.Processor> pipecat.Processor for Maybe<P> {
+    fn name(p: Maybe<P>) -> str { if p.inner.is_empty() { p.label.clone() } else { p.inner[0].name() } }
+    fn setup(mut p: Maybe<P>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { for x in mut p.inner { x.setup(setup, mut ctx) } }
+    fn process(mut p: Maybe<P>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if p.inner.is_empty() { ctx.push(move frame, dir) } else { p.inner[0].process(move frame, dir, mut ctx) }
+    }
+    fn on_io(mut p: Maybe<P>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) { if !p.inner.is_empty() { p.inner[0].on_io(move event, mut ctx) } }
+    fn on_timer(mut p: Maybe<P>, mut ctx: pipecat.Ctx) { for x in mut p.inner { x.on_timer(mut ctx) } }
+    fn deadline(p: Maybe<P>) -> Option<u64> { if p.inner.is_empty() { .None } else { p.inner[0].deadline() } }
+    fn draining(p: Maybe<P>) -> bool { !p.inner.is_empty() && p.inner[0].draining() }
+}
+
+/// Tells the RTVI client what goes on, in a worker that has one.
+pub struct ClientObserver { pub inner: Vec<pipecat.rtvi.RTVIObserver> }
+
+impl pipecat.flow_control.Observer for ClientObserver {
+    fn observe_every_push(o: ClientObserver) -> bool { !o.inner.is_empty() }
+    fn on_process_frame(mut o: ClientObserver, event: pipecat.FrameEvent) {}
+    fn on_push_frame(mut o: ClientObserver, event: pipecat.FrameEvent, first_push: bool) {
+        for x in mut o.inner { pipecat.flow_control.Observer.on_push_frame(mut x, event, first_push) }
+    }
+    fn on_pipeline_started(mut o: ClientObserver) {}
+    fn take_frames(mut o: ClientObserver) -> Vec<pipecat.Frame> {
+        let out: Vec<pipecat.Frame> = []
+        for x in mut o.inner { out.append_move(pipecat.flow_control.Observer.take_frames(mut x)) }
+        out
+    }
+}

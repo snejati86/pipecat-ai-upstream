@@ -1,0 +1,124 @@
+/// The frontend's side of the contract with a backend.
+namespace pipecat.llm_workers
+
+/// What happened in a `BackendSession`.
+pub enum SessionEvent {
+    Produced { event: BackendEvent },
+    /// What the backend was doing when message `job_id` arrived: `idle` or `working`.
+    Answered { job_id: str, status: str },
+    /// The backend refused message `job_id`, or did not answer in time.
+    Refused { job_id: str, error: str },
+    /// The session is over. `detached` when this side let go of the backend, and with an `error` if the backend failed.
+    Ended { detached: bool, error: Option<str> },
+}
+
+/// Holds one backend attached for as long as the session lasts, and puts messages to it. Ports `_BackendSession`.
+///
+/// Its worker passes on every `WorkerEvent`. The backend may run elsewhere: anything that speaks the contract will do.
+pub struct BackendSession {
+    pub backend_name: str,
+    /// How long a message may take to be acknowledged, the wait for the backend to be ready included.
+    pub timeout_secs: Option<f64>,
+    priv attached: Option<str> = .None,
+    /// The backend was ready and has been asked.
+    priv asked: bool = false,
+    /// An object, once the backend said what it can do.
+    priv capabilities: std.json.Value = .Null,
+    priv messages: Vec<str> = [],
+    priv closing: bool = false,
+}
+
+pub fn BackendSession.new(backend_name: str, timeout_secs: Option<f64>) -> BackendSession { BackendSession { backend_name: backend_name.clone(), timeout_secs } }
+
+/// Whether the session was opened and has not ended.
+pub fn BackendSession.is_open(s: BackendSession) -> bool { s.attached.is_some() }
+
+/// Whether the backend was there to attach to, so that messages reach it.
+pub fn BackendSession.is_ready(s: BackendSession) -> bool { s.attached.is_some() && s.asked }
+
+pub fn BackendSession.capabilities(s: BackendSession) -> std.json.Value { s.capabilities.clone() }
+
+/// Attach, once the backend is ready.
+pub fn BackendSession.open(mut s: BackendSession, mut core: pipecat.workers.WorkerCore) {
+    s.closing = false
+    s.asked = false
+    s.attached = .Some(core.open_job(s.backend_name, pipecat.workers.JobParams { name: .Some(ATTACH_JOB_NAME) }))
+}
+
+/// Detach, which stops the backend's work.
+pub fn BackendSession.close(mut s: BackendSession, mut core: pipecat.workers.WorkerCore) {
+    if s.attached is .Some(id) {
+        s.closing = true
+        core.cancel_job_group(id, .Some("frontend detached"))
+    }
+}
+
+/// Put a message to the backend. Returns the id that `Answered` or `Refused` will carry.
+pub fn BackendSession.send(mut s: BackendSession, request: str, mut core: pipecat.workers.WorkerCore) -> str {
+    let timeout_ns: Option<u64> = if s.timeout_secs is .Some(t) { .Some(pipecat.stt.nanos(t)) } else { .None }
+    let id = core.open_job(s.backend_name, pipecat.workers.JobParams {
+        name: .Some(MESSAGE_JOB_NAME), payload: pipecat.context.object_value([("request", .Str(request.clone()))]), timeout_ns,
+    })
+    s.messages.push(id.clone())
+    id
+}
+
+/// Ports `_event_from_payload`. `.None` for an update that is not known.
+priv fn event_from_payload(payload: std.json.Value) -> Option<BackendEvent> {
+    match if payload.get_view("type").is_some() { text_of(payload, "type") } else { "output" } {
+        "output" => .Some(.Output(BackendOutput.from_payload(payload))),
+        "tool_call" => .Some(.ToolCall(BackendToolCall.from_payload(payload))),
+        "idle" => .Some(.Idle),
+        "error" => .Some(.Error(text_of(payload, "error"))),
+        _ => .None
+    }
+}
+
+/// The error with the reason that the backend gave, if any. Ports `_with_reason`.
+priv fn with_reason(error: str, response: std.json.Value) -> str {
+    let reason = text_of(response, "error")
+    if reason.is_empty() { error.clone() } else { "$error: $reason" }
+}
+
+/// What an event of the worker's means for the session.
+pub fn BackendSession.on_event(mut s: BackendSession, event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) -> Vec<SessionEvent> {
+    let out: Vec<SessionEvent> = []
+    match event {
+        .JobGroupCreated(job_id) => if s.attached == .Some(job_id.clone()) { s.asked = true },
+        .JobUpdate(news) => if s.attached == .Some(news.job_id.clone()) { s.drain(news.job_id, mut out, mut core) },
+        .JobContextDone(job_id) => {
+            let own = s.attached == .Some(job_id.clone())
+            if !own && !s.messages.contains(job_id) { return out }
+            if own { s.drain(job_id, mut out, mut core) }
+            let response = core.job_responses(job_id).lookup(s.backend_name)
+            let error: Option<str> = .None
+            try { let _ = core.close_job(job_id)? } catch { e => error = .Some(e.message) }
+            let answer = response ?? .Null
+            if own {
+                s.attached = .None
+                // Without an answer the group was cancelled from this side.
+                let detached = error.is_some() && response.is_none()
+                out.push(.Ended { detached, error: if detached { .None } else if error is .Some(e) { .Some(with_reason(e, answer)) } else { .None } })
+            } else {
+                s.messages.retain { m => m != job_id }
+                if error is .Some(e) {
+                    out.push(.Refused { job_id: job_id.clone(), error: with_reason(e, answer) })
+                } else {
+                    let status = text_of(answer, "backend")
+                    out.push(.Answered { job_id: job_id.clone(), status: if status.is_empty() { "idle" } else { status } })
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn BackendSession.drain(mut s: BackendSession, job_id: str, mut out: Vec<SessionEvent>, mut core: pipecat.workers.WorkerCore) {
+    while core.next_job_event(job_id) is .Some(e) {
+        if s.closing || e.kind != .Update || !pipecat.context.python_truth(e.data) { continue }
+        if pipecat.context.field_is(e.data, "type", "attached") {
+            s.capabilities = e.data.get("capabilities") catch { _ => .Null }
+        } else if event_from_payload(e.data) is .Some(event) { out.push(.Produced(event)) }
+    }
+}
