@@ -1,0 +1,553 @@
+/// A client for the OpenClaw Gateway. Ports `services/openclaw/client.py`.
+///
+/// The Gateway is how other programs drive an OpenClaw agent: `chat.send` starts a run, `chat` events follow it,
+/// `sessions.steer` redirects it and `chat.abort` stops it. A NemoClaw sandbox republishes that socket on its host. The
+/// client speaks to the Gateway as of OpenClaw v2026.6.1. It deals in runs and events; `OpenClawGatewayService` puts it
+/// in a pipeline.
+namespace pipecat.realtime_more
+
+/// The Gateway protocol this client negotiates.
+pub const OPENCLAW_PROTOCOL_VERSION: u64 = 4
+/// Where OpenClaw's Gateway listens. A NemoClaw sandbox republishes it on its host at port 18790.
+pub const DEFAULT_OPENCLAW_URL: str = "ws://127.0.0.1:18789"
+/// OpenClaw's default session. A session keeps its conversation: runs with the same key share it.
+pub const DEFAULT_OPENCLAW_SESSION: str = "agent:main:main"
+/// Chat events for no known run that are kept to be delivered later.
+const MAX_UNROUTED: u64 = 100
+/// Finished runs that can still be addressed, to stop them.
+const MAX_FINISHED_RUNS: u64 = 100
+
+const RUN_CUT: str = "The connection to the OpenClaw Gateway closed before the run finished"
+const CONNECTION_CLOSED: str = "The OpenClaw Gateway connection closed"
+
+/// How to reach and use a Gateway.
+pub struct OpenClawOptions {
+    /// Names the client in messages.
+    pub name: str = "OpenClawGatewayClient",
+    pub url: str = "ws://127.0.0.1:18789",
+    /// The Gateway's shared token, from `gateway.auth.token` in `~/.openclaw/openclaw.json`, or from
+    /// `nemoclaw <sandbox> gateway-token --quiet`. Required on loopback too: without a secret the Gateway asks for a paired
+    /// device identity, which this client has none of.
+    pub token: Option<str> = .None,
+    pub password: Option<str> = .None,
+    pub session_key: str = "agent:main:main",
+    /// Seconds to wait for the handshake on an open socket. Keep it below what the pipeline's setup may take.
+    pub connect_timeout: f64 = 15.0,
+    /// Seconds a Gateway method may take to answer. A run may take longer.
+    pub request_timeout: f64 = 30.0,
+    /// Seconds the agent has for a run. The agent enforces it.
+    pub run_timeout: f64 = 300.0,
+    /// `operator.write` covers starting, steering and stopping a run.
+    pub scopes: Vec<str> = ["operator.write"],
+    pub role: str = "operator",
+    pub reconnect_on_error: bool = true,
+    /// Seconds to wait after the first failed reconnection, and at most.
+    pub backoff_min: f64 = 0.5,
+    pub backoff_max: f64 = 10.0,
+    /// How far into its range the jitter of each wait falls, from 0 to 1. `.None` draws it at random.
+    pub jitter: Option<f64> = .None,
+    /// The operating system the Gateway is told of.
+    pub platform: str = "linux",
+}
+
+/// One thing that happened in a run. A run has any number of `TextDelta`s, then one of the others.
+@derive(Eq, Show) pub enum OpenClawEvent {
+    TextDelta { text: str },
+    /// The agent finished with this answer.
+    Completed { text: str },
+    Cancelled { text: str },
+    /// The agent gave up, or the connection dropped, for this reason.
+    Failed { text: str },
+}
+
+/// How a run ended.
+@derive(Copy, Eq, Show) pub enum OpenClawRunStatus { Completed, Cancelled, Failed }
+
+/// A finished run in one answer: what the agent said, or why it said nothing.
+@derive(Eq, Show) pub struct OpenClawResult { pub summary: str, pub status: OpenClawRunStatus = .Completed }
+
+/// Fold a run's events into its answer. Ports `collect_result`.
+pub fn collect_openclaw_result(events: Vec<OpenClawEvent>) -> OpenClawResult {
+    let parts = ""
+    for e in events {
+        match e.clone() {
+            .TextDelta { text } => parts.push(text),
+            .Completed { text } => return OpenClawResult { summary: if text.is_empty() { pipecat.context.python_strip(parts) } else { text } },
+            .Cancelled { text } => return OpenClawResult { summary: if text.is_empty() { "The agent run was cancelled." } else { text }, status: .Cancelled },
+            .Failed { text } => return OpenClawResult { summary: if text.is_empty() { "The agent run failed." } else { text }, status: .Failed },
+        }
+    }
+    OpenClawResult { summary: "The agent run ended without a final response." }
+}
+
+/// Why something asked of the Gateway failed. `code` is the Gateway's own.
+@derive(Eq, Show) pub struct OpenClawError { pub message: str, pub code: Option<str> = .None, pub category: pipecat.ErrorCategory = .Unknown }
+
+/// What the client tells its owner. A `ticket` names what `connect`, `start`, `steer` or `abort` asked for; that of `start`
+/// also names the run.
+pub enum OpenClawNews {
+    /// The socket opened, or closed.
+    Connected,
+    Disconnected,
+    /// The connection failed. A `permanent` failure will recur.
+    ConnectionError { message: str, permanent: bool },
+    /// What was asked is done. `stopped` says for an `abort` whether there was a run to stop: a run that ends just before
+    /// has none.
+    Done { ticket: u64, stopped: bool },
+    Failed { ticket: u64, error: OpenClawError },
+    Run { run: u64, run_id: str, event: OpenClawEvent },
+}
+
+/// A run, and the ids its events come with. The Gateway can choose an id of its own, and steering replaces the run with
+/// another one, which the same handle then follows.
+priv struct Run {
+    key: u64,
+    run_id: str,
+    session_key: str,
+    ids: Vec<str>,
+    /// The Gateway accepted it. Events from before wait in `queue`.
+    started: bool = false,
+    queue: Vec<OpenClawEvent> = [],
+    /// Its last event came.
+    done: bool = false,
+    /// Events are routed to it.
+    live: bool = true,
+}
+
+priv enum Call {
+    Connect,
+    Start { message: str, session_key: str },
+    /// `before` and `ids` are the run's as they were, to put back if it fails.
+    Steer { run: u64, message: str, before: str, ids: Vec<str> },
+    Abort { run: u64 },
+}
+
+@derive(Copy, Eq) priv enum Stage {
+    /// Waits for the socket it opens.
+    Opening,
+    /// Waits for the handshake. The one that opened the socket closes it when that fails.
+    Greeting { until: u64, opener: bool },
+    /// Waits for the answer to a request.
+    Asked,
+}
+
+priv struct Operation { ticket: u64, call: Call, stage: Stage }
+
+/// A request without an answer. `ticket` is `.None` for the handshake.
+priv struct Request { id: str, until: u64, ticket: Option<u64> }
+
+priv enum Hello { Waiting, Settled, Refused { error: OpenClawError } }
+
+/// Drives an OpenClaw agent. One connection serves every run. When it drops, the runs in flight fail, as the Gateway can't
+/// resume their events, and the client reconnects for the next one.
+///
+/// A session runs one turn at a time: use `steer` to redirect a run, or stop it before another.
+pub struct OpenClawClient {
+    pub options: OpenClawOptions,
+    priv link: pipecat.stt.WsLink,
+    priv socket_open: bool = false,
+    priv hello: Hello = .Waiting,
+    priv operations: Vec<Operation> = [],
+    priv requests: Vec<Request> = [],
+    priv runs: Vec<Run> = [],
+    priv unrouted: Vec<(str, std.json.Value)> = [],
+    priv news: Vec<OpenClawNews> = [],
+    priv last_ticket: u64 = 0,
+    priv rng: Option<std.rand.Rng> = .None,
+}
+
+pub fn OpenClawClient.new(move options: OpenClawOptions) -> OpenClawClient {
+    let link = pipecat.stt.WsLink.new(options.name.clone(), pipecat.stt.WsLinkOptions {
+        backoff_min: options.backoff_min, backoff_max: options.backoff_max, reconnect_on_error: options.reconnect_on_error, retry_first: false, tells_reason: true, jitter: options.jitter,
+    })
+    OpenClawClient { options: move options, link: move link }
+}
+
+/// What happened since the last time, in order.
+pub fn OpenClawClient.take_news(mut c: OpenClawClient) -> Vec<OpenClawNews> { std.mem.take(mut c.news) }
+
+/// The id the Gateway knows a run by, until long after it ended.
+pub fn OpenClawClient.run_id(c: OpenClawClient, run: u64) -> Option<str> {
+    if c.run_at(run) is .Some(i) { .Some(c.runs[i].run_id.clone()) } else { .None }
+}
+
+/// Connect, if need be, and wait for the handshake. The other calls do so by themselves.
+pub fn OpenClawClient.connect(mut c: OpenClawClient, mut ctx: pipecat.Ctx) -> u64 { c.begin(.Connect, mut ctx) }
+
+/// Start a run with a message, which the agent gets as it is. `session_key` replaces the client's own. The ticket is also the
+/// run: its events follow the `Done`.
+pub fn OpenClawClient.start(mut c: OpenClawClient, message: str, session_key: Option<str>, mut ctx: pipecat.Ctx) -> u64 {
+    c.begin(.Start { message: message.clone(), session_key: session_key.clone() ?? c.options.session_key.clone() }, mut ctx)
+}
+
+/// Redirect a run onto a follow-up. The Gateway aborts it and starts another, and the handle follows that one.
+pub fn OpenClawClient.steer(mut c: OpenClawClient, run: u64, message: str, mut ctx: pipecat.Ctx) -> u64 {
+    c.begin(.Steer { run, message: message.clone(), before: "", ids: [] }, mut ctx)
+}
+
+/// Stop a run.
+pub fn OpenClawClient.abort(mut c: OpenClawClient, run: u64, mut ctx: pipecat.Ctx) -> u64 { c.begin(.Abort { run }, mut ctx) }
+
+/// Give up on something asked for. A run that isn't accepted yet is forgotten, and one being steered keeps what it was.
+pub fn OpenClawClient.cancel(mut c: OpenClawClient, ticket: u64, mut ctx: pipecat.Ctx) {
+    let .Some(op) = c.take_operation(ticket) else { return }
+    c.undo(op)
+    if op.stage is .Greeting { opener, .. } && opener || op.stage is .Opening { c.disconnect(mut ctx) }
+}
+
+/// Follow a run no more.
+pub fn OpenClawClient.forget(mut c: OpenClawClient, run: u64) {
+    let .Some(i) = c.run_at(run) else { return }
+    c.runs[i].live = false
+    let finished = c.runs.filter({ r => !r.live }).len()
+    if finished > MAX_FINISHED_RUNS { let _ = pull(mut c.runs, { r => !r.live }) }
+}
+
+/// Close the connection. Runs in flight fail, and so does what was asked.
+pub fn OpenClawClient.disconnect(mut c: OpenClawClient, mut ctx: pipecat.Ctx) {
+    c.link.disconnect(mut ctx)
+    c.socket_closed(mut ctx)
+    for i in 0..c.runs.len() { c.runs[i].live = false }
+    c.unrouted = []
+}
+
+// What is asked
+
+priv fn OpenClawClient.begin(mut c: OpenClawClient, move call: Call, mut ctx: pipecat.Ctx) -> u64 {
+    c.last_ticket += 1
+    let ticket = c.last_ticket
+    if c.link.is_down() {
+        c.operations.push(Operation { ticket, call: move call, stage: .Opening })
+        let events = c.link.connect(true, mut ctx)
+        c.follow(move events, mut ctx)
+        return ticket
+    }
+    c.operations.push(Operation { ticket, call: move call, stage: .Greeting { until: ctx.now() + pipecat.stt.nanos(c.options.connect_timeout), opener: false } })
+    match c.hello.clone() {
+        .Settled => if c.link.is_open() { c.ask(ticket, mut ctx) },
+        .Refused { error } => if c.link.is_open() { c.fail(ticket, error, mut ctx) },
+        .Waiting => {},
+    }
+    ticket
+}
+
+priv fn OpenClawClient.operation_at(c: OpenClawClient, ticket: u64) -> Option<u64> { place(c.operations, { o => o.ticket == ticket }) }
+
+priv fn OpenClawClient.take_operation(mut c: OpenClawClient, ticket: u64) -> Option<Operation> {
+    c.requests.retain({ r => r.ticket != .Some(ticket) })
+    pull(mut c.operations, { o => o.ticket == ticket })
+}
+
+/// Send the request of an operation that the handshake kept waiting.
+priv fn OpenClawClient.ask(mut c: OpenClawClient, ticket: u64, mut ctx: pipecat.Ctx) {
+    let .Some(i) = c.operation_at(ticket) else { return }
+    c.operations[i].stage = .Asked
+    match c.operations[i].call.clone() {
+        .Connect => {
+            let _ = c.take_operation(ticket)
+            c.news.push(.Done { ticket, stopped: false })
+        },
+        .Start { message, session_key } => {
+            // Known before the request goes out, so that events that come before its answer have somewhere to go.
+            let run_id = c.new_id(mut ctx)
+            c.runs.push(Run { key: ticket, run_id: run_id.clone(), session_key: session_key.clone(), ids: [run_id.clone()] })
+            c.request(.Some(ticket), "chat.send", object([
+                ("sessionKey", .Str(session_key)), ("message", .Str(message)), ("timeoutMs", std.json.Value.from_u64((c.options.run_timeout * 1000.0).to_u64())),
+                ("idempotencyKey", .Str(run_id)),
+            ]), mut ctx)
+        },
+        .Steer { run, message, .. } => {
+            let .Some(at) = c.run_at(run) else { return c.fail(ticket, OpenClawError { message: "There is no such run" }, mut ctx) }
+            // Before the request goes out: the old run's `aborted` event can come first, and would end the run here.
+            let run_id = c.new_id(mut ctx)
+            c.operations[i].call = .Steer { run, message: message.clone(), before: c.runs[at].run_id.clone(), ids: c.runs[at].ids.clone() }
+            c.runs[at].run_id = run_id.clone()
+            c.runs[at].ids = [run_id.clone()]
+            c.request(.Some(ticket), "sessions.steer", object([("key", text(c.runs[at].session_key)), ("message", .Str(message)), ("idempotencyKey", .Str(run_id))]), mut ctx)
+        },
+        .Abort { run } => {
+            let .Some(at) = c.run_at(run) else { return c.fail(ticket, OpenClawError { message: "There is no such run" }, mut ctx) }
+            c.request(.Some(ticket), "chat.abort", object([("sessionKey", text(c.runs[at].session_key)), ("runId", text(c.runs[at].run_id))]), mut ctx)
+        },
+    }
+}
+
+/// Take back what an operation that failed did to its run.
+priv fn OpenClawClient.undo(mut c: OpenClawClient, op: Operation) {
+    if op.stage != .Asked { return }
+    match op.call {
+        .Start { .. } => c.runs.retain({ r => r.key != op.ticket }),
+        // The follow-up never reached the Gateway, so the run it still works on answers to its own ids again.
+        .Steer { run, before, ids, .. } => if c.run_at(run) is .Some(i) {
+            c.runs[i].run_id = before.clone()
+            c.runs[i].ids = ids.clone()
+        },
+        _ => {},
+    }
+}
+
+priv fn OpenClawClient.fail(mut c: OpenClawClient, ticket: u64, error: OpenClawError, mut ctx: pipecat.Ctx) {
+    let .Some(op) = c.take_operation(ticket) else { return }
+    c.undo(op)
+    // The one that opened the socket closes it.
+    if op.stage is .Greeting { opener, .. } && opener { c.disconnect(mut ctx) }
+    c.news.push(.Failed { ticket, error: error.clone() })
+}
+
+/// The Gateway answered an operation's request.
+priv fn OpenClawClient.answered(mut c: OpenClawClient, ticket: u64, payload: std.json.Value, mut ctx: pipecat.Ctx) {
+    let .Some(i) = c.operation_at(ticket) else { return }
+    match c.operations[i].call {
+        .Connect => {},
+        .Start { .. } => {
+            c.adopt_id(ticket, payload)
+            let _ = c.take_operation(ticket)
+            c.news.push(.Done { ticket, stopped: false })
+            let .Some(at) = c.run_at(ticket) else { return }
+            c.runs[at].started = true
+            for e in move std.mem.take(mut c.runs[at].queue) { c.deliver(ticket, move e) }
+        },
+        .Steer { run, .. } => {
+            c.adopt_id(run, payload)
+            let _ = c.take_operation(ticket)
+            c.news.push(.Done { ticket, stopped: false })
+        },
+        .Abort { .. } => {
+            if !payload.is_object() { return c.fail(ticket, OpenClawError { message: "Unexpected chat.abort response: ${python_repr_of(payload)}" }, mut ctx) }
+            let _ = c.take_operation(ticket)
+            c.news.push(.Done { ticket, stopped: field(payload, "aborted") is .Bool(b) && b })
+        },
+    }
+}
+
+priv fn python_repr_of(v: std.json.Value) -> str { if v is .Str(s) { pipecat.context.python_repr(s) } else { pipecat.context.python_str(v) } }
+
+/// 32 hex digits of a random UUID.
+priv fn OpenClawClient.new_id(mut c: OpenClawClient, mut ctx: pipecat.Ctx) -> str {
+    let rng = c.rng.take() ?? std.rand.seeded(std.rand.splitmix_mix(ctx.now() ^ ctx.wall_time_ms()) ^ ctx.next_id())
+    let high = (rng.next() & 0xffff_ffff_ffff_0fff) | 0x4000
+    let low = (rng.next() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    c.rng = .Some(move rng)
+    "${std.text.fmt_hex_u64(high, 16)}${std.text.fmt_hex_u64(low, 16)}"
+}
+
+priv fn OpenClawClient.request(mut c: OpenClawClient, ticket: Option<u64>, method: str, params: std.json.Value, mut ctx: pipecat.Ctx) {
+    let id = c.new_id(mut ctx)
+    c.requests.push(Request { id: id.clone(), until: ctx.now() + pipecat.stt.nanos(c.options.request_timeout), ticket })
+    let _ = c.link.send_text(object([("type", .Str("req")), ("id", .Str(id)), ("method", text(method)), ("params", params.clone())]).encode(), mut ctx)
+}
+
+// The connection
+
+/// Act on what the socket does.
+priv fn OpenClawClient.follow(mut c: OpenClawClient, move events: Vec<pipecat.stt.LinkEvent>, mut ctx: pipecat.Ctx) {
+    for e in move events {
+        match move e {
+            // Something before it can have closed the link for good.
+            .Dial => if !c.link.is_down() { c.link.dial(pipecat.stt.WsEndpoint { url: c.options.url.clone() }, mut ctx) },
+            .Opened { .. } => {
+                // The Gateway challenges by itself.
+                c.socket_open = true
+                c.hello = .Waiting
+                let until = ctx.now() + pipecat.stt.nanos(c.options.connect_timeout)
+                for i in 0..c.operations.len() { if c.operations[i].stage == .Opening { c.operations[i].stage = .Greeting { until, opener: true } } }
+                c.news.push(.Connected)
+            },
+            .Text { text: t } => c.on_message(t, mut ctx),
+            .Binary { data } => c.on_message(std.text.from_utf8_lossy(data.view_of()), mut ctx),
+            .ConnectFailed { error } => c.fail_waiting({ s => s == .Opening }, OpenClawError { message: error.message.clone(), category: error.category }, mut ctx),
+            // A link that gives up says why first.
+            .Dropped { .. } => if !c.link.is_down() { c.socket_closed(mut ctx) },
+            .Error { message, permanent, .. } => c.news.push(.ConnectionError { message, permanent }),
+            .Stopped => {
+                if c.socket_open { c.socket_closed(mut ctx) }
+                c.fail_waiting({ _ => true }, OpenClawError { message: CONNECTION_CLOSED.clone() }, mut ctx)
+            },
+            .Greeting => {},
+        }
+    }
+}
+
+/// Fail the operations that wait for a connection in one of these stages.
+priv fn OpenClawClient.fail_waiting(mut c: OpenClawClient, which: Stage -> bool, error: OpenClawError, mut ctx: pipecat.Ctx) {
+    for ticket in [o.ticket for o in c.operations if o.stage != .Asked && which(o.stage)] { c.fail(ticket, error, mut ctx) }
+}
+
+/// End everything that waited on a socket that closed.
+priv fn OpenClawClient.socket_closed(mut c: OpenClawClient, mut ctx: pipecat.Ctx) {
+    c.socket_open = false
+    for run in [r.key for r in c.runs if r.live] { c.finish(run, .Failed { text: RUN_CUT.clone() }) }
+    let error = OpenClawError { message: CONNECTION_CLOSED.clone() }
+    c.requests.retain({ r => r.ticket.is_some() })
+    for ticket in [o.ticket for o in c.operations if o.stage == .Asked] { c.fail(ticket, error, mut ctx) }
+    c.settle_hello(.Refused { error }, mut ctx)
+    c.news.push(.Disconnected)
+}
+
+/// The handshake succeeded or failed.
+priv fn OpenClawClient.settle_hello(mut c: OpenClawClient, move how: Hello, mut ctx: pipecat.Ctx) {
+    if !(c.hello is .Waiting) { return }
+    let failure: Option<OpenClawError> = if how is .Refused { error } { .Some(error.clone()) } else { .None }
+    c.hello = move how
+    for ticket in [o.ticket for o in c.operations if o.stage is .Greeting { .. }] {
+        if failure is .Some(e) { c.fail(ticket, e, mut ctx) } else { c.ask(ticket, mut ctx) }
+    }
+}
+
+priv fn OpenClawClient.send_connect(mut c: OpenClawClient, mut ctx: pipecat.Ctx) {
+    let auth: Vec<(str, std.json.Value)> = []
+    if c.options.token is .Some(t) && !t.is_empty() { auth.push(("token", text(t))) }
+    if c.options.password is .Some(p) && !p.is_empty() { auth.push(("password", text(p))) }
+    let version = std.json.Value.from_u64(OPENCLAW_PROTOCOL_VERSION)
+    let params: Vec<(str, std.json.Value)> = [
+        ("minProtocol", version.clone()), ("maxProtocol", version),
+        // The Gateway knows a closed set of clients. Only this one, in this mode, gets its scopes with no more than a token.
+        ("client", object([
+            ("id", .Str("gateway-client")), ("displayName", .Str("pipecat")), ("version", .Str("0.1.0")), ("platform", text(c.options.platform)), ("mode", .Str("backend")),
+        ])),
+        ("caps", list([])), ("role", text(c.options.role)), ("scopes", list([text(s) for s in c.options.scopes])),
+    ]
+    if !auth.is_empty() { params.push(("auth", object(move auth))) }
+    c.request(.None, "connect", object(move params), mut ctx)
+}
+
+priv fn OpenClawClient.on_message(mut c: OpenClawClient, message: str, mut ctx: pipecat.Ctx) {
+    let frame = parse(message)
+    if !frame.is_object() {
+        let events = c.link.fail("the Gateway sent something other than a JSON object", true, mut ctx)
+        return c.follow(move events, mut ctx)
+    }
+    match str_at(frame, "type") ?? "" {
+        "event" => match str_at(frame, "event") ?? "" {
+            "connect.challenge" => c.send_connect(mut ctx),
+            "chat" => {
+                let payload = field(frame, "payload")
+                if payload.is_object() { c.route(payload) }
+            },
+            _ => {},
+        },
+        "res" => c.on_response(frame, mut ctx),
+        _ => {},
+    }
+}
+
+priv fn OpenClawClient.on_response(mut c: OpenClawClient, frame: std.json.Value, mut ctx: pipecat.Ctx) {
+    let id = pipecat.context.python_str(field(frame, "id"))
+    let request = pull(mut c.requests, { r => r.id == id })
+    let payload = field(frame, "payload")
+    if pipecat.context.python_truth(field(frame, "ok")) {
+        // Some deployments shake hands on a response to nothing this client asked.
+        if payload.is_object() && pipecat.context.field_is(payload, "type", "hello-ok") { c.settle_hello(.Settled, mut ctx) }
+        let .Some(r) = request else { return }
+        if r.ticket is .Some(ticket) { c.answered(ticket, payload, mut ctx) } else { c.settle_hello(.Settled, mut ctx) }
+        return
+    }
+    let .Some(r) = request else { return }
+    let raw = field(frame, "error")
+    let e = if pipecat.context.python_truth(raw) { move raw } else { object([]) }
+    let message = field(e, "message")
+    let code = field(e, "code")
+    let error = OpenClawError {
+        message: pipecat.context.python_str(if pipecat.context.python_truth(message) { message } else { e }),
+        code: if code.is_null() { .None } else { .Some(pipecat.context.python_str(code)) },
+    }
+    if r.ticket is .Some(ticket) { c.fail(ticket, error, mut ctx) } else { c.settle_hello(.Refused { error }, mut ctx) }
+}
+
+pub fn OpenClawClient.on_io(mut c: OpenClawClient, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    let events = c.link.on_io(move event, true, mut ctx)
+    c.follow(move events, mut ctx)
+}
+
+pub fn OpenClawClient.deadline(c: OpenClawClient) -> Option<u64> {
+    let first = c.link.deadline()
+    for r in c.requests { first = pipecat.earlier(first, .Some(r.until)) }
+    for o in c.operations { if o.stage is .Greeting { until, .. } { first = pipecat.earlier(first, .Some(until)) } }
+    first
+}
+
+pub fn OpenClawClient.on_timer(mut c: OpenClawClient, mut ctx: pipecat.Ctx) {
+    let now = ctx.now()
+    let late = OpenClawError { message: "timed out", category: .Connectivity }
+    for id in [r.id.clone() for r in c.requests if r.until <= now] {
+        let .Some(r) = pull(mut c.requests, { r => r.id == id }) else { continue }
+        if r.ticket is .Some(ticket) { c.fail(ticket, late, mut ctx) } else { c.settle_hello(.Refused { error: late.clone() }, mut ctx) }
+    }
+    for ticket in [o.ticket for o in c.operations if o.stage is .Greeting { until, .. } && until <= now] { c.fail(ticket, late, mut ctx) }
+    let events = c.link.on_timer(true, mut ctx)
+    c.follow(move events, mut ctx)
+}
+
+// Runs
+
+priv fn OpenClawClient.run_at(c: OpenClawClient, run: u64) -> Option<u64> { place(c.runs, { r => r.key == run }) }
+
+/// Deliver a chat event to its run. One for no known run waits: the Gateway can choose the run's id, and send events with it
+/// before the answer that tells it. Ports `_route`.
+priv fn OpenClawClient.route(mut c: OpenClawClient, payload: std.json.Value) {
+    let id = field(payload, "runId")
+    let run_id = if pipecat.context.python_truth(id) { pipecat.context.python_str(id) } else { "" }
+    let .Some(i) = place(c.runs, { r => r.live && r.ids.contains(run_id) }) else {
+        if c.unrouted.len() == MAX_UNROUTED { let _ = pull(mut c.unrouted, { _ => true }) }
+        c.unrouted.push((move run_id, payload.clone()))
+        return
+    }
+    let run = c.runs[i].key
+    let t = chat_text(field(payload, "message"))
+    match str_at(payload, "state") ?? "" {
+        // The message restates the whole answer so far. Only `deltaText` is new.
+        "delta" => if str_at(payload, "deltaText") is .Some(d) && !d.is_empty() { c.deliver(run, .TextDelta { text: d }) },
+        "final" => c.finish(run, .Completed { text: t }),
+        "aborted" => c.finish(run, .Cancelled { text: t }),
+        "error" => {
+            let why = field(payload, "errorMessage")
+            c.finish(run, .Failed { text: if pipecat.context.python_truth(why) { pipecat.context.python_str(why) } else { t } })
+        },
+        _ => {},
+    }
+}
+
+/// Deliver a run's last event, once.
+priv fn OpenClawClient.finish(mut c: OpenClawClient, run: u64, move event: OpenClawEvent) {
+    let .Some(i) = c.run_at(run) else { return }
+    if std.mem.replace(mut c.runs[i].done, true) { return }
+    c.deliver(run, move event)
+}
+
+/// Tell the owner of a run's event, once it knows of the run.
+priv fn OpenClawClient.deliver(mut c: OpenClawClient, run: u64, move event: OpenClawEvent) {
+    let .Some(i) = c.run_at(run) else { return }
+    if !c.runs[i].started { return c.runs[i].queue.push(move event) }
+    if !c.runs[i].live { return }
+    let more = event is .TextDelta { .. }
+    c.news.push(.Run { run, run_id: c.runs[i].run_id.clone(), event: move event })
+    if !more { c.forget(run) }
+}
+
+/// Answer to the id the Gateway chose, as well as ours.
+priv fn OpenClawClient.adopt_id(mut c: OpenClawClient, run: u64, payload: std.json.Value) {
+    let id = field(payload, "runId")
+    let .Some(i) = c.run_at(run) else { return }
+    if !pipecat.context.python_truth(id) { return }
+    let run_id = pipecat.context.python_str(id)
+    if c.runs[i].ids.contains(run_id) { return }
+    c.runs[i].ids.push(run_id.clone())
+    c.runs[i].run_id = move run_id
+    for (_, waiting) in move std.mem.take(mut c.unrouted) { c.route(waiting) }
+}
+
+/// The text of a chat event's message. Its shape isn't documented: this tries the keys that have been seen, and else gives
+/// its JSON. Ports `_extract_text`.
+fn chat_text(v: std.json.Value) -> str {
+    match v {
+        .Null => return "",
+        .Str(s) => return s.clone(),
+        _ => {},
+    }
+    if v.is_object() {
+        for key in ["text", "content", "message", "output", "summary"] { if str_at(v, key) is .Some(t) { return t } }
+        let content = field(v, "content")
+        if content.is_array() { return std.text.join([str_at(item, "text") ?? "" for item in items(content)], "") }
+    }
+    pipecat.context.json_dumps(v, false)
+}

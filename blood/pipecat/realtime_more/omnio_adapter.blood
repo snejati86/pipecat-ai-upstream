@@ -1,0 +1,123 @@
+/// Contexts and tools in the forms of Soniox Omnio. Ports `adapters/llm/services/soniox_omnio_adapter.py`.
+namespace pipecat.realtime_more
+
+/// What Omnio takes of a conversation at most.
+pub const MAX_HISTORY_ITEMS: u64 = 500
+pub const MAX_HISTORY_CHARS: u64 = 50_000
+
+/// The `llm` of the messages in a context that only Omnio understands.
+pub const OMNIO_MESSAGE_ID: str = "soniox-omnio"
+
+/// Ports `SonioxOmnioLLMAdapter`.
+pub struct OmnioAdapter { pub base: pipecat.context.AdapterState = pipecat.context.AdapterState.new(), priv warned_truncated: bool = false }
+
+/// The parts of `create` that come from the context. Ports `SonioxOmnioLLMInvocationParams`.
+pub struct OmnioParams { pub instructions: Option<str> = .None, pub history: Vec<std.json.Value> = [], pub tools: Vec<std.json.Value> = [] }
+
+pub fn OmnioAdapter.new() -> OmnioAdapter { OmnioAdapter {} }
+
+impl pipecat.context.LLMAdapter for OmnioAdapter {
+    fn state(a: OmnioAdapter) -> view pipecat.context.AdapterState { a.base }
+    fn specific_id(a: OmnioAdapter) -> str { OMNIO_MESSAGE_ID.clone() }
+    /// Function tools, with the fields Omnio accepts.
+    fn to_provider_tools(a: OmnioAdapter, tools: pipecat.context.ToolsSchema) -> Vec<std.json.Value> {
+        let all: Vec<std.json.Value> = []
+        for t in tools.standard {
+            let own = pipecat.context.tool_to_json(t)
+            all.push(object([("type", .Str("function")), ("name", text(t.name)), ("description", text(t.description)), ("parameters", own.get("parameters") ?? object([]))]))
+        }
+        for t in tools.custom_for(.OpenAI) {
+            if !pipecat.context.field_is(t, "type", "function") { continue }
+            let fields: Vec<(str, std.json.Value)> = []
+            for key in ["type", "name", "description", "parameters"] { if t.get_view(key) is .Some(v) { fields.push((key.clone(), v.to_owned())) } }
+            all.push(object(move fields))
+        }
+        all
+    }
+    /// Omnio takes no files.
+    fn supports_file_url(a: OmnioAdapter, url: str, mime_type: str) -> bool { false }
+    fn prefers_raw_file_bytes(a: OmnioAdapter) -> bool { false }
+}
+
+/// Split a context. A leading system message becomes the instructions, unless the service has its own; the rest becomes
+/// the history.
+pub fn OmnioAdapter.invocation_params(mut a: OmnioAdapter, context: pipecat.LLMContext, system_instruction: Option<str>) -> OmnioParams {
+    let (messages, _) = pipecat.context.messages_for(context, OMNIO_MESSAGE_ID)
+    let from_context: Option<str> = .None
+    let from: u64 = 0
+    if !messages.is_empty() && !pipecat.context.is_specific(messages[0]) && pipecat.context.field_is(messages[0], "role", "system") {
+        from_context = .Some(pipecat.context.message_text(messages[0]))
+        from = 1
+    }
+    let instructions = a.base.resolve_system_instruction(from_context, system_instruction, true)
+    let history = a.history(messages.slice(from, messages.len()))
+    let tools = pipecat.context.provider_tools(a, pipecat.context.ToolsSchema { standard: context.tools.clone(), custom: context.custom_tools.clone() }) ?? []
+    OmnioParams { instructions, history: move history, tools: move tools }
+}
+
+/// A `tool` message as a `tool_result` item. A call still running has none, and one without a result was cancelled.
+priv fn tool_result_item(m: std.json.Value) -> Option<std.json.Value> {
+    let content = field(m, "content")
+    if content == text("IN_PROGRESS") { return .None }
+    let cancelled = content == text("CANCELLED")
+    let output = if cancelled { "" } else if content is .Str(s) { s.clone() } else { pipecat.context.json_dumps(content, false) }
+    .Some(object([
+        ("type", .Str("tool_result")), ("call_id", field(m, "tool_call_id")), ("output", .Str(output)), ("status", .Str(if cancelled { "cancelled" } else { "ok" })),
+    ]))
+}
+
+/// The characters of an item that count toward the limit.
+priv fn item_chars(item: std.json.Value) -> u64 {
+    let n: u64 = 0
+    for key in ["text", "content", "arguments", "output"] {
+        match field(item, key) {
+            .Str(s) => n += pipecat.context.char_len(s),
+            .List { items: parts } => n += parts.len(),
+            .Object { keys, .. } => n += keys.len(),
+            _ => {},
+        }
+    }
+    n
+}
+
+/// The conversation as items of `create.history`, the most recent that fit. Messages without such a form are left out.
+/// Ports `_to_history`.
+priv fn OmnioAdapter.history(mut a: OmnioAdapter, messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    for m in messages {
+        if pipecat.context.is_specific(m) {
+            all.push(field(m, "message"))
+            continue
+        }
+        if pipecat.context.parse_async_message(m).is_some() { continue }
+        let t = pipecat.context.message_text(m)
+        match str_at(m, "role") ?? "" {
+            "user" => if !t.is_empty() { all.push(object([("type", .Str("user_input")), ("text", .Str(t))])) },
+            "assistant" => {
+                if !t.is_empty() { all.push(object([("type", .Str("agent_output")), ("text", .Str(t))])) }
+                for c in items(field(m, "tool_calls")) {
+                    let f = field(c, "function")
+                    all.push(object([("type", .Str("tool_call")), ("call_id", field(c, "id")), ("name", field(f, "name")), ("arguments", field(f, "arguments"))]))
+                }
+            },
+            "tool" => if tool_result_item(m) is .Some(item) { all.push(item) },
+            "system" | "developer" => if !t.is_empty() { all.push(object([("type", .Str("event")), ("source", .Str("system")), ("content", .Str(t))])) },
+            _ => {},
+        }
+    }
+    let from = all.len()
+    let chars: u64 = 0
+    while from > 0 {
+        chars += item_chars(all[from - 1])
+        if all.len() - from == MAX_HISTORY_ITEMS || chars > MAX_HISTORY_CHARS { break }
+        from -= 1
+    }
+    if from == 0 { return all }
+    let kept = all.slice(from, all.len())
+    let calls = [field(i, "call_id") for i in kept if pipecat.context.field_is(i, "type", "tool_call")]
+    kept.retain { i => !pipecat.context.field_is(i, "type", "tool_result") || calls.contains(field(i, "call_id")) }
+    if !std.mem.replace(mut a.warned_truncated, true) {
+        a.base.warnings.push("Context has ${all.len()} history items but Omnio accepts at most $MAX_HISTORY_ITEMS items and $MAX_HISTORY_CHARS characters; keeping the most recent ${kept.len()}.")
+    }
+    kept
+}

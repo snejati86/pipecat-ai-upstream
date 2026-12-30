@@ -1,0 +1,270 @@
+namespace pipecat.realtime_more
+
+/// The client alone, in a pipeline of its own, so that both can be played the same way.
+priv struct Bare { client: OpenClawClient, told: Vec<std.json.Value> = [], asked: std.Map<u64, str> = std.Map.new<u64, str>(), runs: Vec<u64> = [], steps: Vec<std.json.Value> = [] }
+
+priv fn event_text(e: OpenClawEvent) -> (str, str) {
+    match e.clone() {
+        .TextDelta { text } => ("text_delta", text), .Completed { text } => ("completed", text), .Cancelled { text } => ("cancelled", text), .Failed { text } => ("failed", text),
+    }
+}
+
+/// Ask what the steps want, and note what the client tells.
+priv fn Bare.go_on(mut b: Bare, mut ctx: pipecat.Ctx) {
+    for s in move std.mem.take(mut b.steps) {
+        let kind = at(s, 0).as_str() ?? ""
+        let run = if at(s, 1).as_u64() is .Some(n) { b.runs[n] } else { 0 }
+        let ticket = match kind {
+            "connect" => b.client.connect(mut ctx),
+            "send" => {
+                let r = b.client.start(at(s, 1).as_str() ?? "", if at(s, 2) is .Str(k) { .Some(k.clone()) } else { .None }, mut ctx)
+                b.runs.push(r)
+                r
+            },
+            "steer" => b.client.steer(run, at(s, 2).as_str() ?? "", mut ctx),
+            "abort" => b.client.abort(run, mut ctx),
+            _ => {
+                b.client.disconnect(mut ctx)
+                0
+            },
+        }
+        let _ = b.asked.insert(ticket, kind.clone())
+    }
+    for n in move b.client.take_news() {
+        match move n {
+            .Connected | .Disconnected => {},
+            .ConnectionError { message, permanent } => b.told.push(jl([jt("connection error"), jt(message), .Bool(permanent)])),
+            .Done { ticket, stopped } => {
+                let kind = b.asked.get(ticket) ?? ""
+                b.told.push(jl([jt(kind), jt(if kind != "abort" { "done" } else if stopped { "stopped" } else { "nothing to stop" })]))
+            },
+            .Failed { ticket, error } => b.told.push(jl([jt(b.asked.get(ticket) ?? ""), jt("failed"), jt(error.message), text_or_null(error.code)])),
+            .Run { run, run_id, event } => {
+                let (kind, t) = event_text(event)
+                b.told.push(jl([ju(place(b.runs, { r => r == run }) ?? 99), jt(run_id), jt(kind), jt(t)]))
+            },
+        }
+    }
+}
+
+impl pipecat.Processor for Bare {
+    fn name(b: Bare) -> str { "client" }
+    fn process(mut b: Bare, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) { ctx.push(move frame, dir) }
+    fn on_io(mut b: Bare, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        b.client.on_io(move event, mut ctx)
+        b.go_on(mut ctx)
+    }
+    fn on_timer(mut b: Bare, mut ctx: pipecat.Ctx) {
+        b.client.on_timer(mut ctx)
+        b.go_on(mut ctx)
+    }
+    fn deadline(b: Bare) -> Option<u64> { if b.steps.is_empty() { b.client.deadline() } else { .Some(0) } }
+}
+
+/// A stand-in for the Gateway, as `OpenClawWorld` of the recorder.
+priv struct Gateway<P> {
+    p: pipecat.Pipeline<P>,
+    /// What becomes of the connections to come.
+    connections: Vec<std.json.Value>,
+    how: std.json.Value = .Null,
+    op: Option<u64> = .None,
+    /// The ids the client made. The first is "#1".
+    ids: Vec<str> = [],
+    sent: Vec<std.json.Value> = [],
+}
+
+priv fn Gateway.new<P: pipecat.Stage>(move stage: P, c: std.json.Value) -> Gateway<P> {
+    let g = Gateway { p: pipecat.Pipeline.new(move stage), connections: items(field(c, "connections")) }
+    g.p.set_time(100_000_000_000, 1_700_000_000_000)
+    g
+}
+
+/// Names for the ids of a message, in the order they come.
+priv fn Gateway.renamed<P: pipecat.Stage>(mut g: Gateway<P>, v: std.json.Value) -> std.json.Value {
+    match v.clone() {
+        .Str(s) => {
+            if s.len() != 32 || std.text.find_byte_from(s, 0, { b => !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) }).is_some() { return v.clone() }
+            if place(g.ids, { x => x == s }).is_none() { g.ids.push(s.clone()) }
+            jt("#${(place(g.ids, { x => x == s }) ?? 0) + 1}")
+        },
+        .List { .. } => jl([g.renamed(x) for x in items(v)]),
+        .Object { keys, .. } => object([(k.clone(), g.renamed(field(v, k))) for k in keys.view_of()]),
+        _ => v.clone(),
+    }
+}
+
+priv fn Gateway.real<P: pipecat.Stage>(g: Gateway<P>, name: std.json.Value) -> std.json.Value {
+    let n = name.as_str() ?? ""
+    for i in 0..g.ids.len() { if "#${i + 1}" == n { return jt(g.ids[i]) } }
+    name.clone()
+}
+
+priv fn Gateway.give<P: pipecat.Stage>(mut g: Gateway<P>, message: std.json.Value) {
+    if g.op is .Some(op) { g.p.deliver(1, .WsText { op, text: message.encode() }) }
+}
+
+priv fn Gateway.reply<P: pipecat.Stage>(mut g: Gateway<P>, id: std.json.Value, ok: bool, key: str, v: std.json.Value) {
+    g.give(object([("type", jt("res")), ("id", id.clone()), ("ok", .Bool(ok)), (key.clone(), v.clone())]))
+}
+
+/// Answer the client's commands until there are none.
+priv fn Gateway.serve<P: pipecat.Stage>(mut g: Gateway<P>) {
+    g.p.advance(0)
+    while true {
+        let commands = g.p.take_io()
+        if commands.is_empty() { return }
+        for io in move commands {
+            match move io.command {
+                .WsConnect { op, url, .. } => {
+                    g.how = pull(mut g.connections, { _ => true }) ?? jt("ok")
+                    if str_at(g.how, "refuse") is .Some(why) {
+                        g.p.deliver(1, .Failed { op, message: why, why: .NotOpened })
+                        continue
+                    }
+                    g.sent.push(jl([jt("connect"), jt(url)]))
+                    g.op = .Some(op)
+                    g.p.deliver(1, .WsOpen { op, headers: [] })
+                    g.give(object([("type", jt("event")), ("event", jt("connect.challenge"))]))
+                },
+                .WsSendText { text: t, .. } => {
+                    let m = parse(t)
+                    let shown = g.renamed(m)
+                    g.sent.push(move shown)
+                    if !pipecat.context.field_is(m, "method", "connect") { continue }
+                    let (id, how) = (field(m, "id"), g.how.clone())
+                    let hello = object([("type", jt("hello-ok"))])
+                    if how == jt("ok") { g.reply(id, true, "payload", hello) }
+                    else if how == jt("no hello") { g.reply(jt("another"), true, "payload", hello) }
+                    else if how.get_view("payload").is_some() { g.reply(id, true, "payload", field(how, "payload")) }
+                    else if how.get_view("error").is_some() { g.reply(id, false, "error", field(how, "error")) }
+                },
+                .Close { op } => if g.op == .Some(op) {
+                    g.sent.push(jl([jt("close")]))
+                    g.op = .None
+                },
+                _ => g.sent.push(jt("another command")),
+            }
+        }
+        g.p.advance(0)
+    }
+}
+
+/// Play a step of the Gateway's, or of the pipeline's clock and frames. False for another.
+priv fn Gateway.play<P: pipecat.Stage>(mut g: Gateway<P>, s: std.json.Value) -> bool {
+    match at(s, 0).as_str() ?? "" {
+        "answer" => g.reply(g.real(at(s, 1)), true, "payload", at(s, 2)),
+        "refuse" => g.reply(g.real(at(s, 1)), false, "error", at(s, 2)),
+        "chat" => g.give(object([
+            ("type", jt("event")), ("event", jt("chat")), ("payload", merged(object([("runId", g.real(at(s, 1))), ("state", at(s, 2))]), at(s, 3))),
+        ])),
+        "raw" => if g.op is .Some(op) { g.p.deliver(1, .WsText { op, text: at(s, 1).as_str() ?? "" }) },
+        "close" => if g.op.take() is .Some(op) { g.p.deliver(1, .WsClosed { op, code: at(s, 1).as_u64() ?? 0, reason: at(s, 2).as_str() ?? "" }) },
+        "wait" => {
+            // A connection opened on the way is answered then.
+            for _ in 0..(at(s, 1).as_u64() ?? 0) / 10 {
+                g.p.advance(10_000_000)
+                g.serve()
+            }
+        },
+        "interrupt" => g.p.send_kind(.Interruption(pipecat.InterruptionFrame {})),
+        "end" => g.p.send_kind(.End(pipecat.EndFrame {})),
+        "cancel" => g.p.send_kind(.Cancel(pipecat.CancelFrame {})),
+        "text" => g.p.send_kind(.Text(pipecat.TextFrame { text: "a" })),
+        _ => return false,
+    }
+    true
+}
+
+priv fn Gateway.compare<P: pipecat.Stage>(mut g: Gateway<P>, c: std.json.Value, i: u64, step: std.json.Value, told: Vec<std.json.Value>) -> str {
+    let frames = [describe(f, "down") for f in g.p.take_down()]
+    frames.append_move([describe(f, "up") for f in g.p.take_up()])
+    let shown = [g.renamed(t) for t in told]
+    let got = jl([jl(std.mem.take(mut g.sent)), jl(move shown), jl(move frames)])
+    let want = at(field(c, "want"), i)
+    if pipecat.openai_realtime.same(got, want) { return "" }
+    "${str_at(c, "name") ?? ""}, step $i ${step.encode()}\n got  ${got.encode()}\n want ${want.encode()}"
+}
+
+priv fn options_of(c: std.json.Value) -> OpenClawOptions {
+    let o = field(c, "options")
+    let options = OpenClawOptions { token: str_at(o, "token"), password: str_at(o, "password"), jitter: .Some(0.0) }
+    if str_at(o, "url") is .Some(url) { options.url = url }
+    if str_at(o, "session_key") is .Some(key) { options.session_key = key }
+    if str_at(o, "role") is .Some(role) { options.role = role }
+    if !items(field(o, "scopes")).is_empty() { options.scopes = [s.as_str() ?? "" for s in items(field(o, "scopes"))] }
+    options.run_timeout = field(o, "run_timeout").as_f64() ?? options.run_timeout
+    options.request_timeout = field(o, "request_timeout").as_f64() ?? options.request_timeout
+    options.connect_timeout = field(o, "connect_timeout").as_f64() ?? options.connect_timeout
+    options.reconnect_on_error = field(o, "reconnect_on_error").as_bool() ?? true
+    options
+}
+
+priv fn said(f: OpenClawFrame) -> std.json.Value {
+    match f {
+        .Started { run_id } => jl([jt("started"), jt(run_id)]),
+        .Text { text: t, run_id } => jl([jt("text"), jt(run_id), jt(t)]),
+        .End { run_id, status, text: t } => jl([jt("end"), jt(run_id), jt(match status { .Completed => "completed", .Cancelled => "cancelled", .Failed => "failed" }), jt(t)]),
+    }
+}
+
+priv fn replay_service(c: std.json.Value) -> str {
+    let g = Gateway.new(pipecat.Node.new(OpenClawGatewayService.new("OpenClawGatewayService", options_of(c))), c)
+    g.p.setup(pipecat.Setup {})
+    g.serve()
+    let _ = g.play(jl([jt("wait"), ju(field(c, "setup_ms").as_u64() ?? 0)]))
+    g.p.send_kind(.Start(pipecat.StartFrame {}))
+    g.serve()
+    let steps: Vec<std.json.Value> = [jt("setup")]
+    steps.append_move(items(field(c, "script")))
+    for i in 0..steps.len() {
+        let s = steps[i]
+        if i > 0 && !g.play(s) {
+            let t = at(s, 1).as_str() ?? ""
+            match at(s, 0).as_str() ?? "" {
+                "send" => g.p.stage.inner.send(t, if at(s, 2) is .Str(k) { .Some(k.clone()) } else { .None }),
+                "steer" => g.p.stage.inner.steer(t),
+                _ => g.p.stage.inner.abort(),
+            }
+        }
+        g.serve()
+        let d = g.compare(c, i, s, [said(f) for f in g.p.stage.inner.take_output()])
+        if !d.is_empty() { return d }
+    }
+    ""
+}
+
+priv fn replay_client(c: std.json.Value) -> str {
+    let g = Gateway.new(pipecat.Node.new(Bare { client: OpenClawClient.new(options_of(c)) }), c)
+    let steps = items(field(c, "script"))
+    for i in 0..steps.len() {
+        if !g.play(steps[i]) { g.p.stage.inner.steps.push(steps[i].clone()) }
+        g.serve()
+        let d = g.compare(c, i, steps[i], std.mem.take(mut g.p.stage.inner.told))
+        if !d.is_empty() { return d }
+    }
+    ""
+}
+
+test "the openclaw client and service match upstream step by step" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for c in items(std.json.Value.parse(std.sys.Fs.read_text("testdata/realtime_more/openclaw.json")?)?) {
+            let d = if field(c, "client").is_null() { replay_service(c) } else { replay_client(c) }
+            if !d.is_empty() {
+                std.sys.Stdio.eprintln(d)
+                wrong.push(str_at(c, "name") ?? "")
+            }
+        }
+        std.test.assert_eq_str("cases that differ", std.text.join(wrong, ", "), "")
+    }
+}
+
+test "a run's events fold into one answer" {
+    let piece = OpenClawEvent.TextDelta { text: " one " }
+    assert collect_openclaw_result([piece.clone(), .Completed { text: "the answer" }]) == OpenClawResult { summary: "the answer" }
+    assert collect_openclaw_result([piece.clone(), .TextDelta { text: "two " }, .Completed { text: "" }, piece.clone()]) == OpenClawResult { summary: "one two" }
+    assert collect_openclaw_result([piece.clone(), .Cancelled { text: "" }]) == OpenClawResult { summary: "The agent run was cancelled.", status: .Cancelled }
+    assert collect_openclaw_result([.Failed { text: "" }]) == OpenClawResult { summary: "The agent run failed.", status: .Failed }
+    assert collect_openclaw_result([.Failed { text: "why" }]) == OpenClawResult { summary: "why", status: .Failed }
+    assert collect_openclaw_result([piece.clone()]) == OpenClawResult { summary: "The agent run ended without a final response." }
+}

@@ -1,0 +1,252 @@
+/// The OpenClaw Gateway in a pipeline. Ports `services/openclaw/gateway.py` and `frames.py`.
+namespace pipecat.realtime_more
+
+/// What the Gateway says of a run. Ports the frames of `frames.py` that go downstream.
+@derive(Eq, Show) pub enum OpenClawFrame {
+    /// The Gateway accepted a run. Any number of `Text`s follow, and one `End`.
+    Started { run_id: str },
+    /// A piece of the answer, as the agent produced it.
+    Text { text: str, run_id: str },
+    /// The run ended. `text` is the whole answer, or why there is none; empty if the run was stopped without a word.
+    End { run_id: str, status: OpenClawRunStatus, text: str },
+}
+
+/// Something the application wants of the agent.
+priv enum Wish { Send { message: str, session_key: Option<str> }, Steer { message: str } }
+
+/// What comes once the run in flight has been stopped.
+priv enum After { Send { message: str, session_key: Option<str> }, End { frame: pipecat.Frame, dir: pipecat.Direction } }
+
+/// What the service waits for. Until then it keeps its frames, and its wishes.
+priv enum Work {
+    Connecting,
+    Stopping { run: Option<u64>, then: After },
+    Starting,
+    Steering,
+}
+
+/// Starts, steers and stops runs of an OpenClaw agent, and tells what they say.
+///
+/// Call `send`, `steer` and `abort`, and read `take_output`. A processor that wraps this one can do both inside its own
+/// `process`, `on_io` and `on_timer`. A run is no spoken turn: it can take minutes and answers in prose. What that should
+/// sound like is up to the wrapper, so nothing here reads or writes conversational frames.
+///
+/// A session runs one turn at a time, so a `send` while a run is live stops that run first.
+pub struct OpenClawGatewayService {
+    pub client: OpenClawClient,
+    priv name: str,
+    priv wishes: Vec<Wish> = [],
+    priv aborts: u64 = 0,
+    /// What is waited for, and the ticket of the client's that ends the wait.
+    priv work: Option<(u64, Work)> = .None,
+    /// Aborts nothing waits for.
+    priv aborting: std.Set<u64> = std.Set.new<u64>(),
+    /// The run that can be steered and stopped.
+    priv run: Option<u64> = .None,
+    /// The run whose events are passed on.
+    priv streaming: Option<u64> = .None,
+    /// The last run's `End` was given.
+    priv run_ended: bool = true,
+    priv connected: bool = false,
+    priv output: Vec<OpenClawFrame> = [],
+    priv warnings: Vec<str> = [],
+}
+
+/// `name` names the service in messages.
+pub fn OpenClawGatewayService.new(name: str, move options: OpenClawOptions) -> OpenClawGatewayService {
+    OpenClawGatewayService { client: OpenClawClient.new(move options), name: name.clone() }
+}
+
+/// Start a run with a message, which the agent gets as it is, in this session or in the client's own. Like the next two, it
+/// takes effect when the pipeline next runs timers. Ports `OpenClawSendFrame`.
+pub fn OpenClawGatewayService.send(mut s: OpenClawGatewayService, message: str, session_key: Option<str>) {
+    s.wishes.push(.Send { message: message.clone(), session_key: session_key.clone() })
+}
+
+/// Redirect the run in flight onto a follow-up. The output goes on as the same run's. Ports `OpenClawSteerFrame`.
+pub fn OpenClawGatewayService.steer(mut s: OpenClawGatewayService, message: str) { s.wishes.push(.Steer { message: message.clone() }) }
+
+/// Stop the run in flight, ahead of anything sent before. Its `End` comes from the Gateway. Ports `OpenClawAbortFrame`.
+pub fn OpenClawGatewayService.abort(mut s: OpenClawGatewayService) { s.aborts += 1 }
+
+/// What the Gateway said since the last time, in order.
+pub fn OpenClawGatewayService.take_output(mut s: OpenClawGatewayService) -> Vec<OpenClawFrame> { std.mem.take(mut s.output) }
+
+/// What the application should know, for its log, since the last time.
+pub fn OpenClawGatewayService.take_warnings(mut s: OpenClawGatewayService) -> Vec<str> { std.mem.take(mut s.warnings) }
+
+priv fn OpenClawGatewayService.report(s: OpenClawGatewayService, message: str, error: OpenClawError, mut ctx: pipecat.Ctx) {
+    ctx.push_error("${s.name} $message: ${error.message}", error.category)
+}
+
+/// Do what can be done now, and hold later frames while something is waited for.
+priv fn OpenClawGatewayService.go_on(mut s: OpenClawGatewayService, mut ctx: pipecat.Ctx) {
+    s.take_news(mut ctx)
+    while s.work.is_none() && !s.wishes.is_empty() {
+        let .Some(wish) = pull(mut s.wishes, { _ => true }) else { break }
+        match move wish {
+            .Send { message, session_key } => s.stop_run(.Send { message, session_key }, mut ctx),
+            .Steer { message } => if s.run is .Some(run) {
+                let ticket = s.client.steer(run, message, mut ctx)
+                s.wait(ticket, .Steering, mut ctx)
+            } else { s.warnings.push("${s.name} ignoring a steer with no run in flight") },
+        }
+        s.take_news(mut ctx)
+    }
+}
+
+priv fn OpenClawGatewayService.wait(mut s: OpenClawGatewayService, ticket: u64, move work: Work, mut ctx: pipecat.Ctx) {
+    s.work = .Some((ticket, move work))
+    ctx.hold_frames()
+}
+
+/// Stop the run in flight, then go on with `then`. Ports `_stop_run`.
+priv fn OpenClawGatewayService.stop_run(mut s: OpenClawGatewayService, move then: After, mut ctx: pipecat.Ctx) {
+    let .Some(run) = s.run.take() else { return s.stopped(.None, move then, mut ctx) }
+    let ticket = s.client.abort(run, mut ctx)
+    s.wait(ticket, .Stopping { run: .Some(run), then: move then }, mut ctx)
+}
+
+/// The run was stopped, or could not be: its events are passed on no more.
+priv fn OpenClawGatewayService.stopped(mut s: OpenClawGatewayService, run: Option<u64>, move then: After, mut ctx: pipecat.Ctx) {
+    if s.streaming.take() is .Some(r) { s.client.forget(r) }
+    let cut: Option<str> = if run is .Some(r) && !std.mem.replace(mut s.run_ended, true) { s.client.run_id(r) } else { .None }
+    match move then {
+        .Send { message, session_key } => {
+            if cut is .Some(run_id) { s.output.push(.End { run_id, status: .Cancelled, text: "" }) }
+            let ticket = s.client.start(message, session_key, mut ctx)
+            s.wait(ticket, .Starting, mut ctx)
+        },
+        .End { frame, dir } => {
+            // A pipeline that ends has nowhere to report the run to.
+            s.shut(mut ctx)
+            ctx.push(move frame, dir)
+        },
+    }
+}
+
+priv fn OpenClawGatewayService.shut(mut s: OpenClawGatewayService, mut ctx: pipecat.Ctx) {
+    s.run = .None
+    s.streaming = .None
+    s.wishes = []
+    s.client.disconnect(mut ctx)
+    let _ = s.client.take_news()
+}
+
+/// Act on what the client tells.
+priv fn OpenClawGatewayService.take_news(mut s: OpenClawGatewayService, mut ctx: pipecat.Ctx) {
+    while true {
+        let news = s.client.take_news()
+        if news.is_empty() { return }
+        for n in move news {
+            match move n {
+                .Connected | .Disconnected => {},
+                .ConnectionError { message, permanent } => if permanent { ctx.push_permanent_error(message, .Unknown) } else { ctx.push_error(message, .Unknown) },
+                .Done { ticket, .. } => s.settle(ticket, .None, mut ctx),
+                .Failed { ticket, error } => s.settle(ticket, .Some(error), mut ctx),
+                .Run { run, run_id, event } => if s.streaming == .Some(run) { s.pass_on(run_id, move event, mut ctx) },
+            }
+        }
+    }
+}
+
+/// Something asked of the client is done, or failed.
+priv fn OpenClawGatewayService.settle(mut s: OpenClawGatewayService, ticket: u64, error: Option<OpenClawError>, mut ctx: pipecat.Ctx) {
+    if s.aborting.remove(ticket) {
+        if error is .Some(e) { s.report("could not abort the OpenClaw run", e, mut ctx) }
+        return
+    }
+    if !(s.work is .Some((waited, _)) && waited == ticket) { return }
+    let .Some((_, work)) = s.work.take() else { return }
+    ctx.release_frames()
+    match move work {
+        .Connecting => if error is .Some(e) { s.report("could not reach the OpenClaw Gateway", e, mut ctx) },
+        // A run that could not be stopped is let go of all the same.
+        .Stopping { run, then } => s.stopped(run, move then, mut ctx),
+        .Starting => {
+            if error is .Some(e) { return s.report("could not start an OpenClaw run", e, mut ctx) }
+            s.run = .Some(ticket)
+            s.streaming = .Some(ticket)
+            s.run_ended = false
+            s.output.push(.Started { run_id: s.client.run_id(ticket) ?? "" })
+        },
+        .Steering => if error is .Some(e) { s.report("could not steer the OpenClaw run", e, mut ctx) },
+    }
+}
+
+priv fn OpenClawGatewayService.pass_on(mut s: OpenClawGatewayService, run_id: str, move event: OpenClawEvent, mut ctx: pipecat.Ctx) {
+    let (status, text): (OpenClawRunStatus, str) = match move event {
+        .TextDelta { text } => return s.output.push(.Text { text, run_id: run_id.clone() }),
+        .Completed { text } => (.Completed, text),
+        .Cancelled { text } => (.Cancelled, text),
+        .Failed { text } => (.Failed, text),
+    }
+    // A run that ended can't be steered: that would start one that nobody follows.
+    s.run = .None
+    s.streaming = .None
+    s.run_ended = true
+    s.output.push(.End { run_id: run_id.clone(), status, text: text.clone() })
+    // The pipeline has to know, too, that the Gateway gave up.
+    if status == .Failed { ctx.push_error("${s.name} OpenClaw run failed: $text", .Unknown) }
+}
+
+/// Connect before the pipeline starts. A Gateway that can't be reached is reported, and tried again for the next run.
+priv fn OpenClawGatewayService.open(mut s: OpenClawGatewayService, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut s.connected, true) { return }
+    let ticket = s.client.connect(mut ctx)
+    s.wait(ticket, .Connecting, mut ctx)
+    s.go_on(mut ctx)
+}
+
+impl pipecat.Processor for OpenClawGatewayService {
+    fn name(s: OpenClawGatewayService) -> str { s.name.clone() }
+
+    fn setup(mut s: OpenClawGatewayService, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { s.open(mut ctx) }
+
+    fn process(mut s: OpenClawGatewayService, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(_) => {
+                ctx.push(move frame, dir)
+                return s.open(mut ctx)
+            },
+            .End(_) => return s.stop_run(.End { frame: move frame, dir }, mut ctx),
+            .Cancel(_) => {
+                // The Gateway need not confirm that it stopped the run.
+                if s.run is .Some(run) { let _ = s.client.abort(run, mut ctx) }
+                if s.work.take().is_some() { ctx.release_frames() }
+                s.shut(mut ctx)
+            },
+            .Interruption(_) => s.interrupt(mut ctx),
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+
+    fn on_io(mut s: OpenClawGatewayService, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        s.client.on_io(move event, mut ctx)
+        s.go_on(mut ctx)
+    }
+
+    fn on_timer(mut s: OpenClawGatewayService, mut ctx: pipecat.Ctx) {
+        s.client.on_timer(mut ctx)
+        s.take_news(mut ctx)
+        for _ in 0..std.mem.take(mut s.aborts) {
+            if s.run is .Some(run) { let _ = s.aborting.insert(s.client.abort(run, mut ctx)) }
+        }
+        s.go_on(mut ctx)
+    }
+
+    fn deadline(s: OpenClawGatewayService) -> Option<u64> {
+        if s.aborts > 0 || s.work.is_none() && !s.wishes.is_empty() { return .Some(0) }
+        s.client.deadline()
+    }
+}
+
+/// An interruption drops what waits, and gives up what is in progress. A run that streams goes on.
+priv fn OpenClawGatewayService.interrupt(mut s: OpenClawGatewayService, mut ctx: pipecat.Ctx) {
+    s.wishes = []
+    if s.work is .None || s.work is .Some((_, .Connecting)) || s.work is .Some((_, .Stopping { then: .End { .. }, .. })) { return }
+    let .Some((ticket, _)) = s.work.take() else { return }
+    s.client.cancel(ticket, mut ctx)
+    ctx.release_frames()
+}

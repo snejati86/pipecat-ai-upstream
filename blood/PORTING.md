@@ -86,6 +86,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Functions the model calls | A `pipecat.llm.ToolHandler`, given to any LLM service; `register_function` with `FunctionOptions` |
 | A speech-to-speech provider with OpenAI's protocol | `RealtimeDialect` for `pipecat.openai_realtime.RealtimeLLMService`: only `label` and `endpoint` have no default |
 | One with a protocol of its own | `pipecat.openai_realtime.RealtimeBase` (connection, prompt, settings, functions, metrics), or `pipecat.llm.Output` and `Calls` by themselves, as `pipecat.gemini_live` does. Ask `Output.watch_calls` and `take_call_news` for the calls to report |
+| An LLM that hears the user but answers over HTTP | `pipecat.realtime_more.NvidiaOmniLLMService` is one |
 | A provider that keeps the conversation itself | `pipecat.context.RealtimeContextSync` with a `SyncTarget`: seeds the session, and makes edits, results and cancellations there. `SyncOptions` says what the provider can do |
 | A WebSocket for any service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals |
 | Contexts and tools in a provider's format | `pipecat.context`: `LLMAdapter`, `OpenAIAdapter`, `provider_tools`, `tool_to_json`, `FileCache` |

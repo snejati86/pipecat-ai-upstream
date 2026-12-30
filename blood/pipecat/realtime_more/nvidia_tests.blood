@@ -1,0 +1,261 @@
+namespace pipecat.realtime_more
+
+/// The service, and the inferences an application runs beside it.
+priv struct Served {
+    service: NvidiaOmniLLMService<pipecat.openai_realtime.Scripted>,
+    wanted: Vec<(pipecat.LLMContext, OmniInferenceOptions)> = [],
+    inferences: Vec<OmniInference> = [],
+    told: Vec<std.json.Value> = [],
+}
+
+/// Note what comes of inference `i`, and forget it once it is over.
+priv fn Served.note(mut s: Served, i: u64, move p: OmniInferenceProgress) {
+    let over = !(p is .Pending { .. })
+    match move p {
+        .Pending { text: t, reasoning } => {
+            if !reasoning.is_empty() { s.told.push(jl([jt("reasoning"), jt(reasoning)])) }
+            if !t.is_empty() { s.told.push(jl([jt("text"), jt(t)])) }
+        },
+        .Done { result: r } => s.told.push(jl([jt("result"), jt(r.text), jt(r.reasoning), jt(r.finish_reason)])),
+        .Failed { failure } => s.told.push(jl([jt("failed"), jt(failure.message)])),
+    }
+    if over { let _: Option<OmniInference> = try s.inferences.remove(i) }
+}
+
+impl pipecat.Processor for Served {
+    fn name(s: Served) -> str { "NvidiaOmniLLMService" }
+    fn setup(mut s: Served, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { s.service.setup(setup, mut ctx) }
+    fn process(mut s: Served, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) { s.service.process(move frame, dir, mut ctx) }
+    fn on_io(mut s: Served, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if place(s.inferences, { x => x.op() == event.op() && x.op() != 0 }) is .Some(i) {
+            let p = s.inferences[i].on_event(move event, mut ctx)
+            return s.note(i, move p)
+        }
+        s.service.on_io(move event, mut ctx)
+    }
+    fn on_timer(mut s: Served, mut ctx: pipecat.Ctx) {
+        for (context, options) in move std.mem.take(mut s.wanted) {
+            let i = s.service.start_multimodal_inference(context, options, mut ctx) catch { e => {
+                s.told.push(jl([jt("failed"), jt(e.text())]))
+                continue
+            } }
+            s.inferences.push(move i)
+        }
+        s.service.on_timer(mut ctx)
+    }
+    fn deadline(s: Served) -> Option<u64> {
+        if !s.wanted.is_empty() { return .Some(0) }
+        s.service.deadline()
+    }
+}
+
+priv struct OmniReplay { w: World<pipecat.Node<Served>>, ops: Vec<u64> = [], opened: std.Set<u64> = std.Set.new<u64>(), reply: str = "" }
+
+priv fn describe_omni(f: pipecat.Frame, way: str) -> std.json.Value {
+    match f.kind {
+        .LLMThoughtText(v) => jl([jt(way), jt("LLMThoughtTextFrame"), jt(v.text)]),
+        .Metrics(v) => {
+            let .Ttfat { ttfat, ttfb, thinking_time } = v.data[0].value else { return describe(f, way) }
+            jl([jt(way), jt("MetricsFrame"), jl([jt("TTFAT"), pipecat.openai_realtime.rounded(ttfat), pipecat.openai_realtime.rounded(ttfb), pipecat.openai_realtime.rounded(thinking_time)])])
+        },
+        _ => describe(f, way),
+    }
+}
+
+/// A request's body, with the WAV data in it as its header and its runs of equal bytes.
+priv fn shown_wavs(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, .. } => object([(k.clone(), shown_wavs(field(v, k))) for k in keys.view_of()]),
+        .List { .. } => jl([shown_wavs(x) for x in items(v)]),
+        .Str(s) => {
+            if s == "Listen to the user's speech in the attached audio. First write exactly what the user said inside <transcript>...</transcript>, then write your spoken reply inside <response>...</response>." { return jt("<instruction>") }
+            if !s.starts_with("data:audio/wav;base64,UklGR") { return v.clone() }
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(s[22..].clone()).view_of(), .Standard) ?? []
+            let runs: Vec<str> = []
+            let i: u64 = 44
+            while i < data.len() {
+                let start = i
+                while i < data.len() && data[i] == data[start] { i += 1 }
+                runs.push("${i - start}x${data[start]}")
+            }
+            jt("${std.enc.hex_str(data[..44])} ${std.text.join(runs, " ")}")
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn OmniReplay.take(mut r: OmniReplay) -> std.json.Value {
+    let sent: Vec<std.json.Value> = []
+    r.w.p.advance(0)
+    let told = std.mem.take(mut r.w.p.stage.inner.told)
+    for io in move r.w.p.take_io() {
+        if move io.command is .Http { op, request } {
+            r.ops.push(op)
+            sent.push(jl([jt("post"), jt(request.url), shown_wavs(parse(std.text.from_utf8_lossy(request.body.view_of())))]))
+        }
+    }
+    told.append_move(move sent)
+    let frames: Vec<std.json.Value> = []
+    for f in move r.w.p.take_down() {
+        pipecat.openai_realtime.aggregate(mut r.w.context, mut r.w.edits, f.kind)
+        if f.kind is .LLMText(t) { r.reply.push(t.text) }
+        if f.kind is .LLMFullResponseEnd(_) && !r.reply.is_empty() { r.w.context.messages.push(pipecat.context.text_message("assistant", std.mem.take(mut r.reply))) }
+        frames.push(describe_omni(f, "down"))
+    }
+    let usable = r.w.p.stage.inner.service.llm.is_usable()
+    for f in move r.w.p.take_up() {
+        frames.push(match f.kind {
+            // Upstream's record holds the state of the service, which an earlier error can have changed.
+            .Error(v) => jl([jt("up"), jt("ErrorFrame"), jt(v.error), jt(category_name(v.category ?? .Unknown)), .Bool(usable)]),
+            _ => describe_omni(f, "up"),
+        })
+    }
+    parse(std.text.replace(jl([jl(move told), jl(move frames)]).encode(), "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "<model>"))
+}
+
+/// Send a piece of the answer to request `n`.
+priv fn OmniReplay.feed(mut r: OmniReplay, n: u64, data: str) {
+    if n >= r.ops.len() { return }
+    let op = r.ops[n]
+    if r.opened.insert(op) { r.w.p.deliver(1, .HttpHead { op, status: 200, headers: [pipecat.Header { name: "content-type", value: "text/event-stream" }] }) }
+    r.w.p.deliver(1, .HttpChunk { op, data: std.bytes.of_str(data) })
+}
+
+priv fn OmniReplay.play(mut r: OmniReplay, step: std.json.Value) {
+    let n = at(step, 1).as_u64() ?? 0
+    let x = at(step, 2)
+    match at(step, 0).as_str() ?? "" {
+        "data" => r.feed(n, "data: ${object([("choices", jl([object([("index", ju(0)), ("delta", x)])]))]).encode()}\n\n"),
+        "event" => r.feed(n, "data: ${x.encode()}\n\n"),
+        "raw data" => r.feed(n, x.as_str() ?? ""),
+        "done" => r.feed(n, "data: [DONE]\n\n"),
+        "refuse" => if n < r.ops.len() && r.opened.insert(r.ops[n]) {
+            r.w.p.deliver(1, .HttpHead { op: r.ops[n], status: x.as_u64() ?? 0, headers: [] })
+            r.w.p.deliver(1, .HttpChunk { op: r.ops[n], data: std.bytes.of_str(at(step, 3).encode()) })
+            r.w.p.deliver(1, .HttpDone { op: r.ops[n] })
+        },
+        "cut" => if n < r.ops.len() { r.w.p.deliver(1, .Failed { op: r.ops[n], message: "reset", why: if r.opened.contains(r.ops[n]) { .Dropped } else { .NotOpened } }) },
+        "silence" => r.w.p.advance(120_000_000_000),
+        "infer" => {
+            let o = at(step, 1)
+            r.w.p.stage.inner.wanted.push((r.w.context.clone(), OmniInferenceOptions {
+                max_tokens: field(o, "max_tokens").as_u64(), reasoning_budget: field(o, "reasoning_budget").as_u64(), temperature: field(o, "temperature").as_f64(),
+                stream: field(o, "stream").as_bool() ?? false,
+            }))
+        },
+        _ => { let _ = r.w.play(step) },
+    }
+}
+
+priv fn omni_service(options: std.json.Value, settings: std.json.Value) -> NvidiaOmniLLMService<pipecat.openai_realtime.Scripted> fails { pipecat.llm_providers.ConfigError } {
+    let own = NvidiaOmniOptions { api_key: "k", audio_input: field(options, "audio_input").as_bool() ?? true }
+    NvidiaOmniLLMService.new(own, pipecat.llm.LLMSettings.from_json(settings), pipecat.openai_realtime.Scripted {}, pipecat.llm.ServiceOptions { name: "NvidiaOmniLLMService" })?
+}
+
+test "nvidia's omni service matches upstream step by step" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for c in items(std.json.Value.parse(std.sys.Fs.read_text("testdata/realtime_more/nvidia.json")?)?) {
+            let service = omni_service(field(c, "options"), field(c, "settings"))?
+            for name in ["quick", "nothing", "slow"] { service.llm.register_function(name, pipecat.llm.FunctionOptions {})? }
+            let r = OmniReplay { w: World.new(pipecat.Node.new(Served { service: move service }), c) }
+            let steps: Vec<std.json.Value> = [.Null]
+            steps.append_move(items(field(c, "script")))
+            for i in 0..steps.len() {
+                if i > 0 { r.play(steps[i]) }
+                let got = r.take()
+                let d = difference(c, i, steps[i], got, at(field(c, "want"), i))
+                if d.is_empty() { continue }
+                std.sys.Stdio.eprintln(d)
+                wrong.push(str_at(c, "name") ?? "")
+                break
+            }
+        }
+        std.test.assert_eq_str("cases that differ", std.text.join(wrong, ", "), "")
+    }
+}
+
+// What the recordings don't hold
+
+priv fn pair_with<S: pipecat.Stage>(move service: S) -> pipecat.aggregators.Pair<pipecat.aggregators.Ears, pipecat.turns.ScriptedAnalyzer, pipecat.turns.NoTurnClassifier, S> fails { pipecat.context.ConfigError } {
+    let pair = pipecat.aggregators.LLMContextAggregatorPair.new(
+        pipecat.LLMContext {}, pipecat.aggregators.quick_params(), pipecat.aggregators.LLMAssistantAggregatorParams {}, pipecat.aggregators.PairOptions {},
+        pipecat.aggregators.VadSource.None, pipecat.aggregators.scripted_analyzer, pipecat.turns.NoTurnClassifier {},
+    )?
+    pair.around(move service)
+}
+
+/// The node, the op and the messages of each request sent.
+priv fn requests_in(move all: Vec<pipecat.IoRequest>) -> Vec<(u64, u64, std.json.Value)> {
+    let out: Vec<(u64, u64, std.json.Value)> = []
+    for io in move all {
+        let node = io.node
+        if move io.command is .Http { op, request } { out.push((node, op, field(parse(std.text.from_utf8_lossy(request.body.view_of())), "messages"))) }
+    }
+    out
+}
+
+test "spoken turns are answered with the conversation so far, between real aggregators" {
+    let p = pipecat.Pipeline.new(pair_with(pipecat.Node.new(omni_service(.Null, .Null)?))?)
+    p.set_time(100_000_000_000, 1_700_000_000_000)
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let asked: Vec<std.json.Value> = []
+    for (said, reply) in [("Where is the tower?", "In Paris."), ("How tall is it?", "Tall.")] {
+        for kind in [
+            pipecat.FrameKind.VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame {}),
+            .InputAudioRaw(pipecat.InputAudioRawFrame { audio: pipecat.openai_realtime.silence(32000), sample_rate: 16000, num_channels: 1 }),
+            .VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame {}),
+        ] { p.send_kind(kind.clone()) }
+        for _ in 0..10 { p.advance(100_000_000) }
+        let requests = requests_in(p.take_io())
+        assert requests.len() == 1
+        let (node, op, messages) = requests[0].clone()
+        asked.push(move messages)
+        p.deliver(node, .HttpHead { op, status: 200, headers: [] })
+        for piece in ["<transcript>$said</transcript>", "<response>$reply</response>"] {
+            let event = object([("choices", list([object([("delta", object([("content", text(piece))]))])]))])
+            p.deliver(node, .HttpChunk { op, data: std.bytes.of_str("data: ${event.encode()}\n\n") })
+        }
+        p.deliver(node, .HttpChunk { op, data: std.bytes.of_str("data: [DONE]\n\n") })
+        for _ in 0..10 { p.advance(100_000_000) }
+        // The context with the transcript needs no answer of its own.
+        assert requests_in(p.take_io()).is_empty()
+    }
+    assert items(asked[0]).len() == 1
+    let second = items(asked[1])
+    assert second.len() == 3
+    assert second[0] == pipecat.context.text_message("user", "Where is the tower?") && second[1] == pipecat.context.text_message("assistant", "In Paris.")
+    let told = [m.encode() for m in p.stage.context().messages]
+    assert told == [m.encode() for m in [pipecat.context.text_message("user", "Where is the tower?"), pipecat.context.text_message("assistant", "In Paris."), pipecat.context.text_message("user", "How tall is it?"), pipecat.context.text_message("assistant", "Tall.")]]
+}
+
+test "a turn knows whether it holds speech, and a first context is history" {
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("assistant", "How can I help?")] }
+    let service = NvidiaOmniLLMService.new(
+        NvidiaOmniOptions { base_url: "http://localhost:8000/v1", context: .Some(context.clone()) }, pipecat.llm.LLMSettings.from_json(.Null), pipecat.llm.NoTools {}, pipecat.llm.ServiceOptions {},
+    )?
+    // A local deployment needs no key.
+    assert service.take_warnings().is_empty()
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    assert !p.stage.inner.current_turn_has_user_audio()
+    p.send_kind(.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {}))
+    p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: pipecat.openai_realtime.silence(32000), sample_rate: 16000, num_channels: 1 }))
+    p.send_kind(.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {}))
+    assert p.stage.inner.current_turn_has_user_audio()
+    let requests = requests_in(p.take_io())
+    // The context given at first is the history.
+    assert requests.len() == 1 && items(requests[0].2)[0] == context.messages[0]
+    let cloud = NvidiaOmniLLMService.new(NvidiaOmniOptions {}, pipecat.llm.LLMSettings.from_json(.Null), pipecat.llm.NoTools {}, pipecat.llm.ServiceOptions {})?
+    assert cloud.take_warnings().len() == 1
+}
+
+test "a one-shot inference leaves the turn's audio out" {
+    let service = omni_service(.Null, .Null)?
+    service.llm.dialect.turn_parts = [object([("type", text("text")), ("text", text("speech"))])]
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", "sum up")] }
+    let request = service.llm.inference_request(context, pipecat.llm.InferenceOptions { max_tokens: .Some(5) })?
+    let body = parse(std.text.from_utf8_lossy(request.body.view_of()))
+    assert items(field(body, "messages")).len() == 1
+    assert field(body, "max_completion_tokens").as_u64() == .Some(5) && field(body, "max_tokens").is_null()
+}
