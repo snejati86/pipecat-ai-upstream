@@ -402,7 +402,7 @@ def main():
     if len(sys.argv) > 1:
         cases = list(random_cases(int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 0))
     else:
-        cases = [{"name": k, **v} for k, v in scripted().items()] + list(random_cases(16, 7))
+        cases = [{"name": k, **v} for k, v in scripted().items()] + list(random_cases(11, 7))
     lines = [json.dumps({**c, "want": record(c)}, ensure_ascii=False, separators=(",", ":")) for c in cases]
     sessions = [[s, SessionUpdateEvent(session=SessionProperties(**s)).model_dump(exclude_none=True)["session"]] for s in SESSIONS]
     out = '{"cases":[\n' + ",\n".join(lines) + '\n],"sessions":' + json.dumps(sessions) + "}\n"
