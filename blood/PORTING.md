@@ -79,6 +79,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Cutting streamed text into sentences | `pipecat.text`: `SimpleTextAggregator`, `SkipTagsAggregator`, `PatternPairAggregator`, `match_endofsentence` |
 | Collecting a conversation: user turns, replies, function calls, context edits | `pipecat.aggregators`: `LLMContextAggregatorPair.new(..).around(llm_and_the_rest)` |
 | Following spoken words | `pipecat.textctx.AggregatedFrameSequencer`, with `SentenceMatcher.standard()` |
+| Talking to a client | `pipecat.rtvi`: `RTVIProcessor` first in the pipeline and an `RTVIObserver` on its `PipelineWorker`. Push `RtviFrame.ServerMessage(data).frame()` to tell the client something; recognise RTVI frames with `rtvi_frame(frame)` |
 
 ## Checks
 

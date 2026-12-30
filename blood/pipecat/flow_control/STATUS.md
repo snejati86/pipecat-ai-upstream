@@ -30,6 +30,8 @@ instant the worker finishes. The recorded scenarios avoid other ties. Over large
   handler can't still be running when the next idle timeout comes (`skip_if_running`).
 - **`flush` returns an id at once**; `Flushed` or `FlushGaveUp` follows. Ids count up per worker, so a flush is
   known by its origin and id.
+- **`Observer.take_frames`** has no upstream counterpart: an observer that upstream lets push through a processor, as
+  the RTVI one does, hands its frames to the worker, which puts them in at the pipeline's beginning after each step.
 - **Observers** hear of the worker's own ends, the processors and the compound stages. Upstream also reports the
   source and sink of each inner `Pipeline`, which don't exist here. `Slot` adds and removes one while running.
 
