@@ -1,0 +1,319 @@
+/// The spans of a realtime (speech-to-speech) service: one per reply, and one per tool call. Ports
+/// `traced_realtime_llm` of `utils/tracing/service_decorators.py`.
+namespace pipecat.tracing
+
+/// The longest JSON text kept of a tool call's arguments or result.
+const TOOL_ATTR_MAX_CHARS: u64 = 2000
+/// How long an ended reply waits for the transcript and usage that arrive after it.
+const REPLY_EXPORT_GRACE_NS: u64 = 2_000_000_000
+
+/// A piece of text, and whether it has its own spacing.
+priv struct TextPiece { text: str, spaced: bool }
+
+/// Join pieces, with a space before those without their own. Ports `_join_text_pieces`.
+priv fn join_pieces(pieces: Vec<TextPiece>) -> str {
+    let out = ""
+    for p in pieces {
+        if p.text == "" { continue }
+        if !p.spaced && out != "" { out.push(" ") }
+        out.push(p.text)
+    }
+    pipecat.context.python_strip(out)
+}
+
+/// JSON, cut to a sane size. Ports `_json_truncated`.
+priv fn json_truncated(v: std.json.Value) -> str {
+    let text = pipecat.context.json_dumps(v, true)
+    if pipecat.context.char_len(text) > TOOL_ATTR_MAX_CHARS { "${first_chars(text, TOOL_ATTR_MAX_CHARS)}..." } else { text }
+}
+
+/// One reply, from the end of the user's speech to its own. Ports `_RealtimeReply`.
+priv struct Reply {
+    span: pipecat.observers.SpanRecord,
+    answers_speech: bool,
+    interrupted: bool = false,
+    input: Vec<str> = [],
+    llm_text: Vec<TextPiece> = [],
+    tts_text: Vec<TextPiece> = [],
+    had_audio: bool = false,
+    ttfb: Option<f64> = .None,
+    usage: Option<pipecat.TokenUsage> = .None,
+    /// When it is given up on waiting, once it has ended.
+    due: u64 = 0,
+}
+
+/// Usage comes once, so that is the end of a reply that answers no speech. For one that does, nothing marks the last
+/// piece of the user's transcript.
+priv fn Reply.complete(r: Reply) -> bool { r.usage.is_some() && !r.answers_speech }
+
+priv struct ToolSpan { id: str, span: pipecat.observers.SpanRecord }
+
+/// Ports `_RealtimeLLMTraceState`.
+struct RealtimeState {
+    reply: Option<Reply> = .None,
+    /// A reply that has ended, and may still get its usage and transcript.
+    pending: Option<Reply> = .None,
+    /// Speech end since the previous reply opened, with the turn it ended in.
+    speech_end: Option<f64> = .None,
+    speech_turn: Option<pipecat.observers.SpanContext> = .None,
+    /// Earliest speech onset since the last speech end.
+    onset: Option<f64> = .None,
+    /// Whether the user has spoken since the last reply that answered them opened.
+    user_started: bool = true,
+    held_ttfb: Option<f64> = .None,
+    held_text: Vec<TextPiece> = [],
+    held_tts_text: Vec<TextPiece> = [],
+    held_transcript: Vec<str> = [],
+    tools: Vec<ToolSpan> = [],
+}
+
+priv fn RealtimeState.discard_held(mut s: RealtimeState) {
+    s.held_ttfb = .None
+    s.held_text = []
+    s.held_tts_text = []
+}
+
+/// Give a reply's span its attributes, and hand it over. Ports `export_reply`.
+priv fn export_reply(move reply: Reply, mut desk: Desk) {
+    let Reply { span, interrupted, input, llm_text, tts_text, had_audio, ttfb, usage, .. } = move reply
+    span.set("gen_ai.output.type", .Text(if had_audio { "speech" } else { "text" }))
+    set_filled(mut span, "output", join_pieces(if llm_text.is_empty() { tts_text } else { llm_text }))
+    span.set("output_modality", .Text(if had_audio { "AUDIO" } else { "TEXT" }))
+    if !input.is_empty() {
+        span.set("input", .Text(std.text.join([pipecat.context.python_strip(p) for p in input], " ")))
+        span.set("input_modality", .Text("AUDIO"))
+    }
+    if ttfb is .Some(secs) {
+        span.set("metrics.ttfb", .Float(secs))
+        span.set("gen_ai.response.time_to_first_chunk", .Float(secs))
+    }
+    if usage is .Some(u) { add_token_usage(mut span, u) }
+    span.set("llm.interrupted", .Bool(interrupted))
+    desk.done.push(move span)
+}
+
+priv fn RealtimeState.export_pending(mut s: RealtimeState, mut desk: Desk) {
+    if std.mem.replace(mut s.pending, .None) is .Some(r) { export_reply(move r, mut desk) }
+}
+
+priv fn later(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// End the open reply and wait for its late data. Ports `end_reply`.
+priv fn RealtimeState.end_reply(mut s: RealtimeState, end: f64, interrupted: bool, at: At, mut desk: Desk) {
+    let .Some(reply) = std.mem.replace(mut s.reply, .None) else { return }
+    reply.span.end_time = later(end, reply.span.start_time)
+    reply.interrupted = interrupted
+    reply.due = at.ns + REPLY_EXPORT_GRACE_NS
+    s.export_pending(mut desk)
+    if reply.complete() { export_reply(move reply, mut desk) } else { s.pending = .Some(move reply) }
+}
+
+/// Ports `open_reply`.
+priv fn RealtimeState.open_reply(mut s: RealtimeState, service: TracedService, at: At, mut desk: Desk) {
+    s.export_pending(mut desk)
+    let answers_speech = s.speech_end.is_some()
+    let start = s.speech_end ?? at.secs
+    let turn = std.mem.replace(mut s.speech_turn, .None)
+    let parent = if answers_speech && turn.is_some() { move turn } else { desk.parent.clone() }
+    let span = desk.tracer.start("llm_response", parent, start)
+    span.set("gen_ai.provider.name", .Text(provider_name(service.service_class())))
+    span.set("gen_ai.request.model", .Text(service.model_name()))
+    span.set("gen_ai.operation.name", .Text("chat"))
+    s.reply = .Some(Reply {
+        span: move span, answers_speech, ttfb: s.held_ttfb, llm_text: std.mem.take(mut s.held_text), tts_text: std.mem.take(mut s.held_tts_text),
+        input: if answers_speech { std.mem.take(mut s.held_transcript) } else { [] },
+    })
+    s.held_ttfb = .None
+    s.speech_end = .None
+    // The onset is kept: a user already speaking when the reply starts ends it there. What they say from now on is for
+    // the next reply; a reply that answers no speech leaves an utterance under way to the one that will answer it.
+    if answers_speech { s.user_started = false }
+}
+
+/// A service that ends its reply itself on an interruption has done so before the `InterruptionFrame` passes. The
+/// speech onset falling inside the reply tells that. Ports `mark_pending_interrupted`.
+priv fn RealtimeState.mark_pending_interrupted(mut s: RealtimeState) {
+    let .Some(onset) = s.onset else { return }
+    let .Some(pending) = std.mem.replace(mut s.pending, .None) else { return }
+    let reply = move pending
+    if onset < reply.span.end_time {
+        reply.interrupted = true
+        reply.span.end_time = later(onset, reply.span.start_time)
+    }
+    s.pending = .Some(move reply)
+}
+
+priv fn RealtimeState.note_onset(mut s: RealtimeState, onset: f64) {
+    if !(s.onset is .Some(o) && o <= onset) { s.onset = .Some(onset) }
+    s.user_started = true
+    s.discard_held()
+}
+
+priv fn RealtimeState.note_speech_end(mut s: RealtimeState, end: f64, desk: Desk) {
+    s.speech_end = .Some(end)
+    s.speech_turn = desk.turn.clone()
+    s.onset = .None
+    s.discard_held()
+}
+
+/// Put a user transcript on the reply it is answered by, or keep it for the next. Ports `handle_transcript`.
+priv fn RealtimeState.hear(mut s: RealtimeState, text: str) {
+    if text == "" { return }
+    if !s.user_started {
+        if std.mem.replace(mut s.reply, .None) is .Some(r) {
+            let reply = move r
+            reply.input.push(text.clone())
+            s.reply = .Some(move reply)
+            return
+        }
+        if std.mem.replace(mut s.pending, .None) is .Some(r) {
+            let reply = move r
+            reply.input.push(text.clone())
+            s.pending = .Some(move reply)
+            return
+        }
+    }
+    s.held_transcript.push(text.clone())
+}
+
+/// Usage of the open reply, else of the one that just ended. Ports `patched_start_llm_usage_metrics`.
+priv fn RealtimeState.add_usage(mut s: RealtimeState, usage: pipecat.TokenUsage, mut desk: Desk) {
+    if std.mem.replace(mut s.reply, .None) is .Some(r) {
+        let reply = move r
+        reply.usage = .Some(if reply.usage is .Some(u) { sum_token_usage(u, usage) } else { usage })
+        s.reply = .Some(move reply)
+    } else if std.mem.replace(mut s.pending, .None) is .Some(r) {
+        let reply = move r
+        reply.usage = .Some(if reply.usage is .Some(u) { sum_token_usage(u, usage) } else { usage })
+        if reply.complete() { export_reply(move reply, mut desk) } else { s.pending = .Some(move reply) }
+    }
+}
+
+/// End everything still open. Ports `close_all`.
+fn RealtimeState.close_all(mut s: RealtimeState, at: At, mut desk: Desk) {
+    if std.mem.replace(mut s.reply, .None) is .Some(r) {
+        let reply = move r
+        reply.span.end_time = later(at.secs, reply.span.start_time)
+        reply.interrupted = true
+        export_reply(move reply, mut desk)
+    }
+    s.export_pending(mut desk)
+    for t in move std.mem.take(mut s.tools) {
+        let span = t.span.clone()
+        span.set("tool.cancelled", .Bool(true))
+        desk.close(move span, at.secs)
+    }
+}
+
+priv fn RealtimeState.take_tool(mut s: RealtimeState, id: str) -> Option<pipecat.observers.SpanRecord> {
+    let found: Option<pipecat.observers.SpanRecord> = .None
+    for t in move std.mem.take(mut s.tools) { if t.id == id { found = .Some(t.span.clone()) } else { s.tools.push(move t) } }
+    found
+}
+
+priv fn RealtimeState.start_tool(mut s: RealtimeState, f: pipecat.FunctionCallInProgressFrame, at: At, mut desk: Desk) {
+    for t in s.tools { if t.id == f.tool_call_id { return } }
+    let span = desk.open("llm_tool_call", at.secs)
+    span.set("gen_ai.operation.name", .Text("execute_tool"))
+    span.set("gen_ai.tool.name", .Text(f.function_name.clone()))
+    span.set("gen_ai.tool.call.id", .Text(f.tool_call_id.clone()))
+    span.set("gen_ai.tool.call.arguments", .Text(json_truncated(f.arguments)))
+    s.tools.push(ToolSpan { id: f.tool_call_id.clone(), span: move span })
+}
+
+priv fn RealtimeState.finish_tool(mut s: RealtimeState, f: pipecat.FunctionCallResultFrame, at: At, mut desk: Desk) {
+    if f.properties is .Some(p) && !p.is_final { return }
+    let .Some(span) = s.take_tool(f.tool_call_id) else { return }
+    span.set("gen_ai.tool.call.result", .Text(json_truncated(f.result)))
+    if f.error is .Some(e) && e != "" {
+        span.set("error.type", .Text("tool_error"))
+        span.status = .Error(e.clone())
+    }
+    desk.close(move span, at.secs)
+}
+
+/// Give up waiting for the late data of a reply.
+fn RealtimeState.on_time(mut s: RealtimeState, at: At, mut desk: Desk) {
+    if s.due() is .Some(due) && due <= at.ns { s.export_pending(mut desk) }
+}
+
+fn RealtimeState.due(s: RealtimeState) -> Option<u64> { if s.pending is .Some(r) { .Some(r.due) } else { .None } }
+
+/// Ports `handle_frame`.
+fn RealtimeState.on_push(mut s: RealtimeState, service: TracedService, frame: pipecat.Frame, dir: pipecat.Direction, at: At, mut desk: Desk) {
+    if dir == .Upstream {
+        if frame.kind is .Transcription(f) { s.hear(f.text) }
+        return
+    }
+    match frame.kind {
+        .LLMFullResponseStart(_) => { if s.reply.is_none() { s.open_reply(service, at, mut desk) } },
+        .LLMFullResponseEnd(_) => s.end_reply(at.secs, false, at, mut desk),
+        .Interruption(_) => {
+            if s.reply.is_some() { s.end_reply(s.onset ?? at.secs, true, at, mut desk) } else { s.mark_pending_interrupted() }
+            s.discard_held()
+        },
+        .VADUserStoppedSpeaking(f) => s.note_speech_end(f.timestamp - f.stop_secs, desk),
+        .VADUserStartedSpeaking(f) => s.note_onset(f.timestamp - f.start_secs),
+        .UserStoppedSpeaking(_) => {
+            // A turn strategy can end the user's turn after a service with its own VAD began to reply. That is not the
+            // start of the next reply.
+            if s.reply.is_none() && s.speech_end.is_none() { s.note_speech_end(at.secs, desk) }
+            else {
+                // An onset from before the reply was of the speech this ends.
+                if s.reply is .Some(r) && s.onset is .Some(o) && o < r.span.start_time { s.onset = .None }
+                s.discard_held()
+            }
+        },
+        .UserStartedSpeaking(_) | .ProposedUserStartedSpeaking(_) => s.note_onset(at.secs),
+        .LLMText(f) => s.write(TextPiece { text: f.text.clone(), spaced: f.includes_inter_frame_spaces }, false),
+        .TTSText(f) => s.write(TextPiece { text: f.text.clone(), spaced: f.includes_inter_frame_spaces }, true),
+        .TTSAudioRaw(_) => {
+            if std.mem.replace(mut s.reply, .None) is .Some(r) {
+                let reply = move r
+                reply.had_audio = true
+                s.reply = .Some(move reply)
+            }
+        },
+        .Metrics(f) => {
+            if own_ttfb(f, service.processor) is .Some(secs) { s.time_ttfb(secs) }
+            for d in f.data { if d.processor == service.processor && d.value is .LlmUsage(u) { s.add_usage(u, mut desk) } }
+        },
+        .FunctionCallInProgress(f) => {
+            // A call is model output, so a reply is under way even when nothing announced it.
+            if s.reply.is_none() { s.open_reply(service, at, mut desk) }
+            s.start_tool(f, at, mut desk)
+        },
+        .FunctionCallResult(f) => s.finish_tool(f, at, mut desk),
+        .FunctionCallCancel(f) => {
+            if s.take_tool(f.tool_call_id) is .Some(span) {
+                let open = move span
+                open.set("tool.cancelled", .Bool(true))
+                desk.close(move open, at.secs)
+            }
+        },
+        .End(_) | .Cancel(_) => s.close_all(at, mut desk),
+        _ => {},
+    }
+}
+
+/// Add to the reply's text, or keep it for the next.
+priv fn RealtimeState.write(mut s: RealtimeState, move piece: TextPiece, from_tts: bool) {
+    let .Some(r) = std.mem.replace(mut s.reply, .None) else {
+        if from_tts { s.held_tts_text.push(move piece) } else { s.held_text.push(move piece) }
+        return
+    }
+    let reply = move r
+    if from_tts { reply.tts_text.push(move piece) } else { reply.llm_text.push(move piece) }
+    s.reply = .Some(move reply)
+}
+
+/// The first TTFB counts.
+priv fn RealtimeState.time_ttfb(mut s: RealtimeState, secs: f64) {
+    let .Some(r) = std.mem.replace(mut s.reply, .None) else {
+        if s.held_ttfb.is_none() { s.held_ttfb = .Some(secs) }
+        return
+    }
+    let reply = move r
+    if reply.ttfb.is_none() { reply.ttfb = .Some(secs) }
+    s.reply = .Some(move reply)
+}

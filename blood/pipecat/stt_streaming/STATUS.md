@@ -30,7 +30,7 @@ and checks that the pipeline still ends.
 | Part | Reason |
 | --- | --- |
 | Event handlers (`on_connected`, `on_speech_started`, `on_speakers_result` and the like) | The kernel has no event handlers. `SpeechmaticsStt.speakers_result` holds the last one. |
-| Tracing and logging, with the warnings about settings that do nothing | There is no tracing, and the core does no I/O. |
+| Tracing and logging, with the warnings about settings that do nothing | `pipecat.tracing` observes these services from outside, and the core does no I/O. |
 | Deprecated arguments (`params`, `connection_params`, `live_options` and the like) | Upstream is removing them. |
 | Reading keys and addresses from environment variables | Processors do no I/O. Pass them in the options. |
 

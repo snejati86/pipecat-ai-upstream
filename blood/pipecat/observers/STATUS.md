@@ -12,8 +12,8 @@ and the span semantics of `utils/tracing/turn_trace_observer.py` and `tracing_co
 | Upstream | Reason |
 | --- | --- |
 | `observers/aic_tyto_observer.py` | Runs a proprietary model from `aic_sdk`. |
-| `processors/metrics/sentry.py` | Wraps the Sentry SDK. |
-| `utils/tracing/setup.py`, `service_attributes.py`, `service_decorators.py` | OpenTelemetry exporters, and spans opened inside services. `TurnTraceObserver.tracing_context` gives services their parent span. |
+| `processors/metrics/sentry.py` | In `pipecat.tracing`. |
+| `utils/tracing/setup.py`, `service_attributes.py`, `service_decorators.py` | In `pipecat.tracing`. Its `TracingObserver` holds the `TurnTraceObserver` for the parent spans. |
 | Joining an existing OpenTelemetry context as the conversation's parent | There is no ambient context. Each conversation starts its own trace. |
 | Startup `warmup` report and its deprecated events | Deprecated upstream; the kernel has no warming phase. |
 | `max_frames` of `TurnTrackingObserver` and `UserBotLatencyObserver` | Deprecated upstream and unused. |

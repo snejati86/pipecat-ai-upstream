@@ -1,0 +1,251 @@
+/// All the spans of a session: its conversation and turns, and what its services did in them.
+///
+///     let services = [TracedService.new("DeepgramSTTService", .Stt), TracedService.new("OpenAILLMService", .Llm)]
+///     let observer = TracingObserver.new(clock, seed, services)
+///
+/// Upstream decorates methods of the services; here an observer reads the frames they handle and push. Give
+/// `take_spans` to a `TraceExporter`.
+namespace pipecat.tracing
+
+/// Which spans a service gets.
+@derive(Copy, Eq, Show) pub enum ServiceKind {
+    /// `stt`, one per transcribed segment. Ports `traced_stt`.
+    Stt,
+    /// `tts`, one per audio context. Ports `traced_tts`.
+    Tts,
+    /// `llm`, one per response. Ports `traced_llm`.
+    Llm,
+    /// `llm_response`, one per reply, and `llm_tool_call`. Ports `traced_realtime_llm`.
+    Realtime,
+}
+
+/// What a realtime service was set up with, for its `llm_setup` span.
+pub enum RealtimeSetup {
+    GeminiLive { setup: GeminiLiveSetup },
+    /// The JSON of the session properties, and the context's tools for a session without its own.
+    OpenAIRealtime { session: std.json.Value, context_tools: Vec<std.json.Value> },
+}
+
+/// A service whose work is traced.
+pub struct TracedService {
+    /// The name the service has in the pipeline.
+    pub processor: str,
+    pub kind: ServiceKind,
+    /// The class name upstream has for it, if not the part of `processor` before any `#`. The provider's name is made
+    /// from it. An `LLMService` without a name in its options is just "LLMService", so give one, here or there.
+    pub class_name: Option<str> = .None,
+    /// The settings the service was given, as a JSON object. Settings frames update them.
+    pub settings: std.json.Value = .Null,
+    /// The model the provider says it uses, if known. Else it is that of the settings.
+    pub model: Option<str> = .None,
+    pub vad_enabled: bool = false,
+    /// How long an STT service waits for a last transcript, as in its options.
+    pub ttfb_timeout_secs: f64 = 2.0,
+    /// How the LLM's adapter writes a context for a log: `openai_input`, `anthropic_input` and so on. The
+    /// default is `openai_input`.
+    pub describe: Option<fn(pipecat.LLMContext) -> LlmInput> = .None,
+    /// The `llm_setup` span to make as `StartFrame` passes the service, which is when it connects.
+    pub setup: Option<RealtimeSetup> = .None,
+}
+
+pub fn TracedService.new(processor: str, kind: ServiceKind) -> TracedService { TracedService { processor: processor.clone(), kind } }
+
+fn TracedService.service_class(s: TracedService) -> str {
+    if s.class_name is .Some(c) { return c.clone() }
+    let parts = std.text.split(s.processor, "#")
+    parts[0].clone()
+}
+
+/// Ports `_get_model_name`.
+fn TracedService.model_name(s: TracedService) -> str {
+    if s.model is .Some(m) && m != "" { return m.clone() }
+    if pipecat.context.str_field(s.settings, "model") is .Some(m) && m != "" { m.to_owned() } else { "unknown" }
+}
+
+/// Apply a settings frame the service handles.
+priv fn TracedService.update(mut s: TracedService, target: Option<str>, delta: std.json.Value, settings: std.json.Value) {
+    if target is .Some(t) && t != s.processor { return }
+    if (if delta.is_null() { settings.clone() } else { delta.clone() }) is .Object { keys, values } {
+        if !s.settings.is_object() { s.settings = pipecat.context.object_value([]) }
+        for i in 0..keys.len() { s.settings = pipecat.context.with_field(s.settings, keys[i], values[i]) }
+    }
+}
+
+struct ServiceState {
+    service: TracedService,
+    stt: SttState = SttState {},
+    tts: TtsState = TtsState {},
+    llm: LlmState = LlmState {},
+    realtime: RealtimeState = RealtimeState {},
+}
+
+/// Makes the spans of a conversation, its turns and its services. Tell it when the pipeline is done with `finish`.
+///
+/// It is an observer both for a `PipelineWorker` and for a driver that takes the events of a `Pipeline`. It holds the
+/// `TurnTraceObserver`, so do not run another.
+pub struct TracingObserver {
+    pub turns: pipecat.observers.TurnTraceObserver,
+    priv services: Vec<ServiceState>,
+    priv desk: Desk,
+    priv measuring: Measuring = Measuring {},
+}
+
+/// `clock` gives Unix time. `seed` determines every id, so give each session a different, random one.
+pub fn TracingObserver.new(clock: pipecat.observers.WallClock, seed: u64, services: Vec<TracedService>) -> TracingObserver {
+    TracingObserver {
+        turns: pipecat.observers.TurnTraceObserver.new(clock, seed),
+        services: [ServiceState { service: s.clone() } for s in services],
+        // Another sequence of ids than the turns get from the same seed.
+        desk: Desk { tracer: Tracer.new(seed ^ 0x9e37_79b9_7f4a_7c15) },
+    }
+}
+
+/// Spans that have ended.
+pub fn TracingObserver.take_spans(mut o: TracingObserver) -> Vec<pipecat.observers.SpanRecord> {
+    let out = o.turns.take_spans()
+    out.append_move(std.mem.take(mut o.desk.done))
+    out
+}
+
+/// When `tick` is next wanted.
+pub fn TracingObserver.deadline(o: TracingObserver) -> Option<u64> {
+    let next = o.turns.deadline()
+    for s in o.services {
+        next = pipecat.earlier(next, s.realtime.due())
+        next = pipecat.earlier(next, s.stt.due)
+    }
+    next
+}
+
+priv fn TracingObserver.at(o: TracingObserver, ns: u64) -> At { At { ns, secs: o.turns.clock.at(ns) } }
+
+priv fn TracingObserver.refresh(mut o: TracingObserver) {
+    let c = o.turns.tracing_context()
+    o.desk.turn = c.turn.clone()
+    o.desk.parent = if c.turn.is_some() { c.turn.clone() } else { c.conversation.clone() }
+}
+
+/// End what has waited long enough.
+pub fn TracingObserver.tick(mut o: TracingObserver, now_ns: u64) {
+    o.expire(now_ns)
+    o.turns.tick(now_ns)
+}
+
+priv fn TracingObserver.expire(mut o: TracingObserver, now_ns: u64) {
+    let at = o.at(now_ns)
+    for i in 0..o.services.len() {
+        o.services[i].realtime.on_time(at, mut o.desk)
+        o.services[i].stt.on_time(at, mut o.desk)
+    }
+}
+
+/// The pipeline is done: end the replies and the conversation still open. Ports the realtime services' `cleanup` and
+/// `end_conversation_tracing`. A speech segment or audio context left open has no end, and is dropped as upstream does.
+pub fn TracingObserver.finish(mut o: TracingObserver, now_ns: u64) {
+    o.expire(now_ns)
+    let at = o.at(now_ns)
+    for i in 0..o.services.len() {
+        o.services[i].realtime.close_all(at, mut o.desk)
+        o.services[i].llm.end(at, mut o.desk)
+    }
+    o.turns.end_conversation(now_ns)
+}
+
+/// The `llm_setup` span: nothing is known of how long the setup took. Ports `traced_gemini_live` and
+/// `traced_openai_realtime`.
+fn ServiceState.set_up(s: ServiceState, at: At, mut desk: Desk) {
+    let .Some(setup) = s.service.setup else { return }
+    let span = desk.open("llm_setup", at.secs)
+    match setup {
+        .GeminiLive(g) => add_gemini_live_span_attributes(mut span, s.service.service_class(), s.service.model_name(), g),
+        .OpenAIRealtime { session, context_tools } => {
+            add_openai_realtime_span_attributes(mut span, s.service.service_class(), s.service.model_name(), session, context_tools)
+        },
+    }
+    desk.close(move span, at.secs)
+}
+
+/// The service is about to handle a frame.
+fn ServiceState.on_process(mut s: ServiceState, frame: pipecat.Frame, at: At, measuring: Measuring, mut desk: Desk) {
+    match frame.kind {
+        .LLMContext(f) => { if s.service.kind == .Llm { s.llm.begin(s.service, frame, f.context, at, measuring, mut desk) } },
+        .Interruption(_) => {
+            if s.service.kind == .Llm && s.llm.interruptible { s.llm.end(at, mut desk) }
+            if s.service.kind == .Tts { s.tts.interrupt(at, mut desk) }
+        },
+        .LLMUpdateSettings(f) => { if s.service.kind == .Llm || s.service.kind == .Realtime { s.service.update(f.service, f.delta, f.settings) } },
+        .TTSUpdateSettings(f) => { if s.service.kind == .Tts { s.service.update(f.service, f.delta, f.settings) } },
+        .STTUpdateSettings(f) => { if s.service.kind == .Stt { s.service.update(f.service, f.delta, f.settings) } },
+        _ => {},
+    }
+}
+
+fn ServiceState.on_push(mut s: ServiceState, frame: pipecat.Frame, dir: pipecat.Direction, at: At, measuring: Measuring, mut desk: Desk) {
+    if frame.kind is .Start(_) { s.set_up(at, mut desk) }
+    match s.service.kind {
+        .Stt => s.stt.on_push(s.service, frame, at, measuring, mut desk),
+        .Tts => s.tts.on_push(s.service, frame, at, mut desk),
+        .Llm => s.llm.on_push(s.service, frame, at, mut desk),
+        .Realtime => s.realtime.on_push(s.service, frame, dir, at, mut desk),
+    }
+}
+
+impl pipecat.observers.Observer for TracingObserver {
+    fn on_event(mut o: TracingObserver, event: pipecat.FrameEvent) {
+        o.expire(event.at_ns)
+        // First, so that a service finds the turn its frame began.
+        o.turns.on_event(event)
+        if event.frame.kind is .Start(f) { o.measuring = Measuring { on: f.enable_metrics, only_initial: f.report_only_initial_ttfb } }
+        o.refresh()
+        let at = o.at(event.at_ns)
+        for i in 0..o.services.len() {
+            if o.services[i].service.processor != event.source { continue }
+            if event.destination.is_some() { o.services[i].on_push(event.frame, event.direction, at, o.measuring, mut o.desk) }
+            else { o.services[i].on_process(event.frame, at, o.measuring, mut o.desk) }
+        }
+    }
+}
+
+impl pipecat.flow_control.Observer for TracingObserver {
+    fn observe_every_push(o: TracingObserver) -> bool { true }
+    fn on_process_frame(mut o: TracingObserver, event: pipecat.FrameEvent) { pipecat.observers.Observer.on_event(mut o, event) }
+    fn on_push_frame(mut o: TracingObserver, event: pipecat.FrameEvent, first_push: bool) { pipecat.observers.Observer.on_event(mut o, event) }
+    fn on_pipeline_started(mut o: TracingObserver) {}
+}
+
+/// What a context looks like to OpenAI's chat API and those like it.
+pub fn openai_input(context: pipecat.LLMContext) -> LlmInput {
+    let adapter = pipecat.context.OpenAIAdapter {}
+    LlmInput { messages: pipecat.context.messages_for_logging(adapter, context), tools: pipecat.context.provider_tools(adapter, tools_of(context)) }
+}
+
+/// What a context looks like to OpenAI's Responses API.
+pub fn responses_input(context: pipecat.LLMContext) -> LlmInput {
+    let adapter = pipecat.llm_providers.ResponsesAdapter {}
+    LlmInput { messages: adapter.messages_for_logging(context), tools: pipecat.context.provider_tools(adapter, tools_of(context)) }
+}
+
+/// What a context looks like to Anthropic. One it cannot convert has no messages.
+pub fn anthropic_input(context: pipecat.LLMContext) -> LlmInput {
+    let adapter = pipecat.anthropic.AnthropicAdapter {}
+    let tools = pipecat.context.provider_tools(adapter, tools_of(context))
+    LlmInput { messages: adapter.messages_for_logging(context) catch { pipecat.llm.ConversionError { .. } => [] }, tools: move tools }
+}
+
+/// What a context looks like to Gemini. One it cannot convert has no messages.
+pub fn gemini_input(context: pipecat.LLMContext) -> LlmInput {
+    let adapter = pipecat.google.GeminiAdapter.new(false, pipecat.context.FileCache.new())
+    let tools = pipecat.context.provider_tools(adapter, tools_of(context))
+    LlmInput { messages: adapter.messages_for_logging(context) catch { pipecat.context.ConversionError { .. } => [] }, tools: move tools }
+}
+
+/// What a context looks like to Gemini's Interactions API. One it cannot convert has no messages.
+pub fn interactions_input(context: pipecat.LLMContext) -> LlmInput {
+    let adapter = pipecat.google.InteractionsAdapter.new(false, pipecat.context.FileCache.new())
+    let tools = pipecat.context.provider_tools(adapter, tools_of(context))
+    LlmInput { messages: adapter.messages_for_logging(context) catch { pipecat.context.ConversionError { .. } => [] }, tools: move tools }
+}
+
+priv fn tools_of(context: pipecat.LLMContext) -> pipecat.context.ToolsSchema {
+    pipecat.context.ToolsSchema { standard: context.tools.clone(), custom: context.custom_tools.clone() }
+}

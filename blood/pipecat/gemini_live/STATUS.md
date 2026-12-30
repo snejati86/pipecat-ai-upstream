@@ -22,7 +22,7 @@ number it writes that many random conversations to replay from elsewhere, as the
 | --- | --- |
 | Loading Google credentials for Vertex AI | The core does no I/O. The caller gives a token, and later ones with `set_token`. |
 | Event handlers (`on_connected`, `on_disconnected`, `on_connection_error` of the speech-to-text service) | The kernel has no event handlers. |
-| Tracing (`traced_gemini_live`, `traced_stt`) | There is no tracing here yet. |
+| Tracing (`traced_gemini_live`, `traced_stt`) | In `pipecat.tracing`, which observes these services from outside. |
 | Deprecated arguments (`model`, `voice_id`, `params`, `InputParams`) | Upstream is removing them. |
 | Warnings about the installed SDK's version | There is no SDK. |
 | Warnings that belong to upstream's base classes: a service that emits no turn frames, a call of a function that was not advertised, a call that timed out | `pipecat.llm` has none of them. The error frames are the same. |

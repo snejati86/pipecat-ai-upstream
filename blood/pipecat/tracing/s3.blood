@@ -1,0 +1,383 @@
+/// Storing recordings in an S3 bucket. Ports `audio/recording/s3.py`, with the part of `services/aws/utils.py` and of
+/// the AWS SDK it needs. `pipecat.aws` signs requests too; this is a private, smaller signature for S3 alone.
+namespace pipecat.tracing
+
+/// S3's minimum for every part but the last. An upload has at most 10,000 parts, more than a WAV file fills.
+const PART_SIZE: u64 = 5 * 1024 * 1024
+const WAV_HEADER_SIZE: u64 = 44
+/// Attempts at each request, as the SDK makes in its standard mode.
+const S3_ATTEMPTS: u64 = 3
+
+/// Who signs requests, and for which region. Ports `AWSCredentials`.
+pub struct AwsCredentials {
+    pub access_key_id: str = "",
+    pub secret_access_key: str = "",
+    pub session_token: Option<str> = .None,
+    pub aws_region: str = "us-east-1",
+}
+
+/// Credentials given, else those of the `AWS_*` environment variables. `lookup` gives a variable's value.
+/// Ports `resolve_credentials`; roles of instances and credential files are not looked up.
+pub fn AwsCredentials.resolve(access_key_id: str, secret_access_key: str, session_token: Option<str>, aws_region: Option<str>, lookup: str -> Option<str>) -> AwsCredentials {
+    AwsCredentials {
+        access_key_id: if access_key_id != "" { access_key_id.clone() } else { lookup("AWS_ACCESS_KEY_ID") ?? "" },
+        secret_access_key: if secret_access_key != "" { secret_access_key.clone() } else { lookup("AWS_SECRET_ACCESS_KEY") ?? "" },
+        session_token: if session_token is .Some(t) && t != "" { .Some(t.clone()) } else { lookup("AWS_SESSION_TOKEN") },
+        aws_region: if aws_region is .Some(r) && r != "" { r.clone() } else { lookup("AWS_REGION") ?? "us-east-1" },
+    }
+}
+
+/// `YYYYMMDDTHHMMSSZ`.
+priv fn compact_time(wall_ms: u64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: (wall_ms * 1_000_000).to_i64() }), "%Y%m%dT%H%M%SZ")
+}
+
+/// Percent-encode all but unreserved characters and, for a path, `/`.
+priv fn uri_encode(text: str, path: bool) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' || (path && b == '/')
+        if keep { out.push(text[i..i + 1]) } else {
+            let n = b.to_u64()
+            out.push("%")
+            out.push(digits[n / 16..n / 16 + 1])
+            out.push(digits[n % 16..n % 16 + 1])
+        }
+    }
+    out
+}
+
+/// Sign a request to S3 with AWS Signature Version 4, without its body, as the SDK does when it adds no checksum. `path`
+/// is encoded, and `query` is not. Ports `S3SigV4Auth`.
+fn signed_request(credentials: AwsCredentials, method: str, origin: str, path: str, query: Vec<(str, str)>, content_type: Option<str>, move body: Vec<u8>, wall_ms: u64) -> pipecat.HttpRequest {
+    let time = compact_time(wall_ms)
+    let host = std.text.replace(std.text.replace(origin, "https://", ""), "http://", "")
+    let signed: Vec<(str, str)> = []
+    if content_type is .Some(t) { signed.push(("content-type", t.clone())) }
+    signed.push(("host", host.clone()))
+    signed.push(("x-amz-content-sha256", "UNSIGNED-PAYLOAD"))
+    signed.push(("x-amz-date", time.clone()))
+    if credentials.session_token is .Some(t) { signed.push(("x-amz-security-token", t.clone())) }
+    let names = std.text.join([h.0.clone() for h in signed], ";")
+    let pairs = ["${uri_encode(q.0, false)}=${uri_encode(q.1, false)}" for q in query]
+    let ordered = pairs.clone()
+    ordered.sort()
+    let canonical = "$method\n$path\n${std.text.join(ordered, "&")}\n"
+    for h in signed { canonical.push("${h.0}:${h.1}\n") }
+    canonical.push("\n$names\nUNSIGNED-PAYLOAD")
+    let day = time[0..8].clone()
+    let scope = "$day/${credentials.aws_region}/s3/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$time\n$scope\n${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical)))}"
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${credentials.secret_access_key}"), std.bytes.of_str(day))
+    for part in [credentials.aws_region.clone(), "s3", "aws4_request", to_sign] { key = std.crypto.hmac_sha256(key, std.bytes.of_str(part)) }
+    let headers: Vec<pipecat.Header> = []
+    for h in signed { if h.0 != "host" { headers.push(pipecat.Header { name: h.0.clone(), value: h.1.clone() }) } }
+    headers.push(pipecat.Header {
+        name: "Authorization",
+        value: "AWS4-HMAC-SHA256 Credential=${credentials.access_key_id}/$scope, SignedHeaders=$names, Signature=${std.enc.hex_32(key)}",
+    })
+    // An empty value is left out, which the signature reads the same.
+    let asked = std.text.join([if q.1 == "" { uri_encode(q.0, false) } else { "${uri_encode(q.0, false)}=${uri_encode(q.1, false)}" } for q in query], "&")
+    pipecat.HttpRequest {
+        method: method.clone(), url: if asked == "" { "$origin$path" } else { "$origin$path?$asked" }, headers: move headers, body: move body,
+        // A redirect would need another signature.
+        follow_redirects: false,
+    }
+}
+
+/// Whether a bucket name can be part of a host name that a wildcard certificate covers.
+priv fn is_host_label(bucket: str) -> bool {
+    if bucket.len() < 3 || bucket.len() > 63 || bucket.starts_with("-") || bucket.ends_with("-") { return false }
+    for i in 0..bucket.len() {
+        let b = bucket.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+/// Options for `S3RecordingStorage`.
+pub struct S3Options {
+    pub bucket: str,
+    /// Object key of each recording. `{recording_id}` is replaced with an id unique to it, and `{start_time}` with the UTC
+    /// time it started, as `YYYYMMDDTHHMMSSZ`.
+    pub key: str = "recordings/{start_time}-{recording_id}.wav",
+    /// Of an S3-compatible service.
+    pub endpoint_url: Option<str> = .None,
+}
+
+@derive(Copy, Eq) priv enum S3Call { Put, Create, Part { number: u64 }, Complete }
+
+/// The operation's name in the SDK's errors.
+priv fn S3Call.label(c: S3Call) -> str {
+    match c {
+        .Put => "PutObject",
+        .Create => "CreateMultipartUpload",
+        .Part(_) => "UploadPart",
+        .Complete => "CompleteMultipartUpload",
+    }
+}
+
+priv struct S3Request { call: S3Call, op: u64, attempt: u64 = 1, status: u64 = 0, etag: str = "", body: Vec<u8> = [] }
+
+/// Stores each recording as a WAV file in an S3 bucket, uploaded in parts of 5 MiB as the call runs. Give it to a
+/// `QueuedStorage`, one for each `AudioBufferProcessor`. Ports `S3RecordingStorage`.
+///
+/// The first part, which starts with the WAV header, is uploaded last, once the size is known. A recording smaller than
+/// a part is uploaded in one request. The credentials need `s3:PutObject` and `s3:AbortMultipartUpload`.
+///
+/// If the process stops before a recording finishes, its uploaded parts stay in the bucket without forming a file. Add
+/// a lifecycle rule that aborts incomplete multipart uploads to remove them. A WAV file holds at most 4 GiB; a longer
+/// recording fails when it finishes.
+pub struct S3RecordingStorage {
+    priv options: S3Options,
+    credentials: AwsCredentials,
+    part_size: u64,
+    priv ids: std.rand.Rng,
+    priv last_op: u64 = 0,
+    key: str = "",
+    priv sample_rate: u64 = 0,
+    priv num_channels: u64 = 0,
+    priv first_part: Vec<u8> = [],
+    priv pending: Vec<u8> = [],
+    priv data_size: u64 = 0,
+    priv upload_id: Option<str> = .None,
+    /// The `ETag`s of the parts uploaded, from part 2 on.
+    priv etags: Vec<str> = [],
+    priv first_etag: Option<str> = .None,
+    priv finishing: bool = false,
+    priv request: Option<S3Request> = .None,
+    /// Requests that remove the parts of a recording given up, with where it was going.
+    priv aborts: Vec<(u64, str)> = [],
+    priv warnings: Vec<str> = [],
+}
+
+/// `seed` makes the recordings' ids, so give each session a different, random one.
+pub fn S3RecordingStorage.new(move options: S3Options, move credentials: AwsCredentials, seed: u64) -> S3RecordingStorage {
+    S3RecordingStorage { options: move options, credentials: move credentials, part_size: PART_SIZE, ids: std.rand.seeded(seed) }
+}
+
+/// Uploads that could not be aborted, for a log.
+pub fn S3RecordingStorage.take_warnings(mut s: S3RecordingStorage) -> Vec<str> { std.mem.take(mut s.warnings) }
+
+/// The scheme and host, and the encoded path of the recording.
+fn S3RecordingStorage.place(s: S3RecordingStorage) -> (str, str) {
+    let bucket = s.options.bucket.clone()
+    let key = uri_encode(s.key, true)
+    if s.options.endpoint_url is .Some(url) && url != "" {
+        let scheme = if url.starts_with("http://") { 7u64 } else { 8u64 }
+        let slash = std.text.find_from(url, "/", std.num.min(scheme, url.len())) catch { NotFound => url.len() }
+        let base = url[slash..].clone()
+        while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+        return (url[..slash].clone(), "$base/${uri_encode(bucket, true)}/$key")
+    }
+    let aws_region = s.credentials.aws_region.clone()
+    let domain = if aws_region == "us-east-1" { "s3.amazonaws.com" } else { "s3.$aws_region.amazonaws.com${if aws_region.starts_with("cn-") { ".cn" } else { "" }}" }
+    if is_host_label(bucket) { ("https://$bucket.$domain", "/$key") } else { ("https://$domain", "/${uri_encode(bucket, true)}/$key") }
+}
+
+priv fn S3RecordingStorage.location(s: S3RecordingStorage) -> str { "s3://${s.options.bucket}/${s.key}" }
+
+priv fn S3RecordingStorage.header(s: S3RecordingStorage) -> Vec<u8> { pipecat.audio.wav_header(s.sample_rate, s.num_channels, s.data_size) }
+
+/// Make a request, again if it is not the first attempt.
+priv fn S3RecordingStorage.ask(mut s: S3RecordingStorage, call: S3Call, attempt: u64, mut ctx: pipecat.Ctx) {
+    let id = s.upload_id.clone() ?? ""
+    let method = "PUT"
+    let query: Vec<(str, str)> = []
+    let content_type: Option<str> = .None
+    let body: Vec<u8> = []
+    match call {
+        .Put => {
+            content_type = .Some("audio/wav")
+            body = s.header()
+            body.push_bytes(s.first_part)
+            body.push_bytes(s.pending)
+        },
+        .Create => {
+            method = "POST"
+            content_type = .Some("audio/wav")
+            query.push(("uploads", ""))
+        },
+        .Part(number) => {
+            query.push(("uploadId", id))
+            query.push(("partNumber", "$number"))
+            if number == 1 {
+                body = s.header()
+                body.push_bytes(s.first_part)
+            } else { body.push_bytes(s.pending[..std.num.min(s.part_size, s.pending.len())]) }
+        },
+        .Complete => {
+            method = "POST"
+            query.push(("uploadId", id))
+            let xml = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            xml.push(part_xml(1, s.first_etag ?? ""))
+            for i in 0..s.etags.len() { xml.push(part_xml(i + 2, s.etags[i])) }
+            xml.push("</CompleteMultipartUpload>")
+            body = std.bytes.of_str(xml)
+        },
+    }
+    s.last_op += 1
+    let (origin, path) = s.place()
+    ctx.start_io(.Http { op: s.last_op, request: signed_request(s.credentials, method, origin, path, query, content_type, move body, ctx.wall_time_ms()) })
+    s.request = .Some(S3Request { call, op: s.last_op, attempt })
+}
+
+priv fn part_xml(number: u64, etag: str) -> str {
+    let escaped = std.text.replace(std.text.replace(std.text.replace(etag, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+    "<Part><PartNumber>$number</PartNumber><ETag>$escaped</ETag></Part>"
+}
+
+/// The text of the first element `name`, or nothing.
+priv fn xml_text(xml: str, name: str) -> str {
+    let open = "<$name>"
+    let at = std.text.find(xml, open) catch { NotFound => return "" }
+    let from = at + open.len()
+    let to = std.text.find_from(xml, "</$name>", from) catch { NotFound => return "" }
+    let out = xml[from..to].clone()
+    for e in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#34;", "\""), ("&amp;", "&")] { out = std.text.replace(out, e.0, e.1) }
+    out
+}
+
+/// Make the next request there is to make.
+priv fn S3RecordingStorage.advance(mut s: S3RecordingStorage, mut ctx: pipecat.Ctx) -> pipecat.processors.StorageStep {
+    let full = s.pending.len() >= s.part_size
+    if !full && !s.finishing { return .Done }
+    if s.upload_id.is_none() { s.ask(if full { .Create } else { .Put }, 1, mut ctx) }
+    else if !s.pending.is_empty() { s.ask(.Part(s.etags.len() + 2), 1, mut ctx) }
+    else if s.first_etag.is_none() { s.ask(.Part(1), 1, mut ctx) }
+    else { s.ask(.Complete, 1, mut ctx) }
+    .Pending
+}
+
+/// A request was answered well.
+priv fn S3RecordingStorage.succeed(mut s: S3RecordingStorage, r: S3Request, mut ctx: pipecat.Ctx) -> pipecat.processors.StorageStep {
+    match r.call {
+        .Put | .Complete => {
+            let location = s.location()
+            s.reset()
+            return .Stored(move location)
+        },
+        .Create => { s.upload_id = .Some(xml_text(std.text.from_utf8_lossy(r.body), "UploadId")) },
+        .Part(number) => {
+            if number == 1 { s.first_etag = .Some(r.etag.clone()) } else {
+                s.etags.push(r.etag.clone())
+                s.pending = s.pending[std.num.min(s.part_size, s.pending.len())..].to_vec()
+            }
+        },
+    }
+    s.advance(mut ctx)
+}
+
+priv fn S3RecordingStorage.fail(mut s: S3RecordingStorage, r: S3Request, message: str, passing: bool, mut ctx: pipecat.Ctx) -> pipecat.processors.StorageStep {
+    if passing && r.attempt < S3_ATTEMPTS {
+        s.ask(r.call, r.attempt + 1, mut ctx)
+        return .Pending
+    }
+    .Failed(message.clone())
+}
+
+/// What the SDK says of an error response.
+priv fn S3Request.error(r: S3Request, label: str) -> str {
+    let xml = std.text.from_utf8_lossy(r.body)
+    let code = xml_text(xml, "Code")
+    let retried = if r.attempt == S3_ATTEMPTS { " (reached max retries: ${S3_ATTEMPTS - 1})" } else { "" }
+    "An error occurred (${if code == "" { "${r.status}" } else { code }}) when calling the $label operation$retried: ${xml_text(xml, "Message")}"
+}
+
+priv fn S3RecordingStorage.reset(mut s: S3RecordingStorage) {
+    s.first_part = []
+    s.pending = []
+    s.data_size = 0
+    s.upload_id = .None
+    s.etags = []
+    s.first_etag = .None
+    s.finishing = false
+    s.request = .None
+}
+
+/// An event of a request that aborts an upload.
+priv fn S3RecordingStorage.on_abort(mut s: S3RecordingStorage, event: pipecat.IoEvent) -> bool {
+    for i in 0..s.aborts.len() {
+        if s.aborts[i].0 != event.op() { continue }
+        let place = s.aborts[i].1.clone()
+        match event {
+            .HttpHead { status, .. } => { if status >= 300 { s.warnings.push("unable to abort upload of $place: HTTP status $status") } },
+            .HttpDone { .. } => { s.aborts.retain { a => a.0 != event.op() } },
+            .Failed { message, .. } => {
+                s.warnings.push("unable to abort upload of $place: $message")
+                s.aborts.retain { a => a.0 != event.op() }
+            },
+            _ => {},
+        }
+        return true
+    }
+    false
+}
+
+impl pipecat.processors.StorageBackend for S3RecordingStorage {
+    fn start(mut s: S3RecordingStorage, sample_rate: u64, num_channels: u64, mut ctx: pipecat.Ctx) -> pipecat.processors.StorageStep {
+        s.reset()
+        s.sample_rate = sample_rate
+        s.num_channels = num_channels
+        // A version 4 UUID.
+        let hi = (s.ids.next() & 0xffff_ffff_ffff_0fff) | 0x4000
+        let lo = (s.ids.next() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+        let id = "${std.text.fmt_hex_u64(hi, 16)}${std.text.fmt_hex_u64(lo, 16)}"
+        s.key = std.text.replace(std.text.replace(s.options.key, "{recording_id}", id), "{start_time}", compact_time(ctx.wall_time_ms()))
+        .Done
+    }
+    fn write(mut s: S3RecordingStorage, audio: [u8], mut ctx: pipecat.Ctx) -> pipecat.processors.StorageStep {
+        s.data_size += audio.len()
+        // The rest of part 1 is the header.
+        let room = std.num.min(s.part_size - WAV_HEADER_SIZE - s.first_part.len(), audio.len())
+        s.first_part.push_bytes(audio[..room])
+        s.pending.push_bytes(audio[room..])
+        s.advance(mut ctx)
+    }
+    fn finish(mut s: S3RecordingStorage, mut ctx: pipecat.Ctx) -> pipecat.processors.StorageStep {
+        if s.data_size + 36 > 0xffff_ffff { return .Failed("'L' format requires 0 <= number <= 4294967295") }
+        s.finishing = true
+        s.advance(mut ctx)
+    }
+    fn abort(mut s: S3RecordingStorage, mut ctx: pipecat.Ctx) {
+        if s.request is .Some(r) { ctx.start_io(.Close { op: r.op }) }
+        if s.upload_id is .Some(id) {
+            let (origin, path) = s.place()
+            s.last_op += 1
+            let request = signed_request(s.credentials, "DELETE", origin, path, [("uploadId", id.clone())], .None, [], ctx.wall_time_ms())
+            ctx.start_io(.Http { op: s.last_op, request: move request })
+            s.aborts.push((s.last_op, s.location()))
+        }
+        s.reset()
+    }
+    fn on_io(mut s: S3RecordingStorage, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> pipecat.processors.StorageStep {
+        if s.on_abort(event) { return .Pending }
+        let .Some(asked) = std.mem.replace(mut s.request, .None) else { return .Pending }
+        let r = move asked
+        if event.op() != r.op {
+            s.request = .Some(move r)
+            return .Pending
+        }
+        match event {
+            .HttpHead { status, headers, .. } => {
+                r.status = status
+                for h in headers { if std.text.lower(h.name) == "etag" { r.etag = h.value.clone() } }
+            },
+            .HttpChunk { data, .. } => r.body.push_bytes(data),
+            .HttpDone { .. } => {
+                // Joining the parts can fail after the response has begun.
+                let broken = r.call == .Complete && std.text.contains(std.text.from_utf8_lossy(r.body), "<Error>")
+                if r.status >= 200 && r.status < 300 && !broken { return s.succeed(r, mut ctx) }
+                let passing = broken || r.status == 429 || r.status == 500 || r.status == 502 || r.status == 503 || r.status == 504
+                let label = r.call.label()
+                return s.fail(r, r.error(label), passing, mut ctx)
+            },
+            .Failed { message, .. } => return s.fail(r, message, true, mut ctx),
+            _ => {},
+        }
+        s.request = .Some(move r)
+        .Pending
+    }
+}

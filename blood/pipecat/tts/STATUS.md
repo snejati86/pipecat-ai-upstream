@@ -127,7 +127,7 @@ providers, each provider here, what each adapter offers, random delivery markup,
 | `services/elevenlabs/dialogue/tts.py` | It is another protocol on top of `tts_base.py`, for a later provider wave. |
 | Adapters of other providers | They come with their providers. |
 | Event handlers (`on_tts_request`, `on_connected` and the like) | The kernel has no event handlers. |
-| Tracing | There is no tracing here yet. |
+| Tracing | In `pipecat.tracing`, which observes this service from outside. |
 | Logging, with its warnings about languages, pronunciations and markup that cannot be used | The core does no I/O. |
 | Pronunciation dictionary locators of ElevenLabs | They are not an option yet. |
 | Instructions that teach the LLM delivery markup | They belong to the LLM side. |

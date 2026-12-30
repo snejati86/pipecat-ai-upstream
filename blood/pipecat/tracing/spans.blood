@@ -1,0 +1,345 @@
+/// The spans of STT, TTS and LLM services. Ports `traced_stt`, `traced_tts` and `traced_llm` of
+/// `utils/tracing/service_decorators.py`, which wrap methods of the services, as state machines on the frames a
+/// service handles and pushes. Times are Unix seconds.
+namespace pipecat.tracing
+
+/// Opens spans, with ids of its own. Ports `trace.get_tracer("pipecat")`.
+pub struct Tracer { priv ids: std.rand.Rng }
+
+/// `seed` determines every generated id, so give each session a different, random one.
+pub fn Tracer.new(seed: u64) -> Tracer { Tracer { ids: std.rand.seeded(seed) } }
+
+/// Lower-case hex of `words` random words, not all zero, which OpenTelemetry has as invalid.
+priv fn Tracer.hex_id(mut t: Tracer, words: u64) -> str {
+    let id = ""
+    for _ in 0..words {
+        let n = t.ids.next()
+        id.push(std.text.fmt_hex_u64(if n == 0 { 1 } else { n }, 16))
+    }
+    id
+}
+
+/// Open a span. Without a parent it begins a trace of its own. Ports `Tracer.start_span`.
+pub fn Tracer.start(mut t: Tracer, name: str, parent: Option<pipecat.observers.SpanContext>, at: f64) -> pipecat.observers.SpanRecord {
+    let trace_id = if parent is .Some(p) { p.trace_id.clone() } else { t.hex_id(2) }
+    let context = pipecat.observers.SpanContext { trace_id: move trace_id, span_id: t.hex_id(1) }
+    pipecat.observers.SpanRecord { name: name.clone(), scope: "pipecat", context: move context, parent: parent.clone(), start_time: at, end_time: at }
+}
+
+/// A moment, on the pipeline's clock and as Unix seconds.
+@derive(Copy) struct At { ns: u64, secs: f64 }
+
+/// What a service state machine needs from outside to open and end spans.
+struct Desk {
+    tracer: Tracer,
+    /// The turn's span, else the conversation's. Ports `_get_turn_context(self) or _get_parent_service_context(self)`.
+    parent: Option<pipecat.observers.SpanContext> = .None,
+    /// The turn's span, if there is one.
+    turn: Option<pipecat.observers.SpanContext> = .None,
+    done: Vec<pipecat.observers.SpanRecord> = [],
+}
+
+fn Desk.open(mut d: Desk, name: str, at: f64) -> pipecat.observers.SpanRecord { d.tracer.start(name, d.parent, at) }
+
+fn Desk.close(mut d: Desk, move span: pipecat.observers.SpanRecord, at: f64) {
+    span.end_time = at
+    d.done.push(move span)
+}
+
+/// Whether the pipeline measures TTFB, from `StartFrame`.
+@derive(Copy) struct Measuring { on: bool = false, only_initial: bool = false }
+
+/// The first TTFB `service` itself reported in a metrics frame.
+priv fn own_ttfb(f: pipecat.MetricsFrame, service: str) -> Option<f64> {
+    for d in f.data { if d.processor == service && d.value is .Ttfb(secs) { return .Some(secs) } }
+    .None
+}
+
+struct SttState {
+    span: Option<pipecat.observers.SpanRecord> = .None,
+    /// When the speech of the next span began.
+    began: Option<f64> = .None,
+    segments: Vec<str> = [],
+    /// Audio seconds not on a span yet.
+    usage: Option<f64> = .None,
+    /// A TTFB reported just before the transcript it is for.
+    held_ttfb: Option<f64> = .None,
+    last_transcript: Option<f64> = .None,
+    /// Speech end, while the service measures TTFB from it.
+    ttfb_from: Option<f64> = .None,
+    ttfb_reported: bool = false,
+    /// The measurement was ended here, so what the service still reports of it is not for a later span.
+    forced: bool = false,
+    /// When the service stops waiting for a last transcript.
+    due: Option<u64> = .None,
+}
+
+priv fn SttState.end(mut s: SttState, at: f64, mut desk: Desk) {
+    let .Some(span) = std.mem.replace(mut s.span, .None) else { return }
+    if std.mem.replace(mut s.usage, .None) is .Some(secs) { span.set("metrics.audio_seconds", .Float(secs)) }
+    desk.close(move span, at)
+    s.began = .None
+    s.segments = []
+}
+
+priv fn SttState.set(mut s: SttState, key: str, move value: pipecat.observers.AttributeValue) {
+    if std.mem.replace(mut s.span, .None) is .Some(span) {
+        let open = move span
+        open.set(key, move value)
+        s.span = .Some(move open)
+    }
+}
+
+/// The wait for a last transcript is over, and no TTFB will be reported for it.
+priv fn SttState.time_out(mut s: SttState, mut desk: Desk) {
+    s.due = .None
+    s.ttfb_from = .None
+    if s.last_transcript is .Some(t) { s.end(t, mut desk) }
+}
+
+/// Whether the service will report a TTFB when its wait is over.
+priv fn SttState.expects_ttfb(s: SttState) -> bool {
+    if s.ttfb_from is .Some(from) && s.last_transcript is .Some(t) { t >= from } else { false }
+}
+
+fn SttState.on_time(mut s: SttState, at: At, mut desk: Desk) {
+    if s.due is .Some(due) && due <= at.ns && !s.expects_ttfb() { s.time_out(mut desk) }
+}
+
+/// Take a new piece of the transcript. One that repeats the last piece continues it.
+priv fn SttState.add_text(mut s: SttState, text: str) {
+    if text == "" { return }
+    if !s.segments.is_empty() && text.starts_with(s.segments[s.segments.len() - 1]) { s.segments.truncate(s.segments.len() - 1) }
+    s.segments.push(text.clone())
+    s.set("transcript", .Text(pipecat.context.python_strip(std.text.join(s.segments, " "))))
+}
+
+fn SttState.on_push(mut s: SttState, service: TracedService, frame: pipecat.Frame, at: At, measuring: Measuring, mut desk: Desk) {
+    if !(frame.kind is .Transcription(_)) && !(frame.kind is .Metrics(_)) { s.held_ttfb = .None }
+    match frame.kind {
+        .VADUserStartedSpeaking(f) => {
+            s.due = .None
+            s.ttfb_from = .None
+            s.last_transcript = .None
+            if s.span.is_none() && s.began.is_none() { s.began = .Some(f.timestamp - f.start_secs) }
+        },
+        .VADUserStoppedSpeaking(f) => {
+            if f.stop_secs == 0.0 { return }
+            s.forced = false
+            if measuring.on && !(measuring.only_initial && s.ttfb_reported) {
+                s.ttfb_from = .Some(f.timestamp - f.stop_secs)
+                s.ttfb_reported = true
+            }
+            s.due = .Some(at.ns + (service.ttfb_timeout_secs * 1_000_000_000.0).to_u64())
+        },
+        .Interruption(_) => {
+            s.due = .None
+            s.ttfb_from = .None
+        },
+        .Transcription(f) => {
+            if s.span.is_none() {
+                let span = desk.open("stt", s.began ?? at.secs)
+                add_stt_span_attributes(mut span, service.service_class(), service.model_name(), service.vad_enabled, service.settings)
+                s.span = .Some(move span)
+            }
+            if std.mem.replace(mut s.held_ttfb, .None) is .Some(secs) { s.set("metrics.ttfb", .Float(secs)) }
+            s.last_transcript = .Some(at.secs)
+            s.add_text(f.text)
+            s.set("is_final", .Bool(f.finalized))
+            if f.language is .Some(l) && l != "" { s.set("language", .Text(l.clone())) }
+            if f.user_id != "" { s.set("user_id", .Text(f.user_id.clone())) }
+            if f.finalized {
+                s.due = .None
+                s.ttfb_from = .None
+                s.end(at.secs, mut desk)
+            }
+        },
+        .TranscriptionFinalized(_) => {
+            s.due = .None
+            s.ttfb_from = .None
+            s.set("is_final", .Bool(true))
+            s.end(at.secs, mut desk)
+        },
+        .Metrics(f) => {
+            for d in f.data {
+                if d.processor == service.processor && d.value is .SttUsage(secs) { s.usage = .Some((s.usage ?? 0.0) + secs) }
+            }
+            let .Some(secs) = own_ttfb(f, service.processor) else { return }
+            if s.forced { return }
+            s.ttfb_from = .None
+            let waited = if s.due is .Some(due) { due <= at.ns } else { false }
+            if s.span.is_none() && !waited { s.held_ttfb = .Some(secs) }
+            s.set("metrics.ttfb", .Float(secs))
+            if waited { s.time_out(mut desk) }
+        },
+        .UserStoppedSpeaking(_) => s.turn_stopped(at, mut desk),
+        _ => {},
+    }
+}
+
+/// The user's turn ended with a span open: no transcript was marked final. End the TTFB measurement here.
+priv fn SttState.turn_stopped(mut s: SttState, at: At, mut desk: Desk) {
+    if s.span.is_none() { return }
+    if std.mem.replace(mut s.ttfb_from, .None) is .Some(from) {
+        s.forced = true
+        let to = s.last_transcript ?? at.secs
+        if to >= from { s.set("metrics.ttfb", .Float(to - from)) }
+        if s.last_transcript is .Some(t) {
+            s.end(t, mut desk)
+            return
+        }
+    }
+    s.set("stt.incomplete", .Bool(true))
+    s.end(at.secs, mut desk)
+}
+
+/// The span of one audio context.
+priv struct TtsSpan { id: str, span: pipecat.observers.SpanRecord, texts: Vec<str> = [], interruptible: bool = true }
+
+struct TtsState { open: Vec<TtsSpan> = [], playing: Option<str> = .None }
+
+/// The place of a context's span, opened if there is none.
+priv fn TtsState.place(mut s: TtsState, service: TracedService, id: str, frame: pipecat.Frame, at: At, mut desk: Desk) -> u64 {
+    for i in 0..s.open.len() { if s.open[i].id == id { return i } }
+    let span = desk.open("tts", at.secs)
+    add_tts_span_attributes(mut span, service.service_class(), service.model_name(), service.settings)
+    s.open.push(TtsSpan { id: id.clone(), span: move span, interruptible: frame.meta.interruptible })
+    s.open.len() - 1
+}
+
+fn TtsState.on_push(mut s: TtsState, service: TracedService, frame: pipecat.Frame, at: At, mut desk: Desk) {
+    match frame.kind {
+        .TTSStarted(f) => {
+            let .Some(id) = f.context_id else { return }
+            s.place(service, id, frame, at, mut desk)
+            s.playing = .Some(id.clone())
+        },
+        .AggregatedText(f) => {
+            let .Some(id) = f.context_id else { return }
+            if f.skip_tts == .Some(true) || f.text == "" { return }
+            let i = s.place(service, id, frame, at, mut desk)
+            s.open[i].texts.push(f.text.clone())
+            let text = ""
+            let characters: u64 = 0
+            for t in s.open[i].texts {
+                // Streamed tokens, and sentences made of them, carry their own spacing.
+                if text != "" && f.text_type != pipecat.text.TEXT_TYPE_TOKEN && std.text.trim_start(t).len() == t.len() { text.push(" ") }
+                text.push(t)
+                characters += pipecat.context.char_len(t)
+            }
+            s.open[i].span.set("text", .Text(move text))
+            s.open[i].span.set("metrics.character_count", .Int(characters.to_i64()))
+        },
+        .Metrics(f) => {
+            let .Some(secs) = own_ttfb(f, service.processor) else { return }
+            let .Some(id) = s.playing else { return }
+            for i in 0..s.open.len() {
+                if s.open[i].id == id && s.open[i].span.attribute("metrics.ttfb").is_none() {
+                    s.open[i].span.set("metrics.ttfb", .Float(secs))
+                    // The request was sent before anything of the context could be seen.
+                    if at.secs - secs < s.open[i].span.start_time { s.open[i].span.start_time = at.secs - secs }
+                }
+            }
+        },
+        .TTSStopped(f) => {
+            let .Some(id) = f.context_id else { return }
+            for t in move std.mem.take(mut s.open) {
+                if t.id == id { desk.close(t.span.clone(), at.secs) } else { s.open.push(move t) }
+            }
+            if s.playing is .Some(p) && p == id { s.playing = .None }
+        },
+        _ => {},
+    }
+}
+
+/// Everything that can be interrupted is.
+fn TtsState.interrupt(mut s: TtsState, at: At, mut desk: Desk) {
+    for t in move std.mem.take(mut s.open) {
+        if !t.interruptible {
+            s.open.push(move t)
+            continue
+        }
+        let span = t.span.clone()
+        span.set("tts.interrupted", .Bool(true))
+        desk.close(move span, at.secs)
+    }
+    s.playing = .None
+}
+
+struct LlmState {
+    span: Option<pipecat.observers.SpanRecord> = .None,
+    /// Whether an interruption stops the response under way.
+    interruptible: bool = true,
+    output: str = "",
+    ttfb_from: Option<f64> = .None,
+    /// The last TTFB measured, for as long as no new measurement begins.
+    ttfb: Option<f64> = .None,
+    ttfb_reported: bool = false,
+}
+
+/// The service begins to answer a context.
+fn LlmState.begin(mut s: LlmState, service: TracedService, frame: pipecat.Frame, context: pipecat.LLMContext, at: At, measuring: Measuring, mut desk: Desk) {
+    s.end(at, mut desk)
+    let span = desk.open("llm", at.secs)
+    let describe = service.describe ?? openai_input
+    add_llm_span_attributes(mut span, service.service_class(), service.model_name(), describe(context), system_instruction(service.settings, context), service.settings)
+    s.span = .Some(move span)
+    s.interruptible = frame.meta.interruptible
+    if measuring.on && !(measuring.only_initial && s.ttfb_reported) {
+        s.ttfb_from = .Some(at.secs)
+        s.ttfb = .None
+        s.ttfb_reported = true
+    }
+}
+
+fn LlmState.end(mut s: LlmState, at: At, mut desk: Desk) {
+    let .Some(span) = std.mem.replace(mut s.span, .None) else { return }
+    let output = std.mem.replace(mut s.output, "")
+    set_filled(mut span, "output", output)
+    if s.ttfb is .Some(secs) { span.set("metrics.ttfb", .Float(secs)) }
+    else if s.ttfb_from is .Some(from) { span.set("metrics.ttfb", .Float(at.secs - from)) }
+    desk.close(move span, at.secs)
+}
+
+fn LlmState.on_push(mut s: LlmState, service: TracedService, frame: pipecat.Frame, at: At, mut desk: Desk) {
+    match frame.kind {
+        .LLMText(f) => { if s.span.is_some() { s.output.push(f.text) } },
+        .Metrics(f) => {
+            if own_ttfb(f, service.processor) is .Some(secs) {
+                s.ttfb = .Some(secs)
+                s.ttfb_from = .None
+            }
+            for d in f.data {
+                if d.processor == service.processor && d.value is .LlmUsage(usage) && std.mem.replace(mut s.span, .None) is .Some(span) {
+                    let open = move span
+                    add_token_usage(mut open, usage)
+                    s.span = .Some(move open)
+                }
+            }
+        },
+        .Error(f) => {
+            if std.mem.replace(mut s.span, .None) is .Some(span) {
+                let open = move span
+                record_error(mut open, f, at.secs)
+                s.span = .Some(move open)
+            }
+        },
+        .LLMFullResponseEnd(_) => s.end(at, mut desk),
+        _ => {},
+    }
+}
+
+/// Mark a span as failed. Ports `Span.record_exception` with the status `start_as_current_span` sets; there is no
+/// stack trace.
+priv fn record_error(mut span: pipecat.observers.SpanRecord, f: pipecat.ErrorFrame, at: f64) {
+    let attributes: Vec<pipecat.observers.Attribute> = []
+    let message = f.error.clone()
+    if f.exception is .Some(e) {
+        message = e.clone()
+        let parts = std.text.split(e, ":")
+        attributes.push(pipecat.observers.Attribute { key: "exception.type", value: .Text(parts[0].clone()) })
+    }
+    attributes.push(pipecat.observers.Attribute { key: "exception.message", value: .Text(message.clone()) })
+    span.events.push(pipecat.observers.SpanEvent { name: "exception", time: at, attributes: move attributes })
+    span.status = .Error(move message)
+}
