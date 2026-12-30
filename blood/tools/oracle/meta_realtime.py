@@ -280,6 +280,8 @@ def scripted():
         *OPENING, handed("d1"), words("Hold on."), ["wait", 1000], b("attached"), b("idle"), b("failed", "x"), ["wait", 50], handed("d2"), handed("d3"), ["wait", 120000], ["wait", 5000], ["close", 1000, ""], heard(), ["wait", 5000], HELLO, handed("d4"), ["close", 1011, "y"], words("x"), b("attached"), ["wait", 1000], HELLO,
     ])
     c["a backend never comes"] = dict(delegation=CLIENT, script=[*OPENING, handed("d1"), handed("d2"), words("Hm"), ["close", 1011, "y"], ["wait", 4999], ["wait", 1], ["wait", 5000], ["wait", 1000], HELLO, handed("d3"), INTERRUPT, ["reset"], HELLO])
+    c["a backend is as late as the work may take"] = dict(delegation={"client": 5}, script=[*OPENING, handed("d1"), ["wait", 5000], ["wait", 5000]])
+    c["numbers past 64 bits"] = dict(script=[*OPENING, begun(), done(usage={"total_tokens": 2**63, "input_tokens": 2**53 + 1, "output_tokens": "9223372036854775808"}), begun("s"), error("m", code=2**64), done("s", usage={"total_tokens": 1e19})])
     c["a long answer"] = dict(delegation={"client": 5}, script=[*OPENING, b("attached"), handed("d1"), b("output", "One sentence here. " * 220, True), b("output", "Two sentences here. " * 220, False), ["wait", 5000]])
     c["messages"] = dict(script=[
         *OPENING, append([GREET], None), ["apply"], append([PROMPT, GREET], True), ["apply"], append([say("user", "a"), GREET], True), ["apply"], CONTEXT, append([say("developer", "repeat:é:3600")], None),

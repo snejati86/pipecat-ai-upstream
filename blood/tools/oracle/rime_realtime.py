@@ -473,6 +473,8 @@ def scripted():
         *FIRST, fault("odd", "An utterance failed.", "utterance"), event("conversation.item.input_audio_transcription.failed", item_id="u1", error={"code": "asr", "message": "Not heard."}), fault("odd", "", "response", response_id="r1"), event("surprise"),
         event("session.idle_timeout", reason="idle_timeout", idle_timeout_s=60), event("response.output_item.added", response_id="r1", output_index=0, item={"id": "z", "type": "function_call"}), text("x", "unknown"), adds([USER], True), start(),
     ])
+    for secs in [1234567.5, 99999.95, 0.5]:
+        c[f"idle for {secs} s"] = dict(script=[*FIRST, event("session.idle_timeout", reason="idle_timeout", idle_timeout_s=secs)])
     c["the session fails"] = dict(script=[*OPENING, start(), begin(), fault("over", "Time is up.", "session"), text("x"), adds([USER], True)])
     for name, step in {"nonsense": ["raw", "{"], "a list": ["raw", "[]"], "bytes": ["binary"], "a wrong field": ["server", {"type": "input_audio_buffer.speech_started", "item_id": 5, "audio_start_ms": 1}], "a second content": ["server", {"type": "response.text.done", "response_id": "r1", "output_index": 0, "item_id": "m", "content_index": 1, "text": "x"}], "closed": ["close", 1000, ""], "lost": ["close", 1011, "x"]}.items():
         c[name] = dict(script=[*FIRST, step, adds([USER], True)])

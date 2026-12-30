@@ -162,6 +162,8 @@ def scripted():
     c["extra"] = dict(settings={"extra": {"think": {"instructions": "E.", "more": {"a": 1}}, "listen": {"noise": True}, "x": [1]}, "y": 2}, script=[*READY, *OPENING, update(extra={"speak": {"voice": "e"}}), update(x=5), update(think={"b": 1}), update(speak={"voice": "f"}), update(extra={"listen": {}})])
     c["audio waits for the session"] = dict(script=[sound(3200), sound(90000), sound(7000), HELLO, sound(100), CONFIGURED, sound(40000), sound(0), sound(4800, 24000), sound(4800, 24000), frame("CancelFrame"), sound(10)])
     c["agent audio at 24 kHz"] = dict(script=[HELLO, SESSION_24K, CREATED, audio("a", 4801), audio("a", 4801), spoke(), DONE, CONFIGURED, audio("a", 1), spoke(), ev("response.output_audio.delta", item_id="a", response_id="r", output_index=0, content_index=0, delta=""), DONE])
+    for name, rate in {"text": "24000", "a fraction": 24000.5}.items():
+        c[f"the voice's rate as {name}"] = dict(script=[HELLO, ev("session.updated", session={"speak": {"format": {"rate": rate}}}), *OPENING, CREATED, added("a", "assistant"), audio("a", 4800), spoke(), DONE])
     c["function calls"] = dict(tools=["quick", "slow", "later", "nothing"], script=[
         *READY, *OPENING, CREATED, *call("f", "c1", "quick", '{"q": "é"}'), DONE, CONTEXT, CREATED, *call("g", "c2", "slow", ""), *call("h", "c3", "later", " "), DONE, ["result", "c3", {"n": 1}, "partial"], CONTEXT,
         ["result", "c2", "done", "final"], CONTEXT, DONE, ["written", say("user", "And?"), ["u"]], ["result", "c3", [1], "final"], CONTEXT, *call("i", "c4", "slow", "{}"), INTERRUPT, CONTEXT,

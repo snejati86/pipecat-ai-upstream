@@ -39,6 +39,11 @@ such a conversation is not compared. With the code as it is:
   the shutdown deadline. The last two are `EndFrame` after an error, below. 8000 spoiled events are read or refused
   alike, and so are the 14 cases of what is kept at most (`rime_realtime.py limits`).
 
+Later runs with spoiled events in the conversations (odd types, huge and negative numbers, broken JSON; 2200 of Meta,
+1500 of Zoom, 1500 of Rime) and about 1450 written ones on audio, usage, close codes, long text and the end of the
+pipeline in every state found no differences but those below and in `openai_realtime/STATUS.md`, and no message that
+stops a service.
+
 ## Different by design
 
 What `openai_realtime/STATUS.md` says of copies of the context holds here too. Besides:
@@ -46,8 +51,17 @@ What `openai_realtime/STATUS.md` says of copies of the context holds here too. B
 - Zoom: upstream's receiving task dies of a failed assertion when a reply is due and there was no context. Here the
   service goes on. The recorded random conversations end before that.
 - Meta and Zoom: when the rate of the user's audio changes, resampling starts over. Upstream's resampler raises.
+- Meta and Zoom: `NaN` and `Infinity` are not JSON here, so an event with one is ignored. Of a key that is there twice
+  in a function's arguments both stay, where Python keeps the last. A negative count of tokens reads as none.
+- Meta: a setting of a wrong type (`voice: 5`) is sent as it is. Upstream reports its model's validation error.
+- Meta: with `timeout_secs` below the five seconds that work waits for the backend to attach, work that times out has
+  failed once and for all. Upstream goes on waiting, takes no event meanwhile, and then says a second time that it failed.
+- Zoom: a user's audio frame that ends within a sample loses the odd byte when it is resampled. Upstream reports an
+  error and drops the frame.
 - Rime, after an error that ends the conversation: `EndFrame` passes at once. Upstream waits for replies that can't
-  end any more, up to five seconds, and also still connects if the first context comes only then.
+  end any more, up to five seconds, and also still connects if the first context comes only then. It may also still
+  send the request for a reply that waited, and measure a time to the first byte at the next interruption.
+- Rime: `CancelFrame` passes at once. Upstream first waits for the answer to a request on its way, up to `request_s`.
 - Rime: a failed transcription is reported as `code: message`. Upstream shows the `repr` of the SDK's object.
 - Rime: tools that a settings update brings stay with the service, for frames carry copies of the context. A context
   brings its tools only if they changed since the context before it. Upstream writes them into the shared context.
@@ -62,4 +76,5 @@ What `openai_realtime/STATUS.md` says of copies of the context holds here too. B
   service's own limits come before. So is the limit of 1 MiB for a message, which is up to the transport.
 - A Rime client of the application's own.
 - `register_direct_function`, and handlers within a context's tools. Functions are registered with the service.
+- Meta's `llm_with_backend_role_objection`: there is no `LLMWithBackend` here that could ask.
 - Tracing decorators.
