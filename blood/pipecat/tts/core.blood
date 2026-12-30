@@ -1,0 +1,561 @@
+/// What every text-to-speech service shares, whatever carries its audio: the audio contexts and the text
+/// in them, metrics, settings, and the frames the service pushes. Ports `services/tts_service.py`.
+namespace pipecat.tts
+
+/// How a provider's service behaves; the arguments upstream's providers pass to `TTSService`.
+pub struct TtsBehavior {
+    /// Push a `TTSText` frame for each text once it is requested. A provider that times its words turns
+    /// this off, and gives the words to `TtsCore.add_words`.
+    pub push_text_frames: bool = true,
+    /// Push `TTSStopped` when a context ends without one.
+    pub push_stop_frames: bool = false,
+    /// Create the audio context, start timing its first audio and push `TTSStarted` before a request.
+    pub push_start_frame: bool = false,
+    /// Send no more text while audio plays.
+    pub pause_frame_processing: bool = false,
+    /// End each text with a space, for a provider that joins them.
+    pub append_trailing_space: bool = false,
+    /// Speak a whole response in one context, rather than each sentence in its own.
+    pub reuse_context_id_within_turn: bool = true,
+    /// Tags of the provider that no sentence is split in.
+    pub skip_tags: Vec<pipecat.text.TagPair> = [],
+    /// Report how long requests take. For providers whose request ends with its audio.
+    pub processing_metrics: bool = false,
+}
+
+/// What an application chooses. Everything has upstream's default.
+pub struct TtsOptions {
+    /// The service's name in the pipeline, in place of the provider's.
+    pub name: Option<str> = .None,
+    /// Speak sentences, or each piece of text as it comes.
+    pub text_aggregation_mode: pipecat.text.AggregationMode = .Sentence,
+    /// Seconds without anything new after which a context is over.
+    pub stop_frame_timeout: f64 = 3.0,
+    pub push_silence_after_stop: bool = false,
+    pub silence_time: f64 = 2.0,
+    /// Overrides the provider's.
+    pub pause_frame_processing: Option<bool> = .None,
+    /// Overrides the provider's.
+    pub append_trailing_space: Option<bool> = .None,
+    /// Contexts in a row that may end without audio before the service counts as broken. 0 for no limit.
+    pub max_consecutive_zero_audio_contexts: u64 = 3,
+    /// The rate of the audio, instead of the pipeline's.
+    pub sample_rate: Option<u64> = .None,
+    /// Text types to pass on unspoken.
+    pub skip_text_types: Vec<str> = [],
+    /// Applied in order to what is about to be spoken.
+    pub text_transforms: Vec<TextTransformEntry> = [],
+    /// Applied before the transforms. Deprecated upstream in their favour.
+    pub text_filters: Vec<pipecat.text.MarkdownTextFilter> = [],
+    pub transport_destination: Option<str> = .None,
+    /// Makes context ids predictable. For tests.
+    pub id_seed: Option<u64> = .None,
+}
+
+/// What is known of a context until it stops. Ports `TTSContext`.
+priv struct SpeechContext {
+    id: str,
+    append_to_context: bool = true,
+    /// Ask for the assistant's message once the context stops, since no response does.
+    push_assistant_aggregation: bool = false,
+    interruptible: bool = true,
+    spoken: SpokenExpression = SpokenExpression {},
+    speaker: Option<pipecat.Speaker> = .None,
+    llm_provider_item_id: Option<str> = .None,
+}
+
+/// The context being played. Ports `_AudioContextPlayback`.
+priv struct PlayingContext {
+    id: str,
+    received_audio: bool = false,
+    stop_due: bool = false,
+    /// Text that waits for the first audio.
+    held: Vec<pipecat.Frame> = [],
+    audio_rate: u64 = 0,
+    resampler: Option<pipecat.audio.SincStreamAudioResampler> = .None,
+}
+
+/// Cuts text into sentences or passes it on, without cutting `tags`' contents if there are any.
+struct TtsAggregator { plain: pipecat.text.SimpleTextAggregator, tagged: pipecat.text.SkipTagsAggregator, has_tags: bool }
+
+priv fn make_aggregator(move tags: Vec<pipecat.text.TagPair>, mode: pipecat.text.AggregationMode, language: Option<str>) -> TtsAggregator {
+    let has_tags = !tags.is_empty()
+    TtsAggregator {
+        plain: pipecat.text.SimpleTextAggregator.new(mode, language),
+        tagged: pipecat.text.SkipTagsAggregator.new(move tags, mode, language), has_tags,
+    }
+}
+
+fn TtsAggregator.aggregate(mut t: TtsAggregator, text: str) -> Vec<pipecat.text.Aggregation> {
+    if t.has_tags { t.tagged.aggregate(text) } else { t.plain.aggregate(text) }
+}
+fn TtsAggregator.take_rest(mut t: TtsAggregator) -> Option<pipecat.text.Aggregation> { if t.has_tags { t.tagged.flush() } else { t.plain.flush() } }
+fn TtsAggregator.interrupt(mut t: TtsAggregator) {
+    t.plain.handle_interruption()
+    t.tagged.handle_interruption()
+}
+fn TtsAggregator.language(t: TtsAggregator) -> str { t.plain.language() }
+fn TtsAggregator.set_language(mut t: TtsAggregator, code: Option<str>) {
+    t.plain.set_language(code)
+    t.tagged.set_language(code)
+}
+
+/// The shared state of a service. Providers get it in every hook: they read `settings` and `sample_rate`,
+/// and answer through `append_audio`, `add_words`, `finish_context` and `error`.
+pub struct TtsCore {
+    pub name: str,
+    pub options: TtsOptions,
+    pub behavior: TtsBehavior,
+    pub settings: pipecat.stt.SttSettings,
+    /// The rate of the audio pushed. Set before the first connect.
+    pub sample_rate: u64 = 0,
+    /// Whether requests can still succeed. A permanent error ends it, and a settings change restores it.
+    pub usable: bool = true,
+    /// The context of the response or `TTSSpeak` frame being handled.
+    pub turn_context_id: Option<str> = .None,
+    /// Request settings for the delivery of the text being spoken, in expressive conversation.
+    pub expression_settings: Vec<(str, std.json.Value)> = [],
+    priv metrics: TtsMetrics,
+    priv contexts: Vec<SpeechContext> = [],
+    priv manager: pipecat.textctx.AudioContextManager,
+    priv sequencer: pipecat.textctx.AggregatedFrameSequencer,
+    priv tracker: pipecat.textctx.WordTimestampTracker,
+    priv aggregator: TtsAggregator,
+    priv skipped: TtsAggregator,
+    priv transform_language: Option<str> = .None,
+    /// The item the text being aggregated came from.
+    priv item_id: Option<str> = .None,
+    /// Text sent since usage was last reported, when speaking tokens.
+    priv streamed: str = "",
+    /// Whether the turn has sent more than white space, when speaking tokens.
+    priv sent_words: bool = false,
+    priv aggregating: bool = false,
+    priv silent_contexts: u64 = 0,
+    /// The context a request is running for.
+    priv synthesizing: Option<str> = .None,
+    /// Whether the last request returned audio itself, rather than over a connection.
+    priv yielded_audio: bool = false,
+    /// Whether the running request has returned audio.
+    priv request_audio: bool = false,
+    priv playing: Option<PlayingContext> = .None,
+    /// When the playing context counts as over unless something arrives.
+    priv quiet_at: Option<u64> = .None,
+    /// Whether expressive conversation is on.
+    priv expressive: bool = false,
+    priv formatter: ExpressionFormatter,
+    priv speakers: Vec<str> = [],
+    priv pronounces: bool = true,
+    priv ids: std.rand.Rng,
+    priv has_ids: bool = false,
+    priv started_speech: bool = false,
+    priv reconnect: bool = false,
+    /// Frames pushed that a backend may want to know of.
+    priv landmarks: Vec<pipecat.FrameClass> = [],
+}
+
+fn TtsCore.new(
+    move name: str, move options: TtsOptions, move behavior: TtsBehavior, move settings: pipecat.stt.SttSettings, adapter: ExpressionAdapter,
+) -> TtsCore {
+    if options.pause_frame_processing is .Some(on) { behavior.pause_frame_processing = on }
+    if options.append_trailing_space is .Some(on) { behavior.append_trailing_space = on }
+    let language = settings.text("language")
+    let mode = options.text_aggregation_mode
+    let sentences: Option<str> = .Some(pipecat.text.resolve_sentence_tokenizer_language(language))
+    TtsCore {
+        name: options.name.clone() ?? move name,
+        metrics: TtsMetrics {}, manager: pipecat.textctx.AudioContextManager.new(),
+        sequencer: pipecat.textctx.AggregatedFrameSequencer.new(mode == .Token, pipecat.textctx.SentenceMatcher.standard()),
+        tracker: pipecat.textctx.WordTimestampTracker.new(),
+        aggregator: make_aggregator(behavior.skip_tags.clone(), mode, sentences),
+        skipped: make_aggregator([], .Sentence, sentences),
+        transform_language: move language, formatter: ExpressionFormatter { adapter }, ids: std.rand.seeded(options.id_seed ?? 0),
+        options: move options, behavior: move behavior, settings: move settings,
+    }
+}
+
+/// Take what the pipeline was set up with. Ports `setup`.
+fn TtsCore.start(mut c: TtsCore, frame: pipecat.StartFrame) {
+    c.sample_rate = c.options.sample_rate ?? frame.audio_out_sample_rate
+    c.metrics.enabled = frame.enable_metrics
+    c.metrics.usage = frame.enable_usage_metrics
+    c.metrics.only_initial_ttfb = frame.report_only_initial_ttfb
+    if frame.enable_expressive_conversation && !c.expressive {
+        c.expressive = true
+        c.sequencer.llm_markup = .Some(pipecat.textctx.LlmMarkup.expression())
+        let tags = expression_tag_pairs()
+        tags.append_cloned(c.behavior.skip_tags)
+        c.aggregator = make_aggregator(move tags, c.options.text_aggregation_mode, .Some(c.aggregator.language()))
+    }
+}
+
+/// Bytes in half a second of audio, a good size to read a response in. Ports `chunk_size`.
+pub fn TtsCore.chunk_size(c: TtsCore) -> u64 { c.sample_rate }
+
+/// Whether each piece of text is spoken as it comes.
+pub fn TtsCore.is_streaming(c: TtsCore) -> bool { c.options.text_aggregation_mode == .Token }
+
+/// Whether expressive conversation is on.
+pub fn TtsCore.is_expressive(c: TtsCore) -> bool { c.expressive }
+
+/// Who speaks the text being requested in a context, for a service with several speakers.
+pub fn TtsCore.current_speaker(c: TtsCore, context_id: str) -> Option<pipecat.Speaker> {
+    if c.context(context_id) is .Some(i) { c.contexts[i].speaker.clone() } else { .None }
+}
+
+/// Close the connection and open another with the current settings, once the hook returns.
+/// For services on a WebSocket.
+pub fn TtsCore.request_reconnect(mut c: TtsCore) { c.reconnect = true }
+
+// Audio contexts
+
+fn TtsCore.context(c: TtsCore, id: str) -> Option<u64> { c.contexts.find_index({ x => x.id == id }) }
+
+fn TtsCore.forget_context(mut c: TtsCore, id: str) { c.contexts.retain({ x => x.id != id }) }
+
+/// The context's index, added with these values if it is new. Ports `_tts_context_for`.
+fn TtsCore.context_for(mut c: TtsCore, id: str, interruptible: bool, item: Option<str>) -> u64 {
+    if c.context(id) is .Some(i) { return i }
+    c.contexts.push(SpeechContext { id: id.clone(), interruptible, llm_provider_item_id: item.clone() })
+    c.contexts.len() - 1
+}
+
+/// A random version 4 UUID.
+priv fn TtsCore.next_uuid(mut c: TtsCore, mut ctx: pipecat.Ctx) -> str {
+    if !std.mem.replace(mut c.has_ids, true) && c.options.id_seed.is_none() {
+        c.ids = std.rand.seeded(std.rand.splitmix_mix(ctx.now()) ^ std.rand.splitmix_mix(ctx.wall_time_ms()) ^ ctx.next_id())
+    }
+    let a = (c.ids.next() & 0xffff_ffff_ffff_0fff) | 0x4000
+    let b = (c.ids.next() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    let h = std.text.fmt_hex_u64(a, 16)
+    let l = std.text.fmt_hex_u64(b, 16)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${l[0..4]}-${l[4..16]}"
+}
+
+/// The id for the next text: the turn's, or a new one.
+pub fn TtsCore.create_context_id(mut c: TtsCore, mut ctx: pipecat.Ctx) -> str {
+    if c.behavior.reuse_context_id_within_turn && c.turn_context_id is .Some(id) {
+        let turn = id.clone()
+        c.manager.keepalive(turn)
+        return turn
+    }
+    c.next_uuid(mut ctx)
+}
+
+/// Whether a context exists and has not finished playing.
+pub fn TtsCore.is_available(c: TtsCore, context_id: str) -> bool { c.manager.available(context_id) }
+
+/// The contexts that have not finished playing.
+pub fn TtsCore.context_ids(c: TtsCore) -> Vec<str> { c.manager.context_ids() }
+
+/// The context being played, or else the turn's. Ports `get_active_audio_context_id`.
+pub fn TtsCore.active_context_id(c: TtsCore) -> Option<str> {
+    if c.manager.playing_context_id.is_some() { c.manager.playing_context_id.clone() } else { c.turn_context_id.clone() }
+}
+
+/// Treat no context as playing until the next one starts. Ports `reset_active_audio_context`.
+pub fn TtsCore.reset_active_context(mut c: TtsCore) { c.manager.playing_context_id = .None }
+
+/// Create a context, to play after what is already queued. A service that pushes no start frame does this itself.
+pub fn TtsCore.create_context(mut c: TtsCore, context_id: str) {
+    let interruptible = if c.context(context_id) is .Some(i) { c.contexts[i].interruptible } else { true }
+    c.manager.create(context_id, interruptible)
+}
+
+/// The turn's context may be written to before it exists. Any other that does not exist is over.
+priv fn TtsCore.open_context(mut c: TtsCore, context_id: str) -> bool {
+    if c.is_available(context_id) { return true }
+    if c.turn_context_id != .Some(context_id.clone()) { return false }
+    c.create_context(context_id)
+    true
+}
+
+fn TtsCore.append_frame(mut c: TtsCore, context_id: str, move frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+    if context_id == "" || !c.open_context(context_id) { return }
+    if frame.meta.id == 0 { frame.meta.id = ctx.next_id() }
+    let _ = c.manager.append_frame(context_id, move frame)
+}
+
+/// Queue a frame in a context, to push in turn with its audio. Dropped if the context is over.
+/// Ports `append_to_audio_context`.
+pub fn TtsCore.append(mut c: TtsCore, context_id: str, move kind: pipecat.FrameKind, mut ctx: pipecat.Ctx) {
+    c.append_frame(context_id, pipecat.Frame.new(move kind), mut ctx)
+}
+
+/// Queue mono 16-bit audio in a context.
+pub fn TtsCore.append_audio(mut c: TtsCore, context_id: str, move audio: Vec<u8>, sample_rate: u64, mut ctx: pipecat.Ctx) {
+    if c.synthesizing == .Some(context_id.clone()) { c.request_audio = true }
+    c.append(context_id, .TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate, num_channels: 1, context_id: .Some(context_id.clone()) }), mut ctx)
+}
+
+/// Queue an error in a context, to report when it is reached. What upstream's `run_tts` does by yielding an
+/// `ErrorFrame`.
+pub fn TtsCore.append_error(mut c: TtsCore, context_id: str, message: str, category: pipecat.ErrorCategory, mut ctx: pipecat.Ctx) {
+    c.append(context_id, .Error(pipecat.ErrorFrame { error: message.clone(), category: .Some(category) }), mut ctx)
+}
+
+/// Queue a `TTSStopped` frame in a context.
+pub fn TtsCore.append_stopped(mut c: TtsCore, context_id: str, mut ctx: pipecat.Ctx) {
+    c.append(context_id, .TTSStopped(pipecat.TTSStoppedFrame { context_id: .Some(context_id.clone()) }), mut ctx)
+}
+
+/// No more is coming for a context: it is over once its items have played. Ports `remove_audio_context`.
+pub fn TtsCore.end_context(mut c: TtsCore, context_id: str) { let _ = c.manager.end(context_id) }
+
+/// The provider finished a context: stop and end it.
+pub fn TtsCore.finish_context(mut c: TtsCore, context_id: str, mut ctx: pipecat.Ctx) {
+    c.append_stopped(context_id, mut ctx)
+    c.end_context(context_id)
+}
+
+/// Close every open context and give the turn a new one, as for a connection that is going away.
+/// Ports `_close_connection_contexts`.
+fn TtsCore.close_contexts(mut c: TtsCore, mut ctx: pipecat.Ctx) {
+    for id in c.context_ids() { c.end_context(id) }
+    c.renew_turn_context(mut ctx)
+}
+
+/// Speak the rest of the turn in a new context.
+pub fn TtsCore.renew_turn_context(mut c: TtsCore, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut c.turn_context_id, .None).is_some() { c.turn_context_id = .Some(c.create_context_id(mut ctx)) }
+}
+
+/// Words the provider timed, in seconds from the start of the context's audio. `spaced` says that they
+/// carry their own spacing, as characters of a language without spaces do. Words without a context are
+/// timed at once. Ports `add_word_timestamps`.
+pub fn TtsCore.add_words(mut c: TtsCore, words: Vec<pipecat.text.WordTime>, context_id: Option<str>, spaced: bool, mut ctx: pipecat.Ctx) {
+    if context_id is .Some(id) && !c.is_available(id) { return }
+    for w in words {
+        let word = pipecat.textctx.WordTimestamp {
+            word: w.word.clone(), timestamp: w.start, context_id: context_id.clone(), includes_inter_frame_spaces: spaced, end: w.end,
+        }
+        if context_id is .Some(id) { let _ = c.manager.append_word(id, move word) } else { c.time_word(move word, mut ctx) }
+    }
+}
+
+/// Push a word's frames, or keep it until the audio starts. Ports `_add_word_timestamps`.
+fn TtsCore.time_word(mut c: TtsCore, move word: pipecat.textctx.WordTimestamp, mut ctx: pipecat.Ctx) {
+    if !c.tracker.started() {
+        c.tracker.cache(move word)
+        return
+    }
+    let frames = c.sequencer.process_word(word.word, c.tracker.pts(word.timestamp), word.context_id, word.includes_inter_frame_spaces)
+    c.push_words(move frames, mut ctx)
+    if word.end is .Some(end) { c.tracker.end_word(end) }
+}
+
+fn TtsCore.push_words(mut c: TtsCore, move frames: Vec<pipecat.Frame>, mut ctx: pipecat.Ctx) {
+    for f in move frames {
+        if f.kind is .TTSText(_) && f.meta.pts is .Some(pts) { c.tracker.last_pts = pts }
+        c.push(move f, .Downstream, mut ctx)
+    }
+}
+
+/// Push the text no word covered. Ports `_apply_force_complete`.
+fn TtsCore.complete_text(mut c: TtsCore, context_id: str, received_audio: bool, mut ctx: pipecat.Ctx) {
+    let frames = c.sequencer.force_complete(context_id, c.tracker.last_pts, received_audio)
+    c.push_words(move frames, mut ctx)
+}
+
+/// Push the sequencer's frames in turn with a context's audio, or at once if it has none.
+fn TtsCore.push_sequenced(mut c: TtsCore, move frames: Vec<pipecat.Frame>, context_id: Option<str>, mut ctx: pipecat.Ctx) {
+    for f in move frames {
+        if context_id is .Some(id) && c.is_available(id) { c.append_frame(id, move f, mut ctx) } else { c.push(move f, .Downstream, mut ctx) }
+    }
+}
+
+/// The turn's text is complete, or continues in another context: make a slot of its unfinished sentence.
+pub fn TtsCore.finalize_text(mut c: TtsCore, mut ctx: pipecat.Ctx) {
+    let id = c.turn_context_id.clone()
+    let frames = c.sequencer.finalize(id, mut ctx)
+    c.push_sequenced(move frames, id, mut ctx)
+}
+
+// Pushing frames
+
+/// Report a failure. A permanent one, or one in a permanent category, leaves the service unusable.
+pub fn TtsCore.error(mut c: TtsCore, message: str, category: pipecat.ErrorCategory, permanent: bool, mut ctx: pipecat.Ctx) {
+    if permanent || category.is_permanent() { c.usable = false }
+    if permanent { ctx.push_permanent_error(message, category) } else { ctx.push_error(message, category) }
+}
+
+priv fn context_id_of(kind: pipecat.FrameKind) -> Option<str> {
+    match kind {
+        .TTSStarted(f) => f.context_id.clone(),
+        .TTSStopped(f) => f.context_id.clone(),
+        .TTSAudioRaw(f) => f.context_id.clone(),
+        .TTSText(f) => f.context_id.clone(),
+        .AggregatedText(f) => f.context_id.clone(),
+        .AggregatedTextProgress(f) => f.context_id.clone(),
+        _ => .None,
+    }
+}
+
+/// Push a frame, completed with what is known of its context. Ports `TTSService.push_frame`.
+pub fn TtsCore.push(mut c: TtsCore, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    let pipecat.Frame { meta, kind } = move frame
+    let at: Option<u64> = if context_id_of(kind) is .Some(id) { c.context(id) } else { .None }
+    let item: Option<str> = .None
+    if at is .Some(i) {
+        meta.interruptible = meta.interruptible && c.contexts[i].interruptible
+        item = c.contexts[i].llm_provider_item_id.clone()
+        if item == .Some("") { item = .None }
+    }
+    let destination = c.options.transport_destination.clone()
+    let spoken = false
+    let sounds: Vec<Spoken> = []
+    match move kind {
+        .TTSStopped(f) => {
+            c.stopping(f, meta, dir, mut ctx)
+            meta.transport_destination = move destination
+            kind = .TTSStopped(move f)
+        }
+        .TTSStarted(f) => {
+            c.started_speech = true
+            meta.transport_destination = move destination
+            kind = .TTSStarted(move f)
+        }
+        .TTSAudioRaw(f) => {
+            meta.transport_destination = move destination
+            kind = .TTSAudioRaw(move f)
+        }
+        .TTSText(f) => {
+            if !meta.interruptible && meta.pts is .Some(pts) && pts > 0 { c.tracker.uninterruptible_last_pts = pts }
+            meta.transport_destination = move destination
+            if item.is_some() { f.llm_provider_item_id = move item }
+            // A sound reported when its context stops has no time of its own if no word had.
+            spoken = f.will_be_spoken && !is_expression_type(f.text_type)
+            if c.expressive {
+                let .Some(made) = c.word_expression(mut f, at) else { return }
+                sounds = move made
+            }
+            kind = .TTSText(move f)
+        }
+        .AggregatedText(f) => {
+            if item.is_some() { f.llm_provider_item_id = move item }
+            spoken = f.will_be_spoken
+            kind = .AggregatedText(move f)
+        }
+        .AggregatedTextProgress(f) => {
+            if c.expressive && !is_expression_type(f.text_type) {
+                f.delivery = if at is .Some(i) { c.contexts[i].spoken.current() ?? [] } else { [] }
+            }
+            kind = .AggregatedTextProgress(move f)
+        }
+        other => kind = move other,
+    }
+    // When the text starts to be spoken, as far as is known before its audio.
+    if spoken && meta.pts.is_none() && !c.behavior.push_text_frames { meta.pts = .Some(c.tracker.baseline(ctx.now())) }
+    if kind is .TTSText(f) {
+        for sound in sounds {
+            let out = sound_frame(sound, meta, f.context_id, f.speaker)
+            c.push(move out, dir, mut ctx)
+        }
+    }
+    if kind is .TTSStopped(_) { c.landmarks.push(.TTSStopped) }
+    if kind is .LLMFullResponseEnd(_) { c.landmarks.push(.LLMFullResponseEnd) }
+    ctx.push(pipecat.Frame { meta: move meta, kind: move kind }, dir)
+}
+
+/// What comes before a context's `TTSStopped` frame.
+priv fn TtsCore.stopping(mut c: TtsCore, f: pipecat.TTSStoppedFrame, meta: pipecat.FrameMeta, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    let at: Option<u64> = if f.context_id is .Some(id) { c.context(id) } else { .None }
+    if at is .Some(i) {
+        if c.expressive {
+            for sound in c.contexts[i].spoken.unreported() {
+                let out = sound_frame(sound, meta, f.context_id, .None)
+                if c.tracker.last_pts > 0 { out.meta.pts = .Some(c.tracker.last_pts + 1) }
+                c.push(move out, dir, mut ctx)
+            }
+        }
+        let aggregate = c.contexts[i].push_assistant_aggregation
+        c.forget_context(f.context_id ?? "")
+        if aggregate {
+            let out = pipecat.Frame.new(.LLMAssistantPushAggregation(pipecat.LLMAssistantPushAggregationFrame {}))
+            out.meta.interruptible = meta.interruptible
+            if c.tracker.last_pts > 0 { out.meta.pts = .Some(c.tracker.last_pts + 1) }
+            c.push(move out, .Downstream, mut ctx)
+        }
+    }
+    if c.options.push_silence_after_stop {
+        let bytes = (c.options.silence_time * c.sample_rate.to_f64() * 2.0).to_u64()
+        let out = pipecat.Frame.new(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: Vec.filled(bytes, 0u8), sample_rate: c.sample_rate, num_channels: 1 }))
+        out.meta.interruptible = meta.interruptible
+        c.push(move out, .Downstream, mut ctx)
+    }
+}
+
+// Expression in what was spoken
+
+priv fn sound_frame(sound: Spoken, meta: pipecat.FrameMeta, context_id: Option<str>, speaker: Option<pipecat.Speaker>) -> pipecat.Frame {
+    let out = pipecat.Frame.new(.TTSText(pipecat.TTSTextFrame {
+        text: sound.text.clone(), text_type: sound.text_type.clone(), context_id: context_id.clone(), speaker: speaker.clone(),
+        will_be_spoken: true, append_to_context: false,
+    }))
+    out.meta.pts = meta.pts
+    out
+}
+
+priv fn is_expression_type(text_type: str) -> bool {
+    text_type == pipecat.text.TEXT_TYPE_EXPRESSION_SOUND || text_type == pipecat.text.TEXT_TYPE_EXPRESSION_PAUSE
+}
+
+/// Put the delivery of spoken text in its frame, and give the sounds to report before it. `.None` for a
+/// frame that is only the service's own markup, and not to be pushed. Ports `_report_expression`.
+priv fn TtsCore.word_expression(mut c: TtsCore, mut f: pipecat.TTSTextFrame, at: Option<u64>) -> Option<Vec<Spoken>> {
+    if is_expression_type(f.text_type) { return .Some([]) }
+    if is_markup(f.text) {
+        let found: Option<Spoken> = if at is .Some(i) { c.contexts[i].spoken.spoken_markup() } else { .None }
+        if found.is_none() && f.raw_text.is_none() { return .None }
+        if found is .Some(sound) {
+            f.text_type = sound.text_type.clone()
+            f.text = sound.text.clone()
+            f.will_be_spoken = true
+            f.segment_id = .None
+            if f.raw_text.is_none() {
+                f.append_to_context = false
+                return .Some([])
+            }
+            let .Some(i) = at else { return .Some([]) }
+            let (_, sounds) = c.contexts[i].spoken.spoken(f.raw_text)
+            return .Some(move sounds)
+        }
+    }
+    let .Some(i) = at else { return .Some([]) }
+    let (delivery, sounds) = c.contexts[i].spoken.spoken(f.raw_text)
+    if delivery is .Some(d) { f.delivery = d.clone() }
+    .Some(move sounds)
+}
+
+// Settings
+
+/// The provider's code for a known language, or the text itself. `convert` is the provider's.
+fn service_language(code: Option<str>, convert: str -> Option<str>) -> Option<str> {
+    let .Some(text) = code else { return .None }
+    .Some(if pipecat.stt.is_language(text) { convert(text) ?? text.clone() } else { text.clone() })
+}
+
+/// The delta of a settings frame meant for this service, or `.None` if it is another's.
+fn TtsCore.delta_of(c: TtsCore, frame: pipecat.TTSUpdateSettingsFrame) -> Option<std.json.Value> {
+    if frame.service is .Some(s) && s != c.name { return .None }
+    let given = if frame.delta.is_null() { frame.settings.clone() } else { frame.delta.clone() }
+    // `voice_id` is an older name of `voice`.
+    let .Object { keys, values } = given else { return .Some(move given) }
+    let o = std.json.object()
+    for i in 0..keys.len() { o.push(if keys[i] == "voice_id" { "voice" } else { keys[i].clone() }, values[i]) }
+    .Some(std.json.ObjectBuilder.finish(move o))
+}
+
+/// Say who speaks, and what expression the service can perform. Ports `service_metadata_frame`.
+fn TtsCore.push_metadata(c: TtsCore, mut ctx: pipecat.Ctx) {
+    if !c.expressive && c.speakers.is_empty() { return }
+    c.broadcast_metadata(mut ctx)
+}
+
+fn TtsCore.broadcast_metadata(c: TtsCore, mut ctx: pipecat.Ctx) {
+    ctx.broadcast(.TTSMetadata(pipecat.TTSMetadataFrame { service_name: c.name.clone(), expression: c.capabilities_json(), speakers: c.speakers.clone() }))
+}
+
+fn TtsCore.capabilities_json(c: TtsCore) -> std.json.Value {
+    if !c.expressive { return .Null }
+    if c.formatter.capabilities() is .Some(caps) { caps.to_json() } else { .Null }
+}

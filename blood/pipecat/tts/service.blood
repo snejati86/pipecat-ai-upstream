@@ -1,0 +1,594 @@
+/// The text-to-speech processor. Ports `TTSService`'s frame handling.
+///
+/// Upstream waits inside `process_frame` for a response or a connection. Here what is left to do for a frame
+/// is a list of `Work`; the frames behind it are held until the list is empty.
+namespace pipecat.tts
+
+/// Text on its way to the provider, with its frame's header.
+priv struct Piece { meta: pipecat.FrameMeta, f: pipecat.AggregatedTextFrame }
+
+priv enum Work {
+    /// Wait until connecting has worked or failed.
+    Settle,
+    /// Speak a text, in the turn's context unless one is given.
+    Text { piece: Piece, context_id: Option<str> },
+    /// Speak one speaker's part of a text. `whole` is for a text that is no part of the response.
+    Part { piece: Piece, context_id: str, whole: bool },
+    /// The speaker of a context's next text.
+    Speaker { context_id: str, speaker: pipecat.Speaker },
+    /// The request for a text is made or answered.
+    Spoken { piece: Piece, text: str, context_id: str, append_to_context: bool },
+    Restate,
+    Speak { meta: pipecat.FrameMeta, text: str, append_to_context: bool, text_type: str },
+    SpeakDone { context_id: str, saved_turn: Option<str>, saved_words: bool },
+    ReplyEnd { frame: pipecat.Frame },
+    /// Wait until everything queued has played.
+    Drain,
+    End { frame: pipecat.Frame, dir: pipecat.Direction },
+}
+
+/// Turns text into speech with the provider `B` stands for.
+///
+/// Text is spoken when it comes in an LLM response, in a `TTSSpeak` frame, or already cut into sentences.
+/// Downstream frames that arrive while audio plays wait until it has. `StartFrame` waits for the first
+/// connect, and `EndFrame` for the audio to finish.
+pub struct TtsService<B> {
+    pub backend: B,
+    pub core: TtsCore,
+    priv work: std.VecDeque<Work>,
+    priv holding: bool,
+    /// `end_playback` has been asked for.
+    priv ending: bool,
+    priv ended: bool,
+    priv stopped: bool,
+    /// Connecting began in `setup`, ahead of `StartFrame`.
+    priv early: bool,
+    priv bot_speaking: bool,
+}
+
+/// A service on any backend. Providers on a WebSocket or on HTTP use `tts_websocket` or `tts_http`.
+pub fn TtsService.new<B: TtsBackend>(move backend: B, move options: TtsOptions, move settings: pipecat.stt.SttSettings) -> TtsService<B> {
+    let adapter = backend.adapter(settings)
+    let core = TtsCore.new(backend.label(), move options, backend.behavior(), move settings, adapter)
+    let code = core.settings.text("language")
+    if code.is_some() { let _ = core.settings.set("language", pipecat.stt.json_str(service_language(code, { c => backend.language(c) }))) }
+    core.speakers = backend.speakers(core.settings)
+    core.pronounces = backend.supports_pronunciations(core.settings)
+    TtsService<B> {
+        backend: move backend, core: move core, work: std.VecDeque.new<Work>(), holding: false, ending: false,
+        ended: false, stopped: false, early: false, bot_speaking: false,
+    }
+}
+
+/// Read what depends on the settings.
+priv fn TtsService.refresh<B: TtsBackend>(mut s: TtsService<B>) {
+    s.core.formatter.adapter = s.backend.adapter(s.core.settings)
+    s.core.speakers = s.backend.speakers(s.core.settings)
+    s.core.pronounces = s.backend.supports_pronunciations(s.core.settings)
+}
+
+/// Do these next, in this order.
+priv fn TtsService.next<B: TtsBackend>(mut s: TtsService<B>, move items: Vec<Work>) {
+    let later = std.mem.replace(mut s.work, std.VecDeque.new<Work>())
+    for w in move items { s.work.push_back(move w) }
+    while later.pop_front() is .Some(w) { s.work.push_back(move w) }
+}
+
+/// Go on with whatever can go on: text, playback, and connections asked for. Ends every hook.
+priv fn TtsService.settle<B: TtsBackend>(mut s: TtsService<B>, mut ctx: pipecat.Ctx) {
+    while !s.stopped {
+        s.advance(mut ctx)
+        if std.mem.replace(mut s.core.reconnect, false) {
+            s.backend.disconnect(mut s.core, mut ctx)
+            s.backend.connect(mut s.core, mut ctx)
+            s.next([.Settle])
+            continue
+        }
+        s.play(mut ctx)
+        // The end of playback is the only thing here that lets more work go on.
+        if !s.core.reconnect && (!s.ended || s.work.is_empty()) { break }
+    }
+    let waiting = !s.stopped && (!s.work.is_empty() || s.backend.is_busy())
+    if waiting && !s.holding { ctx.hold_frames() } else if !waiting && s.holding { ctx.release_frames() }
+    s.holding = waiting
+}
+
+priv fn TtsService.advance<B: TtsBackend>(mut s: TtsService<B>, mut ctx: pipecat.Ctx) {
+    while true {
+        if s.backend.is_busy() { return }
+        s.finish_request()
+        let .Some(w) = s.work.pop_front() else { return }
+        if !s.perform(move w, mut ctx) { return }
+    }
+}
+
+/// The request is over: its context may be quiet for the usual time from now. Ports the end of
+/// `tts_process_generator`.
+priv fn TtsService.finish_request<B: TtsBackend>(mut s: TtsService<B>) {
+    let .Some(id) = s.core.synthesizing.take() else { return }
+    s.core.manager.keepalive(id)
+    s.core.yielded_audio = s.core.request_audio
+}
+
+/// Do one piece of work. False if it has to wait; it is then first in the list again.
+priv fn TtsService.perform<B: TtsBackend>(mut s: TtsService<B>, move w: Work, mut ctx: pipecat.Ctx) -> bool {
+    match move w {
+        .Settle => if !s.backend.is_settled() {
+            s.next([.Settle])
+            return false
+        },
+        .Text { piece, context_id } => {
+            let skip = s.core.options.skip_text_types.contains(piece.f.text_type)
+            if context_id.is_none() && !skip && !s.backend.prepare(mut s.core, mut ctx) {
+                s.next([.Text { piece: move piece, context_id: .None }])
+                return false
+            }
+            let id = context_id ?? s.core.create_context_id(mut ctx)
+            if skip { s.core.skip_text(move piece, id, mut ctx) } else { s.next(s.core.speaker_parts(move piece, id, false)) }
+        }
+        .Part { piece, context_id, whole } => s.speak_part(move piece, context_id, whole, mut ctx),
+        .Speaker { context_id, speaker } => if s.core.context(context_id) is .Some(i) { s.core.contexts[i].speaker = .Some(move speaker) },
+        .Spoken { piece, text, context_id, append_to_context } => {
+            s.core.push_spoken_text(piece, text, context_id, append_to_context, mut ctx)
+            s.core.stop_processing(mut ctx)
+        }
+        .Restate => s.core.formatter.restate(),
+        .Speak { meta, text, append_to_context, text_type } => {
+            if !s.backend.prepare(mut s.core, mut ctx) {
+                s.next([.Speak { meta: move meta, text: move text, append_to_context, text_type: move text_type }])
+                return false
+            }
+            s.speak_frame(meta, text, append_to_context, text_type, mut ctx)
+        }
+        .SpeakDone { context_id, saved_turn, saved_words } => {
+            s.core.finalize_text(mut ctx)
+            s.complete_turn(mut ctx)
+            if !s.core.is_available(context_id) { s.core.forget_context(context_id) }
+            let own_turn = saved_turn.is_none()
+            s.core.turn_context_id = move saved_turn
+            s.core.sent_words = saved_words
+            if own_turn { s.pause_while_speaking(mut ctx) }
+        }
+        .ReplyEnd(frame) => {
+            s.core.formatter.reset()
+            s.core.close_reply(mut ctx)
+            s.pause_while_speaking(mut ctx)
+            s.core.report_streamed(mut ctx)
+            s.core.sent_words = false
+            s.core.interrupt_filters()
+            s.core.manager.put_frame(move frame)
+            s.complete_turn(mut ctx)
+        }
+        .Drain => {
+            if !s.ending {
+                s.ending = true
+                s.core.manager.end_playback()
+            }
+            if !s.ended {
+                s.next([.Drain])
+                return false
+            }
+        }
+        .End { frame, dir } => {
+            s.backend.disconnect(mut s.core, mut ctx)
+            // No text can play any more, so what never became a sentence is dropped.
+            let _ = s.core.aggregator.take_rest()
+            s.core.stop_aggregation(mut ctx)
+            s.core.close_reply(mut ctx)
+            s.core.report_streamed(mut ctx)
+            s.stopped = true
+            ctx.push(move frame, dir)
+        }
+    }
+    true
+}
+
+/// Speak a `TTSSpeak` frame's text in a context of its own. Ports `_handle_tts_speak`.
+priv fn TtsService.speak_frame<B: TtsBackend>(
+    mut s: TtsService<B>, meta: pipecat.FrameMeta, text: str, append_to_context: bool, text_type: str, mut ctx: pipecat.Ctx,
+) {
+    let saved_words = std.mem.replace(mut s.core.sent_words, false)
+    let saved_turn = s.core.turn_context_id.take()
+    let id = s.core.create_context_id(mut ctx)
+    s.core.turn_context_id = .Some(id.clone())
+    s.core.contexts.push(SpeechContext {
+        id: id.clone(), append_to_context, push_assistant_aggregation: append_to_context && (saved_turn ?? "") == "",
+        interruptible: meta.interruptible,
+    })
+    s.backend.on_turn_created(id, mut s.core, mut ctx)
+    let piece = Piece {
+        meta: pipecat.FrameMeta { id: ctx.next_id(), interruptible: meta.interruptible },
+        f: pipecat.AggregatedTextFrame { text: text.clone(), text_type: text_type.clone(), raw_text: .Some(text.clone()) },
+    }
+    let items: Vec<Work> = []
+    if s.core.expresses(text_type) {
+        s.core.formatter.restate()
+        items = s.core.speaker_parts(move piece, id, true)
+        items.push(.Restate)
+    } else {
+        items.push(.Text { piece: move piece, context_id: .Some(id.clone()) })
+    }
+    items.push(.SpeakDone { context_id: move id, saved_turn: move saved_turn, saved_words })
+    s.next(move items)
+}
+
+/// Format, rewrite and request one speaker's text. Ports `_speak_expression` and `_speak_text`.
+priv fn TtsService.speak_part<B: TtsBackend>(mut s: TtsService<B>, move piece: Piece, context_id: str, whole: bool, mut ctx: pipecat.Ctx) {
+    if !s.core.speakers.is_empty() {
+        let i = s.core.context_for(context_id, piece.meta.interruptible, piece.f.llm_provider_item_id)
+        s.core.contexts[i].speaker = piece.f.speaker.clone()
+    }
+    let segments: Option<Vec<Segment>> = .None
+    let text = ""
+    if s.core.expresses(piece.f.text_type) {
+        let raw = if piece.f.text_type == pipecat.text.TEXT_TYPE_TOKEN { piece.f.text.clone() } else { pipecat.text.strip(piece.f.text).to_owned() }
+        let parsed = s.core.formatter.parse(raw, whole)
+        // The words the user sees are spoken by a new frame.
+        piece.meta = pipecat.FrameMeta { id: ctx.next_id(), interruptible: piece.meta.interruptible }
+        piece.f = pipecat.AggregatedTextFrame {
+            text: shown_text(parsed, piece.f.text_type), text_type: piece.f.text_type.clone(), raw_text: .Some(move raw),
+            llm_provider_item_id: piece.f.llm_provider_item_id.clone(), speaker: piece.f.speaker.clone(),
+        }
+        text = s.core.trim_text(piece.f.text) ?? ""
+        segments = .Some(move parsed)
+    } else {
+        text = s.core.trim_text(piece.f.text) ?? (return)
+    }
+    if s.core.is_streaming() {
+        s.core.streamed.push(text)
+    } else if s.core.behavior.processing_metrics {
+        s.core.start_processing(ctx)
+    }
+    let prepared: Option<str> = .None
+    let spans: Option<Vec<ExpressionSpan>> = .None
+    if segments is .Some(parts) {
+        let request = s.core.format_request(parts, piece.f.text_type, mut ctx)
+        if request.text != "" { prepared = .Some(s.prepare(request.text)) }
+        s.core.expression_settings = request.settings.clone()
+        spans = .Some(request.spans.clone())
+    } else {
+        if s.core.transform_text(text, piece.f.text_type, mut ctx) is .Some(t) { prepared = .Some(s.prepare(t)) }
+    }
+    let raw = piece.f.raw_text.clone() ?? ""
+    if prepared is .Some(request) && request != "" {
+        let i = s.core.context_for(context_id, piece.meta.interruptible, piece.f.llm_provider_item_id)
+        if move spans is .Some(done) { s.core.contexts[i].spoken.add(raw, move done) }
+        let append_to_context = s.core.contexts[i].append_to_context
+        s.core.announce(mut piece, context_id, mut ctx)
+        s.core.start_context(context_id, mut ctx)
+        s.core.register_text(piece, request, context_id, mut ctx)
+        s.next([.Spoken { piece: move piece, text: move text, context_id: context_id.clone(), append_to_context }])
+        if s.core.usable {
+            s.core.synthesizing = .Some(context_id.clone())
+            s.core.request_audio = false
+            s.backend.speak(request, context_id, mut s.core, mut ctx)
+        }
+        return
+    }
+    if spans.is_some() && !is_whitespace(raw) {
+        // Only tags the service cannot perform: they still reach the conversation.
+        let i = s.core.context_for(context_id, piece.meta.interruptible, piece.f.llm_provider_item_id)
+        let append_to_context = s.core.contexts[i].append_to_context
+        s.core.register_text(piece, "", context_id, mut ctx)
+        s.core.push_spoken_text(piece, "", context_id, append_to_context, mut ctx)
+    }
+    s.core.stop_processing(mut ctx)
+}
+
+/// The text as the provider wants it. Ports `_prepare_text_for_tts`.
+priv fn TtsService.prepare<B: TtsBackend>(s: TtsService<B>, text: str) -> str {
+    let out = text.clone()
+    if s.core.behavior.append_trailing_space && !s.core.is_streaming() && !out.ends_with(" ") { out.push(" ") }
+    s.backend.prepare_text(move out, s.core)
+}
+
+/// All of a turn's text is out. A context whose audio came with the responses is complete.
+/// Ports `on_turn_context_completed`.
+priv fn TtsService.complete_turn<B: TtsBackend>(mut s: TtsService<B>, mut ctx: pipecat.Ctx) {
+    let .Some(id) = s.core.turn_context_id.clone() else { return }
+    if s.core.yielded_audio && s.core.is_available(id) {
+        if s.core.behavior.push_stop_frames { s.core.append_stopped(id, mut ctx) }
+        s.core.end_context(id)
+    }
+    if s.core.is_available(id) { s.backend.flush(id, mut s.core, mut ctx) }
+    s.core.turn_context_id = .None
+    s.backend.on_turn_completed(id, mut s.core, mut ctx)
+}
+
+priv fn TtsService.pause_while_speaking<B: TtsBackend>(s: TtsService<B>, mut ctx: pipecat.Ctx) {
+    if s.core.behavior.pause_frame_processing && !s.core.context_ids().is_empty() { ctx.pause_frames() }
+}
+
+priv fn TtsService.resume_when_quiet<B: TtsBackend>(s: TtsService<B>, mut ctx: pipecat.Ctx) {
+    if s.core.behavior.pause_frame_processing && s.core.context_ids().is_empty() { ctx.resume_frames() }
+}
+
+/// Push what is due: frames in turn, and the playing context's items. Ports `_audio_context_task_handler`.
+priv fn TtsService.play<B: TtsBackend>(mut s: TtsService<B>, mut ctx: pipecat.Ctx) {
+    s.core.quiet_at = .None
+    while !s.ended && !s.stopped {
+        s.tell_pushed()
+        if s.core.playing.take() is .Some(p) {
+            match move s.core.manager.poll(p.id, ctx.now(), pipecat.stt.nanos(s.core.options.stop_frame_timeout)) {
+                .Item(item) => {
+                    s.core.play_item(move item, mut p, mut ctx)
+                    s.core.playing = .Some(move p)
+                }
+                .Waiting(deadline) => {
+                    s.core.quiet_at = .Some(deadline)
+                    s.core.playing = .Some(move p)
+                    return
+                }
+                .TimedOut => {
+                    // A slow response is not the end of its context. The wait starts over with its next item.
+                    if s.core.synthesizing == .Some(p.id.clone()) {
+                        s.core.playing = .Some(move p)
+                        return
+                    }
+                    s.end_playing(move p, mut ctx)
+                }
+                .Ended => s.end_playing(move p, mut ctx),
+            }
+            continue
+        }
+        match move s.core.manager.next_for_playback() {
+            .Some(.Context(id)) => s.core.playing = .Some(PlayingContext { id: move id }),
+            .Some(.Frame(frame)) => s.core.push_queued(move frame, mut ctx),
+            .Some(.Ended) => s.ended = true,
+            .None => return,
+        }
+    }
+}
+
+/// Tell the backend of the frames it wants to know of.
+priv fn TtsService.tell_pushed<B: TtsBackend>(mut s: TtsService<B>) {
+    for frame in std.mem.take(mut s.core.landmarks) { s.backend.on_pushed(frame) }
+}
+
+/// Ports `_end_audio_context`.
+priv fn TtsService.end_playing<B: TtsBackend>(mut s: TtsService<B>, move p: PlayingContext, mut ctx: pipecat.Ctx) {
+    s.core.close_playing(mut p, mut ctx)
+    s.tell_pushed()
+    s.core.manager.remove(p.id)
+    s.backend.on_completed(p.id, mut s.core, mut ctx)
+    s.core.manager.playing_context_id = .None
+    s.resume_when_quiet(mut ctx)
+}
+
+/// Stop speaking, except what may not be interrupted. Ports `_handle_interruption`.
+priv fn TtsService.interrupt<B: TtsBackend>(mut s: TtsService<B>, mut ctx: pipecat.Ctx) {
+    s.core.stop_metrics(mut ctx)
+    if !ctx.keeps_frame() {
+        s.work.clear()
+        s.backend.abandon(mut ctx)
+        s.core.synthesizing = .None
+        s.holding = false
+    }
+    s.core.sent_words = false
+    s.core.report_streamed(mut ctx)
+    s.core.aggregating = false
+    s.core.aggregator.interrupt()
+    s.core.skipped.interrupt()
+    s.core.formatter.reset()
+    s.core.interrupt_filters()
+    let kept: Vec<str> = [c.id.clone() for c in s.core.contexts if !c.interruptible]
+    let playing_kept = if s.core.manager.playing_context_id is .Some(id) { kept.contains(id) } else { false }
+    if !playing_kept {
+        s.core.playing = .None
+        s.core.tracker.reset()
+        s.core.tracker.last_pts = s.core.tracker.uninterruptible_last_pts
+        s.core.tracker.last_end_pts = 0
+    }
+    s.core.manager.reset()
+    s.core.sequencer.clear(kept)
+    for id in s.core.context_ids() {
+        if kept.contains(id) { continue }
+        s.backend.on_interrupted(id, mut s.core, mut ctx)
+        s.core.manager.remove(id)
+    }
+    s.core.contexts.retain { c => !c.interruptible }
+    if !playing_kept { s.core.manager.playing_context_id = .None }
+    if s.core.turn_context_id is .Some(id) && !kept.contains(id) { s.core.turn_context_id = .None }
+    // The end still waits for what is left.
+    if s.ending && !s.ended { s.core.manager.end_playback() }
+    s.pause_while_speaking(mut ctx)
+    s.resume_when_quiet(mut ctx)
+}
+
+/// Apply a settings delta. Ports `_update_settings`.
+priv fn TtsService.update<B: TtsBackend>(mut s: TtsService<B>, move delta: std.json.Value, mut ctx: pipecat.Ctx) {
+    let given: Option<std.json.Value> = if delta.get_view("language") is .Some(v) { .Some(v.to_owned()) } else { .None }
+    let spoken: Option<str> = if given is .Some(v) { v.as_str() } else { .None }
+    if spoken.is_some() {
+        let code = service_language(spoken, { c => s.backend.language(c) })
+        let o = std.json.object()
+        if delta is .Object { keys, values } {
+            for i in 0..keys.len() { o.push(keys[i], if keys[i] == "language" { pipecat.stt.json_str(code) } else { values[i].clone() }) }
+        }
+        delta = std.json.ObjectBuilder.finish(move o)
+    }
+    let capabilities = s.core.capabilities_json().encode()
+    let speakers = s.core.speakers.clone()
+    let changes = s.core.settings.apply(delta)
+    if !changes.is_empty() {
+        s.core.usable = true
+        s.core.silent_contexts = 0
+    }
+    if given.is_some() {
+        s.core.aggregator.set_language(spoken)
+        s.core.skipped.set_language(spoken)
+        s.core.transform_language = move spoken
+    }
+    s.refresh()
+    if s.core.speakers != speakers {
+        s.core.broadcast_metadata(mut ctx)
+    } else if s.core.expressive && s.core.capabilities_json().encode() != capabilities {
+        s.core.push_metadata(mut ctx)
+    }
+    if !changes.is_empty() { s.backend.on_settings(changes, mut s.core, mut ctx) }
+}
+
+/// The LLM item a text came from.
+priv fn item_of(kind: pipecat.FrameKind) -> Option<str> {
+    match kind {
+        .Text(f) => f.llm_provider_item_id.clone(),
+        .LLMText(f) => f.llm_provider_item_id.clone(),
+        .VisionText(f) => f.llm_provider_item_id.clone(),
+        _ => .None,
+    }
+}
+
+/// Whether a text frame is not for speaking.
+priv fn skips_tts(kind: pipecat.FrameKind) -> bool {
+    let flag: Option<bool> = match kind {
+        .Text(f) => f.skip_tts,
+        .LLMText(f) => f.skip_tts,
+        .VisionText(f) => f.skip_tts,
+        .AggregatedText(f) => f.skip_tts,
+        .TTSText(f) => f.skip_tts,
+        _ => .None,
+    }
+    flag == .Some(true)
+}
+
+priv fn TtsService.start<B: TtsBackend>(mut s: TtsService<B>, frame: pipecat.StartFrame, mut ctx: pipecat.Ctx) {
+    s.core.start(frame)
+    s.backend.connect(mut s.core, mut ctx)
+    s.work.push_back(.Settle)
+}
+
+/// Speak a text frame, and pass any other frame on, in turn with the audio.
+priv fn TtsService.pass<B: TtsBackend>(mut s: TtsService<B>, move f: pipecat.Frame, dir: pipecat.Direction, skip: bool, mut ctx: pipecat.Ctx) {
+    let transcript = f.kind is .Transcription(_) | .InterimTranscription(_) | .EagerTranscription(_)
+    if f.kind is .ServiceSwitcherRequestMetadata(_) { s.core.push_metadata(mut ctx) }
+    if f.kind is .BotStartedSpeaking(_) { s.bot_speaking = true }
+    if f.kind is .BotStoppedSpeaking(_) {
+        s.bot_speaking = false
+        s.core.started_speech = false
+    }
+    if !skip && !transcript && f.text_of() is .Some(seen) {
+        let text = seen.to_owned()
+        s.core.start_aggregation(ctx)
+        s.core.item_id = item_of(f.kind)
+        for part in s.core.aggregator.aggregate(text) {
+            if part.text_type != pipecat.text.TEXT_TYPE_TOKEN { s.core.stop_aggregation(mut ctx) }
+            s.work.push_back(.Text { piece: s.core.piece_of(part, mut ctx), context_id: .None })
+        }
+    } else if (skip && f.text_of().is_some()) || dir == .Upstream || f.is_system() {
+        ctx.push(move f, dir)
+    } else {
+        s.core.manager.put_frame(move f)
+    }
+}
+
+impl<B: TtsBackend> pipecat.Processor for TtsService<B> {
+    fn name(s: TtsService<B>) -> str { s.core.name.clone() }
+
+    fn setup(mut s: TtsService<B>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.early = true
+        s.start(setup.start_frame(), mut ctx)
+        s.settle(mut ctx)
+    }
+
+    fn process(mut s: TtsService<B>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let skip = skips_tts(frame.kind)
+        let pipecat.Frame { meta, kind } = move frame
+        match move kind {
+            .Start(f) => {
+                let begin = f.clone()
+                ctx.push(pipecat.Frame { meta: move meta, kind: .Start(move f) }, dir)
+                if s.early { s.core.push_metadata(mut ctx) } else {
+                    s.core.start(begin)
+                    s.core.push_metadata(mut ctx)
+                    s.start(begin, mut ctx)
+                }
+            }
+            .LLMFullResponseStart(f) => {
+                s.core.started_speech = false
+                if f.skip_tts != .Some(true) {
+                    let id = s.core.create_context_id(mut ctx)
+                    s.core.turn_context_id = .Some(id.clone())
+                    s.backend.on_turn_created(id, mut s.core, mut ctx)
+                }
+                s.core.manager.put_frame(pipecat.Frame { meta: move meta, kind: .LLMFullResponseStart(move f) })
+            }
+            .LLMText(f) => if skip { s.core.skip_llm_text(f.text, f.llm_provider_item_id, mut ctx) } else {
+                s.pass(pipecat.Frame { meta: move meta, kind: .LLMText(move f) }, dir, skip, mut ctx)
+            },
+            .LLMFullResponseEnd(f) => {
+                let quiet = f.skip_tts == .Some(true)
+                let end = pipecat.Frame { meta: move meta, kind: .LLMFullResponseEnd(move f) }
+                if quiet {
+                    s.core.end_skipped_text(mut ctx)
+                    s.core.manager.put_frame(move end)
+                } else {
+                    let rest = s.core.aggregator.take_rest()
+                    s.core.stop_aggregation(mut ctx)
+                    if rest is .Some(text) { s.work.push_back(.Text { piece: s.core.piece_of(text, mut ctx), context_id: .None }) }
+                    s.work.push_back(.ReplyEnd(move end))
+                }
+            }
+            .AggregatedText(f) => if skip { ctx.push(pipecat.Frame { meta: move meta, kind: .AggregatedText(move f) }, dir) } else {
+                s.work.push_back(.Text { piece: Piece { meta: move meta, f: move f }, context_id: .None })
+            },
+            .TTSText(f) => if skip { ctx.push(pipecat.Frame { meta: move meta, kind: .TTSText(move f) }, dir) } else {
+                let text = pipecat.AggregatedTextFrame {
+                    text: f.text.clone(), text_type: f.text_type.clone(), raw_text: f.raw_text.clone(),
+                    llm_provider_item_id: f.llm_provider_item_id.clone(), speaker: f.speaker.clone(),
+                }
+                s.work.push_back(.Text { piece: Piece { meta: move meta, f: move text }, context_id: .None })
+            },
+            .TTSSpeak(f) => s.work.push_back(.Speak { meta: move meta, text: f.text.clone(), append_to_context: f.append_to_context, text_type: f.text_type.clone() }),
+            .BotBackchannel(f) => s.work.push_back(.Speak { meta: move meta, text: f.text.clone(), append_to_context: f.append_to_context, text_type: f.text_type.clone() }),
+            .Interruption(f) => {
+                let speaking = s.bot_speaking || s.core.started_speech
+                let open: Vec<u64> = []
+                let kept = true
+                for id in s.core.context_ids() {
+                    if s.core.context(id) is .Some(i) {
+                        open.push(i)
+                        kept = kept && !s.core.contexts[i].interruptible
+                    }
+                }
+                s.bot_speaking = false
+                s.core.started_speech = false
+                s.interrupt(mut ctx)
+                ctx.push(pipecat.Frame { meta: move meta, kind: .Interruption(move f) }, dir)
+                s.backend.on_pushed(.Interruption)
+                s.backend.after_interruption(speaking && (open.is_empty() || !kept), mut s.core, mut ctx)
+            }
+            .End(f) => {
+                s.work.push_back(.Drain)
+                s.work.push_back(.End { frame: pipecat.Frame { meta: move meta, kind: .End(move f) }, dir })
+            }
+            .Cancel(f) => {
+                s.work.clear()
+                s.core.playing = .None
+                s.core.report_streamed(mut ctx)
+                s.backend.abandon(mut ctx)
+                s.backend.disconnect(mut s.core, mut ctx)
+                s.stopped = true
+                ctx.push(pipecat.Frame { meta: move meta, kind: .Cancel(move f) }, dir)
+            }
+            .TTSUpdateSettings(f) => {
+                if s.core.delta_of(f) is .Some(delta) { s.update(delta, mut ctx) } else { ctx.push(pipecat.Frame { meta: move meta, kind: .TTSUpdateSettings(move f) }, dir) }
+            }
+            other => s.pass(pipecat.Frame { meta: move meta, kind: move other }, dir, skip, mut ctx),
+        }
+        s.settle(mut ctx)
+    }
+
+    fn on_io(mut s: TtsService<B>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if s.stopped { return }
+        s.backend.on_io(move event, mut s.core, mut ctx)
+        s.settle(mut ctx)
+    }
+
+    fn on_timer(mut s: TtsService<B>, mut ctx: pipecat.Ctx) {
+        if s.stopped { return }
+        s.backend.on_timer(mut s.core, mut ctx)
+        s.settle(mut ctx)
+    }
+
+    fn deadline(s: TtsService<B>) -> Option<u64> { if s.stopped { .None } else { earliest(s.core.quiet_at, s.backend.deadline()) } }
+}

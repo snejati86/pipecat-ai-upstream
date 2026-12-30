@@ -1,0 +1,446 @@
+/// Expression tags in an LLM's text, and which of them have been spoken. Ports `expressive/formatter.py`
+/// and `expressive/spoken.py` (alpha upstream).
+///
+/// `<<softly: words>>` is a span, `<<softly>>` changes the delivery from there on, `[[sigh]]` is a sound,
+/// `[[pause 300]]` a pause, `[[react: ...]]` a reaction and `^^words^^` emphasis. Offsets are bytes.
+namespace pipecat.tts
+
+/// The tags sentences are not split in. Ports `EXPRESSION_TAGS`.
+fn expression_tag_pairs() -> Vec<pipecat.text.TagPair> {
+    [
+        pipecat.text.TagPair { start: "<<", end: ">>" }, pipecat.text.TagPair { start: "[[", end: "]]" },
+        pipecat.text.TagPair { start: "^^", end: "^^" },
+    ]
+}
+
+/// A part of a sentence, from `start` to `end` of the text it was parsed from.
+enum Segment {
+    /// Words, how they are spoken, and the delivery of the span around them.
+    Words { text: str, delivery: Vec<str>, span: Vec<str>, start: u64, end: u64 },
+    Sound { name: str, start: u64, end: u64 },
+    Pause { ms: u64, start: u64, end: u64 },
+    Reaction { words: str },
+}
+
+/// A sound or pause to report, as its text type and text.
+@derive(Eq, Show) struct Spoken { text_type: str, text: str }
+
+/// What a stretch of the LLM's text asked for, and the service performed.
+struct ExpressionSpan { start: u64, end: u64, delivery: Option<Vec<str>> = .None, sound: Option<Spoken> = .None }
+
+/// Follows the delivery through a response's sentences. Ports the state of `ExpressionFormatter`.
+struct ExpressionFormatter {
+    adapter: ExpressionAdapter,
+    active: Vec<str> = [],
+    /// The delivery of the words last formatted, if their request is still open.
+    formatted: Option<Vec<str>> = .None,
+}
+
+priv fn is_name_char(c: u32) -> bool { pipecat.text.is_alnum(c) || c == '_' || c == ' ' || c == '\'' || c == '-' || c == '/' }
+
+/// The offset where `keep` first fails, from byte `at`.
+fn run_end(text: str, at: u64, keep: u32 -> bool) -> u64 {
+    let end = at
+    for c in text[at..].chars() {
+        if !keep(c) { break }
+        end += char_len(c)
+    }
+    end
+}
+
+/// Bytes in the UTF-8 form of `c`.
+fn char_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+priv fn is_blank(c: u32) -> bool { c == ' ' || c == '\t' }
+
+/// A tag found in the text.
+priv enum TagKind { Span { delivery: str, words: u64, words_end: u64 }, Delivery { name: str }, Reaction { words: str }, Sound { name: str }, Stress { words: u64, words_end: u64 } }
+priv struct Tag { start: u64, end: u64, kind: TagKind }
+
+priv fn tag_at(text: str, at: u64) -> Option<Tag> {
+    let body = at + 2
+    if text.matches_at(at, "<<") {
+        let name_end = run_end(text, body) { c => is_name_char(c) }
+        if name_end > body && text.matches_at(name_end, ":") {
+            let words = run_end(text, name_end + 1) { c => is_blank(c) }
+            let end = run_end(text, words) { c => c != '<' && c != '>' && c != '\n' }
+            // Blanks only: the last one is the words.
+            if words == end && end > name_end + 1 { words = end - 1 }
+            if end > words && text.matches_at(end, ">>") {
+                return .Some(Tag { start: at, end: end + 2, kind: .Span { delivery: text[body..name_end].clone(), words, words_end: end } })
+            }
+        }
+        let end = run_end(text, body) { c => is_name_char(c) || c == ':' }
+        if text.matches_at(end, ">>") { return .Some(Tag { start: at, end: end + 2, kind: .Delivery(text[body..end].clone()) }) }
+        return .None
+    }
+    if text.matches_at(at, "[[") {
+        if text.matches_at(body, "react:") {
+            let end = run_end(text, body + 6) { c => c != '[' && c != ']' && c != '<' && c != '>' && c != '\n' }
+            if text.matches_at(end, "]]") {
+                let words = std.text.trim_matches(text[body + 6..end].clone(), " \t")
+                return .Some(Tag { start: at, end: end + 2, kind: .Reaction(move words) })
+            }
+        }
+        let end = run_end(text, body) { c => is_name_char(c) || c == ':' }
+        if text.matches_at(end, "]]") { return .Some(Tag { start: at, end: end + 2, kind: .Sound(text[body..end].clone()) }) }
+        return .None
+    }
+    if stress_at(text, at) is .Some(end) { return .Some(Tag { start: at, end: end + 2, kind: .Stress { words: body, words_end: end } }) }
+    .None
+}
+
+/// Where the words of `^^words^^` at byte `at` end.
+priv fn stress_at(text: str, at: u64) -> Option<u64> {
+    if !text.matches_at(at, "^^") || at + 2 >= text.len() { return .None }
+    let first = std.text.decode_char(text, at + 2).c
+    if first == '\n' { return .None }
+    let end = std.text.find_from(text, "^^", at + 2 + char_len(first)) catch { NotFound => return .None }
+    if text[at..end].contains("\n") { .None } else { .Some(end) }
+}
+
+/// The offset of the first `<`, `[` or `^` from `at`.
+priv fn next_mark(text: str, at: u64) -> Option<u64> {
+    std.text.find_byte_from(text, at, { b => b == 60 || b == 91 || b == 94 })
+}
+
+priv fn next_tag(text: str, from: u64) -> Option<Tag> {
+    let at = from
+    while next_mark(text, at) is .Some(mark) {
+        if tag_at(text, mark) is .Some(tag) { return .Some(tag) }
+        at = mark + 1
+    }
+    .None
+}
+
+/// Where a tag that the text ends inside starts, if it could still become one.
+priv fn unfinished_tag(text: str) -> Option<u64> {
+    let at: u64 = 0
+    while next_mark(text, at) is .Some(mark) {
+        at = mark + 1
+        let angle = text.matches_at(mark, "<<")
+        if !angle && !text.matches_at(mark, "[[") { continue }
+        // Python's `$` also matches before a final line feed.
+        let whole = text.len()
+        let short = if text.ends_with("\n") { whole - 1 } else { whole }
+        let body = mark + 2
+        if body == whole || body == short { return .Some(mark) }
+        if std.text.decode_char(text, body).c != ' ' {
+            let end = run_end(text, body) { c => is_name_char(c) || c == ':' }
+            if end == whole || end == short { return .Some(mark) }
+        }
+        if !angle { continue }
+        let name_end = run_end(text, body) { c => is_name_char(c) }
+        if name_end == body || !text.matches_at(name_end, ":") { continue }
+        let end = run_end(text, name_end + 1) { c => c != '<' && c != '>' && c != '\n' }
+        if end == whole || end == short { return .Some(mark) }
+    }
+    .None
+}
+
+/// Runs of two or more blanks become one space.
+fn single_spaces(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while std.text.find_byte_from(text, at, { b => b == 32 || b == 9 }) is .Some(start) {
+        let end = run_end(text, start) { c => is_blank(c) }
+        out.push(text[at..start])
+        if end - start > 1 { out.push(" ") } else { out.push(text[start..end]) }
+        at = end
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn any_alnum(text: str) -> bool {
+    for c in text.chars() { if pipecat.text.is_alnum(c) { return true } }
+    false
+}
+
+fn is_whitespace(text: str) -> bool { pipecat.text.strip(text).is_empty() }
+
+/// A delivery's name with single spaces.
+priv fn delivery_name(text: str) -> str { std.text.join(pipecat.text.split_words(text), " ") }
+
+/// Whether `text` is only digits, as a pause's length is.
+priv fn pause_ms(content: str) -> Option<u64> {
+    if !content.starts_with("pause ") { return .None }
+    let digits = content[6..]
+    let end = run_end(digits, 0) { c => pipecat.text.is_digit(c) }
+    if digits == "" || end != digits.len() { return .None }
+    // A length no clock can hold is held at the longest pause anyway.
+    .Some(std.num.parse_u64(digits) catch { std.Malformed { .. } => return .None, std.Overflow => std.u64.MAX })
+}
+
+fn ExpressionFormatter.set_delivery(mut f: ExpressionFormatter, content: str) {
+    let name = delivery_name(content)
+    f.active = if name == "" || name == NEUTRAL_DELIVERY { [] } else { [move name] }
+}
+
+/// Add the words between tags. At the end of the text, a tag that is not finished is left out.
+fn ExpressionFormatter.add_words(f: ExpressionFormatter, mut out: Vec<Segment>, text: str, start: u64, stop: u64) {
+    let words = text[start..stop].clone()
+    let end = stop
+    if stop == text.len() && unfinished_tag(words) is .Some(cut) {
+        words = words[0..cut].clone()
+        end = start + cut
+    }
+    words = words.replace("^^", "")
+    if words != "" { out.push(.Words { text: move words, delivery: f.active.clone(), span: [], start, end }) }
+}
+
+/// Add the words of a span, which may hold emphasis. `around` is the delivery it stands in.
+priv fn add_span(mut out: Vec<Segment>, span: Vec<str>, text: str, start: u64, stop: u64, around: Vec<str>) {
+    let neutral = span.len() == 1 && span[0] == NEUTRAL_DELIVERY
+    let inner: Vec<str> = if neutral { [] } else { span.clone() }
+    let delivery: Vec<str> = if neutral { [] } else { around.clone() }
+    for name in inner { if !around.contains(name) { delivery.push(name.clone()) } }
+    let at = start
+    let from = start
+    while next_mark(text, from) is .Some(mark) {
+        if mark >= stop { break }
+        from = mark + 1
+        let .Some(end) = stress_at(text[0..stop], mark) else { continue }
+        if mark > at { out.push(.Words { text: text[at..mark].clone(), delivery: delivery.clone(), span: inner.clone(), start: at, end: mark }) }
+        let stressed = inner.clone()
+        stressed.push(EMPHASIS_DELIVERY.clone())
+        add_span(mut out, stressed, text, mark + 2, end, delivery)
+        at = end + 2
+        from = at
+    }
+    if at < stop { out.push(.Words { text: text[at..stop].clone(), delivery: move delivery, span: move inner, start: at, end: stop }) }
+}
+
+/// Split a sentence at its expression tags. With `whole`, the text is no part of the response: it neither
+/// starts in the response's delivery nor changes it.
+fn ExpressionFormatter.parse(mut f: ExpressionFormatter, text: str, whole: bool) -> Vec<Segment> {
+    let response = f.active.clone()
+    if whole { f.active = [] }
+    let known = f.capabilities() ?? ExpressionCapabilities {}
+    let out: Vec<Segment> = []
+    let at: u64 = 0
+    while next_tag(text, at) is .Some(tag) {
+        f.add_words(mut out, text, at, tag.start)
+        let (start, end) = (tag.start, tag.end)
+        match tag.kind {
+            .Span { delivery, words, words_end } => add_span(mut out, [delivery_name(delivery)], text, words, words_end, f.active),
+            .Stress { words, words_end } => add_span(mut out, [EMPHASIS_DELIVERY.clone()], text, words, words_end, f.active),
+            .Reaction(words) => if words != "" { out.push(.Reaction(words.clone())) },
+            .Delivery(name) => {
+                let content = pipecat.text.strip(name).to_owned()
+                if known.knows_sound(content) && !known.knows_delivery(content) {
+                    out.push(.Sound { name: move content, start, end })
+                } else {
+                    f.set_delivery(content)
+                }
+            }
+            .Sound(name) => {
+                let content = pipecat.text.strip(name).to_owned()
+                if pause_ms(content) is .Some(ms) {
+                    out.push(.Pause { ms, start, end })
+                } else if known.knows_delivery(content) && !known.knows_sound(content) {
+                    f.set_delivery(content)
+                } else {
+                    out.push(.Sound { name: move content, start, end })
+                }
+            }
+        }
+        at = end
+    }
+    f.add_words(mut out, text, at, text.len())
+    if whole { f.active = move response }
+    out
+}
+
+/// The next request states its delivery again.
+fn ExpressionFormatter.restate(mut f: ExpressionFormatter) { f.formatted = .None }
+
+fn ExpressionFormatter.reset(mut f: ExpressionFormatter) {
+    f.active = []
+    f.formatted = .None
+}
+
+fn ExpressionFormatter.capabilities(f: ExpressionFormatter) -> Option<ExpressionCapabilities> {
+    let of = f.adapter.capabilities
+    of()
+}
+
+/// The words without tags, as they are shown.
+fn shown_text(segments: Vec<Segment>, text_type: str) -> str {
+    let words = ""
+    for s in move_closing_punctuation(segments) { if s is .Words { text, .. } { words.push(text) } }
+    let out = single_spaces(words)
+    if text_type == pipecat.text.TEXT_TYPE_TOKEN { out } else { pipecat.text.strip(out).to_owned() }
+}
+
+/// Text without its expression tags.
+pub fn strip_expression_tags(text: str) -> str {
+    let f = ExpressionFormatter { adapter: ExpressionAdapter.plain() }
+    shown_text(f.parse(text, true), pipecat.text.TEXT_TYPE_SENTENCE)
+}
+
+/// The names of `delivery` that the service performs, by their shared names.
+fn performed_delivery(delivery: Vec<str>, c: Option<ExpressionCapabilities>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(caps) = c else { return out }
+    for name in delivery {
+        let supported = if name == EMPHASIS_DELIVERY { caps.emphasis } else { caps.delivery_name(name).is_some() }
+        if supported { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The service's names for `delivery`.
+fn service_delivery(delivery: Vec<str>, c: Option<ExpressionCapabilities>) -> Vec<str> {
+    let .Some(caps) = c else { return delivery.clone() }
+    [if name == EMPHASIS_DELIVERY { name.clone() } else { caps.delivery_name(name) ?? name.clone() } for name in delivery]
+}
+
+/// The one delivery of a sentence, for a service that cannot change it within one: that of its first
+/// words, and of the spans in it.
+fn sentence_delivery(segments: Vec<Segment>, caps: Option<ExpressionCapabilities>) -> Option<Vec<str>> {
+    let delivery: Option<Vec<str>> = .None
+    for s in segments {
+        let .Words { text, delivery: own, span, .. } = s else { continue }
+        if is_whitespace(text) { continue }
+        let all = delivery.take() ?? [t.clone() for t in own if t != EMPHASIS_DELIVERY]
+        for t in span { if t != EMPHASIS_DELIVERY && !all.contains(t) { all.push(t.clone()) } }
+        delivery = .Some(move all)
+    }
+    let .Some(all) = delivery else { return .None }
+    .Some(performed_delivery(all, caps))
+}
+
+priv fn is_closing(c: u32) -> bool {
+    pipecat.text.is_sentence_ending(c) || c == ',' || c == ':' || c == ')' || c == '，' || c == '、' || c == '：' || c == '）' || c == '،'
+}
+
+/// Move punctuation that follows a tag back to the words before the tag: `Hi [[laugh]]!` is said `Hi! [[laugh]]`.
+fn move_closing_punctuation(segments: Vec<Segment>) -> Vec<Segment> {
+    let moved: Vec<Segment> = []
+    let words_at: Option<u64> = .None
+    let tag_since = false
+    let last_end: Option<u64> = .None
+    for s in segments {
+        let .Words { text, delivery, span, start, end } = s else {
+            tag_since = true
+            moved.push(s.clone())
+            continue
+        }
+        if last_end is .Some(e) && start > e { tag_since = true }
+        last_end = .Some(end)
+        let rest = text.clone()
+        if !is_whitespace(rest) {
+            let closing = run_end(rest, 0) { c => is_closing(c) }
+            if closing > 0 && tag_since && words_at is .Some(i) {
+                if moved[i] is .Words { text: before, delivery: d, span: sp, start: a, end: b } {
+                    let joined = pipecat.text.rstrip(before).to_owned()
+                    joined.push(rest[0..closing])
+                    moved[i] = .Words { text: move joined, delivery: d.clone(), span: sp.clone(), start: a, end: b }
+                }
+                rest = rest[closing..].clone()
+            }
+            tag_since = false
+            if !is_whitespace(rest) { words_at = .Some(moved.len()) }
+        }
+        moved.push(.Words { text: move rest, delivery: delivery.clone(), span: span.clone(), start, end })
+    }
+    moved
+}
+
+/// Which of a context's expression has been spoken, following its words. Ports `SpokenExpression`.
+struct SpokenExpression {
+    text: str = "",
+    spans: Vec<ExpressionSpan> = [],
+    /// Whether each span's sound has been reported.
+    reported: Vec<bool> = [],
+    position: u64 = 0,
+    delivery: Vec<str> = [],
+}
+
+/// What the words spoken last are spoken in, or `.None` when nothing was formatted.
+fn SpokenExpression.current(s: SpokenExpression) -> Option<Vec<str>> { if s.text == "" { .None } else { .Some(s.delivery.clone()) } }
+
+/// Add a request's text, as the LLM wrote it, and its spans.
+fn SpokenExpression.add(mut s: SpokenExpression, text: str, move spans: Vec<ExpressionSpan>) {
+    let offset = s.text.len()
+    s.text.push(text)
+    for span in move spans {
+        s.spans.push(ExpressionSpan { start: offset + span.start, end: offset + span.end, delivery: span.delivery.clone(), sound: span.sound.clone() })
+        s.reported.push(false)
+    }
+}
+
+/// Whether byte `at` is in words, rather than in a tag.
+fn SpokenExpression.in_words(s: SpokenExpression, at: u64) -> bool {
+    for span in s.spans { if span.delivery.is_some() && span.start <= at && at < span.end { return true } }
+    false
+}
+
+/// Note that `raw` was spoken: gives its delivery, and the sounds made before or in it.
+fn SpokenExpression.spoken(mut s: SpokenExpression, raw: Option<str>) -> (Option<Vec<str>>, Vec<Spoken>) {
+    let text = raw ?? ""
+    if s.text == "" || text == "" { return (.None, []) }
+    let start = std.text.find_from(s.text, text, s.position) catch { NotFound => return (.Some(s.delivery.clone()), []) }
+    let end = start + text.len()
+    let last_word: Option<u64> = .None
+    let first: Option<Vec<str>> = .None
+    let at = start
+    for c in s.text[start..end].chars() {
+        if pipecat.text.is_alnum(c) && s.in_words(at) {
+            last_word = .Some(at)
+            if first.is_none() { for span in s.spans { if first.is_none() && span.start <= at && at < span.end && span.delivery is .Some(d) { first = .Some(d.clone()) } } }
+        }
+        at += char_len(c)
+    }
+    let position = end
+    let sounds: Vec<Spoken> = []
+    for i in 0..s.spans.len() {
+        let from = s.spans[i].start
+        let .Some(sound) = s.spans[i].sound else { continue }
+        if s.reported[i] || from < s.position || from >= end { continue }
+        // A sound after the last word has yet to be heard.
+        if last_word is .Some(w) && from > w {
+            position = std.num.min(position, from)
+            continue
+        }
+        s.reported[i] = true
+        sounds.push(sound.clone())
+    }
+    if first is .Some(d) { s.delivery = d }
+    s.position = position
+    (.Some(s.delivery.clone()), sounds)
+}
+
+/// The sounds not reported by the time the audio ended.
+fn SpokenExpression.unreported(mut s: SpokenExpression) -> Vec<Spoken> {
+    let out: Vec<Spoken> = []
+    for i in 0..s.spans.len() {
+        if s.spans[i].sound is .Some(sound) && !s.reported[i] && s.spans[i].start >= s.position {
+            out.push(sound.clone())
+            s.reported[i] = true
+        }
+    }
+    out
+}
+
+/// The sound or pause a word that is only markup stands for, or `.None` if it is the service's own.
+fn SpokenExpression.spoken_markup(mut s: SpokenExpression) -> Option<Spoken> {
+    for i in 0..s.spans.len() {
+        if s.spans[i].end <= s.position || s.reported[i] { continue }
+        if s.spans[i].sound is .Some(sound) {
+            let found = sound.clone()
+            s.reported[i] = true
+            return .Some(found)
+        }
+        let from = std.num.max(s.position, s.spans[i].start)
+        if any_alnum(s.text[from..s.spans[i].end]) { return .None }
+    }
+    .None
+}
+
+/// Whether a word is only markup. Ports `_is_markup`.
+fn is_markup(text: str) -> bool {
+    let t = pipecat.text.strip(text)
+    (t.starts_with("[") && t.ends_with("]")) || (t.starts_with("<") && t.ends_with(">"))
+}
