@@ -1,6 +1,6 @@
 """Runs a bot through its scenarios and compares each with what upstream's bot did, as recorded in testdata/bots.
 
-usage: python3 tools/oracle/bots_check.py <bot> [<scenario> ...]
+usage: python3 tools/oracle/bots_check.py [--once] <bot> [<scenario> ...]
        python3 tools/oracle/bots_check.py <bot> [<scenario> ...] -- <command that starts the bot> [args]
        python3 tools/oracle/bots_check.py --record <bot> [<scenario> ...] -- <command that starts upstream's bot> [args]
 
@@ -9,8 +9,9 @@ Without any named, all of the bot's do. Prints the differences and exits with 1 
 
 The conversations go on in real time, so a machine that keeps the callers, the providers or the bot waiting plays another one
 than was recorded. Only a run that went differently while that was measured (`late_ms` of bots_run.py above LATE) is done again,
-at most TRIES times in all. Standard error tells of each, with the differences, and at the end how many there were. A run that goes
-differently on a machine that kept up fails at once. A recording is made when two runs in a row were the same.
+at most TRIES times in all, or never with --once. Standard error tells of each, with the differences, and at the end how
+many there were. A run that goes differently on a machine that kept up fails at once. A recording is made when two runs in a
+row were the same.
 """
 import asyncio, fcntl, json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -113,8 +114,10 @@ def build(bot, folder):
 if __name__ == "__main__":
     args = sys.argv[1:]
     end = args.index("--") if "--" in args else len(args)
-    names = [a for a in args[:end] if a != "--record"]
+    names = [a for a in args[:end] if a not in ("--record", "--once")]
+    if "--once" in args[:end]:
+        TRIES = 1
     with tempfile.TemporaryDirectory() as folder:
         command = args[end + 1 :] or [build(names[0], folder)]
-        status = asyncio.run(main("--record" in args, names[0], names[1:] or SCENARIOS[names[0]], command))
+        status = asyncio.run(main("--record" in args[:end], names[0], names[1:] or SCENARIOS[names[0]], command))
     sys.exit(status)

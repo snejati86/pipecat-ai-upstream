@@ -117,7 +117,8 @@ class Lateness:
     WINDOW, EVERY = 0.2, 0.02
 
     def __init__(self, *pids):
-        self.pids, self.worst = [*pids, os.getpid()], {}
+        self.pids = [*pids, os.getpid()]
+        self.worst = {"loop": 0}  # All there is to say of a call that is over before the first look.
 
     def waited(self, pid):
         try:

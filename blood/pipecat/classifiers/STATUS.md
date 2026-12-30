@@ -19,7 +19,7 @@ and what surrounds the models of the voice and tone classifiers.
 ## Not ported
 
 - The models of the voice and tone classifiers: Whisper's log-mel features, the tokenizer, the ONNX sessions and the
-  downloads from Hugging Face. There is no ONNX runtime for this language. `VoiceReader` and `ToneReader` do the rest
+  downloads from Hugging Face. `pipecat.onnx` was made for Silero and Smart Turn, and not tried with these. `VoiceReader` and `ToneReader` do the rest
   around a `VoiceNetwork` and a `ToneNetwork` that the application supplies. The number of threads, the choice between
   variants, loading from a folder and sharing a loaded model go with them.
 - Shared clients (`client=`), and closing only a client of one's own. A classifier owns its connection state; the driver

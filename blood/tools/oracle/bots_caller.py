@@ -176,6 +176,13 @@ class Caller:
             self.closed = e.code
         self.ended.set()
 
+    async def sent(self, sending):
+        """Whether a message that crosses the bot's goodbye still goes out is chance. The next step that waits finds the bot gone."""
+        try:
+            await sending
+        except ConnectionError:
+            pass
+
     async def step(self, s):
         if "listen" in s:
             # An answer to what was said last, or whatever comes first.
@@ -194,9 +201,9 @@ class Caller:
             await post(self.providers, s["control"])
         elif "send" in s:
             self.spoke_at = self.now()  # It may be a message that wants an answer.
-            await self.send_message(s["send"])
+            await self.sent(self.send_message(s["send"]))
         elif "raw" in s:
-            await self.ws.send(s["raw"] if isinstance(s["raw"], str) else bytes(s["raw"]))
+            await self.sent(self.ws.send(s["raw"] if isinstance(s["raw"], str) else bytes(s["raw"])))
         elif "sleep" in s:
             await asyncio.sleep(s["sleep"])
         elif "until_closed" in s:

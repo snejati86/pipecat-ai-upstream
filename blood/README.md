@@ -54,7 +54,8 @@ libraries. No test needs a key.
         TWILIO_ACCOUNT_SID=.. TWILIO_AUTH_TOKEN=.. ./cascade-bot
 
 A bot listens on `0.0.0.0:7860` unless `BOT_LISTEN` says otherwise, and speaks plain WebSocket: put something that ends TLS
-before it, and have Twilio's `<Stream>` connect there. It does not check who connects. It takes any number of calls and
+before it, and have Twilio's `<Stream>` connect there. It does not check who connects, but `PIPECAT_ALLOWED_ORIGINS` limits which
+web pages may. It takes any number of calls and
 writes a journal of each as JSON lines. `BOT_SYSTEM` is the prompt. Models and addresses of providers can be set too: see
 `BotConfig.from_env` in `pipecat/bots/config.blood`.
 

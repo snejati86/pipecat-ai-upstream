@@ -158,11 +158,11 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `openai/decisions/classifier.py` | Ported | `classifiers/openai.blood` |  |
 | `openai/decisions/client.py` | Ported | `classifiers/openai.blood` |  |
 | `tone/classifier.py` | Partly ported | `classifiers/tone.blood` | No choice of variant, threads or shared model: the application brings the network |
-| `tone/model.py` | Partly ported | `classifiers/tone.blood` | The network is the application's, as a `ToneNetwork`: there is no ONNX runtime |
+| `tone/model.py` | Partly ported | `classifiers/tone.blood` | The network is the application's, as a `ToneNetwork`; `pipecat.onnx` was made for Silero and Smart Turn, and not tried with it |
 | `typesafe/jev/classifier.py` | Ported | `classifiers/jev.blood` |  |
 | `typesafe/jev/client.py` | Ported | `classifiers/jev.blood` |  |
 | `voice/classifier.py` | Partly ported | `classifiers/voice.blood` | No choice of variant, threads or shared model: the application brings the network |
-| `voice/model.py` | Partly ported | `classifiers/voice.blood` | The network is the application's, as a `VoiceNetwork`: there is no ONNX runtime |
+| `voice/model.py` | Partly ported | `classifiers/voice.blood` | The network is the application's, as a `VoiceNetwork`; `pipecat.onnx` was made for Silero and Smart Turn, and not tried with it |
 | `zoom/decisions/classifier.py` | Ported | `classifiers/zoom.blood` |  |
 | `zoom/decisions/client.py` | Ported | `classifiers/zoom.blood` |  |
 
@@ -238,7 +238,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `processors/tone_reader.py` | Partly ported | `expressive/tone_reader.blood` | No choice of size, threads or shared model: the application brings the network |
 | `processors/tone_tagger/_input.py` | Ported | `expressive/tagger_input.blood` |  |
 | `processors/tone_tagger/_labels.py` | Ported | `expressive/tagger_labels.blood` |  |
-| `processors/tone_tagger/model.py` | Partly ported | `expressive/tagger_model.blood` | The network and its tokenizer are the application's: there is no ONNX runtime |
+| `processors/tone_tagger/model.py` | Partly ported | `expressive/tagger_model.blood` | The network and its tokenizer are the application's; `pipecat.onnx` was made for Silero and Smart Turn, and not tried with it |
 | `processors/tone_tagger/processor.py` | Partly ported | `expressive/tone_tagger.blood` | No choice of size, threads or shared model: the application brings the network |
 | `processors/voice_reader.py` | Partly ported | `expressive/voice_reader.blood` | No choice of size, threads or shared model: the application brings the network |
 | `spoken.py` | Ported | `expressive/spoken.blood` |  |
