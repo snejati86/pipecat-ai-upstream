@@ -68,6 +68,7 @@ import pipecat.frames.frames as F
 import pipecat.metrics.metrics as M
 import pipecat.observers.startup_timing_observer as startup_module
 import pipecat.observers.turn_tracking_observer as turn_module
+from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.utils import detect_speech_onset
 from pipecat.observers.base_observer import FrameProcessed, FramePushed, ProcessorSetUp
 from pipecat.observers.bot_speech_observer import BotSpeechObserver
@@ -88,9 +89,11 @@ from pipecat.processors.metrics.frame_processor_metrics import FrameProcessorMet
 from pipecat.services.llm_service import LLMService
 from pipecat.services.stt_service import STTService
 from pipecat.transports.base_output import BaseOutputTransport
+from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.tracing.tracing_context import TracingContext
 from pipecat.utils.tracing.turn_trace_observer import TurnTraceObserver
 
@@ -197,10 +200,16 @@ async def frame_of(step, frames):
         v["exception"] = getattr(builtins, kind)(message)
     if "category" in v:
         v["category"] = ErrorCategory(v["category"])
+    # Fields that services fill with enum members.
+    for k, enum in (("text_type", TextType), ("language", Language), ("button", KeypadEntry)):
+        if v.get(k) in list(enum):
+            v[k] = enum(v[k])
+    if "buttons" in v:
+        v["buttons"] = [KeypadEntry(b) for b in v["buttons"]]
+    if cls is F.LLMServiceMetadataFrame and "kind" in v:
+        v["kind"] = F.LLMServiceKind(v["kind"])
     if "processor" in v:
         v["processor"] = processor(v["processor"])
-        if v.get("category") and v["category"].is_permanent:
-            await v["processor"].set_usable(False)
     f = cls(**v)
     for k, x in late.items():
         setattr(f, k, x)
@@ -208,6 +217,12 @@ async def frame_of(step, frames):
     f.name = f"{cls.__name__}#{step['id']}"
     for k, x in step.get("meta", {}).items():
         setattr(f, k, x)
+    if isinstance(f, F.ErrorFrame) and f.processor:
+        # Raised through upstream's own error path, which rules on whether the processor is still usable.
+        async def drop(*_): pass
+        pusher = processor(step["src"])
+        pusher.push_frame = drop
+        await pusher.push_error_frame(f)
     frames[step["id"]] = f
     return f
 
@@ -293,7 +308,7 @@ async def run(scenario):
         observers = [turns, latency, trace]
     else:
         observers = [build(kind, config, out)]
-    sink = logger.add(lambda m: out.append(m.record["message"]), level="DEBUG") if kind.endswith("_log") else None
+    sink = logger.add(lambda m: out.append(m.record["message"]), level="DEBUG", filter="pipecat.observers") if kind.endswith("_log") else None
     manager = TaskManager()
     for o in observers:
         await o.setup(manager)
@@ -840,4 +855,5 @@ async def main(out):
           len(cases["runs"]), "collector runs", file=sys.stderr)
 
 
-asyncio.run(main(sys.argv[1]))
+if __name__ == "__main__":
+    asyncio.run(main(sys.argv[1]))

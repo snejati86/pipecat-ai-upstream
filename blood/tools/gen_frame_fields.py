@@ -40,7 +40,18 @@ for kind, struct in kinds:
         value = f"v.{n}.logged()"
         if n in ("processor", "service", "exception"):  # Upstream holds the object, which prints unquoted.
             value = f"unquoted(v.{n})"
-        if n == "perception":  # None rather than an empty list.
+        if n == "text_type":
+            value = f".Some(repr_text_type(v.{n}))"
+        if n in ("language", "button"):  # An `Option<str>` that upstream holds as an enum member.
+            value = f"if v.{n} is .Some(x) {{ .Some(repr_{n}(x)) }} else {{ .None }}"
+        if n == "kind" and struct == "LLMServiceMetadataFrame":
+            value = f'if v.{n} is .Some(x) {{ .Some("LLMServiceKind.${{std.text.ascii_upper_str(x)}}") }} else {{ .None }}'
+        if n == "settings":  # Upstream's default is an empty mapping, which prints.
+            value = f'.Some(v.{n}.logged() ?? "{{}}")'
+        if n == "buttons":
+            value = f"if v.{n}.is_empty() {{ .None }} else {{ .Some(bracketed([repr_button(b) for b in v.{n}])) }}"
+        # None rather than an empty list, except in the frame that exists to carry it.
+        if n in ("perception", "delivery", "speakers") and struct != "PerceptionFrame":
             value = f"if v.{n}.is_empty() {{ .None }} else {{ v.{n}.logged() }}"
         out.append(f'            add_field(mut out, "{n}", {value})')
         if n == "num_channels" and "audio" in names:
