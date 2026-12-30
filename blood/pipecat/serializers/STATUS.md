@@ -1,0 +1,26 @@
+# Telephony serializers
+
+Ported: `base_serializer.py`, `twilio.py`, `telnyx.py`, `plivo.py`, `vonage.py`, `exotel.py`, `jambonz.py`.
+
+## Shaped differently from upstream
+
+- `serialize` and `deserialize` return `Option`, not a list. None of these seven ever gives more than one item.
+- A hang-up is returned by `take_request` for the driver to perform; `hangup_result` reads the answer.
+- What upstream raises, `take_error` returns. Upstream's receive loop ends the call on an exception, so a transport
+  should end the call when `take_error` gives a message.
+
+## Not ported
+
+- Warnings and debug logs. Processors here are pure, and no value depends on them.
+- Deprecated parameters: `twilio_sample_rate` and its siblings, `sample_rate`, `resampler_clear_after_secs`, and the
+  wrapper that turns a subclass's single result into a list. Upstream removes them in 2.0.0.
+- The resampler's `flush`. No serializer calls it.
+
+## Known differences
+
+- The resampler reproduces the `generic` kernel of pipecat-resampler 0.4.0 exactly. Its SIMD kernels, which upstream
+  uses on most CPUs, differ from that by 1 in the last bit of about 1 sample in 2000.
+- JSON bytes in UTF-16 or UTF-32, which Python's `json.loads` detects, are ignored as malformed. So are `NaN`,
+  `Infinity` and more than 256 nested containers, which Python accepts.
+- A jambonz `sampleRate` above 2^64 is ignored; upstream fails on the first audio.
+- `call_sid` and `trace_id` are `.None` when jambonz sends a value that is not a string. `call_meta` still has it.

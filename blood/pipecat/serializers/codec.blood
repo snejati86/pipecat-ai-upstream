@@ -1,0 +1,505 @@
+/// What the telephony serializers share: G.711, base64 as Python reads it, the streaming
+/// resampler, and reading provider JSON with Python's rules.
+namespace pipecat.serializers
+
+// ---- G.711 (upstream `pipecat.audio.g711`) ----
+
+/// The 16-bit sample a mu-law byte stands for.
+priv fn wire_ulaw_sample(byte: u8) -> i64 {
+    let code = 255 - byte.to_i64()
+    let segment = (code >> 4) & 7
+    let magnitude = ((((code & 15) << 3) + 0x84) << segment) - 0x84
+    if code & 0x80 != 0 { -magnitude } else { magnitude }
+}
+
+/// The 16-bit sample an A-law byte stands for.
+priv fn wire_alaw_sample(byte: u8) -> i64 {
+    let code = (byte ^ 0x55).to_i64()
+    let segment = (code >> 4) & 7
+    let base = ((code & 15) << 4) + (if segment == 0 { 8 } else { 0x108 })
+    let magnitude = if segment > 1 { base << (segment - 1) } else { base }
+    if code & 0x80 != 0 { magnitude } else { -magnitude }
+}
+
+/// The first segment whose largest magnitude, `first` doubled and incremented per segment, holds
+/// `magnitude`; 8 when none does.
+priv fn wire_segment(magnitude: i64, first: i64) -> i64 {
+    loop (segment: i64 = 0, end: i64 = first) {
+        if segment == 8 || magnitude <= end { break segment }
+        continue(segment + 1, end * 2 + 1)
+    }
+}
+
+priv fn wire_ulaw_byte(sample: i64) -> u8 {
+    let scaled = sample >> 2
+    let magnitude = (if scaled < 0 { -scaled } else { scaled }) + 0x21
+    let segment = wire_segment(magnitude, 0x3f)
+    let code = if segment > 7 { 0x7f } else { (segment << 4) | ((magnitude >> (segment + 1)) & 15) }
+    (code ^ (if scaled < 0 { 0x7f } else { 0xff })).to_u8()
+}
+
+priv fn wire_alaw_byte(sample: i64) -> u8 {
+    let scaled = sample >> 3
+    let magnitude = if scaled < 0 { -scaled - 1 } else { scaled }
+    let segment = wire_segment(magnitude, 0x1f)
+    let shift = if segment > 1 { segment } else { 1 }
+    let code = (segment << 4) | ((magnitude >> shift) & 15)
+    (code ^ (if scaled < 0 { 0x55 } else { 0xd5 })).to_u8()
+}
+
+priv fn wire_sample_at(pcm: Vec<u8>, i: u64) -> i64 {
+    (pcm[2 * i].to_u16() | (pcm[2 * i + 1].to_u16() << 8)).to_i16().to_i64()
+}
+
+priv fn wire_push_sample(mut pcm: Vec<u8>, sample: i64) { pcm.push_u16_le(sample.to_u16()) }
+
+priv fn wire_from_ulaw(data: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(2 * data.len())
+    for b in data { wire_push_sample(mut out, wire_ulaw_sample(b)) }
+    out
+}
+
+priv fn wire_from_alaw(data: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(2 * data.len())
+    for b in data { wire_push_sample(mut out, wire_alaw_sample(b)) }
+    out
+}
+
+priv fn wire_to_ulaw(pcm: Vec<u8>) -> Vec<u8> fails { SerializerError } {
+    wire_whole_samples(pcm)?
+    [wire_ulaw_byte(wire_sample_at(pcm, i)) for i in 0..pcm.len() / 2]
+}
+
+priv fn wire_to_alaw(pcm: Vec<u8>) -> Vec<u8> fails { SerializerError } {
+    wire_whole_samples(pcm)?
+    [wire_alaw_byte(wire_sample_at(pcm, i)) for i in 0..pcm.len() / 2]
+}
+
+priv fn wire_whole_samples(pcm: Vec<u8>) fails { SerializerError } {
+    if pcm.len() % 2 != 0 { fail SerializerError { message: "buffer size must be a multiple of element size" } }
+}
+
+// ---- base64 ----
+
+priv fn wire_base64(data: Vec<u8>) -> str { std.enc.base64_str(data, .Standard) }
+
+priv fn wire_base64_value(b: u8) -> Option<u64> {
+    let c = b.to_u64()
+    if b >= 'A' && b <= 'Z' { .Some(c - 65) }
+    else if b >= 'a' && b <= 'z' { .Some(c - 71) }
+    else if b >= '0' && b <= '9' { .Some(c + 4) }
+    else if b == '+' { .Some(62) }
+    else if b == '/' { .Some(63) }
+    else { .None }
+}
+
+/// Decode as Python's `base64.b64decode` does by default: characters outside the alphabet are
+/// skipped, and input after the padding is ignored.
+priv fn wire_unbase64(text: str) -> Vec<u8> fails { SerializerError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len() / 4 * 3 + 3)
+    let quad: u64 = 0
+    let pads: u64 = 0
+    let left: u64 = 0
+    let bytes = std.bytes.of_str(text)
+    for b in bytes {
+        if b >= 128 { fail SerializerError { message: "string argument should contain only ASCII characters" } }
+    }
+    for b in bytes {
+        if b == '=' {
+            if quad >= 2 {
+                pads += 1
+                if quad + pads >= 4 { return out }
+            }
+            continue
+        }
+        let .Some(v) = wire_base64_value(b) else { continue }
+        pads = 0
+        if quad == 0 {
+            left = v
+        } else if quad == 1 {
+            out.push(((left << 2) | (v >> 4)).to_u8())
+            left = v & 15
+        } else if quad == 2 {
+            out.push(((left << 4) | (v >> 2)).to_u8())
+            left = v & 3
+        } else {
+            out.push(((left << 6) | v).to_u8())
+        }
+        quad = (quad + 1) % 4
+    }
+    if quad == 1 {
+        let count = out.len() / 3 * 4 + 1
+        fail SerializerError {
+            message: "Invalid base64-encoded string: number of data characters ($count) cannot be 1 more than a multiple of 4",
+        }
+    }
+    if quad != 0 { fail SerializerError { message: "Incorrect padding" } }
+    out
+}
+
+// ---- Streaming resampler (upstream `SincStreamAudioResampler`, pipecat-resampler 0.4.0, BSD-2-Clause) ----
+
+priv const WIRE_ATTENUATION_DB: f64 = 90.0
+priv const WIRE_PASSBAND: f64 = 0.9
+priv const WIRE_MAX_TAPS: f64 = 4194304.0
+priv const WIRE_PI: f64 = 3.141592653589793
+
+/// Taps of one phase, padded with zeros to a multiple of 8. `fold` phases are symmetric and hold
+/// only the first half.
+priv struct WirePhase { fold: bool, taps: Vec<f32> }
+
+/// A mono polyphase Kaiser-windowed sinc resampler whose output keeps pace with its input. The
+/// arithmetic is that of the extension's `generic` kernel, sample for sample.
+priv struct WireResampler {
+    in_rate: u64,
+    out_rate: u64,
+    up: u64,
+    down: u64,
+    width: u64,
+    phases: Vec<WirePhase>,
+    /// The last `width - 1` input samples.
+    history: Vec<f32>,
+    /// Where the next output sits past the next input, on the input upsampled by `up`.
+    offset: u64,
+}
+
+priv fn wire_round8(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+priv fn wire_bessel_i0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let q = x * x / 4.0
+    for k in 1u64..500 {
+        term = term * (q / (k.to_f64() * k.to_f64()))
+        sum += term
+        if term < sum * 1e-17 { break }
+    }
+    sum
+}
+
+priv fn WireResampler.new(in_rate: u64, out_rate: u64) -> WireResampler fails { SerializerError } {
+    if in_rate == 0 || out_rate == 0 {
+        fail SerializerError { message: "sample rates must be positive, got $in_rate and $out_rate" }
+    }
+    let divisor = loop (a: u64 = in_rate, b: u64 = out_rate) { if b == 0 { break a }; continue(b, a % b) }
+    let up = out_rate / divisor
+    let down = in_rate / divisor
+    let up_rate = in_rate.to_f64() * up.to_f64()
+    let nyquist = std.num.min(in_rate, out_rate).to_f64() / 2.0
+    let transition = nyquist * (1.0 - WIRE_PASSBAND)
+    let estimate = (WIRE_ATTENUATION_DB - 7.95) / (2.285 * 2.0 * WIRE_PI * transition / up_rate) + 1.0
+    let whole = estimate.ceil()
+    if whole + up.to_f64() > WIRE_MAX_TAPS {
+        fail SerializerError {
+            message: "cannot resample from $in_rate Hz to $out_rate Hz: the filter would be too large",
+        }
+    }
+    let count = whole.to_u64() | 1
+    let width = (count + up - 1) / up
+    let taps = wire_design(count, width * up, 2.0 * (nyquist - transition / 2.0) / up_rate, up.to_f64())
+    let phases: Vec<WirePhase> = []
+    for p in 0..up {
+        phases.push(wire_phase([taps[(width - 1 - j) * up + p].to_f32() for j in 0..width]))
+    }
+    WireResampler { in_rate, out_rate, up, down, width, phases, history: Vec.filled<f32>(width - 1, 0.0), offset: 0 }
+}
+
+/// A Kaiser-windowed sinc low-pass of `count` taps, padded with zeros to `length`.
+priv fn wire_design(count: u64, length: u64, bandwidth: f64, gain: f64) -> Vec<f64> {
+    let beta = 0.1102 * (WIRE_ATTENUATION_DB - 8.7)
+    let i0_beta = wire_bessel_i0(beta)
+    let alpha = (count - 1).to_f64() / 2.0
+    let taps = Vec.filled<f64>(length, 0.0)
+    let sum: f64 = 0.0
+    for k in 0..count {
+        let x = bandwidth * (k.to_f64() - alpha)
+        let sinc = if x == 0.0 { 1.0 } else { (WIRE_PI * x).sin() / (WIRE_PI * x) }
+        let ratio = if alpha > 0.0 { (k.to_f64() - alpha) / alpha } else { 0.0 }
+        let tap = sinc * (wire_bessel_i0(beta * std.f64.max(1.0 - ratio * ratio, 0.0).sqrt()) / i0_beta)
+        taps[k] = tap
+        sum += tap
+    }
+    let scale = gain / sum
+    for k in 0..count { taps[k] = taps[k] * scale }
+    taps
+}
+
+priv fn wire_phase(move row: Vec<f32>) -> WirePhase {
+    let width = row.len()
+    let peak: f32 = 0.0
+    for t in row { peak = std.f32.max(peak, t.abs()) }
+    let fold = width >= 16
+    for j in 0..width / 2 {
+        if (row[j] - row[width - 1 - j]).abs() > 1e-6 * peak { fold = false }
+    }
+    if !fold {
+        while row.len() % 8 != 0 { row.push(0.0) }
+        return WirePhase { fold, taps: move row }
+    }
+    let half = (width + 1) / 2
+    row.truncate(half)
+    // The middle tap of an odd filter pairs with itself.
+    if width % 2 == 1 { row[half - 1] = row[half - 1] * 0.5 }
+    while row.len() % 8 != 0 { row.push(0.0) }
+    WirePhase { fold, taps: move row }
+}
+
+priv fn wire_dot(samples: [f32], taps: [f32]) -> f32 {
+    let s0: f32 = 0.0
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    let s3: f32 = 0.0
+    let j: u64 = 0
+    while j < taps.len {
+        s0 += samples[j] * taps[j]
+        s1 += samples[j + 1] * taps[j + 1]
+        s2 += samples[j + 2] * taps[j + 2]
+        s3 += samples[j + 3] * taps[j + 3]
+        j += 4
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+/// The dot product of a symmetric phase with a window, on mirrored pairs.
+priv fn wire_fold(window: [f32], taps: [f32]) -> f32 {
+    let s0: f32 = 0.0
+    let s1: f32 = 0.0
+    let last = window.len - 1
+    let j: u64 = 0
+    while j < taps.len {
+        s0 += taps[j] * (window[j] + window[last - j])
+        s1 += taps[j + 1] * (window[j + 1] + window[last - j - 1])
+        j += 2
+    }
+    s0 + s1
+}
+
+priv fn WireResampler.reset(mut r: WireResampler) {
+    r.history = Vec.filled<f32>(r.width - 1, 0.0)
+    r.offset = 0
+}
+
+priv fn WireResampler.process(mut r: WireResampler, pcm: Vec<u8>) -> Vec<u8> fails { SerializerError } {
+    if pcm.len() % 2 != 0 {
+        fail SerializerError {
+            message: "audio must be whole frames of 16-bit samples for 1 channel(s), got ${pcm.len()} bytes",
+        }
+    }
+    let frames = pcm.len() / 2
+    let out: Vec<u8> = []
+    if frames == 0 { return out }
+    let buffer = std.mem.take(mut r.history)
+    for i in 0..frames { buffer.push(wire_sample_at(pcm, i).to_f32()) }
+    for _ in 0u64..8 { buffer.push(0.0) }
+
+    let total = frames * r.up
+    let at = r.offset
+    while at < total {
+        let start = at / r.up
+        let phase = r.phases[at % r.up]
+        let v = if phase.fold { wire_fold(buffer[start..start + r.width], phase.taps) }
+            else { wire_dot(buffer[start..start + phase.taps.len()], phase.taps) }
+        wire_push_sample(mut out, std.num.clamp(v.round_ties_even().to_i64(), -32768, 32767))
+        at += r.down
+    }
+    r.offset = at - total
+    r.history = buffer[frames..frames + r.width - 1].to_vec()
+    out
+}
+
+// ---- State every serializer keeps ----
+
+/// The two resamplers of upstream's base class, and what `take_request` and `take_error` hand out.
+priv struct WireLink {
+    /// The pipeline's input rate. 0 until `setup`.
+    pipeline_rate: u64 = 0,
+    input: Option<WireResampler> = .None,
+    output: Option<WireResampler> = .None,
+    output_rate: u64 = 0,
+    request: Option<pipecat.HttpRequest> = .None,
+    error: Option<str> = .None,
+}
+
+/// Port of `FrameSerializer._resample_audio_in`: received audio to the pipeline's input rate.
+priv fn wire_audio_in(mut l: WireLink, move pcm: Vec<u8>, wire_rate: u64) -> Vec<u8> fails { SerializerError } {
+    wire_resample(mut l.input, move pcm, wire_rate, l.pipeline_rate)?
+}
+
+/// Port of `FrameSerializer._resample_audio_out`: a frame's audio to the wire's rate.
+priv fn wire_audio_out(mut l: WireLink, frame: pipecat.Frame, wire_rate: u64) -> Vec<u8> fails { SerializerError } {
+    let pcm = match frame.audio_of() { .Some(audio) => audio.to_owned(), .None => [] }
+    let (rate, _) = frame.audio_format() ?? (0, 0)
+    // A stream resampler converts from one rate, so audio arriving at another starts a new one.
+    if l.output_rate != 0 && rate != l.output_rate { l.output = .None }
+    l.output_rate = rate
+    wire_resample(mut l.output, move pcm, rate, wire_rate)?
+}
+
+/// Port of `FrameSerializer._reset_audio_out`: drop outgoing audio still in the resampler.
+priv fn wire_reset_out(mut l: WireLink) {
+    let .Some(r) = std.mem.replace(mut l.output, .None) else { return }
+    r.reset()
+    l.output = .Some(move r)
+}
+
+priv fn wire_resample(mut slot: Option<WireResampler>, move pcm: Vec<u8>, from_rate: u64, to_rate: u64) -> Vec<u8>
+    fails { SerializerError } {
+    if from_rate == to_rate { return pcm }
+    if slot.is_none() { slot = .Some(WireResampler.new(from_rate, to_rate)?) }
+    let .Some(r) = std.mem.replace(mut slot, .None) else { return [] }
+    // The resampler survives a refused chunk, as it does upstream.
+    let out = try wire_convert(mut r, pcm, from_rate, to_rate)
+    slot = .Some(move r)
+    out?
+}
+
+priv fn wire_convert(mut r: WireResampler, pcm: Vec<u8>, from_rate: u64, to_rate: u64) -> Vec<u8> fails { SerializerError } {
+    if r.in_rate != from_rate || r.out_rate != to_rate {
+        fail SerializerError {
+            message: "SincStreamAudioResampler cannot be reused with different sample rates: expected ${r.in_rate}->${r.out_rate}, got $from_rate->$to_rate",
+        }
+    }
+    r.process(pcm)?
+}
+
+// ---- Provider JSON ----
+
+/// The JSON object in a message, or `.None` for malformed or non-object JSON, which upstream logs
+/// and ignores. Bytes that are not UTF-8 raise upstream.
+priv fn wire_object(wire: Wire) -> Option<std.json.Value> fails { SerializerError } {
+    let value = match wire {
+        .Text { text } => wire_parse(text) ?? .Null,
+        .Binary { data } => {
+            // A UTF-16 byte order mark. No provider sends UTF-16, so it is not decoded.
+            if data.len() >= 2 && (data[0] == 0xff && data[1] == 0xfe || data[0] == 0xfe && data[1] == 0xff) { return .None }
+            std.bytes.validate_utf8(data) catch {
+                std.Malformed { at } => fail SerializerError { message: "message is not UTF-8 at byte $at" }
+            }
+            let start: u64 = if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+            std.json.decode_value_bytes(data[start..data.len()], std.json.MAX_VALUE_DEPTH) catch { std.json.Bad { .. } => return .None }
+        }
+    }
+    if value.is_object() { .Some(move value) } else { .None }
+}
+
+/// Any JSON value, or `.None` for malformed text.
+priv fn wire_parse(text: str) -> Option<std.json.Value> {
+    .Some(std.json.decode_value_bytes(text, std.json.MAX_VALUE_DEPTH) catch { std.json.Bad { .. } => return .None })
+}
+
+/// `message.get("event") == name`
+priv fn wire_is_event(message: std.json.Value, name: str) -> bool {
+    let .Some(event) = message.get_view("event") else { return false }
+    event.as_str_view() is .Some(text) && text == name
+}
+
+/// `message.get(outer, {}).get(inner)`, which raises when `outer` is not an object.
+priv fn wire_nested(message: std.json.Value, outer: str, inner: str) -> Option<std.json.Value> fails { SerializerError } {
+    let .Some(object) = message.get_view(outer) else { return .None }
+    if !object.is_object() {
+        fail SerializerError { message: "'${wire_python_type(object)}' object has no attribute 'get'" }
+    }
+    let .Some(value) = object.get_view(inner) else { return .None }
+    .Some(value.to_owned())
+}
+
+/// The decoded `message["media"]["payload"]`, or `.None` when it is missing or falsy.
+priv fn wire_media(message: std.json.Value) -> Option<Vec<u8>> fails { SerializerError } {
+    let .Some(payload) = wire_nested(message, "media", "payload")? else { return .None }
+    if !wire_truthy(payload) { return .None }
+    let .Some(text) = payload.as_str_view() else {
+        fail SerializerError {
+            message: "argument should be a bytes-like object or ASCII string, not '${wire_python_type(payload)}'",
+        }
+    }
+    .Some(wire_unbase64(text)?)
+}
+
+/// `message["dtmf"]["digit"]` as a frame, or `.None` when it is not a key of the keypad.
+priv fn wire_dtmf(message: std.json.Value) -> Option<pipecat.Frame> fails { SerializerError } {
+    let .Some(digit) = wire_nested(message, "dtmf", "digit")? else { return .None }
+    let .Some(text) = digit.as_str_view() else { return .None }
+    wire_keypad(text)
+}
+
+/// Port of `KeypadEntry(digit)`: a frame for the digits 0 to 9, `#` and `*`.
+priv fn wire_keypad(digit: str) -> Option<pipecat.Frame> {
+    if digit.len() != 1 || !"0123456789#*".contains(digit) { return .None }
+    .Some(pipecat.Frame.new(.InputDTMF(pipecat.InputDTMFFrame { button: .Some(digit.clone()) })))
+}
+
+/// Received audio as a frame, or `.None` when there is none.
+priv fn wire_audio_frame(move audio: Vec<u8>, sample_rate: u64) -> Option<pipecat.Frame> {
+    if audio.is_empty() { return .None }
+    .Some(pipecat.Frame.new(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: move audio, sample_rate, num_channels: 1 })))
+}
+
+/// The name of the Python type `json.loads` gives a value.
+priv fn wire_python_type(value: std.json.Value) -> str {
+    match value {
+        .Null => "NoneType",
+        .Bool(_) => "bool",
+        .Number(n) => if n.text.contains(".") || n.text.contains("e") || n.text.contains("E") { "float" } else { "int" },
+        .Str(_) => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+/// Python's truth value.
+priv fn wire_truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool(b) => b,
+        .Number(_) => value.as_f64() is .None || value.as_f64() is .Some(n) && n != 0.0,
+        _ => value.len() > 0,
+    }
+}
+
+// ---- Sending ----
+
+priv fn wire_string(text: str) -> std.json.Value { .Str(text.clone()) }
+
+/// A one-member object.
+priv fn wire_single(key: str, move value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(key, value)
+    o.finish()
+}
+
+priv fn wire_json_text(value: std.json.Value) -> Wire { .Text(python_json(value)) }
+
+/// An outgoing transport message, unless it is an RTVI one to ignore. `.None` for other frames.
+priv fn wire_message(frame: pipecat.Frame, ignore_rtvi_messages: bool) -> Option<Wire> {
+    if should_ignore_frame(frame, ignore_rtvi_messages) { return .None }
+    let .Some(message) = transport_message(frame) else { return .None }
+    .Some(wire_json_text(message))
+}
+
+/// `EndFrame` or `CancelFrame`: the frames that end a call.
+priv fn wire_ends_call(frame: pipecat.Frame) -> bool { frame.is_a(.End) || frame.is_a(.Cancel) }
+
+/// An option given and not empty, as Python's truth test reads `str | None`.
+priv fn wire_given(option: Option<str>) -> bool { option is .Some(text) && !text.is_empty() }
+
+priv fn wire_option_text(option: Option<str>) -> str { match option { .Some(text) => text.clone(), .None => "None" } }
+
+/// A Basic `Authorization` header. Like `aiohttp.BasicAuth`, refuses a login with a colon and
+/// credentials outside Latin-1.
+priv fn wire_basic_auth(login: str, password: str) -> Option<pipecat.Header> {
+    if login.contains(":") { return .None }
+    let bytes: Vec<u8> = []
+    for c in "$login:$password".chars() {
+        let code: u32 = c
+        if code > 255 { return .None }
+        bytes.push(code.to_u8())
+    }
+    .Some(pipecat.Header { name: "Authorization", value: "Basic ${wire_base64(bytes)}" })
+}
+
+/// Refuse options that auto hang-up needs and were not given.
+priv fn wire_require(missing: Vec<str>) fails { SerializerError } {
+    if missing.is_empty() { return }
+    let names = std.text.join(missing, ", ")
+    fail SerializerError { message: "auto_hang_up is enabled but missing required parameters: $names" }
+}

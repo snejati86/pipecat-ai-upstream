@@ -1,0 +1,125 @@
+namespace pipecat.serializers
+
+/// Port of `JambonzFrameSerializer.InputParams`. A rate left `.None` or 0 is the preamble's.
+@derive(Copy) pub struct JambonzParams {
+    pub audio_in_sample_rate: Option<u64> = .None,
+    /// The `listen` verb's `bidirectionalAudio.sampleRate`, which the preamble does not state.
+    pub audio_out_sample_rate: Option<u64> = .None,
+    /// Send `disconnect` when the pipeline ends, which ends the `listen` verb.
+    pub disconnect_on_end: bool = true,
+    pub ignore_rtvi_messages: bool = true,
+}
+
+/// Port of `JambonzFrameSerializer`: the jambonz `listen` verb with `bidirectionalAudio`.
+///
+/// Audio is binary 16-bit mono PCM both ways. The first text message is the preamble, which states
+/// the call's rate, layout and identifiers; later ones are events. Audio is dropped until a rate
+/// is known, and while the layout is not `mono`: `stereo` interleaves two channels and `mixed`
+/// carries the bot's own audio.
+pub struct JambonzSerializer {
+    priv params: JambonzParams,
+    priv link: WireLink,
+    priv preamble_rate: Option<u64>,
+    priv call_meta: std.json.Value,
+    priv preamble_seen: bool,
+    priv disconnect_sent: bool,
+    priv mix_type: Option<str>,
+}
+
+pub fn JambonzSerializer.new(params: JambonzParams) -> JambonzSerializer {
+    JambonzSerializer {
+        params, link: WireLink {}, preamble_rate: .None, call_meta: std.json.object().finish(),
+        preamble_seen: false, disconnect_sent: false, mix_type: .None,
+    }
+}
+
+/// The channel layout the preamble stated, if it stated one.
+pub fn JambonzSerializer.mix_type(s: JambonzSerializer) -> Option<str> { s.mix_type.clone() }
+
+/// The jambonz call identifier.
+pub fn JambonzSerializer.call_sid(s: JambonzSerializer) -> Option<str> { jambonz_field(s.call_meta, "callSid") }
+
+/// The jambonz trace identifier.
+pub fn JambonzSerializer.trace_id(s: JambonzSerializer) -> Option<str> { jambonz_field(s.call_meta, "traceId") }
+
+/// The full preamble, an empty object until it arrives.
+pub fn JambonzSerializer.call_meta(s: JambonzSerializer) -> view std.json.Value { s.call_meta }
+
+priv fn jambonz_field(meta: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = meta.get_view(key) else { return .None }
+    value.as_str()
+}
+
+priv fn jambonz_rate(configured: Option<u64>, preamble: Option<u64>) -> Option<u64> {
+    if configured is .Some(rate) && rate > 0 { configured } else { preamble }
+}
+
+priv fn JambonzSerializer.write(mut s: JambonzSerializer, frame: pipecat.Frame) -> Option<Wire> fails { SerializerError } {
+    if s.params.disconnect_on_end && !s.disconnect_sent && wire_ends_call(frame) {
+        s.disconnect_sent = true
+        return .Some(wire_json_text(wire_single("type", wire_string("disconnect"))))
+    }
+    if frame.is_a(.Interruption) {
+        wire_reset_out(mut s.link)
+        return .Some(wire_json_text(wire_single("type", wire_string("killAudio"))))
+    }
+    if frame.is_a(.OutputAudioRaw) {
+        let .Some(rate) = jambonz_rate(s.params.audio_out_sample_rate, s.preamble_rate) else { return .None }
+        let pcm = wire_audio_out(mut s.link, frame, rate)?
+        return if pcm.is_empty() { .None } else { .Some(.Binary(move pcm)) }
+    }
+    wire_message(frame, s.params.ignore_rtvi_messages)
+}
+
+priv fn JambonzSerializer.read(mut s: JambonzSerializer, wire: Wire) -> Option<pipecat.Frame> fails { SerializerError } {
+    match wire {
+        .Text { .. } => {
+            let message = wire_object(wire)?
+            if s.preamble_seen {
+                let .Some(event) = message else { return .None }
+                return jambonz_event(event)
+            }
+            // Set whether or not it parses, so a later event is never read as the preamble.
+            s.preamble_seen = true
+            if message is .Some(meta) { s.read_preamble(meta) }
+            .None
+        }
+        .Binary { data } => {
+            let .Some(rate) = jambonz_rate(s.params.audio_in_sample_rate, s.preamble_rate) else { return .None }
+            if s.mix_type is .Some(layout) && layout != "mono" { return .None }
+            let audio = wire_audio_in(mut s.link, data.clone(), rate)?
+            wire_audio_frame(move audio, s.link.pipeline_rate)
+        }
+    }
+}
+
+/// The digit sits directly under `dtmf`, unlike Twilio's nested object. `mark` and `playDone`
+/// replies are normal traffic and ignored.
+priv fn jambonz_event(event: std.json.Value) -> Option<pipecat.Frame> {
+    if !wire_is_event(event, "dtmf") { return .None }
+    let .Some(digit) = event.get_view("dtmf") else { return .None }
+    let .Some(text) = digit.as_str_view() else { return .None }
+    wire_keypad(text)
+}
+
+priv fn JambonzSerializer.read_preamble(mut s: JambonzSerializer, meta: std.json.Value) {
+    s.call_meta = meta.clone()
+    if jambonz_field(meta, "mixType") is .Some(layout) && !layout.is_empty() { s.mix_type = .Some(layout) }
+    let .Some(rate) = meta.get_view("sampleRate") else { return }
+    // Python's `isinstance(True, int)` holds, so a true rate is 1 Hz upstream.
+    let hertz = if rate.as_bool() is .Some(b) && b { Option.Some(1u64) } else { rate.as_u64() }
+    if hertz is .Some(n) && n > 0 { s.preamble_rate = hertz }
+}
+
+impl FrameSerializer for JambonzSerializer {
+    fn setup(mut s: JambonzSerializer, start: pipecat.StartFrame) { s.link.pipeline_rate = start.audio_in_sample_rate }
+    fn serialize(mut s: JambonzSerializer, frame: pipecat.Frame) -> Option<Wire> {
+        s.write(frame) catch { SerializerError { message } => { s.link.error = .Some(message); .None } }
+    }
+    fn deserialize(mut s: JambonzSerializer, wire: Wire) -> Option<pipecat.Frame> {
+        s.read(wire) catch { SerializerError { message } => { s.link.error = .Some(message); .None } }
+    }
+    fn audio_in_sample_rate(s: JambonzSerializer) -> Option<u64> { jambonz_rate(s.params.audio_in_sample_rate, s.preamble_rate) }
+    fn audio_out_sample_rate(s: JambonzSerializer) -> Option<u64> { jambonz_rate(s.params.audio_out_sample_rate, s.preamble_rate) }
+    fn take_error(mut s: JambonzSerializer) -> Option<str> { std.mem.replace(mut s.link.error, .None) }
+}
