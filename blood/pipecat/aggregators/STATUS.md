@@ -1,0 +1,81 @@
+# Status: aggregators
+
+Ported from upstream `7d96b51`: `processors/aggregators/llm_response_universal.py`, `llm_response.py`, and
+`format_perception`, `merge_perception` and `strip_expression_tags` of `pipecat/expressive`, which the aggregators use.
+
+| Upstream | Here |
+| --- | --- |
+| `LLMContextAggregatorPair` | `LLMContextAggregatorPair`, `Pair` (`pair.blood`) |
+| `LLMUserAggregator` | `LLMUserAggregator` (`user.blood`) |
+| `LLMAssistantAggregator` | `LLMAssistantAggregator`, `AssistantNode` (`assistant.blood`) |
+| what both halves share: the context, user text waiting to be written | `Conversation` (`conversation.blood`) |
+| params, messages, events, `LLMServiceKind` | `types.blood` |
+| `LLMFullResponseAggregator` | `full_response.blood` |
+
+## Using it
+
+```
+let pair = LLMContextAggregatorPair.new(context, user_params, assistant_params, PairOptions {}, vad, make_analyzer, classifier)?
+pair.user.record_events = true
+let pipeline = pipecat.Pipeline.new(pair.around(llm_tts_and_output))
+```
+
+- `vad` is a `VadSource`: a detector to run always (`Given`), one that runs only while the turn strategies need VAD
+  (`Default`, upstream's Silero default), or `None`.
+- `make_analyzer` makes the turn analyzer of the default stop strategy, upstream's smart-turn model.
+- `classifier` answers a `ClassifierStop`; `pipecat.turns.NoTurnClassifier {}` if there is none.
+- Read or edit the context between steps with `pipeline.stage.context()` and
+  `pipeline.stage.user.inner.conversation.context`.
+- Events come from `take_user_events` and `take_assistant_events`, once `record_events` is set.
+
+## How the halves share a context
+
+Upstream's halves hold one `LLMContext` object, and each reaches into the other. Here a `Conversation` holds all they
+share. It lives in the user half, and `Pair`, a stage around everything between the halves, swaps it into the assistant
+half for each of that half's calls. Nothing is shared by reference, and either half always sees the other's writes.
+
+- A context frame carries a copy of the context, taken when it is pushed. Upstream's carries the object, so a frame
+  that waits there shows edits made since.
+- When the assistant half writes the user's message (a service that hears the user itself), it notes that in the
+  `Conversation`, and the user half reports it right after that call. The user half's frames go out before the
+  assistant half's of the same call.
+- `Pair` steps its near end first, unlike `Chain`, so that a burst of results or edits is waiting at the assistant half
+  when the first is handled, and one LLM run answers all of them, as upstream. `AssistantNode` counts what waits.
+- A half on its own has its own `Conversation`: `Node.new(LLMUserAggregator.new(..))`, `AssistantNode.new(..)`.
+
+## Different by design
+
+- Events are values to take, not callbacks. `FunctionCallResultProperties.on_context_updated` is
+  `FunctionResultRecorded`, and log warnings are `Warning`. One can't change a turn from a handler while it runs.
+- A summary by a dedicated LLM is asked for with `SummaryRequested`. Send its `LLMContextSummaryResultFrame` into the
+  pipeline.
+- Turn strategies are cloned where upstream shares the objects given to it.
+- Transforms are `MessageTransform` values, which can't fail, so upstream's handling of one that raises has no port.
+- `Null` function arguments are recorded as `{}`, as an empty dict is.
+- An interruption leaves the frames waiting at the assistant half in place, as upstream's does with frames that arrive
+  together with it. At the user half the kernel's rule holds, which drops them, though upstream keeps those that
+  came in the same instant.
+- Frames due at the same instant: system frames always go first here. Upstream they race with the data frames around
+  them, and timers of 0 seconds with the frame that set them.
+
+## Not ported
+
+- Deprecated parameters: `filter_incomplete_user_turns` and `user_turn_completion_config` (use
+  `UserTurnStrategies.filter_incomplete`), `enable_context_summarization` and `context_summarization_config` (use the
+  `auto_` ones).
+- The Silero and smart-turn models. They need an ONNX runtime; give a detector and an analyzer.
+- `tests/test_realtime_appended_messages.py` and the rest of `LLMContextRealtimePatch`'s producers: they belong to
+  the realtime LLM services. The assistant half applies the patch an edit carries (`RealtimePatch.to_json`).
+- `tests/test_user_turn_*.py` test the turns area and are ported there.
+- `ExpressionFormatter` and the rest of expressive conversation, but for the three functions above.
+
+## Tests
+
+- `testdata/aggregators/traces.txt`: random conversations through a pair in 15 configurations, every pushed frame,
+  event and the final context (`tools/oracle/aggregators.py`). 30 are kept. More than 4,000 others, with other seeds,
+  were compared with whole contexts while porting, and the last 900 of them had no difference. To run more, raise the
+  number of cases; to see contexts instead of their checksums, set `FULL` for the script and in `oracle_tests.blood`.
+- `scenarios.txt`: the conversations of upstream's `test_context_aggregators_universal.py` and
+  `test_empty_user_turn.py`, with full traces (`aggregators_scenarios.py`).
+- `expression.txt`: tags and perception (`aggregators_expression.py`).
+- `pair_tests.blood`: what those can't hold.

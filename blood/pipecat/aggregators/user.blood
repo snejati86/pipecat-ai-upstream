@@ -1,0 +1,703 @@
+/// The user half: turns, transcripts and user messages.
+namespace pipecat.aggregators
+
+/// Collects what the user says while a user turn is open, writes it to the context when the turn ends, and pushes the
+/// context to have the LLM answer. Ports `LLMUserAggregator`.
+///
+/// It decides when turns start and stop with the strategies in its parameters, announces them, and interrupts the bot.
+/// With a service that hears the user itself, the user message is written once the assistant's response is under way.
+///
+/// `D` is its voice activity detector, `A` the turn analyzer of its strategies and `C` what answers a `ClassifierStop`.
+/// Put it into a `Pair` with the assistant half; on its own it works on a context that only it updates.
+/// Set `record_events` to collect events for `take_events`.
+pub struct LLMUserAggregator<D, A, C> {
+    pub conversation: Conversation,
+    pub params: LLMUserAggregatorParams<A>,
+    pub turns: pipecat.turns.UserTurnController<pipecat.turns.StartKind, pipecat.turns.StopKind<A>>,
+    pub idle: pipecat.turns.UserIdleController,
+    pub classifier: C,
+    pub record_events: bool,
+    priv make_analyzer: fn() -> A,
+    priv vad: Option<pipecat.audio.VADController<D>>,
+    priv vad_is_default: bool,
+    priv vad_active: bool,
+    /// `.None` follows the LLM service's metadata.
+    priv realtime_mode: Option<bool>,
+    priv kind: LLMServiceKind,
+    priv expressive: bool,
+    priv muted: bool,
+    /// What the turn's inferences so far have written: the turn's event covers all of it.
+    priv turn_text: Option<str>,
+    priv turn_perception: Vec<std.json.Value>,
+    priv turn_interrupted_bot: bool,
+    priv recoveries: u64,
+    /// The user spoke again, voiding the answer to words that are in the context already.
+    priv answer_voided: bool,
+    /// Context frames pushed and not yet shown to the controller, whose strategies may wait for one.
+    priv unseen: Vec<pipecat.Frame>,
+    priv events: Vec<UserAggregatorEvent>,
+}
+
+/// An aggregator that continues `context`. `make_analyzer` makes the turn analyzer of the default stop strategy.
+pub fn LLMUserAggregator.new<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(move context: pipecat.LLMContext, move params: LLMUserAggregatorParams<A>, move vad: VadSource<D>, make_analyzer: fn() -> A, move classifier: C) -> LLMUserAggregator<D, A, C> {
+    LLMUserAggregator.with_mode(move context, move params, move vad, make_analyzer, move classifier, .None)
+}
+
+/// `realtime_mode` is `LLMContextAggregatorPair`'s `realtime_service_mode`.
+fn LLMUserAggregator.with_mode<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(move context: pipecat.LLMContext, move params: LLMUserAggregatorParams<A>, move vad: VadSource<D>, make_analyzer: fn() -> A, move classifier: C, realtime_mode: Option<bool>) -> LLMUserAggregator<D, A, C> {
+    let kind: LLMServiceKind = if realtime_mode == .Some(true) { .Realtime } else { .Cascade }
+    let strategies = pipecat.turns.UserTurnStrategies.new([], [], { => make_analyzer() })
+    if params.user_turn_strategies is .Some(given) {
+        // No service has recommended strategies yet, so an extending list joins the defaults.
+        strategies = merged(given, .None, params.user_turn_strategies_params, make_analyzer)
+    }
+    let warning: Option<str> = .None
+    if kind.user_transcript_can_arrive_after_turn_end() {
+        warning = drop_transcript_dependence(mut strategies.start, mut strategies.stop)
+        relax_given(mut params)
+    }
+    if kind.answers_user_turns_on_its_own() { params.empty_user_turn = .None }
+    let needs_vad = strategies.requires_vad()
+    let options = pipecat.audio.VADControllerOptions { audio_idle_timeout: params.audio_idle_timeout }
+    let controller: Option<pipecat.audio.VADController<D>> = .None
+    let is_default = false
+    match move vad {
+        .Given(detector) => controller = .Some(pipecat.audio.VADController.new(move detector, options)),
+        .Default(detector) => if needs_vad {
+            is_default = true
+            controller = .Some(pipecat.audio.VADController.new(move detector, options))
+        },
+        .None => {}
+    }
+    let idle = pipecat.turns.UserIdleController {
+        user_idle_timeout: params.user_idle_timeout, user_waiting_timeout: params.user_waiting_timeout,
+        user_idle_on_client_connected: params.user_idle_on_client_connected,
+    }
+    let turns = strategies.into_controller(params.user_turn_strategies_params, params.user_turn_stop_timeout)
+    let u = LLMUserAggregator {
+        conversation: Conversation.new(move context), params: move params, turns: move turns, idle: move idle,
+        classifier: move classifier, record_events: false, make_analyzer, vad: move controller, vad_is_default: is_default,
+        vad_active: true, realtime_mode, kind, expressive: false, muted: false, turn_text: .None, turn_perception: [],
+        turn_interrupted_bot: false, recoveries: 0, answer_voided: false, unseen: [], events: [],
+    }
+    if warning is .Some(w) && u.params.user_turn_strategies.is_some() { u.events.push(.Warning(w)) }
+    u.note_proposals()
+    move u
+}
+
+/// Take the events since the last call, in order.
+pub fn LLMUserAggregator.take_events<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>) -> Vec<UserAggregatorEvent> {
+    std.mem.take(mut u.events)
+}
+
+/// Whether a mute strategy is keeping the user from being heard.
+pub fn LLMUserAggregator.is_muted<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(u: LLMUserAggregator<D, A, C>) -> bool { u.muted }
+
+/// The kind of the LLM service, as configured or as it announced itself.
+pub fn LLMUserAggregator.llm_kind<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(u: LLMUserAggregator<D, A, C>) -> LLMServiceKind { u.kind }
+
+/// Make turns independent of transcripts, for a service that answers from the audio: a transcript starts none, and
+/// none waits for one to end. Returns what changed. Ports `_apply_realtime_mode_strategy_mutations`.
+priv fn drop_transcript_dependence<A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone>(mut start: Vec<pipecat.turns.StartKind>, mut stop: Vec<pipecat.turns.StopKind<A>>) -> Option<str> {
+    let before = start.len()
+    start.retain({ s => !(s is .Transcription(_)) })
+    let dropped = before - start.len()
+    let relaxed: u64 = 0
+    for i in 0..stop.len() { if relax(mut stop[i]) { relaxed += 1 } }
+    if dropped == 0 && relaxed == 0 { return .None }
+    .Some("Realtime mode changed the user turn strategies: $dropped transcription start strategies dropped, $relaxed stop strategies no longer wait for a transcript.")
+}
+
+/// The caller's strategies join later recommendations too, so they lose the flag as well: upstream shares the objects.
+priv fn relax_given<A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone>(mut params: LLMUserAggregatorParams<A>) {
+    match move params.user_turn_strategies {
+        .Some(given) => {
+            for i in 0..given.stop.len() { let _ = relax(mut given.stop[i]) }
+            params.user_turn_strategies = .Some(move given)
+        }
+        .None => params.user_turn_strategies = .None,
+    }
+}
+
+priv fn own<A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone>(stop: Vec<pipecat.turns.StopKind<A>>) -> Vec<pipecat.turns.StopKind<A>> { stop.clone() }
+
+/// Stop waiting for a transcript. False if the strategy didn't.
+priv fn relax<A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone>(mut s: pipecat.turns.StopKind<A>) -> bool {
+    let changed = false
+    match move s {
+        .SpeechTimeout(x) => {
+            changed = std.mem.replace(mut x.wait_for_transcript, false)
+            s = .SpeechTimeout(x)
+        }
+        .TurnAnalyzer(x) => {
+            changed = std.mem.replace(mut x.wait_for_transcript, false)
+            s = .TurnAnalyzer(move x)
+        }
+        .External(x) => {
+            changed = std.mem.replace(mut x.wait_for_transcript, false)
+            s = .External(x)
+        }
+        .Eager(x) => {
+            changed = std.mem.replace(mut x.external.wait_for_transcript, false)
+            s = .Eager(move x)
+        }
+        other => s = move other,
+    }
+    changed
+}
+
+/// Frames a muted user's input arrives in.
+priv fn is_user_input(f: pipecat.Frame) -> bool {
+    f.kind is .Interruption(_) | .VADUserStartedSpeaking(_) | .VADUserStoppedSpeaking(_) | .ProposedUserStartedSpeaking(_)
+        | .ProposedUserStoppedSpeaking(_) | .UserStartedSpeaking(_) | .UserStoppedSpeaking(_) | .InputAudioRaw(_) | .UserAudioRaw(_)
+        | .InterimTranscription(_) | .Transcription(_) | .TranscriptionFinalized(_) | .EagerTranscription(_) | .UserBackchannel(_)
+}
+
+/// Who sent a metadata frame, and the turn strategies it recommends.
+priv fn metadata_of(f: pipecat.Frame) -> Option<(str, Option<pipecat.RecommendedTurnStrategies>)> {
+    match f.kind {
+        .ServiceMetadata(m) => .Some((m.service_name.clone(), m.user_turn_strategies)),
+        .STTMetadata(m) => .Some((m.service_name.clone(), m.user_turn_strategies)),
+        .LLMServiceMetadata(m) => .Some((m.service_name.clone(), m.user_turn_strategies)),
+        .TTSMetadata(m) => .Some((m.service_name.clone(), m.user_turn_strategies)),
+        .PerceptionMetadata(m) => .Some((m.service_name.clone(), m.user_turn_strategies)),
+        .ExpressionMetadata(m) => .Some((m.service_name.clone(), m.user_turn_strategies)),
+        _ => .None,
+    }
+}
+
+/// The caller's strategies, combined with a service's.
+priv fn merged<A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone>(given: pipecat.turns.UserTurnStrategies<A>, move theirs: Option<pipecat.turns.UserTurnStrategies<A>>, params: pipecat.turns.UserTurnStrategiesParams, make_analyzer: fn() -> A) -> pipecat.turns.UserTurnStrategies<A> {
+    given.clone().merge_with(move theirs, params, { => make_analyzer() })
+}
+
+priv fn interrupts(r: pipecat.RecommendedTurnStrategies) -> bool {
+    match r { .External { enable_interruptions } => enable_interruptions, .Eager { enable_interruptions, .. } => enable_interruptions }
+}
+
+/// Whether these are what `UserTurnStrategies.external(true)` or `.eager(.., true)` gives.
+priv fn is_interrupting_external<A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone>(s: pipecat.turns.UserTurnStrategies<A>) -> bool {
+    s.start.len() == 1 && s.start[0] is .External(x) && x.enable_interruptions && s.stop.all({ t => t is .External(_) | .Eager(_) })
+}
+
+/// `a b`, stripped, with either missing.
+priv fn joined(earlier: Option<str>, segment: str) -> str {
+    match earlier {
+        .Some(e) if !e.is_empty() => if segment.is_empty() { e.clone() } else { pipecat.text.strip("$e $segment").to_owned() },
+        _ => segment.clone(),
+    }
+}
+
+priv fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+priv fn LLMUserAggregator.record<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move event: UserAggregatorEvent) {
+    if u.record_events { u.events.push(move event) }
+}
+
+/// Let the assistant half know which proposals this half decides on.
+priv fn LLMUserAggregator.note_proposals<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>) {
+    u.conversation.resolves_starts = u.turns.resolves_proposed_turn_start_frames()
+    u.conversation.resolves_stops = u.turns.resolves_proposed_turn_stop_frames()
+}
+
+// Pushing
+
+/// Push `kind` upstream and queue a sibling copy here, so that it passes through this processor like any other.
+/// Ports `_queued_broadcast_frame`.
+priv fn LLMUserAggregator.queued_broadcast<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move kind: pipecat.FrameKind, mut ctx: pipecat.Ctx) {
+    let down = pipecat.Frame.new(kind.clone())
+    let up = pipecat.Frame.new(move kind)
+    down.meta.id = ctx.next_id()
+    up.meta.id = ctx.next_id()
+    down.meta.broadcast_sibling_id = .Some(up.meta.id)
+    up.meta.broadcast_sibling_id = .Some(down.meta.id)
+    ctx.queue_frame(move down, .Downstream)
+    ctx.push(move up, .Upstream)
+}
+
+/// Push a context frame that a stop strategy may wait for. Ports `_run_llm`.
+priv fn LLMUserAggregator.run_llm<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move context: pipecat.LLMContext, mut ctx: pipecat.Ctx) {
+    u.answer_voided = false
+    u.push_seen(pipecat.LLMContextFrame { context: move context }, mut ctx)
+}
+
+/// Push a context frame, and have the controller see it as soon as it can take a frame.
+priv fn LLMUserAggregator.push_seen<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move frame: pipecat.LLMContextFrame, mut ctx: pipecat.Ctx) {
+    let f = pipecat.Frame.new(.LLMContext(move frame))
+    f.meta.id = ctx.next_id()
+    u.unseen.push(f.clone())
+    ctx.push(move f, .Downstream)
+}
+
+/// Do what the controller asks, then show it the contexts pushed, until neither side has more.
+priv fn LLMUserAggregator.perform<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move actions: Vec<pipecat.turns.TurnAction>, mut ctx: pipecat.Ctx) {
+    for a in move actions { u.act(move a, mut ctx) }
+    while !u.unseen.is_empty() {
+        for f in move std.mem.take(mut u.unseen) {
+            for a in move u.turns.process_frame(f, pipecat.turns.Clock.of(ctx)) { u.act(move a, mut ctx) }
+        }
+    }
+}
+
+priv fn LLMUserAggregator.act<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move action: pipecat.turns.TurnAction, mut ctx: pipecat.Ctx) {
+    match move action {
+        .TurnStarted { strategy, params } => u.on_turn_started(move strategy, params, mut ctx),
+        .InferenceTriggered { strategy, speculation } => {
+            // A service that hears the user answers the turn on its own.
+            if !u.kind.answers_user_turns_on_its_own() {
+                if speculation is .Some(s) { u.speculate(s, mut ctx) } else { u.infer(mut ctx) }
+            }
+            u.record(.InferenceTriggered(move strategy))
+        }
+        .TurnStopped { strategy, params } => {
+            if params.enable_user_speaking_frames { ctx.broadcast(.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {})) }
+            u.idle.process_frame(pipecat.Frame.new(.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {})), ctx.now())
+            if u.kind.user_transcript_can_arrive_after_turn_end() {
+                let timestamp = u.conversation.user_turn_started_at.clone()
+                u.record(.TurnStopped { strategy: move strategy, message: UserTurnStoppedMessage { content: .None, timestamp: move timestamp } })
+            } else {
+                // A confirmed speculation has its response already, so only the context write is left.
+                u.finish_turn(move strategy, false, !params.confirms_speculation, mut ctx)
+            }
+        }
+        .TurnResumed(params) => if params.inference_triggered {
+            // The user is still talking, so the answer started for the turn so far is void.
+            if params.enable_interruptions {
+                ctx.broadcast_interruption()
+                u.answer_voided = u.turn_text.is_some()
+            } else {
+                ctx.broadcast(.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {}))
+            }
+        },
+        .StopTimeout => u.record(.StopTimeout),
+        // Not queued, or it would reach a gate that holds the response after the turn end that releases it.
+        .SpeculationCancelled => ctx.broadcast(.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {})),
+        .ResetAggregation(_) => {
+            u.conversation.reset_user()
+            u.turn_perception = []
+        }
+        .Push { kind, dir } => ctx.queue_frame(pipecat.Frame.new(move kind), dir),
+        .Broadcast(kind) => u.queued_broadcast(move kind, mut ctx),
+        .WakePhraseDetected(phrase) => u.record(.WakePhraseDetected(move phrase)),
+        .WakePhraseTimeout => u.record(.WakePhraseTimeout),
+        .Classify(request) => u.classifier.start(request, mut ctx),
+        .CancelClassification(op) => u.classifier.cancel(op, mut ctx),
+        .Warning(message) => u.record(.Warning(move message)),
+    }
+}
+
+// Turns
+
+priv fn LLMUserAggregator.on_turn_started<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move strategy: str, params: pipecat.turns.UserTurnStartedParams, mut ctx: pipecat.Ctx) {
+    u.conversation.user_turn_started_at = pipecat.stt.iso_time(ctx)
+    u.turn_text = .None
+    u.answer_voided = false
+    // Unless the bot waits for the user, it is thinking, speaking or running a function call, which the interruption ends.
+    u.turn_interrupted_bot = params.enable_interruptions && !u.idle.waiting_for_user()
+    if params.enable_user_speaking_frames { ctx.broadcast(.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {})) }
+    u.idle.process_frame(pipecat.Frame.new(.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {})), ctx.now())
+    if params.enable_interruptions { ctx.broadcast_interruption() }
+    u.record(.TurnStarted(move strategy))
+}
+
+/// Run the turn's inference. The turn may go on, and its event covers every inference's words.
+priv fn LLMUserAggregator.infer<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, mut ctx: pipecat.Ctx) {
+    let segment = u.push_aggregation(true, mut ctx)
+    if !segment.is_empty() { u.turn_text = .Some(joined(u.turn_text, segment)) }
+}
+
+/// Run an inference for a turn that hasn't ended, on a copy of the context with the predicted words. The context
+/// itself records them once the turn ends. Ports `_run_speculative_inference`.
+priv fn LLMUserAggregator.speculate<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, s: pipecat.turns.UserTurnSpeculation, mut ctx: pipecat.Ctx) {
+    let parts = u.conversation.user_parts.clone()
+    parts.push(pipecat.text.TextPart { text: s.text.clone(), includes_inter_part_spaces: false })
+    let text = pipecat.text.concatenate_aggregated_text(parts.view_of())
+    let perception: Vec<std.json.Value> = if u.expressive { s.perception.clone() } else { [] }
+    let content = if perception.is_empty() { text.clone() } else { "${format_perception(perception)} $text" }
+    ctx.broadcast(.LLMContextUserTurn(pipecat.LLMContextUserTurnFrame {
+        text: move text, timestamp: u.conversation.user_turn_started_at.clone(), perception: move perception, speculation: true,
+    }))
+    let context = u.conversation.context.clone()
+    context.messages.push(pipecat.context.text_message("user", content))
+    u.push_seen(pipecat.LLMContextFrame { context: move context, speculation: true }, mut ctx)
+}
+
+/// Write the user's words to the context and announce them, and run the LLM if `run_llm`. Returns the words.
+///
+/// With nothing new after the user spoke again and voided an answer, that answer is recovered like an empty turn
+/// that interrupted the bot. Ports `_push_aggregation`.
+priv fn LLMUserAggregator.push_aggregation<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, run_llm: bool, mut ctx: pipecat.Ctx) -> str {
+    if u.conversation.user_parts.is_empty() {
+        if run_llm && u.answer_voided {
+            u.answer_voided = false
+            let _ = u.recover(true, true, mut ctx)
+        }
+        return ""
+    }
+    let written = u.conversation.write_user_message()
+    let text = written.text.clone()
+    u.announce(move written, run_llm, mut ctx)
+    text
+}
+
+/// Tell the pipeline about a user message in the context.
+priv fn LLMUserAggregator.announce<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move w: WrittenUserMessage, run_llm: bool, mut ctx: pipecat.Ctx) {
+    let WrittenUserMessage { text, timestamp, perception, message, item_ids, context } = move w
+    if !item_ids.is_empty() {
+        ctx.down(.LLMContextRealtimeMessageWritten(pipecat.LLMContextRealtimeMessageWrittenFrame {
+            message: move message, provider_item_ids: move item_ids,
+        }))
+    }
+    ctx.broadcast(.LLMContextUserTurn(pipecat.LLMContextUserTurnFrame {
+        text: text.clone(), timestamp: timestamp.clone(), perception: move perception,
+    }))
+    if run_llm { u.run_llm(move context, mut ctx) }
+    u.record(.MessageAdded { content: move text, timestamp: move timestamp })
+}
+
+/// Write what the turn still holds and report the turn. Ports `_maybe_emit_user_turn_stopped`.
+priv fn LLMUserAggregator.finish_turn<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move strategy: Option<str>, session_ends: bool, run_llm: bool, mut ctx: pipecat.Ctx) {
+    if session_ends { u.answer_voided = false }
+    let segment = u.push_aggregation(run_llm, mut ctx)
+    let content = joined(std.mem.take(mut u.turn_text), segment)
+    let empty = content.is_empty()
+    let perception = std.mem.take(mut u.turn_perception)
+    if !session_ends || !empty {
+        let timestamp = std.mem.take(mut u.conversation.user_turn_started_at)
+        u.record(.TurnStopped {
+            strategy: move strategy,
+            message: UserTurnStoppedMessage { content: .Some(move content), timestamp: move timestamp, perception: move perception },
+        })
+    }
+    let interrupted_bot = std.mem.replace(mut u.turn_interrupted_bot, false)
+    if !empty {
+        u.recoveries = 0
+    } else if !session_ends && !u.recover(interrupted_bot, false, mut ctx) {
+        // The bot stays silent, so this turn's end starts the wait for the user that its start cancelled.
+        u.idle.wait_for_user(ctx.now())
+    }
+}
+
+/// Have the LLM answer a turn with no transcript, if configured. False if it won't. `for_turn` is whether this is the
+/// turn's own inference, which a stop strategy may wait for. Ports `_maybe_recover_empty_user_turn`.
+priv fn LLMUserAggregator.recover<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, interrupted_bot: bool, for_turn: bool, mut ctx: pipecat.Ctx) -> bool {
+    let .Some(config) = u.params.empty_user_turn else { return false }
+    let prompt = if interrupted_bot { config.interrupted_prompt.clone() } else { config.idle_prompt.clone() }
+    let .Some(text) = prompt else { return false }
+    if text.is_empty() || u.recoveries >= config.max_consecutive_recoveries { return false }
+    // A pending function call's result runs the LLM itself, and a muted user shouldn't be prompted to speak.
+    if u.muted || u.idle.function_calls_in_progress() { return false }
+    u.recoveries += 1
+    u.conversation.context.messages.push(pipecat.context.text_message("developer", text))
+    let context = u.conversation.context.clone()
+    if for_turn { u.run_llm(move context, mut ctx) } else { ctx.down(.LLMContext(pipecat.LLMContextFrame { context: move context })) }
+    true
+}
+
+// Services
+
+priv fn LLMUserAggregator.on_metadata<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+    let .Some(m) = metadata_of(frame) else { return }
+    let (service, recommended) = move m
+    if recommended is .Some(r) { u.apply_recommended(service, r, mut ctx) }
+    if frame.kind is .STTMetadata(s) { u.conversation.ttfs_p99_latency = .Some(s.ttfs_p99_latency) }
+    if frame.kind is .LLMServiceMetadata(l) { u.on_llm_metadata(.parse(l.kind), mut ctx) }
+}
+
+/// Use the turn strategies a service recommends, unless the user's own replace them. Ports
+/// `_handle_service_user_turn_strategies`.
+priv fn LLMUserAggregator.apply_recommended<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, service: str, recommended: pipecat.RecommendedTurnStrategies, mut ctx: pipecat.Ctx) {
+    let theirs: pipecat.turns.UserTurnStrategies<A> = pipecat.turns.UserTurnStrategies.recommended(recommended)
+    let params = u.params.user_turn_strategies_params
+    if u.params.user_turn_strategies is .Some(given) {
+        if params.replaces_service_strategies() {
+            if !interrupts(recommended) && is_interrupting_external(given) {
+                u.record(.Warning("`$service` asked for interruptions to stay off, but the given external user turn strategies leave them on, so the bot will be interrupted when the user starts speaking. Give no strategies to use the service's recommendation, or external ones without interruptions."))
+            }
+            return
+        }
+        theirs = merged(given, .Some(move theirs), params, u.make_analyzer)
+    }
+    let start = theirs.start.clone()
+    let stop = theirs.stop.clone()
+    u.use_strategies(move start, move stop, mut ctx)
+}
+
+priv fn LLMUserAggregator.use_strategies<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move start: Vec<pipecat.turns.StartKind>, move stop: Vec<pipecat.turns.StopKind<A>>, mut ctx: pipecat.Ctx) {
+    if u.vad_is_default {
+        u.vad_active = start.any({ s => s.requires_vad() }) || stop.any({ s => s.requires_vad() })
+    }
+    let actions = u.turns.update_strategies(move start, move stop)
+    u.note_proposals()
+    u.perform(move actions, mut ctx)
+}
+
+/// Adapt to an LLM service that hears the user. Ports `_handle_llm_service_metadata`.
+priv fn LLMUserAggregator.on_llm_metadata<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, kind: LLMServiceKind, mut ctx: pipecat.Ctx) {
+    if kind == .Cascade { return }
+    if u.realtime_mode.is_none() { u.kind = kind }
+    if u.kind.keeps_own_conversation_history() {
+        ctx.down(.LLMContextRealtimeAttach(pipecat.LLMContextRealtimeAttachFrame { context: u.conversation.context.clone() }))
+    }
+    if u.kind.answers_user_turns_on_its_own() { u.params.empty_user_turn = .None }
+    if !u.kind.user_transcript_can_arrive_after_turn_end() { return }
+    let start = u.turns.start.clone()
+    let stop = own(u.turns.stop)
+    let changed = drop_transcript_dependence(mut start, mut stop)
+    if changed is .Some(w) && u.params.user_turn_strategies.is_some() { u.record(.Warning(w)) }
+    relax_given(mut u.params)
+    u.use_strategies(move start, move stop, mut ctx)
+}
+
+// Frames
+
+/// Whether the frame is a muted user's, and to be dropped. Every mute strategy sees it either way. Ports
+/// `_maybe_mute_frame`.
+priv fn LLMUserAggregator.mutes<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> bool {
+    if frame.kind is .Start(_) | .End(_) | .Cancel(_) { return false }
+    let mute = u.muted && is_user_input(frame)
+    let next = pipecat.turns.is_user_muted(mut u.params.user_mute_strategies, frame)
+    if next != u.muted {
+        u.muted = next
+        if next {
+            u.record(.MuteStarted)
+            ctx.broadcast(.UserMuteStarted(pipecat.UserMuteStartedFrame {}))
+        } else {
+            u.record(.MuteStopped)
+            ctx.broadcast(.UserMuteStopped(pipecat.UserMuteStoppedFrame {}))
+        }
+    }
+    mute
+}
+
+/// Pass a context edit on to a service that keeps its own history. The assistant half records it in the context.
+/// Ports `_realtime_handle_context_edit`.
+priv fn pass_edit(move frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+    // It has to get there, even if it waits behind the bot's speech when an interruption comes.
+    frame.meta.interruptible = false
+    ctx.push(move frame, .Downstream)
+}
+
+priv fn LLMUserAggregator.push_context<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(u: LLMUserAggregator<D, A, C>, mut ctx: pipecat.Ctx) { ctx.push(u.conversation.frame(), .Downstream) }
+
+priv fn LLMUserAggregator.on_transcription<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, t: pipecat.TranscriptionFrame, mut ctx: pipecat.Ctx) {
+    if u.expressive && !t.perception.is_empty() {
+        u.conversation.perception = merge_perception(u.conversation.perception, t.perception)
+        u.turn_perception = merge_perception(u.turn_perception, t.perception)
+    }
+    if pipecat.text.strip(t.text).is_empty() { return }
+    // Without turn frames, as from some realtime services, the first transcript is the turn's start.
+    if u.conversation.user_turn_started_at.is_empty() { u.conversation.user_turn_started_at = pipecat.stt.iso_time(ctx) }
+    u.conversation.user_parts.push(pipecat.text.TextPart { text: t.text.clone(), includes_inter_part_spaces: t.includes_inter_frame_spaces })
+    add_item(mut u.conversation.user_item_ids, t.llm_provider_item_id)
+}
+
+priv fn LLMUserAggregator.start<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, s: pipecat.StartFrame, mut ctx: pipecat.Ctx) {
+    u.expressive = s.enable_expressive_conversation
+    if u.vad_is_default && s.audio_in_sample_rate != 8000 && s.audio_in_sample_rate != 16000 {
+        u.vad = .None
+        u.record(.Warning("No default VAD: it needs 8000 or 16000 Hz input, not ${s.audio_in_sample_rate}. Give a detector if the user turn strategies need one."))
+    }
+    if u.vad.is_none() && (u.turns.start.any({ x => x.requires_vad() }) || u.turns.stop.any({ x => x.requires_vad() })) {
+        u.record(.Warning("The user turn strategies need VAD, and no detector runs here. VAD frames have to come from another processor."))
+    }
+    let events: Vec<pipecat.audio.VADEvent> = []
+    match move u.vad {
+        .Some(vad) => {
+            vad.setup(s.audio_in_sample_rate, ctx.now())
+            events.push(vad.start())
+            u.vad = .Some(move vad)
+        }
+        .None => u.vad = .None,
+    }
+    u.on_vad(move events, mut ctx)
+    u.perform(u.turns.start_session(s.audio_in_sample_rate, pipecat.turns.Clock.of(ctx)), mut ctx)
+}
+
+/// Write what the user said last, and let no timer report the session's end as silence.
+priv fn LLMUserAggregator.finish<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, mut ctx: pipecat.Ctx) {
+    if u.kind.user_transcript_can_arrive_after_turn_end() {
+        u.conversation.flush_at = .None
+        let _ = u.push_aggregation(true, mut ctx)
+    } else {
+        u.finish_turn(.None, true, true, mut ctx)
+    }
+    u.perform([], mut ctx)
+    u.conversation.flush_at = .None
+    match move u.vad {
+        .Some(vad) => {
+            vad.stop()
+            u.vad = .Some(move vad)
+        }
+        .None => u.vad = .None,
+    }
+    u.turns.stop_session()
+    u.idle.stop()
+}
+
+priv fn LLMUserAggregator.feed_vad<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+    if !u.vad_active || !(frame.kind is .InputAudioRaw(_) | .UserAudioRaw(_) | .VADParamsUpdate(_)) { return }
+    let events: Vec<pipecat.audio.VADEvent> = []
+    match move u.vad {
+        .Some(vad) => {
+            events = match frame.kind {
+                .InputAudioRaw(f) => vad.process_audio(f.audio, ctx.now()),
+                .UserAudioRaw(f) => vad.process_audio(f.audio, ctx.now()),
+                .VADParamsUpdate(f) => [vad.set_params(f.params)],
+                _ => [],
+            }
+            u.vad = .Some(move vad)
+        }
+        .None => u.vad = .None,
+    }
+    u.on_vad(move events, mut ctx)
+}
+
+priv fn LLMUserAggregator.on_vad<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, move events: Vec<pipecat.audio.VADEvent>, mut ctx: pipecat.Ctx) {
+    let .Some(vad) = u.vad else { return }
+    let params = vad.detector.params()
+    for e in events {
+        u.queued_broadcast(match e {
+            .ParamsAnnounced(p) => .SpeechControlParams(pipecat.SpeechControlParamsFrame { vad_params: .Some(p) }),
+            .SpeechStarted => .VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame { start_secs: params.start_secs }),
+            .SpeechStopped => .VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: params.stop_secs }),
+            .SpeechActivity => .UserSpeaking(pipecat.UserSpeakingFrame {}),
+        }, mut ctx)
+    }
+}
+
+/// Handle one frame and pass it on, unless this half consumes it.
+priv fn LLMUserAggregator.handle<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    let forward = true
+    match frame.kind {
+        .Start(s) => {
+            ctx.push(frame.clone(), dir)
+            u.start(s, mut ctx)
+            return
+        }
+        .End(_) => {
+            ctx.push(frame.clone(), dir)
+            u.finish(mut ctx)
+            return
+        }
+        .Cancel(_) => u.finish(mut ctx),
+        .Transcription(t) => {
+            u.on_transcription(t, mut ctx)
+            forward = false
+        }
+        // The turn strategies still see these.
+        .InterimTranscription(_) | .TranscriptionFinalized(_) | .Translation(_) | .EagerTranscription(_) => forward = false,
+        .UserBackchannel(b) => u.record(.Backchannel { content: b.text.clone(), timestamp: b.timestamp.clone(), user_id: b.user_id.clone() }),
+        .LLMRun(_) => {
+            u.push_context(mut ctx)
+            forward = false
+        }
+        .LLMMessagesAppend(_) | .LLMMessagesUpdate(_) | .LLMMessagesTransform(_) => {
+            if u.kind.keeps_own_conversation_history() { pass_edit(frame.clone(), mut ctx) } else { u.edit(frame, mut ctx) }
+            forward = false
+        }
+        // A realtime service has to hear of it too: it doesn't read the context at each run.
+        .LLMSetTools(t) => u.conversation.set_tools(t, u.params.add_tool_change_messages),
+        .LLMSetToolChoice(t) => {
+            u.conversation.context.tool_choice = t.tool_choice.clone()
+            forward = false
+        }
+        // Forwarding a proposal decided here would let the same turn be decided a second time downstream.
+        .ProposedUserStartedSpeaking(_) => forward = !u.conversation.resolves_starts,
+        .ProposedUserStoppedSpeaking(_) => forward = !u.conversation.resolves_stops,
+        _ => u.on_metadata(frame, mut ctx),
+    }
+    if forward { ctx.push(frame.clone(), dir) }
+}
+
+/// Make a context edit, and run the LLM if it asks.
+priv fn LLMUserAggregator.edit<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut u: LLMUserAggregator<D, A, C>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+    let before = u.conversation.pending_tool_call_ids()
+    let run_llm: Option<bool> = .None
+    match frame.kind {
+        .LLMMessagesAppend(f) => {
+            u.conversation.context.messages.append_cloned(f.messages)
+            run_llm = f.run_llm
+        }
+        .LLMMessagesUpdate(f) => {
+            u.conversation.context.messages = f.messages.clone()
+            run_llm = f.run_llm
+        }
+        .LLMMessagesTransform(f) => {
+            pipecat.context.transform_messages(mut u.conversation.context, f.transform)
+            run_llm = f.run_llm
+        }
+        _ => {}
+    }
+    u.conversation.cancel_removed_calls(before, .Downstream, mut ctx)
+    if run_llm == .Some(true) { u.push_context(mut ctx) }
+}
+
+impl<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier> pipecat.Processor for LLMUserAggregator<D, A, C> {
+    fn name(u: LLMUserAggregator<D, A, C>) -> str { "LLMUserAggregator" }
+
+    fn process(mut u: LLMUserAggregator<D, A, C>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if u.mutes(frame, mut ctx) { return }
+        u.handle(frame, dir, mut ctx)
+        u.feed_vad(frame, mut ctx)
+        u.perform(u.turns.process_frame(frame, pipecat.turns.Clock.of(ctx)), mut ctx)
+        u.idle.process_frame(frame, ctx.now())
+    }
+
+    fn on_io(mut u: LLMUserAggregator<D, A, C>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if move u.classifier.on_io(move event, mut ctx) is .Some(answer) {
+            u.perform(u.turns.on_classification(answer.0, answer.1, pipecat.turns.Clock.of(ctx)), mut ctx)
+        }
+    }
+
+    fn on_timer(mut u: LLMUserAggregator<D, A, C>, mut ctx: pipecat.Ctx) {
+        if !u.conversation.written.is_empty() {
+            for w in move std.mem.take(mut u.conversation.written) { u.announce(move w, true, mut ctx) }
+            u.perform([], mut ctx)
+            return
+        }
+        if u.conversation.flush_at is .Some(at) && at <= ctx.now() {
+            u.conversation.flush_at = .None
+            if !u.conversation.user_parts.is_empty() {
+                let _ = u.push_aggregation(true, mut ctx)
+                u.perform([], mut ctx)
+                u.conversation.user_turn_started_at = ""
+            }
+        }
+        let stopped: Option<pipecat.audio.VADEvent> = .None
+        match move u.vad {
+            .Some(vad) => {
+                stopped = vad.on_timer(ctx.now())
+                u.vad = .Some(move vad)
+            }
+            .None => u.vad = .None,
+        }
+        if stopped is .Some(e) { u.on_vad([e], mut ctx) }
+        u.perform(u.turns.on_time(pipecat.turns.Clock.of(ctx)), mut ctx)
+        if u.idle.on_time(ctx.now()) is .Some(quiet) {
+            let quiet_secs = u.idle.quiet_secs(ctx.now())
+            match quiet {
+                .UserIdle => {
+                    ctx.broadcast(.UserTurnIdle(pipecat.UserTurnIdleFrame { quiet_secs }))
+                    u.record(.Idle)
+                }
+                .UserWaiting => {
+                    ctx.broadcast(.UserWaiting(pipecat.UserWaitingFrame { quiet_secs }))
+                    u.record(.Waiting)
+                }
+            }
+        }
+    }
+
+    fn deadline(u: LLMUserAggregator<D, A, C>) -> Option<u64> {
+        if !u.conversation.written.is_empty() { return .Some(0) }
+        let at = earliest(u.conversation.flush_at, earliest(u.turns.deadline(), u.idle.deadline()))
+        if u.vad is .Some(v) { earliest(at, v.deadline()) } else { at }
+    }
+}
