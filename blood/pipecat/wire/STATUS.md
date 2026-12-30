@@ -1,8 +1,8 @@
 # pipecat.wire
 
 Ports of upstream `serializers/protobuf.py`, `genesys.py`, `amazon_connect.py` and `rtvi_client.py`
-as `ProtobufCodec`, `GenesysCodec`, `ConnectCodec` and `RtviClientCodec`. Each has `setup`,
-`serialize`, `deserialize` and `take_error`.
+as `ProtobufCodec`, `GenesysCodec`, `ConnectCodec` and `RtviClientCodec`. Each is a
+`pipecat.serializers.FrameSerializer`, so `pipecat.live.Session` can serve it.
 
 `tools/oracle/wire.py` and `tools/oracle/wire_edges.py` record upstream's behaviour in
 `testdata/wire/cases.jsonl` and `edges.jsonl`, and `oracle_tests.blood` replays both, comparing every
@@ -17,7 +17,7 @@ takes a seed as its third.
   `next_message` the rest (`deserialize` and `next_frame` likewise). `serialize_all` and
   `deserialize_all` have upstream's list shape.
 - `take_raw_reply(frames)` is `raw_reply(frame)`.
-- `ConnectCodec` reads no clock: call `set_time` before each call.
+- `ConnectCodec` reads no clock: call `set_time` before each call, as `Session` does.
 - IDs come from the 64-bit seed given to `new`, which must be drawn from a random source.
 - Withdrawn eager turns are told apart by frame ID. The kernel numbers frames when they are pushed,
   upstream when they are made.
@@ -46,8 +46,3 @@ The oracle leaves out random inputs that hit the surrogate and input rate differ
 - Deprecated names: the Genesys parameters `genesys_sample_rate` and `sample_rate`,
   `create_resumed_response` and `on_pause`.
 - Log messages.
-
-## Duplicated
-
-`audio.blood` holds G.711 mu-law and the stream resampler because this area could not depend on
-others. `pipecat.audio` and `pipecat.serializers` have their own; keep one when the areas are joined.

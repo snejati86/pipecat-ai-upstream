@@ -21,7 +21,7 @@ import pipecat.bus.ui.messages as U
 import pipecat.frames.frames as F
 import pipecat.metrics.metrics as X
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.bus.serializers.json import JSONMessageSerializer
@@ -31,6 +31,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMe
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.registry.types import WorkerRegistryEntry
 from pipecat.transcriptions.language import Language
+from pipecat.turns.user_turn_strategies import EagerUserTurnStrategies, ExternalUserTurnStrategies
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.text.base_text_aggregator import TextType
 
@@ -46,7 +47,8 @@ TOOLS = ToolsSchema(
     standard_tools=[
         FunctionSchema("weather", "Get it", {"city": {"type": "string"}}, ["city"]),
         FunctionSchema("now", "", {}, []),
-    ]
+    ],
+    custom_tools={AdapterType.GEMINI: [{"google_search": {}}], AdapterType.OPENAI: [DICT]},
 )
 METRICS = [
     X.TTFBMetricsData(processor="p", value=1.0),
@@ -62,8 +64,13 @@ METRICS = [
         value=X.LLMTokenUsage(
             prompt_tokens=1, completion_tokens=2, total_tokens=3, cache_read_input_tokens=0,
             cache_creation_input_tokens=5, reasoning_tokens=6,
+            input_audio_tokens=7, output_audio_tokens=0, cache_read_input_audio_tokens=8,
         ),
     ),
+    X.STTUsageMetricsData(processor="p", model="m", value=X.STTUsage(audio_seconds=1.5)),
+    X.TTFAMetricsData(processor="p", ttfa=0.5, ttfb=0.25, leading_silence=0.25),
+    X.TTFATMetricsData(processor="p", model="m", ttfat=0.75, ttfb=0.5, thinking_time=0.25),
+    X.TurnMetricsData(processor="p", is_complete=True, probability=0.75, e2e_processing_time_ms=12.0),
 ]
 # What to put in fields whose type alone does not say.
 SPECIAL = {
@@ -90,10 +97,11 @@ SPECIAL = {
     ],
     "result": DICT, "arguments": DICT, "settings": DICT, "custom_options": DICT, "signature": "sig",
     "reason": "because",
+    "user_turn_strategies": ExternalUserTurnStrategies(enable_interruptions=False),
 }
 SKIP = {
     "id", "name", "metadata", "num_frames", "processor", "service", "exception", "tracing_context", "request",
-    "transform", "result_callback", "event", "user_turn_strategies", "realtime_patch", "turn_params", "config",
+    "transform", "result_callback", "event", "realtime_patch", "turn_params", "config",
     "delta", "expression",
 }
 
@@ -212,6 +220,7 @@ for text_type in TextType:
     frame_message(F.AggregatedTextFrame("x", text_type))
 frame_message(F.LLMContextFrame(LLMContext()))
 frame_message(F.LLMSetToolsFrame(tools=ToolsSchema(standard_tools=[])))
+frame_message(F.STTMetadataFrame("s", 0.5, user_turn_strategies=EagerUserTurnStrategies()))
 
 ENTRY = [WorkerRegistryEntry("w", None, True, False, 12.0), WorkerRegistryEntry("v", "w", False, True, None)]
 VALUES = {

@@ -29,6 +29,9 @@ pub struct WorkerConfig {
     pub send_initial_empty_metrics: bool = true,
     /// Processors named in the initial empty metrics: the ones that can generate metrics.
     pub metrics_processors: Vec<str> = [],
+    pub enable_expressive_conversation: bool = false,
+    pub expression_policy: Option<pipecat.ExpressionPolicy> = .None,
+    pub tracing_context: Option<str> = .None,
     pub start_metadata: std.json.Value = no_metadata(),
     pub cancel_on_idle_timeout: bool = true,
     /// Whether an idle timeout that cancels this worker also asks for the runner to be cancelled.
@@ -167,18 +170,23 @@ pub fn PipelineWorker.add_reached_upstream_filter<S: pipecat.Stage, O: Observer>
 
 pub fn PipelineWorker.add_reached_downstream_filter<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, move classes: Vec<pipecat.FrameClass>) { w.down_filter.append_move(move classes) }
 
-/// Send the StartFrame. Frames queued before now follow once it has reached the end.
+/// Set the processors up and send the StartFrame. Frames queued before now follow once it has reached the end.
 pub fn PipelineWorker.run<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
     if !(w.phase is .Created) { return }
     w.started_at = w.now()
-    let start = pipecat.Frame.new(.Start(pipecat.StartFrame {
+    let setup = pipecat.Setup {
         audio_in_sample_rate: w.config.audio_in_sample_rate,
         audio_out_sample_rate: w.config.audio_out_sample_rate,
         enable_metrics: w.config.enable_metrics,
         enable_tracing: w.config.enable_tracing,
         enable_usage_metrics: w.config.enable_usage_metrics,
         report_only_initial_ttfb: w.config.report_only_initial_ttfb,
-    }))
+        tracing_context: w.config.tracing_context.clone(),
+        enable_expressive_conversation: w.config.enable_expressive_conversation,
+        expression_policy: w.config.expression_policy.clone(),
+    }
+    w.pipeline.setup(setup)
+    let start = pipecat.Frame.new(.Start(setup.start_frame()))
     start.meta.metadata = w.config.start_metadata.clone()
     w.pipeline.identify(mut start)
     w.phase = .Starting { frame: start.clone(), until: later(w.now(), to_ns(w.config.start_timeout_secs)) }
@@ -247,15 +255,30 @@ pub fn PipelineWorker.track_flush_probe<S: pipecat.Stage, O: Observer>(mut w: Pi
     w.foreign_probes.push(Probe { id: probe.flush_id, origin: origin.clone() })
 }
 
+/// Whether the worker has finished and a processor still has work to do, such as an upload. Until this is false,
+/// keep performing what `take_io` returns, and calling `deliver` and `advance`.
+pub fn PipelineWorker.is_draining<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> bool { w.has_finished() && w.pipeline.draining() }
+
+/// Let the processors finish what they were at. The worker is over, so of what they push only errors count.
+priv fn PipelineWorker.drain<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) {
+    w.pipeline.settle()
+    let _ = w.pipeline.take_events()
+    let _ = w.pipeline.take_down()
+    for f in move w.pipeline.take_up() {
+        if f.kind is .Error(_) | .FatalError(_) { w.events.push(.Error(move f)) }
+    }
+}
+
 /// Hand an I/O event to the node that issued the command.
 pub fn PipelineWorker.deliver<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>, node: u64, move event: pipecat.IoEvent) {
-    if w.has_finished() { return }
+    if w.has_finished() && !w.is_draining() { return }
     w.pipeline.accept(node, move event)
-    w.settle()
+    if w.has_finished() { w.drain() } else { w.settle() }
 }
 
 /// When time next matters to the worker or a processor.
 pub fn PipelineWorker.deadline<S: pipecat.Stage, O: Observer>(w: PipelineWorker<S, O>) -> Option<u64> {
+    if w.is_draining() { return w.pipeline.deadline() }
     if w.phase is .Created | .Finished { return .None }
     sooner(w.pipeline.deadline(), w.own_deadline())
 }
@@ -266,6 +289,10 @@ pub fn PipelineWorker.advance<S: pipecat.Stage, O: Observer>(mut w: PipelineWork
     while w.deadline() is .Some(at) {
         if at > end { break }
         w.pipeline.run_timers(at)
+        if w.has_finished() {
+            w.drain()
+            continue
+        }
         w.settle()
         w.run_own_timers()
         w.settle()
@@ -472,7 +499,7 @@ priv fn PipelineWorker.failed<S: pipecat.Stage, O: Observer>(mut w: PipelineWork
     }
     let .Some(name) = processor else { return }
     // Once for each processor: it keeps failing for as long as the pipeline keeps using it.
-    if !leaves_unusable(frame) || !w.unusable.insert(name.clone()) { return }
+    if !frame.leaves_unusable() || !w.unusable.insert(name.clone()) { return }
     match w.config.unusable_policy {
         .Continue => {}
         .End => w.put(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream),

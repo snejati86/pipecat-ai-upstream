@@ -1,0 +1,151 @@
+/// The state both halves of a pair work on, and what they do to it in the same way.
+namespace pipecat.aggregators
+
+/// A conversation: its context, and the user's words not yet in it.
+///
+/// Upstream's two aggregators hold the same mutable `LLMContext`, and the assistant half calls into the user half.
+/// Here one value holds what they share. It lives in the user aggregator, and `Pair` moves it to the assistant
+/// aggregator for each step that one takes.
+pub struct Conversation {
+    pub context: pipecat.LLMContext,
+    priv patches: pipecat.context.PatchLog,
+    /// The user's words since the last user message, and the realtime provider's items they are from.
+    priv user_parts: Vec<pipecat.text.TextPart>,
+    priv user_item_ids: Vec<str>,
+    /// How the user spoke, as read since the last user message.
+    priv perception: Vec<std.json.Value>,
+    /// When the user's turn started, or "".
+    priv user_turn_started_at: str,
+    /// When to write the user's words once a response of a service that hears the user has started.
+    priv flush_at: Option<u64>,
+    /// The STT's p99 latency, which that wait lasts.
+    priv ttfs_p99_latency: Option<f64>,
+    /// User messages the assistant aggregator wrote, for the user aggregator to announce.
+    priv written: Vec<WrittenUserMessage>,
+    /// Whether the user aggregator decides on proposed turn starts and stops, so that no one else should.
+    priv resolves_starts: bool,
+    priv resolves_stops: bool,
+    /// Whether two aggregators share this.
+    priv paired: bool,
+}
+
+/// A user message just written to the context.
+priv struct WrittenUserMessage {
+    text: str,
+    timestamp: str,
+    perception: Vec<std.json.Value>,
+    message: std.json.Value,
+    item_ids: Vec<str>,
+    /// The context as it was with this message at its end.
+    context: pipecat.LLMContext,
+}
+
+/// A conversation that continues `context`.
+pub fn Conversation.new(move context: pipecat.LLMContext) -> Conversation {
+    Conversation {
+        context: move context, patches: pipecat.context.PatchLog.new(), user_parts: [], user_item_ids: [], perception: [],
+        user_turn_started_at: "", flush_at: .None, ttfs_p99_latency: .None, written: [],
+        resolves_starts: false, resolves_stops: false, paired: false,
+    }
+}
+
+/// Whether a context edit was made in the context. Ports `has_applied_realtime_patch`.
+pub fn Conversation.has_applied(c: Conversation, patch: pipecat.context.RealtimePatch) -> bool { c.patches.has_applied(patch) }
+
+/// Forget the user's words. Ports the user half's `reset`.
+fn Conversation.reset_user(mut c: Conversation) {
+    c.user_parts = []
+    c.user_item_ids = []
+    c.perception = []
+}
+
+/// Write the user's words, of which there must be some, to the context.
+fn Conversation.write_user_message(mut c: Conversation) -> WrittenUserMessage {
+    let text = pipecat.text.concatenate_aggregated_text(c.user_parts.view_of())
+    let perception = std.mem.take(mut c.perception)
+    let content = if perception.is_empty() { text.clone() } else { "${format_perception(perception)} $text" }
+    let item_ids = std.mem.take(mut c.user_item_ids)
+    c.reset_user()
+    let message = pipecat.context.text_message("user", content)
+    c.context.messages.push(message.clone())
+    WrittenUserMessage {
+        text: move text, timestamp: c.user_turn_started_at.clone(), perception: move perception, message: move message,
+        item_ids: move item_ids, context: c.context.clone(),
+    }
+}
+
+/// The assistant's response has started: give a late transcript one STT latency to arrive before the user message is
+/// written. Ports `_realtime_handoff_flush`.
+fn Conversation.flush_later(mut c: Conversation, now: u64) {
+    let wait = c.ttfs_p99_latency ?? pipecat.stt.DEFAULT_TTFS_P99
+    c.flush_at = .Some(std.u64.saturating_add(now, std.f64.round(std.num.max(wait, 0.0) * 1.0e9).to_u64()))
+}
+
+/// The assistant's response has ended: write the user message now, ahead of the assistant's. Ports
+/// `_realtime_handoff_flush_immediate`.
+fn Conversation.flush_now(mut c: Conversation) {
+    c.flush_at = .None
+    if c.user_parts.is_empty() { return }
+    c.written.push(c.write_user_message())
+    c.user_turn_started_at = ""
+}
+
+/// The calls whose tool message in the context still awaits their result, in order. Ports `_pending_tool_call_ids`.
+fn Conversation.pending_tool_call_ids(c: Conversation) -> Vec<str> {
+    let ids: Vec<str> = []
+    for m in c.context.messages {
+        if !pipecat.context.is_specific(m) && pipecat.context.is_pending_tool_message(m) {
+            if pipecat.context.str_field(m, "tool_call_id") is .Some(id) { ids.push(id.to_owned()) }
+        }
+    }
+    ids
+}
+
+/// Cancel the calls in progress whose tool message a context edit removed: their result would answer a call the
+/// model never made. Ports `_cancel_function_calls_removed`.
+fn Conversation.cancel_removed_calls(c: Conversation, before: Vec<str>, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    let after = c.pending_tool_call_ids()
+    let removed = [id.clone() for id in before if !after.contains(id)]
+    if removed.is_empty() { return }
+    removed.sort()
+    removed.dedup()
+    ctx.push(pipecat.Frame.new(.LLMCancelFunctionCalls(pipecat.LLMCancelFunctionCallsFrame {
+        tool_call_ids: move removed, reason: .Some("context replaced"),
+    })), dir)
+}
+
+/// The tools of `now` that `then` lacks, as `` `a`, `b` ``.
+priv fn new_names(now: Vec<pipecat.ToolSchema>, then: Vec<pipecat.ToolSchema>) -> Option<str> {
+    let names = [t.name.clone() for t in now if !then.any({ o => o.name == t.name })]
+    if names.is_empty() { return .None }
+    names.sort()
+    names.dedup()
+    .Some(std.text.join(["`$n`" for n in names], ", "))
+}
+
+/// Replace the tools. If `announce`, a developer message tells the model what changed; whichever half handles the
+/// frame first announces it, since the other then sees no change. Ports `set_tools` and `_maybe_add_tool_change_messages`.
+fn Conversation.set_tools(mut c: Conversation, f: pipecat.LLMSetToolsFrame, announce: bool) {
+    if announce {
+        let parts: Vec<str> = []
+        if new_names(f.tools, c.context.tools) is .Some(names) {
+            parts.push("The following function(s) have just been added and may now be called: $names. Any previously available functions remain available.")
+        }
+        if new_names(c.context.tools, f.tools) is .Some(names) {
+            parts.push("The following function(s) have just been removed and should not be called: $names. Any previously available functions remain available. The removed function(s) may become available again later, in which case you will be informed.")
+        }
+        if !parts.is_empty() { c.context.messages.push(pipecat.context.text_message("developer", std.text.join(parts, " "))) }
+    }
+    c.context.tools = f.tools.clone()
+    c.context.custom_tools = f.custom_tools.clone()
+}
+
+/// The context as it is now, in a frame.
+fn Conversation.frame(c: Conversation) -> pipecat.Frame {
+    pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { context: c.context.clone() }))
+}
+
+/// Remember where a text came from. Ports `_aggregate_provider_item`.
+priv fn add_item(mut ids: Vec<str>, item: Option<str>) {
+    if item is .Some(id) && !id.is_empty() && !ids.contains(id) { ids.push(id.clone()) }
+}

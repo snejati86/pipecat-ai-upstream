@@ -4,10 +4,11 @@ Ported: `base_serializer.py`, `twilio.py`, `telnyx.py`, `plivo.py`, `vonage.py`,
 
 ## Shaped differently from upstream
 
-- `serialize` and `deserialize` return `Option`, not a list. None of these seven ever gives more than one item.
-- A hang-up is returned by `take_request` for the driver to perform; `hangup_result` reads the answer.
-- What upstream raises, `take_error` returns. Upstream's receive loop ends the call on an exception, so a transport
-  should end the call when `take_error` gives a message.
+- `FrameSerializer.serialize_all` and `deserialize_all` have upstream's list shape. `serialize` and `deserialize`
+  return an `Option`: none of these seven ever gives more than one item, and the lists default to it.
+- A hang-up is returned by `take_request`. `pipecat.live.Session` performs it and reports `SessionEvent.Answered`;
+  `hangup_result` reads the answer.
+- What upstream raises, `take_error` returns. Upstream's receive loop ends the call on an exception, and so does `Session`.
 
 ## Not ported
 

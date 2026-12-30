@@ -1,223 +1,36 @@
-/// The audio helpers this area needs: resampling, WAV and the speech segment buffer.
-///
-/// `pipecat.audio` has the full versions of these. This file holds the same algorithms, private to
-/// this area, only because that area was written in parallel; replace it with `pipecat.audio`.
+/// What this area adds to `pipecat.audio`: resampling that never fails, and appending bytes.
 namespace pipecat.stt
 
-/// Whole samples in `pcm`.
-priv fn sample_count(pcm: [u8]) -> u64 { pcm.len() / 2 }
+priv fn push_bytes(mut v: Vec<u8>, more: [u8]) { v.push_bytes(more) }
 
-@inline priv fn sample_at(pcm: [u8], i: u64) -> i16 { std.bytes.load_i16_le(pcm, i * 2) }
-
-@inline priv fn push_sample(mut out: Vec<u8>, s: i16) {
-    let bits = s.to_u16()
-    out.push((bits & 255).to_u8())
-    out.push((bits >> 8).to_u8())
-}
-
-priv fn push_bytes(mut v: Vec<u8>, more: [u8]) {
-    v.reserve(more.len())
-    for b in more { v.push(b) }
-}
-
-/// Stop-band attenuation in dB.
-priv const ATTENUATION: f64 = 90.0
-/// The band's edge, as a share of the lower Nyquist frequency.
-priv const CUTOFF: f64 = 0.95
-/// Width of the passband-to-cutoff transition, as a share of the same.
-priv const TRANSITION: f64 = 0.1
-
-priv fn gcd(a: u64, b: u64) -> u64 {
-    loop (x = a, y = b) {
-        if y == 0 { break x }
-        continue(y, x % y)
-    }
-}
-
-/// Modified Bessel function of the first kind, order zero.
-priv fn bessel_i0(x: f64) -> f64 {
-    let quarter = x * x / 4.0
-    let term = 1.0f64
-    let sum = 1.0f64
-    let k = 1.0f64
-    while term > sum * 1.0e-17 {
-        term *= quarter / (k * k)
-        sum += term
-        k += 1.0
-    }
-    sum
-}
-
-/// The filter for one pair of rates. Output `n` sits at input position `n * step / phases`.
-priv struct SincFilter {
-    in_rate: u64,
-    out_rate: u64,
-    step: u64,
-    phases: u64,
-    /// Half the filter's length, in units of `1 / phases` input samples.
-    half: u64,
-    /// Taps per phase, padded to a multiple of 8 for the vector loop.
-    taps: u64,
-    /// `phases` rows of `taps`, each ordered from the oldest input sample to the newest.
-    table: Vec<f32>,
-}
-
-/// Both rates must be above 0.
-priv fn SincFilter.new(in_rate: u64, out_rate: u64) -> SincFilter requires in_rate > 0 && out_rate > 0 {
-    let g = gcd(in_rate, out_rate)
-    let step = in_rate / g
-    let phases = out_rate / g
-    let stretch = std.f64.max(1.0, in_rate.to_f64() / out_rate.to_f64())
-    let cutoff = CUTOFF / stretch
-    let grid = phases.to_f64()
-    // Kaiser's length and shape formulas.
-    let reach = (ATTENUATION - 7.95) / (2.285 * TRANSITION * std.f64.PI) / 2.0 * stretch
-    let half = std.f64.ceil(reach * grid).to_u64()
-    let beta = 0.1102 * (ATTENUATION - 8.7)
-    let peak = bessel_i0(beta)
-    let wing = Vec.with_capacity<f64>(half + 1)
-    let total = 0.0f64
-    for j in 0..=half {
-        let share = j.to_f64() / half.to_f64()
-        let window = bessel_i0(beta * std.f64.sqrt(std.f64.max(0.0, 1.0 - share * share))) / peak
-        let angle = std.f64.PI * cutoff * j.to_f64() / grid
-        let sinc = if j == 0 { 1.0f64 } else { std.f64.sin(angle) / angle }
-        let h = cutoff * sinc * window
-        wing.push(h)
-        total += if j == 0 { h } else { 2.0 * h }
-    }
-    let scale = grid / total
-    let taps = (2 * half / phases + 1 + 7) / 8 * 8
-    let table = Vec.with_capacity<f32>(phases * taps)
-    for phase in 0..phases {
-        for i in 0..taps {
-            let at = phase + (taps - 1 - i) * phases
-            if at > 2 * half {
-                table.push(0.0)
-            } else {
-                let distance = if at > half { at - half } else { half - at }
-                table.push((wing[distance] * scale).to_f32())
-            }
-        }
-    }
-    SincFilter { in_rate, out_rate, step, phases, half, taps, table: move table }
-}
-
-/// Dot product of `taps` samples from `xs[from]` with one row of the filter.
-priv fn SincFilter.dot(f: SincFilter, row: u64, xs: [f32], from: u64) -> f32 {
-    let base = row * f.taps
-    let acc = std.simd.f32x8.splat(0.0)
-    let i: u64 = 0
-    while i < f.taps {
-        let h = std.simd.f32x8.load_slice(f.table, base + i)
-        acc = std.simd.f32x8.fma(h, std.simd.f32x8.load_slice(xs, from + i), acc)
-        i += 8
-    }
-    std.simd.f32x8.reduce_add(acc)
-}
-
-/// Round to nearest and clip to 16 bits.
-priv fn round_i16(x: f32) -> i16 { std.f32.clamp(std.f32.round_ties_even(x), -32768.0, 32767.0).to_i16() }
-
-/// Resample a whole clip of 16-bit mono PCM: the output lines up with the input. Ports
-/// `SincAudioResampler`. A rate of 0 leaves the audio as it is.
+/// `audio` at `out_rate`. Unchanged when it cannot be resampled, as when a rate is not known yet.
 priv fn resample_clip(audio: [u8], in_rate: u64, out_rate: u64) -> Vec<u8> {
-    if in_rate == out_rate || in_rate == 0 || out_rate == 0 { return audio.to_vec() }
-    let f = SincFilter.new(in_rate, out_rate)
-    let n = sample_count(audio)
-    let count = (2 * n * f.phases + f.step) / (2 * f.step)
-    // Silence before and after the clip.
-    let lead = f.taps - 1
-    let xs = Vec.with_capacity<f32>(lead + n + f.half / f.phases + 2)
-    for _ in 0..lead { xs.push(0.0) }
-    for i in 0..n { xs.push(sample_at(audio, i).to_f32()) }
-    for _ in 0..f.half / f.phases + 2 { xs.push(0.0) }
-    let out = Vec.with_capacity<u8>(count * 2)
-    for k in 0..count {
-        let at = k * f.step + f.half
-        push_sample(mut out, round_i16(f.dot(at % f.phases, xs, at / f.phases)))
-    }
-    out
+    let r = pipecat.audio.SincAudioResampler.new()
+    // The audio of a segment may end in half a sample, which upstream's WAV writer drops.
+    let whole = audio[0..audio.len() / 2 * 2]
+    match try r.resample(whole, in_rate, out_rate) { .Ok(pcm) => move pcm, .Err(_) => audio.to_vec() }
 }
 
-/// Resamples a stream chunk by chunk. Every call returns exactly the audio its input amounts to,
-/// carrying any fraction of a sample over. Ports `SincStreamAudioResampler`, except that new rates
-/// start a new filter where upstream raises.
+/// A stream resampler that starts over when the rates change.
 priv struct StreamResampler {
-    filter: Option<SincFilter> = .None,
-    /// The last `taps - 1` input samples, then the chunk being processed.
-    xs: Vec<f32> = [],
-    /// Position of the next output from the end of the history, in units of `1 / phases`.
-    next: u64 = 0,
-}
-
-/// Produce every output the samples appended to `xs` allow, and drop what no later one needs.
-priv fn advance(f: SincFilter, mut xs: Vec<f32>, mut next: u64) -> Vec<u8> {
-    let fresh = xs.len() - (f.taps - 1)
-    let end = fresh * f.phases
-    let out = Vec.with_capacity<u8>((end / f.step + 1) * 2)
-    while next < end {
-        push_sample(mut out, round_i16(f.dot(next % f.phases, xs, next / f.phases)))
-        next += f.step
-    }
-    next -= end
-    xs.drop_front(fresh)
-    out
+    inner: pipecat.audio.SincStreamAudioResampler = pipecat.audio.SincStreamAudioResampler.new(),
+    in_rate: u64 = 0,
+    out_rate: u64 = 0,
 }
 
 /// Discard audio still held in the filter, and start over.
-priv fn reset_stream(mut r: StreamResampler) {
-    r.next = 0
-    if r.filter is .Some(f) { r.xs = Vec.filled(f.taps - 1, 0.0f32) }
-}
+priv fn reset_stream(mut r: StreamResampler) { r.inner.reset() }
 
+/// The next chunk at `out_rate`. Unchanged when it cannot be resampled.
 priv fn resample_stream(mut r: StreamResampler, audio: [u8], in_rate: u64, out_rate: u64) -> Vec<u8> {
     if in_rate == out_rate || in_rate == 0 || out_rate == 0 { return audio.to_vec() }
-    let ready = if r.filter is .Some(f) { f.in_rate == in_rate && f.out_rate == out_rate } else { false }
-    if !ready {
-        r.filter = .Some(SincFilter.new(in_rate, out_rate))
-        reset_stream(mut r)
+    if r.in_rate != in_rate || r.out_rate != out_rate {
+        r.inner = pipecat.audio.SincStreamAudioResampler.new()
+        r.in_rate = in_rate
+        r.out_rate = out_rate
     }
-    let .Some(f) = r.filter else { return [] }
-    let n = sample_count(audio)
-    r.xs.reserve(n)
-    for i in 0..n { r.xs.push(sample_at(audio, i).to_f32()) }
-    advance(f, mut r.xs, mut r.next)
-}
-
-/// Wrap 16-bit mono PCM in a WAV container, dropping an odd last byte. Ports `pcm_to_wav`.
-priv fn pcm_to_wav(pcm: [u8], sample_rate: u64) -> Vec<u8> {
-    let size = pcm.len() / 2 * 2
-    let b = std.bytes.Bytes.with_capacity(44 + size)
-    b.push_str("RIFF")
-    b.push_u32_le((36 + size).to_u32())
-    b.push_str("WAVEfmt ")
-    b.push_u32_le(16)
-    b.push_u16_le(1)
-    b.push_u16_le(1)
-    b.push_u32_le(sample_rate.to_u32())
-    b.push_u32_le((sample_rate * 2).to_u32())
-    b.push_u16_le(2)
-    b.push_u16_le(16)
-    b.push_str("data")
-    b.push_u32_le(size.to_u32())
-    let out = std.bytes.Bytes.into_vec(move b)
-    push_bytes(mut out, pcm[0..size])
-    out
-}
-
-/// Keeps one stretch of speech with the audio just before it: outside a segment, the last
-/// `pre_size` bytes; from `start` to `stop`, everything. Ports `SpeechSegmentBuffer`, whose
-/// optional limit on a segment's length no STT service sets.
-priv struct SegmentBuffer { pre_size: u64 = 0, audio: Vec<u8> = [], speaking: bool = false }
-
-priv fn append_audio(mut b: SegmentBuffer, more: [u8]) {
-    push_bytes(mut b.audio, more)
-    if !b.speaking && b.audio.len() > b.pre_size { b.audio.drop_front(b.audio.len() - b.pre_size) }
-}
-
-/// End the segment and take its audio.
-priv fn take_segment(mut b: SegmentBuffer) -> Vec<u8> {
-    b.speaking = false
-    std.mem.take(mut b.audio)
+    match try r.inner.resample(audio[0..audio.len() / 2 * 2], in_rate, out_rate) {
+        .Ok(pcm) => move pcm,
+        .Err(_) => audio.to_vec(),
+    }
 }

@@ -21,7 +21,9 @@ META = ["id", "name", "pts", "broadcast_sibling_id", "metadata", "transport_sour
 # Python objects with no wire form: upstream leaves them out unless they are None.
 OBJECTS = {"processor", "service", "exception", "tracing_context", "request"}
 # Fields that Blood's frames do not have. Upstream writes their default, None.
-ABSENT = {"result_callback", "event", "user_turn_strategies"}
+ABSENT = {"result_callback", "event"}
+# Fields that only Blood has. Upstream could not read them, so they stay out, except a tool list's other half.
+EXTRA = {"enable_expressive_conversation", "expression_policy", "permanent", "custom_tools"}
 # Codecs chosen by field name. Everything else goes by its Blood type.
 BY_NAME = {"text_type": "text_type", "language": "language", "button": "key", "buttons": "keys",
            "category": "category", "kind": "service_kind"}
@@ -32,7 +34,8 @@ BY_TYPE = {"str": "text", "Option<str>": "opt_text", "bool": "flag", "Option<boo
            "Option<Speaker>": "speaker", "LLMContext": "context", "Vec<ToolSchema>": "tools",
            "Option<FunctionCallResultProperties>": "result_properties", "Vec<MetricsData>": "metrics",
            "Vec<FunctionCall>": "calls", "FileSourceType": "file_source", "VADParams": "vad",
-           "Option<VADParams>": "opt_vad"}
+           "Option<VADParams>": "opt_vad",
+           "Option<RecommendedTurnStrategies>": "strategies"}
 
 text = open("pipecat/frames.blood").read()
 structs = {m[1]: re.findall(r"pub (\w+): (.*?) = (.*?),\n", m[2])
@@ -52,8 +55,16 @@ w("/// Every field of a frame, in upstream's order. Fields that hold live Python
 w("fn write_frame(mut o: std.json.ObjectBuilder, f: pipecat.Frame) {\n    match f.kind {")
 read = []
 for name, fields in structs.items():
-    cls = getattr(F, name)
-    blood = {n: (t, d) for n, t, d in fields}
+    cls = getattr(F, name, None)
+    if cls is None:
+        # A frame only Blood has, which only Blood reads back.
+        w(f"        .{short(name)}(v) => {{\n            write_frame_meta(mut o, f)")
+        for n, t, d in fields:
+            w(f'            o.push("{n}", {BY_TYPE[t]}_json(v.{n}))')
+            read.append((name, f'{n}: {BY_TYPE[t]}_of(o, "{n}")' + (f" ?? {d}" if t == "str" else "")))
+        w("        }")
+        continue
+    blood = {n: (t, d) for n, t, d in fields if n not in EXTRA}
     lines, seen = [], set()
     for f in dataclasses.fields(cls):
         n = f.name
@@ -85,6 +96,10 @@ for name, fields in structs.items():
             codec = f"opt_{codec}"
         if codec == "calls" and name.startswith("External"):
             codec = "external_calls"
+        if codec == "tools":
+            lines.append(f'o.push("{n}", tools_json(v.{n}, v.custom_tools))')
+            read += [(name, f'{n}: tools_of(o, "{n}")'), (name, f'custom_tools: custom_tools_of(o, "{n}")')]
+            continue
         lines.append(f'o.push("{n}", {codec}_json(v.{n}))')
         reader = {"opt_texts": "texts", "opt_values": "values", "opt_keys": "keys", "opt_signals": "signals", "dict": "value",
                   "external_calls": "calls"}.get(codec, codec)

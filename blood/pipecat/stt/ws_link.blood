@@ -5,8 +5,8 @@
 /// The link never builds a request itself: it answers `Dial` whenever it wants a connection, and
 /// the owner calls `dial` with the endpoint for its current settings.
 ///
-/// A driver reports a refused handshake as `HttpHead` with the response's status and headers, then
-/// `Failed`. Without the `HttpHead` a failure counts as one to connect at all.
+/// The live driver limits how long closing and sending may take, and reports a server that stopped
+/// reading as `WsClosed`. The link itself limits the handshake.
 namespace pipecat.stt
 
 /// Where to connect.
@@ -64,7 +64,7 @@ pub struct ConnectError {
 pub enum LinkEvent {
     /// Call `dial` now.
     Dial,
-    /// The handshake succeeded. The headers are the response's, if the driver gave them.
+    /// The handshake succeeded, with these response headers.
     Opened { headers: Vec<pipecat.Header> },
     Text { text: str },
     Binary { data: Vec<u8> },
@@ -118,11 +118,6 @@ pub fn classify_http_status(status: u64) -> pipecat.ErrorCategory {
         429 => .RateLimit,
         _ => if status >= 500 && status < 600 { .Server } else { .Unknown },
     }
-}
-
-/// Whether retrying cannot help. Ports `ErrorCategory.is_permanent`.
-pub fn is_permanent(c: pipecat.ErrorCategory) -> bool {
-    c == .Authentication || c == .Authorization || c == .InvalidRequest
 }
 
 /// The value of the first header called `name`, in any case.
@@ -189,8 +184,6 @@ pub struct WsLink {
     /// Failed handshakes in a row, and the time before which no other starts.
     priv handshake_failures: u64,
     priv not_before: u64,
-    priv response_status: Option<u64>,
-    priv response_headers: Vec<pipecat.Header>,
 }
 
 pub fn WsLink.new(move name: str, move options: WsLinkOptions) -> WsLink {
@@ -198,7 +191,6 @@ pub fn WsLink.new(move name: str, move options: WsLinkOptions) -> WsLink {
     WsLink {
         name: move name, options: move options, phase: .Down, op: 0, attempt: 0, quick: move quick,
         connected_at: 0, confirm_by: .None, handshake_failures: 0, not_before: 0,
-        response_status: .None, response_headers: [],
     }
 }
 
@@ -249,8 +241,6 @@ pub fn WsLink.dial(mut l: WsLink, move endpoint: WsEndpoint, mut ctx: pipecat.Ct
     let wait = if l.attempt == 0 { l.options.open_timeout } else { l.options.reconnect_open_timeout }
     l.op += 1
     l.phase = .Dialing(ctx.now() + nanos(wait))
-    l.response_status = .None
-    l.response_headers = []
     let WsEndpoint { url, headers, protocol } = move endpoint
     ctx.start_io(.WsConnect { op: l.op, url: move url, headers: move headers, protocol: move protocol })
 }
@@ -361,19 +351,15 @@ priv fn WsLink.backoff(l: WsLink, failures: u64) -> f64 {
 }
 
 /// Count a failed handshake, report it, and decide what follows. Ports `_record_connect_failure`
-/// and the failure path of `_try_reconnect`.
-priv fn WsLink.handshake_failed(mut l: WsLink, move message: str, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+/// and the failure path of `_try_reconnect`. `refusal` is the server's status and headers, if it answered.
+priv fn WsLink.handshake_failed(
+    mut l: WsLink, move text: str, move refusal: Option<(u64, Vec<pipecat.Header>)>, usable: bool, mut ctx: pipecat.Ctx,
+) -> Vec<LinkEvent> {
     let out: Vec<LinkEvent> = []
-    let headers = std.mem.take(mut l.response_headers)
-    let status = l.response_status
-    l.response_status = .None
-    let category: pipecat.ErrorCategory = .Connectivity
-    let text = move message
-    if status is .Some(s) {
-        category = classify_http_status(s)
-        text = "server rejected WebSocket connection: HTTP $s"
-    }
-    let still = usable && !is_permanent(category)
+    let status: Option<u64> = if refusal is .Some((s, _)) { .Some(s) } else { .None }
+    let headers: Vec<pipecat.Header> = if move refusal is .Some((_, h)) { move h } else { [] }
+    let category = if status is .Some(s) { classify_http_status(s) } else { pipecat.ErrorCategory.Connectivity }
+    let still = usable && !category.is_permanent()
     l.handshake_failures += 1
     if l.handshake_failures >= l.options.max_connect_failures {
         out.push(.Error {
@@ -426,25 +412,23 @@ pub fn WsLink.on_io(mut l: WsLink, move event: pipecat.IoEvent, usable: bool, mu
     if !dialing && !l.is_open() { return [] }
     let out: Vec<LinkEvent> = []
     match move event {
-        .HttpHead { op, status, headers } => if op == l.op && dialing {
-            // A successful handshake may be reported with its 101 response.
-            if status != 101 { l.response_status = .Some(status) }
-            l.response_headers = move headers
+        .WsRefused { op, status, headers } => if op == l.op && dialing {
+            let message = "server rejected WebSocket connection: HTTP $status"
+            return l.handshake_failed(move message, .Some((status, move headers)), usable, mut ctx)
         },
-        .WsOpen(op) => if op == l.op && dialing {
+        .WsOpen { op, headers } => if op == l.op && dialing {
             l.phase = .Open
             l.attempt = 0
             l.handshake_failures = 0
             l.not_before = 0
-            l.response_status = .None
             l.connected_at = ctx.now()
             if l.options.confirm_timeout is .Some(t) { l.confirm_by = .Some(ctx.now() + nanos(t)) }
-            out.push(.Opened(std.mem.take(mut l.response_headers)))
+            out.push(.Opened(move headers))
         },
         .WsText { op, text } => if op == l.op && !dialing { out.push(.Text(move text)) },
         .WsBinary { op, data } => if op == l.op && !dialing { out.push(.Binary(move data)) },
         .WsClosed { op, code, reason } => if op == l.op {
-            if dialing { return l.handshake_failed("connection closed during opening handshake", usable, mut ctx) }
+            if dialing { return l.handshake_failed("connection closed during opening handshake", .None, usable, mut ctx) }
             let normal = code == 1000 || code == 1001 || code == 1005
             if normal && l.options.normal_close_ends {
                 l.phase = .Down
@@ -461,11 +445,11 @@ pub fn WsLink.on_io(mut l: WsLink, move event: pipecat.IoEvent, usable: bool, mu
             }
             l.dropped("${l.name} $how", usable, mut out, mut ctx)
         },
-        .Failed { op, message } => if op == l.op {
-            if dialing { return l.handshake_failed(move message, usable, mut ctx) }
+        .Failed { op, message, .. } => if op == l.op {
+            if dialing { return l.handshake_failed(move message, .None, usable, mut ctx) }
             l.dropped("${l.name} connection closed, but with an error: $message", usable, mut out, mut ctx)
         },
-        .HttpChunk { .. } | .HttpDone { .. } => {}
+        .HttpHead { .. } | .HttpChunk { .. } | .HttpDone { .. } => {}
     }
     out
 }
@@ -489,7 +473,7 @@ pub fn WsLink.on_timer(mut l: WsLink, usable: bool, mut ctx: pipecat.Ctx) -> Vec
         .Waiting { .. } => l.redial(ctx.now(), mut out, mut ctx),
         .Dialing { .. } => {
             l.hang_up(mut ctx)
-            return l.handshake_failed("timed out during opening handshake", usable, mut ctx)
+            return l.handshake_failed("timed out during opening handshake", .None, usable, mut ctx)
         }
         .Open => {
             l.hang_up(mut ctx)

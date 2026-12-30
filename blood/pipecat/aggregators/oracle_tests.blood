@@ -1,0 +1,448 @@
+/// Replays the conversations that tools/oracle/aggregators.py, aggregators_wide.py and aggregators_scenarios.py
+/// ran through upstream's paired aggregators. The format is in tools/oracle/aggregators_lib.py.
+namespace pipecat.aggregators
+
+/// Forwards everything but contexts, as an LLM service does, and pushes the frames it is handed as I/O.
+struct TestService {
+    /// The last summary request, and the index its answer covers messages up to.
+    request: Option<(str, i64)> = .None,
+    /// The context frame that started the last inference.
+    asked: Option<u64> = .None,
+}
+
+/// `op` of the events that push down.
+const PUSH_DOWN: u64 = 1
+const PUSH_UP: u64 = 2
+
+impl pipecat.Processor for TestService {
+    fn name(s: TestService) -> str { "TestService" }
+    fn process(mut s: TestService, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.kind is .LLMContextSummaryRequest(r) {
+            s.request = .Some((r.request_id.clone(), r.context.messages.len().to_i64() - 1 - r.min_messages_to_keep.to_i64()))
+        }
+        if frame.is_a(.LLMContext) { s.asked = .Some(frame.meta.id) } else { ctx.push(move frame, dir) }
+    }
+    fn on_io(mut s: TestService, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let .WsText { op, text } = move event else { return }
+        let specs = std.json.Value.parse(text) catch { _ => return ctx.push_error("bad script", .Unknown) }
+        for f in move scripted_frames(specs, ctx.wall_time_ms()) {
+            if f.kind is .UserTurnCompletion(v) {
+                let kind = v.kind.clone()
+                f.kind = .UserTurnCompletion(pipecat.UserTurnCompletionFrame { kind: move kind, context_frame_id: s.asked })
+            }
+            // The answer to the last summary request.
+            if f.kind is .LLMContextSummaryResult(r) && s.request is .Some(asked) {
+                let failed = r.error.is_some()
+                f.kind = .LLMContextSummaryResult(pipecat.LLMContextSummaryResultFrame {
+                    request_id: asked.0.clone(), last_summarized_index: if failed { -1 } else { asked.1 },
+                    summary: r.summary.clone(), error: r.error.clone(),
+                })
+            }
+            ctx.push(move f, if op == PUSH_DOWN { .Downstream } else { .Upstream })
+        }
+    }
+    fn on_timer(mut s: TestService, mut ctx: pipecat.Ctx) {}
+    fn deadline(s: TestService) -> Option<u64> { .None }
+}
+
+
+fn items(v: std.json.Value) -> Vec<std.json.Value> { if v is .List(xs) { [x.clone() for x in xs.view_of()] } else { [] } }
+
+fn field(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> { if v is .Object { keys, .. } { [k.clone() for k in keys.view_of()] } else { [] } }
+
+fn text(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+priv fn names(v: std.json.Value) -> Vec<str> { [text(x) for x in items(v)] }
+
+priv fn test_tool(name: str) -> pipecat.ToolSchema { pipecat.ToolSchema { name: name.clone(), description: "Does $name", properties: std.json.object().finish() } }
+
+priv fn recommendation(name: str) -> Option<pipecat.RecommendedTurnStrategies> {
+    match name {
+        "external" => .Some(.External { enable_interruptions: true }),
+        "quiet" => .Some(.External { enable_interruptions: false }),
+        "eager" => .Some(.Eager { match_policy: .NormalizedMatch, speculation_timeout: 5.0, enable_interruptions: true }),
+        _ => .None,
+    }
+}
+
+/// The frame a script names by its class and fields. Lower-case names stand for what the bus can't carry.
+priv fn scripted_kind(name: str, o: std.json.Value) -> Option<pipecat.FrameKind> {
+    let run_llm = field(o, "run_llm").as_bool()
+    match name {
+        "transform" => .Some(.LLMMessagesTransform(pipecat.LLMMessagesTransformFrame {
+            transform: match text(field(o, "way")) {
+                "keep" => .Keep,
+                "keep_last" => .KeepLast { n: field(o, "arg").as_u64() ?? 0 },
+                "drop_role" => .DropRole { role: text(field(o, "arg")) },
+                _ => .Replace { messages: items(field(o, "arg")) },
+            },
+            run_llm,
+        })),
+        "summary" => {
+            let failed = field(o, "fails").as_bool() == .Some(true)
+            .Some(.LLMContextSummaryResult(pipecat.LLMContextSummaryResultFrame {
+                request_id: "none", summary: if failed { "" } else { "They talked." }, error: if failed { .Some("no") } else { .None },
+            }))
+        }
+        "verdict" => .Some(.UserTurnCompletion(pipecat.UserTurnCompletionFrame { kind: field(o, "kind").as_str() })),
+        "pause" => .Some(if field(o, "on").as_bool() == .Some(true) {
+            .FrameProcessorPauseUrgent(pipecat.FrameProcessorPauseUrgentFrame { processor: .Some("LLMAssistantAggregator") })
+        } else {
+            .FrameProcessorResumeUrgent(pipecat.FrameProcessorResumeUrgentFrame { processor: .Some("LLMAssistantAggregator") })
+        }),
+        "tools" => .Some(.LLMSetTools(pipecat.LLMSetToolsFrame { tools: [test_tool(n) for n in names(field(o, "names"))] })),
+        "stt" => .Some(.STTMetadata(pipecat.STTMetadataFrame {
+            service_name: "stt", ttfs_p99_latency: 0.35, user_turn_strategies: recommendation(text(field(o, "strategies"))),
+        })),
+        "metadata" => .Some(.LLMServiceMetadata(pipecat.LLMServiceMetadataFrame {
+            service_name: "llm", kind: .Some(text(field(o, "kind"))),
+            user_turn_strategies: recommendation(text(field(o, "strategies"))),
+        })),
+        "image" => .Some(.UserImageRaw(pipecat.UserImageRawFrame {
+            image: [97, 98, 99], size: .{ width: 2, height: 1 }, format: .Some("image/png"), user_id: "u",
+            text: field(o, "text").as_str(), append_to_context: field(o, "append").as_bool(), request: field(o, "call").as_str(), run_llm,
+        })),
+        "FunctionCallsStartedFrame" => .Some(.FunctionCallsStarted(pipecat.FunctionCallsStartedFrame {
+            function_calls: [pipecat.FunctionCall { function_name: text(items(c)[0]), tool_call_id: text(items(c)[1]), arguments: std.json.object().finish() }
+                for c in items(field(o, "function_calls"))],
+            group_id: field(o, "group_id").as_str(),
+        })),
+        _ => .None,
+    }
+}
+
+priv fn scripted_frames(specs: std.json.Value, wall_ms: u64) -> Vec<pipecat.Frame> {
+    let out: Vec<pipecat.Frame> = []
+    for spec in items(specs) {
+        let name = text(items(spec)[0])
+        let given = items(spec)[1].clone()
+        if scripted_kind(name, given) is .Some(kind) {
+            out.push(pipecat.Frame.new(kind.clone()))
+            continue
+        }
+        let wire = pipecat.context.object_value([("__type__", .Str("pipecat.frames.frames.$name")), ("__data__", move given)])
+        if move pipecat.workers.frame_from_json(wire) is .Some(f) {
+            match move f.kind {
+                .VADUserStartedSpeaking(v) => f.kind = .VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame { timestamp: wall_ms.to_f64() / 1000.0, ..v }),
+                .VADUserStoppedSpeaking(v) => f.kind = .VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { timestamp: wall_ms.to_f64() / 1000.0, ..v }),
+                other => f.kind = move other,
+            }
+            out.push(move f)
+        } else { out.push(pipecat.Frame.new(.Text(pipecat.TextFrame { text: "no frame for $name" }))) }
+    }
+    out
+}
+
+priv fn hex8(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..8 {
+        let d = ((n >> (28 - 4 * i).to_u32()) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// A logged value: contexts shrink to their length and checksum.
+priv fn compact(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            if text(field(v, "__type__")).ends_with(".LLMContext") {
+                let data = field(v, "__data__")
+                if FULL { return data }
+                return .Str("${items(field(data, "messages")).len()}:${hex8(std.hash.crc32(std.bytes.of_str(pipecat.workers.python_json(data))))}")
+            }
+            let o = std.json.object()
+            for k in keys_of(v) { o.push(k, compact(field(v, k))) }
+            o.finish()
+        }
+        .List(_) => pipecat.context.list_value([compact(x) for x in items(v)]),
+        _ => v.clone(),
+    }
+}
+
+/// Set it along with the scripts' FULL environment variable to see what differs in a context.
+const FULL: bool = false
+priv const UNLOGGED: [str; 13] = ["delta", "context_frame_id", "request_id", "turn_params", "id", "name", "pts", "broadcast_sibling_id", "transport_source", "transport_destination", "metadata", "context_updated", "interruptible"]
+
+priv fn is_default(v: std.json.Value) -> bool {
+    match v {
+        .Null | .Bool(false) | .Str("") => true,
+        .List(_) => items(v).is_empty(),
+        .Object { .. } => v.encode() == "{}",
+        _ => false,
+    }
+}
+
+fn show_frame(f: pipecat.Frame) -> str {
+    let class = f.kind.class_name()
+    if f.is_a(.Start) { return "$class {}" }
+    let data = field(pipecat.workers.frame_json(f), "__data__")
+    let o = std.json.object()
+    for k in keys_of(data) {
+        let v = field(data, k)
+        if UNLOGGED[..].any({ u => u == k }) || is_default(v) || (k == "timestamp" && class.starts_with("VAD")) { continue }
+        o.push(k, compact(v))
+    }
+    if !f.meta.interruptible { o.push("interruptible", .Bool(false)) }
+    "$class ${pipecat.workers.python_json(o.finish())}"
+}
+
+priv fn event_line(name: str, args: Vec<std.json.Value>) -> str { "$name ${pipecat.workers.python_json(pipecat.context.list_value(args))}" }
+
+priv fn message_json(content: str, timestamp: str) -> std.json.Value {
+    let o = std.json.object()
+    if !content.is_empty() { o.push("content", .Str(content.clone())) }
+    if !timestamp.is_empty() { o.push("timestamp", .Str(timestamp.clone())) }
+    o.finish()
+}
+
+fn show_user_event(e: UserAggregatorEvent) -> Option<str> {
+    .Some(match e {
+        .TurnStarted(s) => event_line("user_turn_started", [.Str(s.clone())]),
+        .InferenceTriggered(s) => event_line("user_turn_inference_triggered", [.Str(s.clone())]),
+        .TurnStopped { strategy, message } => {
+            let o = std.json.object()
+            if message.content is .Some(c) && !c.is_empty() { o.push("content", .Str(c.clone())) }
+            if !message.timestamp.is_empty() { o.push("timestamp", .Str(message.timestamp.clone())) }
+            if !message.perception.is_empty() { o.push("perception", pipecat.workers.signals_json(message.perception)) }
+            event_line("user_turn_stopped", [if strategy is .Some(s) { .Str(s.clone()) } else { .Null }, o.finish()])
+        }
+        .StopTimeout => event_line("user_turn_stop_timeout", []),
+        .MessageAdded { content, timestamp } => event_line("user_turn_message_added", [message_json(content, timestamp)]),
+        .Idle => event_line("user_turn_idle", []),
+        .Waiting => event_line("user_waiting", []),
+        .MuteStarted => event_line("user_mute_started", []),
+        .MuteStopped => event_line("user_mute_stopped", []),
+        .Backchannel { content, timestamp, user_id } => event_line("user_backchannel", [pipecat.context.object_value([
+            ("content", .Str(content.clone())), ("timestamp", .Str(timestamp.clone())), ("user_id", .Str(user_id.clone())),
+        ])]),
+        _ => return .None,
+    })
+}
+
+priv fn counts_json(counts: Vec<(str, u64)>) -> std.json.Value {
+    let o = std.json.object()
+    for c in counts { if c.1 != 0 { o.push(c.0, std.json.Value.from_u64(c.1)) } }
+    o.finish()
+}
+
+fn show_assistant_event(e: AssistantAggregatorEvent) -> Option<str> {
+    .Some(match e {
+        .TurnStarted => event_line("assistant_turn_started", []),
+        .TurnStopped { content, interrupted, timestamp } => {
+            let o = std.json.object()
+            if !content.is_empty() { o.push("content", .Str(content.clone())) }
+            if interrupted { o.push("interrupted", .Bool(true)) }
+            o.push("timestamp", .Str(timestamp.clone()))
+            event_line("assistant_turn_stopped", [o.finish()])
+        }
+        .Thought { content, timestamp } => event_line("assistant_thought", [message_json(content, timestamp)]),
+        .Backchannel { content, timestamp } => event_line("assistant_backchannel", [message_json(content, timestamp)]),
+        .SummaryApplied(c) => event_line("summary_applied", [.Str("LLMContextSummarizer"), counts_json([
+            ("original_message_count", c.original_message_count), ("new_message_count", c.new_message_count),
+            ("summarized_message_count", c.summarized_message_count), ("preserved_message_count", c.preserved_message_count),
+        ])]),
+        _ => return .None,
+    })
+}
+
+struct Replay {
+    /// Which half made a frame, by its id, or `script`.
+    by: Map<u64, str>,
+    p: pipecat.Pipeline<Pair<Ears, pipecat.turns.ScriptedAnalyzer, pipecat.turns.NoTurnClassifier, pipecat.Node<TestService>>>,
+    log: Vec<str>,
+}
+
+priv fn mute_of(name: str) -> pipecat.turns.MuteStrategy {
+    match name {
+        "always" => .Always(pipecat.turns.AlwaysMute {}),
+        "first" => .FirstSpeech(pipecat.turns.FirstSpeechMute {}),
+        "call" => .FunctionCall(pipecat.turns.FunctionCallMute {}),
+        _ => .UntilFirstBotComplete(pipecat.turns.UntilFirstBotCompleteMute {}),
+    }
+}
+
+fn Replay.new(c: std.json.Value) -> Replay fails { pipecat.context.ConfigError } {
+    let user = LLMUserAggregatorParams<pipecat.turns.ScriptedAnalyzer> {
+        user_mute_strategies: [mute_of(m) for m in names(field(c, "mutes"))],
+        user_turn_stop_timeout: field(c, "stop_timeout").as_f64() ?? 5.0,
+        user_idle_timeout: field(c, "idle").as_f64() ?? 0.0,
+        user_waiting_timeout: field(c, "waiting").as_f64() ?? 0.0,
+        audio_idle_timeout: field(c, "audio_idle").as_f64() ?? 1.0,
+        empty_user_turn: .None,
+    }
+    let extends = text(field(c, "extends"))
+    let modes = text(field(c, "modes"))
+    user.user_turn_strategies_params = pipecat.turns.UserTurnStrategiesParams {
+        start_mode: if modes.starts_with("all") { .All } else { .First },
+        stop_mode: if modes.ends_with("first") { .First } else { .All },
+        start_merge_mode: if extends.contains("start") { .Extend } else { .Replace },
+        stop_merge_mode: if extends.contains("stop") { .Extend } else { .Replace },
+    }
+    if field(c, "start").as_str() is .Some(start) {
+        user.user_turn_strategies = .Some(pipecat.turns.UserTurnStrategies.new(
+            pipecat.turns.make_starts(start), pipecat.turns.make_stops(text(field(c, "stop"))), { => pipecat.turns.ScriptedAnalyzer {} },
+        ))
+    }
+    let empty = field(c, "empty")
+    if empty is .Object { .. } {
+        let e = pipecat.turns.EmptyUserTurnConfig {}
+        if field(empty, "interrupted_prompt").as_str() is .Some(s) { e.interrupted_prompt = .Some(s) }
+        if field(empty, "idle_prompt").as_str() is .Some(s) { e.idle_prompt = .Some(s) }
+        if field(empty, "max_consecutive_recoveries").as_u64() is .Some(n) { e.max_consecutive_recoveries = n }
+        user.empty_user_turn = .Some(e)
+    }
+    let assistant = LLMAssistantAggregatorParams {}
+    if field(c, "summarize_at").as_u64() is .Some(n) {
+        assistant.enable_auto_context_summarization = true
+        assistant.auto_context_summarization_config.max_unsummarized_messages = .Some(n)
+    }
+    let context = pipecat.LLMContext { messages: items(field(c, "messages")) }
+    let pair = LLMContextAggregatorPair.new(
+        move context, move user, move assistant,
+        PairOptions { add_tool_change_messages: field(c, "announce").as_bool(), realtime_service_mode: field(c, "realtime").as_bool() },
+        if field(c, "vad").is_null() { VadSource<Ears>.Default { detector: Ears {} } } else { VadSource<Ears>.Given { detector: Ears {} } }, scripted_analyzer, pipecat.turns.NoTurnClassifier {},
+    )?
+    pair.user.record_events = true
+    pair.assistant.record_events = true
+    let r = Replay { by: Map.new(), p: pipecat.Pipeline.new(pair.around(pipecat.Node.new(TestService {}))), log: [] }
+    r.p.observe(true)
+    r.p.set_time(0, 1_000_000)
+    r.p.send_kind(.Start(pipecat.StartFrame {
+        enable_expressive_conversation: field(c, "expressive").as_bool() ?? false,
+    }))
+    r.collect()
+    move r
+}
+
+fn scripted_analyzer() -> pipecat.turns.ScriptedAnalyzer { pipecat.turns.ScriptedAnalyzer {} }
+
+/// Log the frames each half pushed, and the events it reported, since the last call.
+fn Replay.collect(mut r: Replay) {
+    let ms = (r.p.now() + 500_000) / 1_000_000
+    for e in r.p.take_events() {
+        let who = match e.source { "LLMUserAggregator" => "u", "LLMAssistantAggregator" => "a", _ => "script" }
+        if who == "script" {
+            if !r.by.contains(e.frame.meta.id) { r.by.insert(e.frame.meta.id, who) }
+            continue
+        }
+        if e.destination.is_none() { continue }
+        match r.by.get_cloned(e.frame.meta.id) {
+            // A frame of the other half's, passed on.
+            .Some(first) if first != "script" && first != who => continue,
+            .Some(_) => {}
+            .None => r.by.insert(e.frame.meta.id, who.clone()),
+        }
+        let way = match e.direction { .Downstream => "d", .Upstream => "u" }
+        r.log.push("<$ms|$who $way|${show_frame(e.frame)}")
+    }
+    for e in r.p.stage.take_user_events() { if show_user_event(e) is .Some(s) { r.log.push("<$ms|u e|$s") } }
+    for e in r.p.stage.take_assistant_events() { if show_assistant_event(e) is .Some(s) { r.log.push("<$ms|a e|$s") } }
+}
+
+fn Replay.run_until(mut r: Replay, until_ns: u64) {
+    while r.p.deadline() is .Some(at) && at <= until_ns {
+        r.p.advance(std.num.max(at, r.p.now()) - r.p.now())
+        r.collect()
+    }
+    r.p.advance(until_ns - r.p.now())
+}
+
+/// Hand over frames all at once, then run.
+fn Replay.give(mut r: Replay, where: str, specs: str) fails { std.json.Bad } {
+    match where {
+        "down" => r.p.accept(2, .WsText { op: PUSH_DOWN, text: specs.clone() }),
+        "up" => r.p.accept(2, .WsText { op: PUSH_UP, text: specs.clone() }),
+        _ => for f in move scripted_frames(std.json.Value.parse(specs)?, 1_000_000 + r.p.now() / 1_000_000) {
+            r.p.enqueue(move f, if where == "head" { .Downstream } else { .Upstream })
+        },
+    }
+    r.p.settle()
+    r.collect()
+}
+
+/// Lines of one moment, by who did it and how. The halves run side by side upstream, so only the order within a half
+/// means anything, and here frames down, frames up and events come out apart.
+priv fn by_moment(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let moment = std.text.split(lines[i], "|")[0].clone()
+        let end = i
+        while end < lines.len() && std.text.split(lines[end], "|")[0] == moment { end += 1 }
+        for way in ["u d", "u u", "u e", "a d", "a u", "a e"] {
+            for j in i..end { if lines[j].starts_with("$moment|$way|") { out.push(lines[j].clone()) } }
+        }
+        i = end
+    }
+    out
+}
+
+fn wire_messages(c: pipecat.LLMContext) -> std.json.Value {
+    let f = pipecat.workers.frame_json(pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { context: c.clone() })))
+    field(field(field(field(f, "__data__"), "context"), "__data__"), "messages")
+}
+
+/// Replay one case. Returns the first difference.
+fn replay_case(case: str) -> Option<str> fails { std.json.Bad, pipecat.context.ConfigError } {
+    let lines = std.text.split(case, "\n")
+    let r = Replay.new(std.json.Value.parse(lines[0])?)?
+    let want: Vec<str> = []
+    let context = ""
+    for line in lines {
+        if line.starts_with("<") {
+            want.push(line.clone())
+        }
+        if line.starts_with("=") { context = line.clone() }
+        if !line.starts_with(">") { continue }
+        let p = std.text.split(line, "|")
+        let at = pipecat.turns.num(p[0][1..]).to_u64() * 1_000_000
+        r.run_until(at)
+        r.give(p[1], line["${p[0]}|${p[1]}|".len()..])?
+        r.run_until(at)
+    }
+    r.run_until(r.p.now() + 8_000_000_000)
+    let expected = by_moment(want)
+    let got = by_moment(r.log)
+    expected.push(move context)
+    got.push("=${pipecat.workers.python_json(wire_messages(r.p.stage.context()))}")
+    for k in 0..std.num.max(got.len(), expected.len()) {
+        let g = if k < got.len() { got[k].clone() } else { "nothing" }
+        let w = if k < expected.len() { expected[k].clone() } else { "nothing" }
+        if g != w { return .Some("got  $g\nwant $w") }
+    }
+    .None
+}
+
+fn replay_all(recorded: str) -> (u64, Vec<str>) fails { std.json.Bad, pipecat.context.ConfigError } {
+    let cases = std.text.split(recorded, "case|")
+    let failed: Vec<str> = []
+    for i in 1..cases.len() {
+        if replay_case(cases[i])? is .Some(why) { failed.push("case $i: ${std.text.split(cases[i], "\n")[0]}\n$why") }
+    }
+    (cases.len() - 1, move failed)
+}
+
+test "the paired aggregators push the frames and events upstream's do in random conversations" {
+    let recorded = provide { std.sys.Host } { std.sys.Fs.read_text("testdata/aggregators/traces.txt")? }
+    let (count, failed) = replay_all(recorded)?
+    assert count == 30
+    assert std.text.join(failed, "\n\n") == ""
+}
+
+test "the paired aggregators do what upstream's do in the scenarios of its own tests and a few more" {
+    let recorded = provide { std.sys.Host } { std.sys.Fs.read_text("testdata/aggregators/scenarios.txt")? }
+    let (count, failed) = replay_all(recorded)?
+    assert count == 164
+    assert std.text.join(failed, "\n\n") == ""
+}
+
+test "the paired aggregators do what upstream's do with rarer frames and settings" {
+    let recorded = provide { std.sys.Host } { std.sys.Fs.read_text("testdata/aggregators/wide.txt")? }
+    let (count, failed) = replay_all(recorded)?
+    assert count == 13
+    assert std.text.join(failed, "\n\n") == ""
+}

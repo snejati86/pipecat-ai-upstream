@@ -3,6 +3,9 @@ namespace pipecat
 
 pub trait Processor {
     fn name(p: Self) -> str
+    /// Called once before `StartFrame` arrives, by drivers that set their pipeline up (`Pipeline.setup`): the place to
+    /// connect early. While frames are held here, `StartFrame` waits too. Do the work on `StartFrame` if this never came.
+    fn setup(mut p: Self, setup: Setup, mut ctx: Ctx) {}
     /// Handle one frame. Forward what you do not consume: `ctx.push(move frame, dir)`.
     fn process(mut p: Self, move frame: Frame, dir: Direction, mut ctx: Ctx)
     /// An event for an I/O command this processor issued.
@@ -11,7 +14,13 @@ pub trait Processor {
     fn on_timer(mut p: Self, mut ctx: Ctx)
     /// The monotonic time, in nanoseconds, of the next wanted `on_timer`.
     fn deadline(p: Self) -> Option<u64>
+    /// Whether work is left after `EndFrame` or `CancelFrame`, such as an upload. While there is, I/O events and
+    /// timers still arrive, for at most `DRAIN_LIMIT_NS`. Upstream does such work in `cleanup`.
+    fn draining(p: Self) -> bool { false }
 }
+
+/// The longest a processor can keep a finished pipeline waiting: 60 seconds.
+pub const DRAIN_LIMIT_NS: u64 = 60_000_000_000
 
 priv struct Emitted { frame: Frame, dir: Direction }
 
@@ -34,7 +43,15 @@ pub struct Ctx {
     priv emitted: Vec<Emitted>,
     priv io: Vec<IoRequest>,
     priv hold: Option<bool>,
+    priv pause: Option<bool>,
+    /// Whether the interruption being handled leaves the frame in progress alone.
+    priv kept: bool,
+    /// Drop the node's queued interruptible frames.
+    priv drop: bool,
+    /// As `drop`, and lift a pause.
     priv reset: bool,
+    /// Frames for the node's own input.
+    priv queued: Vec<Emitted>,
     priv observe: bool,
     priv events: Vec<FrameEvent>,
 }
@@ -43,7 +60,7 @@ pub struct Ctx {
 pub fn Ctx.new() -> Ctx {
     Ctx {
         now_ns: 0, wall_ms: 0, last_id: 0, node: 0, node_name: "", emitted: [], io: [],
-        hold: .None, reset: false, observe: false, events: [],
+        hold: .None, pause: .None, kept: false, drop: false, reset: false, queued: [], observe: false, events: [],
     }
 }
 
@@ -63,9 +80,24 @@ pub fn Ctx.next_id(mut c: Ctx) -> u64 {
     c.last_id
 }
 
+/// Give a frame what upstream's constructors fill in: an id, and the time in the VAD's speaking frames.
+fn Ctx.stamp(mut c: Ctx, mut frame: Frame) {
+    if frame.meta.id == 0 { frame.meta.id = c.next_id() }
+    let timestamp = c.wall_ms.to_f64() / 1000.0
+    match frame.kind {
+        .VADUserStartedSpeaking(f) => if f.timestamp == 0.0 {
+            frame.kind = .VADUserStartedSpeaking(VADUserStartedSpeakingFrame { start_secs: f.start_secs, timestamp })
+        },
+        .VADUserStoppedSpeaking(f) => if f.timestamp == 0.0 {
+            frame.kind = .VADUserStoppedSpeaking(VADUserStoppedSpeakingFrame { stop_secs: f.stop_secs, timestamp })
+        },
+        _ => {}
+    }
+}
+
 /// Push a frame to the neighbour in `dir`, assigning its id if it has none.
 pub fn Ctx.push(mut c: Ctx, move frame: Frame, dir: Direction) {
-    if frame.meta.id == 0 { frame.meta.id = c.next_id() }
+    c.stamp(mut frame)
     c.emitted.push(Emitted { frame: move frame, dir })
 }
 
@@ -87,24 +119,67 @@ pub fn Ctx.broadcast(mut c: Ctx, move kind: FrameKind) {
     c.push(move up, .Upstream)
 }
 
-/// Interrupt the pipeline from here: drop this node's queued frames, then tell both neighbours.
+/// Push sibling copies of a frame, with its metadata, in both directions. Ports `broadcast_frame_instance`.
+pub fn Ctx.broadcast_frame(mut c: Ctx, move frame: Frame) {
+    let up = frame.clone()
+    frame.meta.id = c.next_id()
+    up.meta.id = c.next_id()
+    frame.meta.broadcast_sibling_id = .Some(up.meta.id)
+    up.meta.broadcast_sibling_id = .Some(frame.meta.id)
+    c.push(move frame, .Downstream)
+    c.push(move up, .Upstream)
+}
+
+/// Queue a frame at this processor's own input, behind what waits there. Ports `self.queue_frame`.
+pub fn Ctx.queue_frame(mut c: Ctx, move frame: Frame, dir: Direction) {
+    c.stamp(mut frame)
+    c.queued.push(Emitted { frame: move frame, dir })
+}
+
+/// Drop this node's queued interruptible frames. A frame in progress goes on.
+pub fn Ctx.drop_queued(mut c: Ctx) {
+    c.queued.retain { e => !e.frame.meta.interruptible || e.frame.is_system() }
+    c.drop = true
+}
+
+/// Interrupt the pipeline from here: drop this node's queued frames and lift its pause, then tell both neighbours.
+/// A frame in progress goes on; the caller abandons it if it should not.
 pub fn Ctx.broadcast_interruption(mut c: Ctx) {
+    c.drop_queued()
     c.reset = true
-    c.hold = .Some(false)
     c.broadcast(.Interruption(InterruptionFrame {}))
 }
 
-/// Report a failure upstream.
+/// Whether the interruption being processed leaves this node's work alone, because the frame that `hold_frames`
+/// waits for is uninterruptible. False otherwise: abandon the work.
+pub fn Ctx.keeps_frame(c: Ctx) -> bool { c.kept }
+
+/// Report a failure upstream. One in a permanent category leaves the processor unusable.
 pub fn Ctx.push_error(mut c: Ctx, message: str, category: ErrorCategory) {
     let processor = c.node_name.clone()
     c.up(.Error(ErrorFrame { error: message.clone(), processor: .Some(move processor), category: .Some(category) }))
 }
 
-/// Keep later non-system frames queued at this node, as upstream's blocked `process_frame` does.
-/// Lifted by `release_frames` or an interruption.
+/// Report a failure this processor will not recover from, whatever its category.
+/// Ports `push_error(force_treat_as_permanent=True)`.
+pub fn Ctx.push_permanent_error(mut c: Ctx, message: str, category: ErrorCategory) {
+    let processor = c.node_name.clone()
+    c.up(.Error(ErrorFrame { error: message.clone(), processor: .Some(move processor), category: .Some(category), permanent: true }))
+}
+
+/// The frame being processed is still in progress: keep later non-system frames queued at this node, as upstream's
+/// blocked `process_frame` does. Lifted by `release_frames`, or by an interruption if the frame is interruptible.
+/// A hold taken in a system frame, a timer or an I/O event outlasts interruptions.
 pub fn Ctx.hold_frames(mut c: Ctx) { c.hold = .Some(true) }
 
 pub fn Ctx.release_frames(mut c: Ctx) { c.hold = .Some(false) }
+
+/// Process no more non-system frames until `resume_frames` or an interruption, whatever is in progress.
+/// Ports `pause_processing_frames`.
+pub fn Ctx.pause_frames(mut c: Ctx) { c.pause = .Some(true) }
+
+/// Ports `resume_processing_frames`.
+pub fn Ctx.resume_frames(mut c: Ctx) { c.pause = .Some(false) }
 
 /// Issue an I/O command. Events come back to this processor's `on_io`.
 pub fn Ctx.start_io(mut c: Ctx, move command: IoCommand) {
@@ -116,6 +191,16 @@ pub fn Ctx.start_io(mut c: Ctx, move command: IoCommand) {
 pub fn Ctx.take_frames(mut c: Ctx) -> Vec<(Frame, Direction)> {
     let out: Vec<(Frame, Direction)> = []
     for e in move std.mem.take(mut c.emitted) {
+        let Emitted { frame, dir } = move e
+        out.push((move frame, dir))
+    }
+    out
+}
+
+/// Take the frames `queue_frame` queued. For unit tests of one processor.
+pub fn Ctx.take_queued(mut c: Ctx) -> Vec<(Frame, Direction)> {
+    let out: Vec<(Frame, Direction)> = []
+    for e in move std.mem.take(mut c.queued) {
         let Emitted { frame, dir } = move e
         out.push((move frame, dir))
     }

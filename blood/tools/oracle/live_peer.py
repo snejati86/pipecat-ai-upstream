@@ -2,7 +2,7 @@
 """The other end of the live driver's integration tests, all on 127.0.0.1.
 
 usage: python3 tools/oracle/live_peer.py serve <cert.pem> <key.pem>
-       python3 tools/oracle/live_peer.py client <port> <scenario>
+       python3 tools/oracle/live_peer.py client <port> <scenario> [message...]
 
 `serve` prints one JSON line naming its ports and runs until stdin closes. `client` plays a scenario
 against a WebSocket server under test and prints what it saw as JSON. HTTP is written by hand so that
@@ -390,6 +390,11 @@ async def client(port, scenario):
     if scenario == "listen":
         await c.open()
         await c.ws.send("ready")
+        await c.hear()
+    elif scenario == "send":
+        await c.open()
+        for m in sys.argv[4:]:
+            await c.ws.send(m)
         await c.hear()
     elif scenario == "echo":
         await c.open()

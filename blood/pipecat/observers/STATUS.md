@@ -22,11 +22,11 @@ and the span semantics of `utils/tracing/turn_trace_observer.py` and `tracing_co
 ## Different by design
 
 - Processors are matched by name (`ProcessorMatch`), where upstream uses `isinstance`: events carry only names.
-- `ErrorObserver` infers that a processor is unusable from a permanent error category. The driver reports other changes
-  with `set_usable`.
+- `ErrorObserver` infers that a processor is unusable from `Frame.leaves_unusable`: a permanent category or flag. The
+  driver reports other changes with `set_usable`.
   As upstream, that is the processor that pushed the error, which need not be the one the error names.
 - The exception type is the text before the first `:` of `ErrorFrame.exception`.
-- `DebugLogObserver` prints frame names as `Class#id`, and leaves out `result_callback`, `user_turn_strategies` and `event`,
+- `DebugLogObserver` prints frame names as `Class#id`, and leaves out `result_callback` and `event`,
   which kernel frames do not have.
 - `DebugLogObserver` prints the messages of an `LLMContext` and the name of a message transform; upstream prints object
   addresses. It prints `exception` with its type, upstream only the message.
@@ -35,15 +35,4 @@ and the span semantics of `utils/tracing/turn_trace_observer.py` and `tracing_co
 - Log lines escape control, format, separator and private-use characters as Python does, but not code points that have no
   character assigned.
 - `FirstPush` keeps one bit for each frame id seen for as long as the observer lives; upstream forgets frames once they are freed.
-- `MetricsData` in debug lines always shows the audio token counts as `None`, as `TokenUsage` lacks them.
 - Turn timeouts have no timer. They take effect at the first event past the deadline, or on `tick`.
-
-## Limited by the kernel
-
-- `MetricsFrame` cannot carry TTFA, TTFAT, STT usage, turn predictions or audio token counts. Hand those to
-  `ServiceMetricsObserver.record` and `MetricsLogObserver.record`.
-- Pushes across the ends of a pipeline record no event, where upstream has a source and a sink. An error raised by the first
-  processor goes unseen, the last processor has no entry in the startup report, and frames that the last processor pushes or
-  broadcasts downstream are missed. Observers that read the downstream half of a broadcast (latency, speaking, function
-  calls, bot speech) then report nothing for them, so end an observed pipeline with a processor that only forwards.
-- `LLMThoughtTextFrame.includes_inter_frame_spaces` defaults to false in the kernel and true upstream, which shows in debug lines.
