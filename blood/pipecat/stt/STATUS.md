@@ -29,7 +29,7 @@ server's last words at the end (`on_stop`), refuse settings (`check_settings`) a
 | Event handlers (`on_connected` and the like) | The kernel has no event handlers. |
 | Tracing | In `pipecat.tracing`, which observes this service from outside. |
 | Logging, with its warnings about unknown keys and codes | The core does no I/O. |
-| SageMaker transports | They need the AWS bidirectional HTTP/2 stream, which `IoCommand` does not have. |
+| SageMaker transports | In `pipecat.aws`. |
 | Deprecated API (`LiveOptions`, `InputParams`, `set_model`, `send_with_retry`) | Upstream is removing it. |
 
 ## Differences

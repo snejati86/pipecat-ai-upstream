@@ -154,7 +154,7 @@ providers, each provider here, what each adapter offers, random delivery markup,
 | Event handlers (`on_tts_request`, `on_connected` and the like) | The kernel has no event handlers. |
 | Tracing | In `pipecat.tracing`, which observes this service from outside. |
 | Logging, with its warnings about languages, pronunciations and markup that cannot be used | The core does no I/O. |
-| Pronunciation dictionary locators of ElevenLabs | They are not an option yet. |
+| Pronunciation dictionary locators of ElevenLabs | Deprecated upstream. Use `replace_text` of `pipecat.transforms`. |
 | Instructions that teach the LLM delivery markup | They belong to the LLM side. |
 | Deprecated API (`InputParams`, `set_model`, `set_voice`, constructor arguments that became settings) | Upstream is removing it. |
 

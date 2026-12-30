@@ -535,6 +535,16 @@ def session_cases(who, count, rng):
         if isinstance(s.get("tools"), list) and any(isinstance(t, dict) and "type" not in t for t in s["tools"]):
             continue
         yield [who, s, sent_session(who, s)]
+    if who == "inworld":
+        s = python_names(whole)
+        yield [who, s, sent_session(who, s)]
+
+
+def python_names(v):
+    """The same properties under the names they have in Python, which both classes take."""
+    if isinstance(v, dict):
+        return {re.sub("([A-Z])", lambda m: "_" + m[1].lower(), k): python_names(x) for k, x in v.items()}
+    return [python_names(x) for x in v] if isinstance(v, list) else v
 
 
 def lines(cases):

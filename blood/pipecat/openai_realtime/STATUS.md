@@ -55,6 +55,6 @@ refuse on 1944 spoiled events.
 
 ## Not ported
 
-- `OpenAIRealtimeTTSService` of `services/openai/tts.py`, another service on the same protocol, and its test.
 - Tracing decorators, and the usage the Live API counts in seconds, which upstream only logs.
+- `llm_with_backend_role_objection` of the Live service: `pipecat.llm_workers.LLMWithBackend` hosts no realtime service.
 - Handlers within a context's tools: functions are registered with the service.

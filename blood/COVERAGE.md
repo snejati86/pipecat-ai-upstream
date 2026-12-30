@@ -12,8 +12,8 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 
 | | Modules | Lines of Python |
 |---|---:|---:|
-| Ported | 489 | 201141 |
-| Partly ported | 66 | 35899 |
+| Ported | 481 | 192229 |
+| Partly ported | 74 | 44811 |
 | Not ported | 54 | 26132 |
 | Nothing to port | 236 | 2044 |
 | All | 845 | 265216 |
@@ -492,7 +492,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `image_service.py` | Ported | `extensions/image.blood` |  |
 | `inception/llm.py` | Ported | `llm_providers/chat.blood` |  |
 | `inworld/realtime/events.py` | Ported | `realtime_xai/events.blood`, `realtime_xai/shape.blood` |  |
-| `inworld/realtime/llm.py` | Ported | `realtime_xai/inworld.blood`, `realtime_xai/service.blood` |  |
+| `inworld/realtime/llm.py` | Partly ported | `realtime_xai/inworld.blood`, `realtime_xai/service.blood` | No `llm_with_backend_role_objection`: `LLMWithBackend` hosts no realtime service |
 | `inworld/stt.py` | Ported | `stt_more/inworld.blood` |  |
 | `inworld/tts.py` | Ported | `tts_streaming/inworld.blood` |  |
 | `keenable/search.py` | Ported | `extensions/keenable.blood` |  |
@@ -501,7 +501,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `mcp_service.py` | Ported | `extensions/mcp.blood` |  |
 | `mem0/memory.py` | Partly ported | `extensions/mem0.blood` | The cloud API only, not a local Mem0 |
 | `meta/realtime/events.py` | Ported | `realtime_meta/meta_events.blood` |  |
-| `meta/realtime/llm.py` | Ported | `realtime_meta/meta.blood` |  |
+| `meta/realtime/llm.py` | Partly ported | `realtime_meta/meta.blood` | No `llm_with_backend_role_objection`: `LLMWithBackend` hosts no realtime service |
 | `meta/stt.py` | Ported | `stt_more/meta.blood` |  |
 | `minimax/tts.py` | Ported | `tts_more/minimax.blood` |  |
 | `mistral/llm.py` | Ported | `llm_providers/chat.blood` |  |
@@ -524,8 +524,8 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `openai/_errors.py` | Ported | `llm/errors.blood` |  |
 | `openai/base_llm.py` | Ported | `llm/openai.blood`, `llm/service.blood` |  |
 | `openai/image.py` | Ported | `extensions/image.blood` |  |
-| `openai/live/events.py` | Ported | `openai_realtime/` | Events are read as JSON, without types of their own |
-| `openai/live/llm.py` | Ported | `openai_realtime/` | Events are read as JSON, without types of their own |
+| `openai/live/events.py` | Partly ported | `openai_realtime/` | No `llm_with_backend_role_objection`: `LLMWithBackend` hosts no realtime service. Events are read as JSON, without types of their own |
+| `openai/live/llm.py` | Partly ported | `openai_realtime/` | No `llm_with_backend_role_objection`: `LLMWithBackend` hosts no realtime service. Events are read as JSON, without types of their own |
 | `openai/llm.py` | Ported | `llm/openai.blood` |  |
 | `openai/realtime/events.py` | Ported | `openai_realtime/` | Events are read as JSON, without types of their own |
 | `openai/realtime/llm.py` | Ported | `openai_realtime/` | Events are read as JSON, without types of their own |
@@ -565,7 +565,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `soniox/errors.py` | Ported | `stt_streaming/soniox.blood` |  |
 | `soniox/omnio/events.py` | Ported | `realtime_more/omnio_events.blood` |  |
 | `soniox/omnio/frames.py` | Partly ported | `realtime_more/omnio.blood` | Methods of the service in place of frames, which are a closed set |
-| `soniox/omnio/llm.py` | Ported | `realtime_more/omnio.blood` |  |
+| `soniox/omnio/llm.py` | Partly ported | `realtime_more/omnio.blood` | No `llm_with_backend_role_objection`: `LLMWithBackend` hosts no realtime service |
 | `soniox/omnio/playback.py` | Ported | `realtime_more/omnio_playback.blood` |  |
 | `soniox/stream_reconnect.py` | Ported | `stt_streaming/soniox_reconnect.blood` |  |
 | `soniox/stt.py` | Ported | `stt_streaming/soniox.blood` |  |
@@ -580,7 +580,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `together/stt.py` | Ported | `stt_more/together.blood` |  |
 | `together/tts.py` | Ported | `tts_more/together.blood` |  |
 | `tts_service.py` | Ported | `tts/service.blood`, `tts/core.blood` |  |
-| `ultravox/llm.py` | Ported | `realtime_more/ultravox.blood` |  |
+| `ultravox/llm.py` | Partly ported | `realtime_more/ultravox.blood` | No `llm_with_backend_role_objection`: `LLMWithBackend` hosts no realtime service |
 | `vision_service.py` | Ported | `extensions/image.blood` |  |
 | `websocket_service.py` | Ported | `stt/ws_link.blood` |  |
 | `whisper/base_stt.py` | Ported | `stt/whisper.blood` |  |
@@ -770,8 +770,8 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 |---|---|---|---|
 | `base_ui_worker.py` | Ported | `llm_workers/ui_worker.blood` |  |
 | `base_worker.py` | Ported | `workers/worker.blood` |  |
-| `llm/backend_llm_worker.py` | Ported | `llm_workers/backend.blood`, `llm_workers/backend_session.blood` |  |
-| `llm/llm_context_worker.py` | Ported | `llm_workers/context_worker.blood` |  |
+| `llm/backend_llm_worker.py` | Partly ported | `llm_workers/backend.blood`, `llm_workers/backend_session.blood` | No `user_params`: requests come from the frontend, never as audio |
+| `llm/llm_context_worker.py` | Partly ported | `llm_workers/context_worker.blood` | No `user_params`: turns are decided elsewhere. A worker that hears the user is a `PipelineHost` |
 | `llm/llm_worker.py` | Ported | `llm_workers/host.blood`, `llm_workers/app.blood` |  |
 | `llm/tool_decorator.py` | Partly ported | `llm_workers/app.blood` | Tools carry an explicit schema and are matched by name in `WorkerApp.on_tool` |
 | `proxy/websocket/client.py` | Partly ported | `llm_workers/websocket_proxy.blood` | No serializers of the application's own; the server is given an accepted connection |

@@ -31,9 +31,9 @@ off in the recordings; `behaviour_tests.blood` checks the ones for requests.
 | --- | --- |
 | Local Whisper and MLX Whisper, Moonshine | They run a model in the process, through libraries that have no equivalent here. |
 | `FunASRSTTService` | The same: it runs a local model. |
-| NVIDIA (Riva) | Its services speak gRPC, or the SageMaker stream. `IoCommand` has neither. |
+| NVIDIA (Riva) | Its services speak gRPC, which `IoCommand` does not have. The one on SageMaker is in `pipecat.aws`. |
 | Rime | Its speech-to-text is gRPC only. |
-| SageMaker transports | They need the AWS bidirectional HTTP/2 stream. |
+| SageMaker transports | In `pipecat.aws`. |
 | Deprecated API (`InputParams`, `params=`, Gradium's `json_config`, `update_options`) | Upstream is removing it. |
 | `SarvamRealtimeSTTService.update_config` | Send an `STTUpdateSettingsFrame`, which does the same. |
 | Codecs other than `audio/wav` for `SarvamSTTService` | Sarvam's SDK rejects every other value as well. |
