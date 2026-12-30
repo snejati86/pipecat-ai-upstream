@@ -1,0 +1,447 @@
+namespace pipecat.flow_control
+
+priv fn sec(s: f64) -> u64 { to_ns(s) }
+
+/// The worker's events, one word each unless there is more to say.
+priv fn told<S: pipecat.Stage, O: Observer>(mut w: PipelineWorker<S, O>) -> str {
+    let out: Vec<str> = []
+    for e in move w.take_events() {
+        out.push(match e {
+            .Started { .. } => "started",
+            .Finished { frame } => "finished ${summary(frame)}",
+            .Timeout { frame } => "timeout ${summary(frame)}",
+            .Error { frame } => "error ${summary(frame)}",
+            .ReachedUpstream { frame } => "up ${summary(frame)}",
+            .ReachedDownstream { frame } => "down ${summary(frame)}",
+            .HeartbeatTimeout => "heartbeat missed",
+            .IdleTimeout => "idle",
+            .Flushed { flush_id, .. } => "flushed $flush_id",
+            .FlushGaveUp { flush_id } => "gave up $flush_id",
+            .FlushProgress { origin, flush_id } => "progress $origin $flush_id",
+            .CancelRunner { reason } => "cancel runner: $reason",
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn work(move config: WorkerConfig) -> PipelineWorker<pipecat.Node<Recorder>, NoObserver> { PipelineWorker.new(rec("p"), NoObserver {}, move config) }
+
+test "a worker starts, runs what was queued before it, and ends" {
+    let w = work(WorkerConfig {})
+    w.queue_kind(say("early"))
+    assert told(mut w) == ""
+    w.run()
+    w.stop_when_done()
+    assert told(mut w) == "started, finished EndFrame"
+    assert w.has_finished()
+    assert w.stage().inner.log() == "StartFrame | MetricsFrame | TextFrame:early | EndFrame"
+    w.queue_kind(say("late"))
+    assert w.stage().inner.seen.len() == 4
+}
+
+test "the StartFrame carries the configuration" {
+    let meta = std.json.object()
+    meta.push("room", .Str("r1"))
+    let w = PipelineWorker.new(rec("p"), NoObserver {}, WorkerConfig { audio_in_sample_rate: 8000, start_metadata: meta.finish() })
+    w.set_reached_downstream_filter([.Start])
+    w.run()
+    let found = false
+    for e in move w.take_events() {
+        if e is .ReachedDownstream { frame } && frame.kind is .Start(s) {
+            found = true
+            assert s.audio_in_sample_rate == 8000 && s.audio_out_sample_rate == 24000
+            assert s.enable_metrics && s.enable_usage_metrics && !s.enable_tracing && !s.report_only_initial_ttfb
+            assert get_str(frame.meta.metadata, "room") == "r1"
+        }
+    }
+    assert found
+}
+
+test "initial empty metrics name the processors that make them" {
+    let w = PipelineWorker.new(rec("p"), NoObserver {}, WorkerConfig { metrics_processors: ["llm"] })
+    w.set_reached_downstream_filter([.Metrics])
+    w.run()
+    let events = w.take_events()
+    assert events.len() == 2
+    assert events[1] is .ReachedDownstream { frame } && frame.kind is .Metrics(m) && m.data.len() == 2 && m.data[0].processor == "llm"
+}
+
+test "worker frames become pipeline frames at the source" {
+    let cases: Vec<(pipecat.FrameKind, str)> = [
+        (.EndWorker(pipecat.EndWorkerFrame { reason: .Some("bye") }), "finished EndFrame:bye"),
+        (.EndTask(pipecat.EndTaskFrame { reason: .Some("bye") }), "finished EndFrame:bye"),
+        (.CancelWorker(pipecat.CancelWorkerFrame { reason: .Some("now") }), "finished CancelFrame:now"),
+        (.CancelTask(pipecat.CancelTaskFrame { reason: .Some("now") }), "finished CancelFrame:now"),
+        (.StopWorker(pipecat.StopWorkerFrame {}), "finished StopFrame"),
+        (.StopTask(pipecat.StopTaskFrame {}), "finished StopFrame"),
+    ]
+    for c in cases {
+        // Whether they come out of the source or, sent back up, out of the sink.
+        for dir in [pipecat.Direction.Upstream, pipecat.Direction.Downstream] {
+            let w = work(WorkerConfig {})
+            w.run()
+            let _ = w.take_events()
+            w.queue_frame(pipecat.Frame.new(c.0.clone()), dir)
+            assert told(mut w) == c.1
+        }
+    }
+    for dir in [pipecat.Direction.Upstream, pipecat.Direction.Downstream] {
+        let w = work(WorkerConfig { enable_metrics: false })
+        w.run()
+        w.queue_frame(pipecat.Frame.new(.InterruptionWorker(pipecat.InterruptionWorkerFrame {})), dir)
+        assert w.stage().inner.seen.contains("InterruptionFrame")
+        assert !w.has_finished()
+    }
+}
+
+test "frames are reported at either end only if asked for" {
+    let w = work(WorkerConfig {})
+    w.set_reached_downstream_filter([.Text])
+    w.add_reached_upstream_filter([.Text])
+    w.run()
+    w.queue_frames([pipecat.Frame.new(say("a")), pipecat.Frame.new(.LLMText(pipecat.LLMTextFrame { text: "b" }))], .Downstream)
+    w.queue_frame(pipecat.Frame.new(say("c")), .Upstream)
+    assert told(mut w) == "started, down TextFrame:a, down LLMTextFrame:b, up TextFrame:c"
+}
+
+test "a fatal error cancels, and any error is reported" {
+    let w = work(WorkerConfig {})
+    w.run()
+    w.queue_frame(pipecat.Frame.new(.Error(pipecat.ErrorFrame { error: "e", processor: .Some("p") })), .Upstream)
+    assert told(mut w) == "started, error ErrorFrame:p: e"
+    w.queue_frame(pipecat.Frame.new(.FatalError(pipecat.FatalErrorFrame { error: "e", processor: .Some("p"), fatal: true })), .Upstream)
+    assert told(mut w) == "error FatalErrorFrame:p: e, finished CancelFrame:fatal error: e"
+}
+
+priv fn after_failure(unusable_policy: UnusablePolicy) -> str {
+    let w = work(WorkerConfig { unusable_policy })
+    w.run()
+    let _ = w.take_events()
+    w.queue_kind(say("hiccup p"))
+    assert told(mut w) == "error ErrorFrame:p: hiccup"
+    w.queue_kind(say("fail p"))
+    w.queue_kind(say("fail p"))
+    told(mut w)
+}
+
+test "a processor that can't do its job continues, ends or cancels the pipeline" {
+    assert after_failure(.Continue) == "error ErrorFrame:p: broken, error ErrorFrame:p: broken"
+    assert after_failure(.End) == "error ErrorFrame:p: broken, finished EndFrame"
+    assert after_failure(.Cancel) == "error ErrorFrame:p: broken, finished CancelFrame:p can no longer do its job"
+}
+
+test "heartbeats go out every second, and are missed after ten" {
+    let w = work(WorkerConfig { enable_heartbeats: true, idle_timeout_secs: .None, send_initial_empty_metrics: false })
+    w.run()
+    w.advance(sec(3.5))
+    // One at the start, then one a second.
+    assert w.stage().inner.log() == "StartFrame | HeartbeatFrame | HeartbeatFrame | HeartbeatFrame | HeartbeatFrame"
+    assert w.last_heartbeat_ns() == .Some(0)
+    assert told(mut w) == "started"
+
+    let lost = PipelineWorker.new(pipecat.Node.new(Swallow { class: .Heartbeat }), NoObserver {}, WorkerConfig { enable_heartbeats: true, idle_timeout_secs: .None })
+    lost.run()
+    lost.advance(sec(9.9))
+    assert told(mut lost) == "started"
+    lost.advance(sec(20.1))
+    assert told(mut lost) == "heartbeat missed, heartbeat missed, heartbeat missed"
+}
+
+test "a heartbeat measures how long the pipeline takes" {
+    let w = PipelineWorker.new(pipecat.Node.new(Slow { delay_ns: sec(0.25) }), NoObserver {}, WorkerConfig { enable_heartbeats: true })
+    w.set_time(sec(100.0), 0)
+    w.run()
+    w.advance(sec(0.9))
+    w.queue_kind(say("x"))
+    w.advance(sec(0.3))
+    // Sent at 1.0, behind text that took until 1.15.
+    assert w.last_heartbeat_ns() == .Some(sec(0.15))
+}
+
+test "a heartbeat from elsewhere may carry any timestamp" {
+    let w = work(WorkerConfig {})
+    w.run()
+    w.advance(sec(1.0))
+    for timestamp in [std.i64.MIN, -1, 9_000_000_000, std.i64.MAX] {
+        w.queue_kind(.Heartbeat(pipecat.HeartbeatFrame { timestamp }))
+        assert w.last_heartbeat_ns().is_none()
+    }
+    w.queue_kind(.Heartbeat(pipecat.HeartbeatFrame { timestamp: 250_000_000 }))
+    assert w.last_heartbeat_ns() == .Some(750_000_000)
+}
+
+test "timeouts as good as endless don't overflow" {
+    let ages = std.f64.MAX
+    let w = PipelineWorker.new(pipecat.Node.new(Swallow { class: .Cancel }), NoObserver {}, WorkerConfig {
+        enable_heartbeats: true, heartbeats_period_secs: ages, heartbeats_monitor_secs: ages, cancel_timeout_secs: ages,
+        start_timeout_secs: ages, idle_timeout_secs: .Some(ages),
+    })
+    w.set_time(sec(5.0), 0)
+    w.run()
+    w.queue_kind(.UserSpeaking(pipecat.UserSpeakingFrame {}))
+    let _ = w.flush(ages)
+    w.cancel(.None)
+    w.advance(sec(1000.0))
+    assert told(mut w) == "started, flushed 1"
+}
+
+test "a frame queued upstream before the worker runs is first observed inside" {
+    let w = PipelineWorker.new(pipecat.chain(rec("a"), rec("b")), Watcher { every: true }, WorkerConfig { name: "W" })
+    w.queue_frame(pipecat.Frame.new(say("x")), .Upstream)
+    w.run()
+    // As upstream, whose sink observes nothing until it is set up.
+    assert std.text.join(w.observer().hops, " ") == "b>a* a>W::Source"
+}
+
+test "a StartFrame is activity whatever the idle frames are" {
+    let w = PipelineWorker.new(rec("a"), NoObserver {}, WorkerConfig {
+        idle_timeout_secs: .Some(2.0), idle_timeout_frames: [.Text], cancel_on_idle_timeout: false,
+    })
+    w.run()
+    w.advance(sec(1.5))
+    w.queue_kind(.Start(pipecat.StartFrame {}))
+    w.advance(sec(1.0))
+    assert !told(mut w).contains("idle")
+    w.advance(sec(1.1))
+    assert told(mut w).contains("idle")
+}
+
+/// Sends a request every second for as long as it is asked to.
+priv struct KeepAlive { next: Option<u64> = .None }
+
+impl pipecat.Processor for KeepAlive {
+    fn name(p: KeepAlive) -> str { "keepalive" }
+    fn process(mut p: KeepAlive, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.kind is .Start(_) { p.next = .Some(ctx.now() + sec(1.0)) }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: KeepAlive, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: KeepAlive, mut ctx: pipecat.Ctx) {
+        ctx.start_io(.WsSendText { op: 1, text: "ping" })
+        p.next = .Some(ctx.now() + sec(1.0))
+    }
+    fn deadline(p: KeepAlive) -> Option<u64> { p.next }
+}
+
+test "nothing runs once the worker has finished" {
+    let w = PipelineWorker.new(pipecat.Node.new(KeepAlive {}), NoObserver {}, WorkerConfig {})
+    w.run()
+    w.advance(sec(1.5))
+    assert w.take_io().len() == 1
+    w.stop_when_done()
+    assert w.has_finished()
+    w.advance(sec(5.0))
+    assert w.take_io().is_empty()
+    assert w.now() == sec(6.5)
+}
+
+test "events name the frames that went through the pipeline" {
+    let w = PipelineWorker.new(pipecat.Node.new(Swallow { class: .Cancel }), NoObserver {}, WorkerConfig {})
+    w.set_reached_downstream_filter([.Start])
+    w.run()
+    w.cancel(.None)
+    w.advance(sec(20.0))
+    let ids: Vec<u64> = []
+    for e in w.take_events() {
+        if e is .Finished { frame } { ids.push(frame.meta.id) }
+        if e is .Timeout { frame } { ids.push(frame.meta.id) }
+    }
+    assert ids.len() == 2 && ids[0] > 0 && ids[1] == ids[0]
+}
+
+test "an idle worker cancels itself and asks the runner to" {
+    let w = work(WorkerConfig {})
+    w.run()
+    w.advance(sec(299.0))
+    assert told(mut w) == "started"
+    // The user speaking is activity; text is not.
+    w.queue_kind(.UserSpeaking(pipecat.UserSpeakingFrame {}))
+    w.advance(sec(200.0))
+    w.queue_kind(say("x"))
+    w.advance(sec(99.0))
+    assert told(mut w) == ""
+    w.advance(sec(1.0))
+    assert told(mut w) == "idle, cancel runner: idle timeout, finished CancelFrame:idle timeout"
+}
+
+test "an idle worker may cancel only itself, or nothing" {
+    let w = work(WorkerConfig { cancel_runner_on_idle_timeout: false, idle_timeout_secs: .Some(0.2) })
+    w.run()
+    w.advance(sec(0.2))
+    assert told(mut w) == "started, idle, finished CancelFrame:idle timeout"
+    let kept = work(WorkerConfig { cancel_on_idle_timeout: false, idle_timeout_secs: .Some(0.2) })
+    kept.run()
+    kept.advance(sec(0.5))
+    assert told(mut kept) == "started, idle, idle"
+    assert !kept.has_finished()
+}
+
+test "activity counts where it happens, even if the frame goes no further" {
+    let w = PipelineWorker.new(pipecat.chain(rec("p"), pipecat.Node.new(Swallow { class: .Text })), NoObserver {}, WorkerConfig { idle_timeout_secs: .Some(0.2), idle_timeout_frames: [.Text] })
+    w.run()
+    for i in 0..5 {
+        w.advance(sec(0.15))
+        w.queue_kind(say("x"))
+    }
+    assert told(mut w) == "started"
+}
+
+test "heartbeats are not activity" {
+    let w = work(WorkerConfig { enable_heartbeats: true, heartbeats_period_secs: 0.05, idle_timeout_secs: .Some(0.3) })
+    w.run()
+    w.advance(sec(0.3))
+    assert w.has_finished()
+}
+
+test "a cancel that never reaches the end times out" {
+    let w = PipelineWorker.new(pipecat.Node.new(Swallow { class: .Cancel }), NoObserver {}, WorkerConfig { cancel_timeout_secs: 0.5 })
+    w.run()
+    w.cancel(.Some("why"))
+    assert told(mut w) == "started"
+    w.advance(sec(0.4))
+    assert !w.has_finished()
+    w.advance(sec(0.1))
+    assert told(mut w) == "timeout CancelFrame:why, finished CancelFrame:why"
+}
+
+test "a start that never reaches the end times out" {
+    let w = PipelineWorker.new(pipecat.Node.new(Swallow { class: .Start }), NoObserver {}, WorkerConfig {})
+    w.run()
+    w.advance(sec(19.9))
+    assert told(mut w) == ""
+    w.advance(sec(0.1))
+    assert told(mut w) == "timeout StartFrame"
+    assert w.has_finished()
+}
+
+test "a worker cancelled before it started just stops" {
+    let w = PipelineWorker.new(pipecat.Node.new(Swallow { class: .Start }), NoObserver {}, WorkerConfig {})
+    w.run()
+    w.cancel(.None)
+    assert w.has_finished()
+    assert told(mut w) == ""
+}
+
+test "an end waits for the pipeline however long it takes, and a cancel waits for the end" {
+    let w = PipelineWorker.new(pipecat.Node.new(Slow { delay_ns: sec(100.0) }), NoObserver {}, WorkerConfig { idle_timeout_secs: .None })
+    w.run()
+    w.queue_kind(say("x"))
+    w.stop_when_done()
+    w.advance(sec(60.0))
+    w.cancel(.None)
+    w.advance(sec(39.0))
+    assert told(mut w) == "started"
+    w.advance(sec(1.0))
+    assert told(mut w) == "finished EndFrame"
+}
+
+priv fn legs(log: str) -> u64 { log.split("PipelineFlushFrame").len() - 1 }
+
+test "a flush goes down, up and down again through every branch, and only active services" {
+    let one = "StartFrame | PipelineFlushFrame | PipelineFlushFrame | PipelineFlushFrame:returning"
+    let w = PipelineWorker.new(parallel(fork(plain("a"), plain("b"))), NoObserver {}, WorkerConfig { enable_metrics: false })
+    w.run()
+    assert w.flush(1.0) == 1
+    assert told(mut w) == "started, flushed 1"
+    assert w.stage().branches().first.stage.inner.log() == one
+    assert w.stage().branches().second.stage.inner.log() == one
+
+    let inner = switcher(fork(plain("a"), plain("b")), Manual {})
+    let s = PipelineWorker.new(switcher(fork(branch(move inner), plain("c")), Manual {}), NoObserver {}, WorkerConfig { enable_metrics: false })
+    s.run()
+    let _ = s.flush(1.0)
+    assert told(mut s) == "started, flushed 1"
+    assert s.stage().services().first.stage.services().first.stage.inner.log() == one
+    assert s.stage().services().first.stage.services().second.stage.inner.log() == "StartFrame"
+    assert s.stage().services().second.stage.inner.log() == "StartFrame"
+}
+
+test "a flush lasts while frames get through, and gives up when nothing does" {
+    let w = PipelineWorker.new(pipecat.Node.new(Slow { delay_ns: sec(3.0) }), NoObserver {}, WorkerConfig {})
+    w.run()
+    for i in 0..3 { w.queue_kind(say("x")) }
+    let _ = w.flush(5.0)
+    w.advance(sec(8.9))
+    assert told(mut w) == "started"
+    w.advance(sec(0.1))
+    assert told(mut w) == "flushed 1"
+
+    let stuck = PipelineWorker.new(pipecat.Node.new(Slow { delay_ns: sec(30.0) }), NoObserver {}, WorkerConfig {})
+    stuck.run()
+    stuck.queue_kind(say("x"))
+    let _ = stuck.flush(5.0)
+    // Another worker the probe is passing through reports for it.
+    stuck.advance(sec(4.0))
+    stuck.flush_progressed(1)
+    stuck.advance(sec(5.0))
+    assert told(mut stuck) == "started"
+    stuck.advance(sec(1.0))
+    assert told(mut stuck) == "gave up 1"
+}
+
+test "a worker reports progress on another's flush, once a second" {
+    let w = PipelineWorker.new(pipecat.Node.new(Slow { delay_ns: sec(0.4) }), NoObserver {}, WorkerConfig {})
+    w.run()
+    let _ = w.take_events()
+    let probe = pipecat.PipelineFlushFrame { origin: .Some("main"), flush_id: 9 }
+    w.track_flush_probe(probe)
+    for i in 0..5 { w.queue_kind(say("x")) }
+    w.queue_kind(.PipelineFlush(probe.clone()))
+    // Texts get through at 0.4, 0.8, 1.2, 1.6 and 2.0.
+    w.advance(sec(1.9))
+    assert told(mut w) == "progress main 9, progress main 9"
+    w.advance(sec(0.1))
+    assert told(mut w) == "flushed 9"
+    w.queue_kind(say("x"))
+    w.advance(sec(5.0))
+    assert told(mut w) == ""
+}
+
+test "a worker bridged into another leaves flushes alone" {
+    let w = work(WorkerConfig { handle_flush_frame: false })
+    w.run()
+    let _ = w.flush(1.0)
+    assert legs(w.stage().inner.log()) == 1
+    w.advance(sec(2.0))
+    assert told(mut w) == "started, gave up 1"
+}
+
+/// Records pushes as "source>destination", with a star on a frame's first.
+priv struct Watcher { every: bool, hops: Vec<str> = [], processed: Vec<str> = [], started: u64 = 0 }
+
+impl Observer for Watcher {
+    fn observe_every_push(o: Watcher) -> bool { o.every }
+    fn on_process_frame(mut o: Watcher, event: pipecat.FrameEvent) { if event.frame.kind is .Text(_) { o.processed.push(event.source.clone()) } }
+    fn on_push_frame(mut o: Watcher, event: pipecat.FrameEvent, first_push: bool) {
+        if event.frame.kind is .Text(_) { o.hops.push("${event.source}>${event.destination ?? ""}${if first_push { "*" } else { "" }}") }
+    }
+    fn on_pipeline_started(mut o: Watcher) { o.started += 1 }
+}
+
+test "an observer hears of every push, or of a frame's first" {
+    let w = PipelineWorker.new(pipecat.chain(rec("a"), rec("b")), both(Watcher { every: true }, Watcher { every: false }), WorkerConfig { name: "W" })
+    w.run()
+    w.queue_kind(say("x"))
+    let all = w.observer().first
+    assert std.text.join(all.hops, " ") == "W::Source>a* a>b b>W::Sink"
+    assert std.text.join(all.processed, " ") == "W::Source a b W::Sink"
+    assert all.started == 1
+    let once = w.observer().second
+    assert std.text.join(once.hops, " ") == "W::Source>a*"
+    assert std.text.join(once.processed, " ") == "W::Source a b W::Sink"
+    assert once.started == 1
+}
+
+test "observers come and go in a slot" {
+    let w = PipelineWorker.new(rec("a"), Slot.empty<Watcher>(), WorkerConfig { name: "W" })
+    w.run()
+    w.queue_kind(say("missed"))
+    w.with_observer { s => s.add(Watcher { every: false }) }
+    w.queue_kind(say("seen"))
+    let hops: u64 = 0
+    w.with_observer { s =>
+        if s.remove() is .Some(o) { hops = o.hops.len() }
+    }
+    w.queue_kind(say("missed"))
+    assert hops == 1
+}

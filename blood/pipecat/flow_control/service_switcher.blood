@@ -1,0 +1,353 @@
+namespace pipecat.flow_control
+
+/// The services of a switcher as a strategy sees them, in the order they were given.
+pub struct Members {
+    pub names: Vec<str>,
+    /// Whether each can still be given work: `FrameProcessor.is_usable`.
+    pub usable: Vec<bool>,
+    pub active: u64,
+}
+
+pub fn Members.index_of(m: Members, name: str) -> Option<u64> { m.names.find_index { n => n == name } }
+
+/// Decides when to switch. Ports `ServiceSwitcherStrategy`. Each function returns the service to
+/// make active; the switcher refuses one that is unusable.
+pub trait SwitchStrategy {
+    /// A `ServiceSwitcherFrame` arrived. The switcher consumes it if this makes it switch.
+    fn on_frame(mut s: Self, frame: pipecat.Frame, dir: pipecat.Direction, members: Members) -> Option<u64>
+    /// The active service reported a non-fatal error, whether or not it can carry on from it.
+    fn on_error(mut s: Self, error: pipecat.ErrorFrame, members: Members) -> Option<u64>
+}
+
+/// Switches when told to by a `ManuallySwitchServiceFrame`. Ports `ServiceSwitcherStrategyManual`.
+@derive(Copy) pub struct Manual {}
+
+/// Also moves to the next usable service, wrapping around, once the active one can no longer do its
+/// job. Ports `ServiceSwitcherStrategyFailover`.
+@derive(Copy) pub struct Failover {}
+
+priv fn requested(frame: pipecat.Frame, members: Members) -> Option<u64> {
+    if frame.kind is .ManuallySwitchService(v) && v.service is .Some(name) { members.index_of(name) } else { .None }
+}
+
+impl SwitchStrategy for Manual {
+    fn on_frame(mut s: Manual, frame: pipecat.Frame, dir: pipecat.Direction, members: Members) -> Option<u64> { requested(frame, members) }
+    fn on_error(mut s: Manual, error: pipecat.ErrorFrame, members: Members) -> Option<u64> { .None }
+}
+
+impl SwitchStrategy for Failover {
+    fn on_frame(mut s: Failover, frame: pipecat.Frame, dir: pipecat.Direction, members: Members) -> Option<u64> { requested(frame, members) }
+    fn on_error(mut s: Failover, error: pipecat.ErrorFrame, members: Members) -> Option<u64> {
+        let failed = if error.processor is .Some(p) { members.index_of(p) ?? members.active } else { members.active }
+        if members.usable[failed] { return .None }
+        let n = members.names.len()
+        for offset in 1..n {
+            let candidate = (members.active + offset) % n
+            if members.usable[candidate] { return .Some(candidate) }
+        }
+        .None
+    }
+}
+
+/// What upstream reports through a switcher's event handlers.
+pub enum SwitchEvent {
+    /// `on_service_switched`
+    Switched { service: str },
+    /// `on_usable_changed`
+    UsableChanged { usable: bool },
+}
+
+priv struct RunningCall { id: str, service: u64, client: bool }
+
+/// Routes frames to one active service at a time. Ports `ServiceSwitcher`, and `LLMSwitcher` when
+/// made by `llm_switcher`. Services are told apart by name, so give each its own.
+///
+/// Every service gets lifecycle frames. Settings updates also reach an inactive service they name,
+/// and all of them if marked `reach_inactive_services`; metadata from outside reaches every service.
+/// Errors from the services stop here if the switcher can answer for them.
+pub struct Switcher<B, T> {
+    pub name: str,
+    pub strategy: T,
+    priv junction: Junction<B>,
+    priv members: Members,
+    priv events: Vec<SwitchEvent>,
+    /// Copies handed to inactive services, to be consumed when they come out again.
+    priv inactive_updates: SeenIds,
+    priv inactive_metadata: SeenIds,
+    priv llm: bool,
+    priv retry_on_failover: bool,
+    priv tracker: RequestTracker,
+    priv calls: Vec<RunningCall>,
+    /// Function call frames that are only passing through.
+    priv outside_calls: SeenIds,
+}
+
+pub fn switcher<B: Branches, T: SwitchStrategy>(move services: B, move strategy: T) -> Switcher<B, T> {
+    let n = services.count()
+    let names = [services.entry(i, .Downstream) for i in 0..n]
+    Switcher<B, T> {
+        name: "ServiceSwitcher", strategy: move strategy, junction: Junction.new(move services),
+        members: Members { names: move names, usable: Vec.filled(n, true), active: 0 },
+        events: [], inactive_updates: SeenIds.new(64), inactive_metadata: SeenIds.new(64),
+        llm: false, retry_on_failover: false, tracker: RequestTracker.new(), calls: [], outside_calls: SeenIds.new(64),
+    }
+}
+
+/// A switcher between LLMs. It also takes a client's function result, and a request to cancel function
+/// calls, to the LLM that made the call. With `retry_on_failover`, a request the failed LLM had not
+/// started to answer goes to the LLM the switcher fails over to, once the failed one is done with it.
+pub fn llm_switcher<B: Branches, T: SwitchStrategy>(move llms: B, move strategy: T, retry_on_failover: bool) -> Switcher<B, T> {
+    let s = switcher(move llms, move strategy)
+    s.name = "LLMSwitcher"
+    s.llm = true
+    s.retry_on_failover = retry_on_failover
+    s
+}
+
+pub fn Switcher.services<B: Branches, T: SwitchStrategy>(s: Switcher<B, T>) -> view B { s.junction.branches }
+pub fn Switcher.active_service<B: Branches, T: SwitchStrategy>(s: Switcher<B, T>) -> view str { s.members.names[s.members.active] }
+
+/// Whether any service can still be given work.
+pub fn Switcher.is_usable<B: Branches, T: SwitchStrategy>(s: Switcher<B, T>) -> bool { s.members.usable.contains(true) }
+
+pub fn Switcher.take_events<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>) -> Vec<SwitchEvent> { std.mem.take(mut s.events) }
+
+/// Say whether a service can be given work: `true` brings back one that failed. False if there is no such service.
+pub fn Switcher.set_service_usable<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>, service: str, usable: bool) -> bool {
+    let .Some(i) = s.members.index_of(service) else { return false }
+    let before = s.is_usable()
+    s.members.usable[i] = usable
+    let after = s.is_usable()
+    if before != after { s.events.push(.UsableChanged(after)) }
+    true
+}
+
+/// Make a service active, and ask it for its metadata. False if it can't be given work.
+priv fn Switcher.activate<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>, i: u64, mut ctx: pipecat.Ctx) -> bool {
+    if i >= s.members.names.len() || !s.members.usable[i] { return false }
+    s.members.active = i
+    let service = s.members.names[i].clone()
+    let request = pipecat.Frame.new(.ServiceSwitcherRequestMetadata(pipecat.ServiceSwitcherRequestMetadataFrame { service: .Some(service.clone()) }))
+    request.meta.id = ctx.next_id()
+    s.junction.branches.feed(i, move request, .Downstream)
+    s.events.push(.Switched(move service))
+    true
+}
+
+/// `service_name` of any frame that is a `ServiceMetadataFrame`.
+priv fn metadata_service(frame: pipecat.Frame) -> Option<view str> {
+    match frame.kind {
+        .ServiceMetadata(v) => .Some(v.service_name),
+        .STTMetadata(v) => .Some(v.service_name),
+        .LLMServiceMetadata(v) => .Some(v.service_name),
+        .TTSMetadata(v) => .Some(v.service_name),
+        .PerceptionMetadata(v) => .Some(v.service_name),
+        .ExpressionMetadata(v) => .Some(v.service_name),
+        _ => .None,
+    }
+}
+
+/// `(service, reach_inactive_services)` of any frame that is a `ServiceUpdateSettingsFrame`.
+priv fn update_target(frame: pipecat.Frame) -> Option<(Option<str>, bool)> {
+    match frame.kind {
+        .ServiceUpdateSettings(v) => .Some((v.service.clone(), v.reach_inactive_services)),
+        .LLMUpdateSettings(v) => .Some((v.service.clone(), v.reach_inactive_services)),
+        .TTSUpdateSettings(v) => .Some((v.service.clone(), v.reach_inactive_services)),
+        .STTUpdateSettings(v) => .Some((v.service.clone(), v.reach_inactive_services)),
+        _ => .None,
+    }
+}
+
+/// Whether a frame from the LLM answers the request it is working on. An LLM's own text is an
+/// LLMTextFrame; another TextFrame is one it only passed along.
+priv fn is_llm_answer(frame: pipecat.Frame) -> bool {
+    if frame.is_a(.LLMText) { return if frame.text_of() is .Some(t) { !t.is_empty() } else { false } }
+    frame.is_a(.FunctionCallsStarted) || frame.is_a(.OutputAudioRaw) || frame.is_a(.LLMFullResponseEnd)
+}
+
+priv fn starts_call(frame: pipecat.Frame) -> bool { frame.kind is .FunctionCallsStarted(_) | .FunctionCallInProgress(_) }
+
+/// Follow which service is running which function call, from what it says about them.
+priv fn Switcher.follow_calls<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>, service: u64, frame: pipecat.Frame) {
+    if starts_call(frame) && s.outside_calls.has(frame.meta.id) { return }
+    match frame.kind {
+        .FunctionCallsStarted(v) => {
+            for c in v.function_calls { s.start_call(service, c.tool_call_id, false) }
+        }
+        .FunctionCallInProgress(v) => { s.start_call(service, v.tool_call_id, v.client_function) }
+        .FunctionCallResult(v) => {
+            let more = if v.properties is .Some(p) { !p.is_final } else { false }
+            if !more { s.calls.retain { c => c.service != service || c.id != v.tool_call_id } }
+        }
+        .FunctionCallCancel(v) => { s.calls.retain { c => c.service != service || c.id != v.tool_call_id } }
+        _ => {}
+    }
+}
+
+priv fn Switcher.start_call<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>, service: u64, id: str, client: bool) {
+    s.calls.retain { c => c.service != service || c.id != id }
+    s.calls.push(RunningCall { id: id.clone(), service, client })
+}
+
+/// Process a frame from the gate. Ports the two `process_frame`s.
+priv fn Switcher.process<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>, move w: Waiting, mut ctx: pipecat.Ctx) {
+    let Waiting { frame, dir } = move w
+    if s.llm {
+        if frame.kind is .ClientFunctionCallResult(r) {
+            let caller = s.calls.find_index { c => c.client && c.id == r.tool_call_id }
+            if caller is .Some(i) && s.calls[i].service != s.members.active {
+                let service = s.calls[i].service
+                s.junction.branches.feed(service, move frame, dir)
+                return
+            }
+        }
+        if starts_call(frame) { let _ = s.outside_calls.add(frame.meta.id) }
+    }
+    if s.retry_on_failover {
+        let active = s.members.active
+        if s.tracker.should_drop(frame.meta.id, active) { return }
+        match frame.kind {
+            .Interruption(_) | .UserTurnResponseCancel(_) | .EagerEndOfTurnCancel(_) | .End(_) | .Cancel(_) => { s.tracker.forget() }
+            // Confirming a speculative inference doesn't run it again, so it isn't retried.
+            .LLMContext(v) => { if v.speculation { s.tracker.forget() } else { s.tracker.track(v.context, dir, active) } }
+            _ => {}
+        }
+    }
+    if frame.is_a(.ServiceSwitcher) {
+        if s.strategy.on_frame(frame, dir, s.members) is .Some(i) && s.activate(i, mut ctx) { return }
+    }
+    pipecat.note_process(mut ctx, s.name.clone(), frame, dir)
+    s.junction.expect(frame)
+    let active = s.members.active
+    let everyone = is_lifecycle(frame)
+    let n = s.members.names.len()
+    for i in 0..n {
+        if i == active || everyone { s.junction.feed_branch(s.name, i, frame.clone(), dir, mut ctx) }
+    }
+    if update_target(frame) is .Some(target) {
+        for i in 0..n {
+            let wanted = if target.0 is .Some(service) { service == s.members.names[i] } else { target.1 }
+            if i != active && wanted {
+                let copy = copy_frame(frame, mut ctx)
+                let _ = s.inactive_updates.add(copy.meta.id)
+                s.junction.branches.feed(i, move copy, dir)
+            }
+        }
+    } else if metadata_service(frame).is_some() {
+        for i in 0..n {
+            if i != active {
+                let copy = copy_frame(frame, mut ctx)
+                let _ = s.inactive_metadata.add(copy.meta.id)
+                s.junction.branches.feed(i, move copy, dir)
+            }
+        }
+    } else if s.llm && frame.kind is .LLMCancelFunctionCalls(v) {
+        for i in 0..n {
+            let runs_one = s.calls.any({ c => c.service == i && v.tool_call_ids.contains(c.id) })
+            if i != active && runs_one {
+                s.junction.branches.feed(i, copy_frame(frame, mut ctx), dir)
+            }
+        }
+    }
+}
+
+/// Push a frame out of the switcher, unless it stops here. Ports the two `push_frame`s.
+priv fn Switcher.push_out<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>, move w: Waiting, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+    let Waiting { frame, dir } = move w
+    if !s.retry_on_failover {
+        s.push_service_frame(move frame, dir, mut ctx, mut edges)
+        return
+    }
+    let active = s.members.active
+    match move s.tracker.finished(frame.meta.id, active) {
+        .Unrelated => {}
+        .Outdated => return,
+        .Retry { context, dir: way } => {
+            let retry = pipecat.Frame.new(.LLMContext(pipecat.LLMContextFrame { context: move context }))
+            retry.meta.id = ctx.next_id()
+            s.tracker.remember_retry(retry.meta.id, active)
+            s.junction.gate.feed(move retry, way)
+            return
+        }
+    }
+    if dir == .Downstream && is_llm_answer(frame) { s.tracker.mark_answered() }
+    let failed = s.tracker.failed_service(frame, s.members)
+    // If the frame is an error from the active LLM, the switcher fails over here.
+    s.push_service_frame(move frame, dir, mut ctx, mut edges)
+    if failed is .Some(i) && s.members.active != i {
+        let mark = sentinel(mut ctx)
+        s.tracker.await_finish(mark.meta.id, s.members.active)
+        s.junction.branches.feed(i, move mark, .Downstream)
+    }
+}
+
+priv fn Switcher.push_service_frame<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+    let active = s.members.active
+    if frame.kind is .ServiceSwitcherRequestMetadata(v) && v.service == .Some(s.members.names[active].clone()) { return }
+    if metadata_service(frame) is .Some(service) {
+        if s.inactive_metadata.has(frame.meta.id) { return }
+        if service != s.members.names[active] && s.members.index_of(service.to_owned()).is_some() { return }
+    }
+    if s.inactive_updates.has(frame.meta.id) { return }
+    if frame.kind is .Error(e) && !e.fatal && e.processor is .Some(processor) {
+        if s.members.index_of(processor) is .Some(i) {
+            // A service the switcher isn't using can't stop it doing its job.
+            if i != active { return }
+            // A switch means the switcher recovered on its own, so the error goes no further.
+            if s.strategy.on_error(e, s.members) is .Some(next) && s.activate(next, mut ctx) { return }
+            if !s.members.usable[i] {
+                let own = pipecat.Frame.new(.Error(pipecat.ErrorFrame {
+                    error: "$processor can no longer do its job: ${e.error}",
+                    processor: .Some(s.name.clone()), exception: e.exception.clone(), category: .Some(.Unknown),
+                }))
+                own.meta.id = ctx.next_id()
+                // Whether the switcher is spent depends on what it has left, not on this service.
+                if !s.is_usable() { mark_unusable(mut own) }
+                leave(mut edges, move own, .Upstream)
+                return
+            }
+        }
+    }
+    leave(mut edges, move frame, dir)
+}
+
+priv fn Switcher.settle<B: Branches, T: SwitchStrategy>(mut s: Switcher<B, T>, move out: Vec<Exit>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+    for e in move out {
+        if e.frame.kind is .Error(v) && v.processor == .Some(s.members.names[e.branch].clone()) && leaves_unusable(e.frame) {
+            let _ = s.set_service_usable(s.members.names[e.branch].clone(), false)
+        }
+        if s.llm { s.follow_calls(e.branch, e.frame) }
+        let ready: Vec<Waiting> = []
+        s.junction.arrive(s.name, move e, mut ctx, mut ready)
+        for w in move ready { s.push_out(move w, mut ctx, mut edges) }
+    }
+}
+
+impl<B: Branches, T: SwitchStrategy> pipecat.Stage for Switcher<B, T> {
+    fn assign(mut s: Switcher<B, T>, next: u64) -> u64 { s.junction.branches.assign(next) }
+    fn entry(s: Switcher<B, T>, dir: pipecat.Direction) -> str { s.name.clone() }
+    fn feed(mut s: Switcher<B, T>, move frame: pipecat.Frame, dir: pipecat.Direction) { s.junction.gate.feed(move frame, dir) }
+    fn step(mut s: Switcher<B, T>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let out: Vec<Exit> = []
+        if s.junction.branches.step(system, mut ctx, mut out) {
+            s.settle(move out, mut ctx, mut edges)
+            return true
+        }
+        let .Some(w) = s.junction.next(system, s.name) else { return false }
+        s.process(move w, mut ctx)
+        true
+    }
+    fn tick(mut s: Switcher<B, T>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let out: Vec<Exit> = []
+        let ran = s.junction.branches.tick(mut ctx, mut out)
+        s.settle(move out, mut ctx, mut edges)
+        ran
+    }
+    fn deadline(s: Switcher<B, T>) -> Option<u64> { s.junction.branches.deadline() }
+    fn deliver(mut s: Switcher<B, T>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        let out: Vec<Exit> = []
+        let left = s.junction.branches.deliver(node, move event, mut ctx, mut out)
+        s.settle(move out, mut ctx, mut edges)
+        left
+    }
+}

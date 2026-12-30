@@ -1,0 +1,228 @@
+/// Pipelines side by side, and the bookkeeping every stage that fans frames out to them shares.
+namespace pipecat.flow_control
+
+/// A frame that came out of a branch.
+pub struct Exit { pub branch: u64, pub frame: pipecat.Frame, pub dir: pipecat.Direction }
+
+/// One or more stages side by side, numbered from 0. Upstream passes these as `*args`.
+/// Build them with `branch` and `fork`.
+pub trait Branches {
+    fn count(b: Self) -> u64
+    /// Name of the processor a frame travelling in `dir` enters branch `i` by.
+    fn entry(b: Self, i: u64, dir: pipecat.Direction) -> str
+    fn assign(mut b: Self, next: u64) -> u64
+    fn feed(mut b: Self, i: u64, move frame: pipecat.Frame, dir: pipecat.Direction)
+    /// Process at most one queued frame in one of the branches. False when none was ready.
+    fn step(mut b: Self, system: bool, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> bool
+    fn tick(mut b: Self, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> bool
+    fn deadline(b: Self) -> Option<u64>
+    fn deliver(mut b: Self, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> Option<pipecat.IoEvent>
+}
+
+/// A single branch.
+pub struct Branch<S> { pub stage: S }
+
+pub fn branch<S: pipecat.Stage>(move stage: S) -> Branch<S> { Branch<S> { stage: move stage } }
+
+/// The branches of `first`, then those of `second`.
+pub struct Fork<A, B> { pub first: A, pub second: B, priv second_next: bool }
+
+/// Put two sets of branches side by side. Nest calls for more: `fork(branch(a), fork(branch(b), branch(c)))`.
+pub fn fork<A: Branches, B: Branches>(move first: A, move second: B) -> Fork<A, B> {
+    Fork<A, B> { first: move first, second: move second, second_next: false }
+}
+
+priv fn take_exits(move e: pipecat.Edges, mut out: Vec<Exit>) {
+    let pipecat.Edges { up, down } = move e
+    for frame in move down { out.push(Exit { branch: 0, frame: move frame, dir: .Downstream }) }
+    for frame in move up { out.push(Exit { branch: 0, frame: move frame, dir: .Upstream }) }
+}
+
+impl<S: pipecat.Stage> Branches for Branch<S> {
+    fn count(b: Branch<S>) -> u64 { 1 }
+    fn entry(b: Branch<S>, i: u64, dir: pipecat.Direction) -> str { b.stage.entry(dir) }
+    fn assign(mut b: Branch<S>, next: u64) -> u64 { b.stage.assign(next) }
+    fn feed(mut b: Branch<S>, i: u64, move frame: pipecat.Frame, dir: pipecat.Direction) { b.stage.feed(move frame, dir) }
+    fn step(mut b: Branch<S>, system: bool, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> bool {
+        let e = pipecat.Edges {}
+        let ran = b.stage.step(system, mut ctx, mut e)
+        take_exits(move e, mut out)
+        ran
+    }
+    fn tick(mut b: Branch<S>, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> bool {
+        let e = pipecat.Edges {}
+        let ran = b.stage.tick(mut ctx, mut e)
+        take_exits(move e, mut out)
+        ran
+    }
+    fn deadline(b: Branch<S>) -> Option<u64> { b.stage.deadline() }
+    fn deliver(mut b: Branch<S>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> Option<pipecat.IoEvent> {
+        let e = pipecat.Edges {}
+        let left = b.stage.deliver(node, move event, mut ctx, mut e)
+        take_exits(move e, mut out)
+        left
+    }
+}
+
+/// Renumber the exits `second` added after `from`.
+priv fn shift_exits(mut out: Vec<Exit>, from: u64, by: u64) {
+    for i in from..out.len() { out[i].branch += by }
+}
+
+impl<A: Branches, B: Branches> Branches for Fork<A, B> {
+    fn count(b: Fork<A, B>) -> u64 { b.first.count() + b.second.count() }
+    fn entry(b: Fork<A, B>, i: u64, dir: pipecat.Direction) -> str {
+        let n = b.first.count()
+        if i < n { b.first.entry(i, dir) } else { b.second.entry(i - n, dir) }
+    }
+    fn assign(mut b: Fork<A, B>, next: u64) -> u64 {
+        let mid = b.first.assign(next)
+        b.second.assign(mid)
+    }
+    fn feed(mut b: Fork<A, B>, i: u64, move frame: pipecat.Frame, dir: pipecat.Direction) {
+        let n = b.first.count()
+        if i < n { b.first.feed(i, move frame, dir) } else { b.second.feed(i - n, move frame, dir) }
+    }
+    /// The two sides take turns, so branches that finish at the same instant come out shortest first.
+    fn step(mut b: Fork<A, B>, system: bool, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> bool {
+        let n = b.first.count()
+        for attempt in 0..2 {
+            let from = out.len()
+            let second = b.second_next
+            b.second_next = !second
+            if second {
+                if b.second.step(system, mut ctx, mut out) {
+                    shift_exits(mut out, from, n)
+                    return true
+                }
+            } else if b.first.step(system, mut ctx, mut out) {
+                return true
+            }
+        }
+        // Nothing is left at all, so the next frame starts with the first branch again.
+        if !system { b.second_next = false }
+        false
+    }
+    fn tick(mut b: Fork<A, B>, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> bool {
+        let ran = b.first.tick(mut ctx, mut out)
+        let from = out.len()
+        let ran2 = b.second.tick(mut ctx, mut out)
+        shift_exits(mut out, from, b.first.count())
+        ran || ran2
+    }
+    fn deadline(b: Fork<A, B>) -> Option<u64> { sooner(b.first.deadline(), b.second.deadline()) }
+    fn deliver(mut b: Fork<A, B>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut out: Vec<Exit>) -> Option<pipecat.IoEvent> {
+        let left = b.first.deliver(node, move event, mut ctx, mut out)
+        let .Some(ev) = left else { return .None }
+        let from = out.len()
+        let rest = b.second.deliver(node, move ev, mut ctx, mut out)
+        shift_exits(mut out, from, b.first.count())
+        rest
+    }
+}
+
+/// The earlier of two optional times.
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+/// How many frame ids a `SeenIds` remembers: over 20 minutes of a frame every 20 ms.
+priv fn seen_limit() -> u64 { 65536 }
+
+/// Ids of frames already seen, oldest forgotten first. Upstream holds the frames weakly, and
+/// so forgets a frame once nothing can push it again; a bounded memory stands in for that here.
+pub struct SeenIds { priv ids: Set<u64>, priv order: std.VecDeque<u64>, priv limit: u64 }
+
+pub fn SeenIds.new(limit: u64) -> SeenIds {
+    SeenIds { ids: Set.new<u64>(), order: std.VecDeque.new<u64>(), limit }
+}
+
+/// Remember `id`. True if it is new.
+pub fn SeenIds.add(mut s: SeenIds, id: u64) -> bool {
+    if !s.ids.insert(id) { return false }
+    s.order.push_back(id)
+    if s.order.len() > s.limit && s.order.pop_front() is .Some(old) { let _ = s.ids.remove(old) }
+    true
+}
+
+pub fn SeenIds.has(s: SeenIds, id: u64) -> bool { s.ids.contains(id) }
+
+pub struct Waiting { pub frame: pipecat.Frame, pub dir: pipecat.Direction }
+
+/// The queues in front of a compound stage, which upstream runs as a processor of its own.
+/// The rules are `pipecat.Node`'s, and either queue can be blocked while branches catch up.
+pub struct Gate {
+    priv started: bool,
+    priv cancelled: bool,
+    priv paused: bool,
+    priv system: std.VecDeque<Waiting>,
+    priv data: std.VecDeque<Waiting>,
+}
+
+pub fn Gate.new() -> Gate {
+    Gate { started: false, cancelled: false, paused: false, system: std.VecDeque.new<Waiting>(), data: std.VecDeque.new<Waiting>() }
+}
+
+pub fn Gate.feed(mut g: Gate, move frame: pipecat.Frame, dir: pipecat.Direction) {
+    if g.cancelled { return }
+    if frame.kind is .Start(_) {
+        g.started = true
+        g.system.push_front(Waiting { frame: move frame, dir })
+    } else if frame.is_system() {
+        g.system.push_back(Waiting { frame: move frame, dir })
+    } else {
+        g.data.push_back(Waiting { frame: move frame, dir })
+    }
+}
+
+/// The next frame to process, already accounted for: pauses, interruptions and cancels take effect here.
+pub fn Gate.next(mut g: Gate, system: bool, hold_system: bool, hold_data: bool, name: str) -> Option<Waiting> {
+    if !g.started { return .None }
+    let taken: Option<Waiting> = .None
+    if !hold_system { taken = g.system.pop_front() }
+    if taken.is_none() && !system && !hold_data && !g.paused { taken = g.data.pop_front() }
+    let .Some(w) = taken else { return .None }
+    match w.frame.kind {
+        .FrameProcessorPause(v) if v.processor == .Some(name.clone()) => { g.paused = true }
+        .FrameProcessorPauseUrgent(v) if v.processor == .Some(name.clone()) => { g.paused = true }
+        .FrameProcessorResume(v) if v.processor == .Some(name.clone()) => { g.paused = false }
+        .FrameProcessorResumeUrgent(v) if v.processor == .Some(name.clone()) => { g.paused = false }
+        .Interruption(_) => { g.interrupt() }
+        .Cancel(_) => {
+            g.cancelled = true
+            g.system.clear()
+            g.data.clear()
+        }
+        _ => {}
+    }
+    .Some(move w)
+}
+
+/// Drop queued interruptible frames, keeping the rest in order.
+pub fn Gate.interrupt(mut g: Gate) {
+    let kept = std.VecDeque.new<Waiting>()
+    while g.data.pop_front() is .Some(w) {
+        if !w.frame.meta.interruptible { kept.push_back(move w) }
+    }
+    g.data = move kept
+    g.paused = false
+}
+
+/// A new frame with the same payload and an id of its own, as `dataclasses.replace` makes.
+priv fn copy_frame(frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> pipecat.Frame {
+    let copy = pipecat.Frame.new(frame.kind.clone())
+    copy.meta.id = ctx.next_id()
+    copy
+}
+
+/// Move frames to the edge each travels towards.
+priv fn leave(mut edges: pipecat.Edges, move frame: pipecat.Frame, dir: pipecat.Direction) {
+    match dir {
+        .Downstream => edges.down.push(move frame),
+        .Upstream => edges.up.push(move frame),
+    }
+}

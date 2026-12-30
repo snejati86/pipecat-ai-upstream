@@ -1,11 +1,14 @@
 /// A pipeline with its context: feed frames, advance time, collect what comes out.
 namespace pipecat
 
-pub struct Pipeline<S> { pub stage: S, priv ctx: Ctx, priv out: Edges }
+/// What an observer calls whatever feeds a pipeline and whatever collects from it.
+priv struct Ends { source: str, sink: str }
+
+pub struct Pipeline<S> { pub stage: S, priv ctx: Ctx, priv out: Edges, priv ends: Option<Ends> }
 
 pub fn Pipeline.new<S: Stage>(move stage: S) -> Pipeline<S> {
     let _ = stage.assign(1)
-    Pipeline<S> { stage: move stage, ctx: Ctx.new(), out: Edges {} }
+    Pipeline<S> { stage: move stage, ctx: Ctx.new(), out: Edges {}, ends: .None }
 }
 
 /// Record every push and process as a `FrameEvent`. Costs a frame clone for each.
@@ -13,23 +16,68 @@ pub fn Pipeline.observe<S: Stage>(mut p: Pipeline<S>, on: bool) { p.ctx.observe 
 
 pub fn Pipeline.take_events<S: Stage>(mut p: Pipeline<S>) -> Vec<FrameEvent> { std.mem.take(mut p.ctx.events) }
 
+/// Also record the hops into and out of the pipeline, as if processors named `source` and `sink`
+/// stood at its ends. Upstream's workers wrap their pipeline in a `PipelineSource` and `PipelineSink`.
+pub fn Pipeline.name_ends<S: Stage>(mut p: Pipeline<S>, move source: str, move sink: str) {
+    p.ends = .Some(Ends { source: move source, sink: move sink })
+}
+
+/// Give a frame its id ahead of `enqueue`, for a caller that keeps a copy.
+pub fn Pipeline.identify<S: Stage>(mut p: Pipeline<S>, mut frame: Frame) {
+    if frame.meta.id == 0 { frame.meta.id = p.ctx.next_id() }
+}
+
+/// Queue a frame at the edge `dir` starts from, without running anything.
+pub fn Pipeline.enqueue<S: Stage>(mut p: Pipeline<S>, move frame: Frame, dir: Direction) {
+    p.identify(mut frame)
+    if p.ends is .Some(ends) {
+        let from = match dir { .Downstream => ends.source.clone(), .Upstream => ends.sink.clone() }
+        note_process(mut p.ctx, from.clone(), frame, dir)
+        note_push(mut p.ctx, move from, p.stage.entry(dir), frame, dir)
+    }
+    p.stage.feed(move frame, dir)
+}
+
 /// Queue a frame at the edge `dir` starts from, and run until nothing is ready.
 pub fn Pipeline.send<S: Stage>(mut p: Pipeline<S>, move frame: Frame, dir: Direction) {
-    if frame.meta.id == 0 { frame.meta.id = p.ctx.next_id() }
-    p.stage.feed(move frame, dir)
+    p.enqueue(move frame, dir)
     p.settle()
 }
 
 /// Queue a new downstream frame, and run until nothing is ready.
 pub fn Pipeline.send_kind<S: Stage>(mut p: Pipeline<S>, move kind: FrameKind) { p.send(Frame.new(move kind), .Downstream) }
 
-/// Process queued frames, all system frames before any other, until nothing is ready.
-pub fn Pipeline.settle<S: Stage>(mut p: Pipeline<S>) {
-    while true {
-        while p.stage.step(true, mut p.ctx, mut p.out) {}
-        if !p.stage.step(false, mut p.ctx, mut p.out) { break }
+/// Collect the frames that left the pipeline.
+priv fn Pipeline.collect<S: Stage>(mut p: Pipeline<S>, move e: Edges) {
+    let Edges { up, down } = move e
+    for f in move down {
+        if p.ends is .Some(ends) {
+            let sink = ends.sink.clone()
+            note_push(mut p.ctx, p.stage.entry(.Upstream), sink.clone(), f, .Downstream)
+            note_process(mut p.ctx, move sink, f, .Downstream)
+        }
+        p.out.down.push(move f)
+    }
+    for f in move up {
+        if p.ends is .Some(ends) {
+            let source = ends.source.clone()
+            note_push(mut p.ctx, p.stage.entry(.Downstream), source.clone(), f, .Upstream)
+            note_process(mut p.ctx, move source, f, .Upstream)
+        }
+        p.out.up.push(move f)
     }
 }
+
+/// Process one queued frame, a system frame if any is ready. False when nothing was.
+pub fn Pipeline.step<S: Stage>(mut p: Pipeline<S>) -> bool {
+    let e = Edges {}
+    let ran = p.stage.step(true, mut p.ctx, mut e) || p.stage.step(false, mut p.ctx, mut e)
+    p.collect(move e)
+    ran
+}
+
+/// Process queued frames, all system frames before any other, until nothing is ready.
+pub fn Pipeline.settle<S: Stage>(mut p: Pipeline<S>) { while p.step() {} }
 
 pub fn Pipeline.now<S: Stage>(p: Pipeline<S>) -> u64 { p.ctx.now_ns }
 
@@ -41,14 +89,24 @@ pub fn Pipeline.advance<S: Stage>(mut p: Pipeline<S>, ns: u64) {
     let end = p.ctx.now_ns + ns
     while p.stage.deadline() is .Some(at) {
         if at > end { break }
-        p.jump(std.num.max(at, p.ctx.now_ns))
-        let _ = p.stage.tick(mut p.ctx, mut p.out)
+        p.run_timers(at)
         p.settle()
     }
     p.jump(end)
 }
 
-priv fn Pipeline.jump<S: Stage>(mut p: Pipeline<S>, to_ns: u64) {
+/// Move virtual time forward to `at_ns` and run the timers due by then, without settling.
+/// For a caller that keeps timers of its own; `at_ns` should not be past `Pipeline.deadline`'s next timer
+/// unless running it late is fine.
+pub fn Pipeline.run_timers<S: Stage>(mut p: Pipeline<S>, at_ns: u64) {
+    p.jump(std.num.max(at_ns, p.ctx.now_ns))
+    let e = Edges {}
+    let _ = p.stage.tick(mut p.ctx, mut e)
+    p.collect(move e)
+}
+
+/// Move both clocks forward to `to_ns` without running timers.
+pub fn Pipeline.jump<S: Stage>(mut p: Pipeline<S>, to_ns: u64) {
     let ms = to_ns / 1_000_000 - p.ctx.now_ns / 1_000_000
     p.ctx.wall_ms += ms
     p.ctx.now_ns = to_ns
@@ -58,8 +116,15 @@ pub fn Pipeline.deadline<S: Stage>(p: Pipeline<S>) -> Option<u64> { p.stage.dead
 
 /// Hand an I/O event to the node that issued the command, then settle.
 pub fn Pipeline.deliver<S: Stage>(mut p: Pipeline<S>, node: u64, move event: IoEvent) {
-    let _ = p.stage.deliver(node, move event, mut p.ctx, mut p.out)
+    p.accept(node, move event)
     p.settle()
+}
+
+/// Hand an I/O event to the node that issued the command, without settling.
+pub fn Pipeline.accept<S: Stage>(mut p: Pipeline<S>, node: u64, move event: IoEvent) {
+    let e = Edges {}
+    let _ = p.stage.deliver(node, move event, mut p.ctx, mut e)
+    p.collect(move e)
 }
 
 pub fn Pipeline.take_io<S: Stage>(mut p: Pipeline<S>) -> Vec<IoRequest> { p.ctx.take_io() }
