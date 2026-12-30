@@ -1,0 +1,818 @@
+/// The Live API: a model that listens and speaks at once, and leaves work to another model.
+/// Ports `services/openai/live/llm.py`.
+///
+/// The live model delegates. With `.Responses`, OpenAI runs the other model, whose function calls run here. With
+/// `.Client`, a backend of the application's does the work. A processor has no bus, so what upstream does with a
+/// `BackendLLMWorker` is data here: carry out what `take_backend_requests` returns, and tell what comes of it with
+/// `report_backend`.
+namespace pipecat.openai_realtime
+
+pub const DEFAULT_LIVE_MODEL: str = "gpt-live-1.1"
+/// A pause in a speaker's transcript that ends the turn, in seconds. The API has no events for turns.
+pub const TURN_GAP_SECS: f64 = 0.8
+/// How long ending waits for the provider to close the session.
+pub const SESSION_CLOSE_TIMEOUT_SECS: f64 = 10.0
+/// How long delegated work waits for the backend to attach.
+pub const BACKEND_ATTACH_TIMEOUT_SECS: f64 = 5.0
+
+/// Who does the work the live model delegates.
+pub enum LiveDelegation {
+    /// Nobody. The model is told so.
+    Declined,
+    /// A model at OpenAI. `settings` are those of the Responses API: `model`, which is required, `system_instruction`,
+    /// `max_completion_tokens`, `reasoning` and extra fields. Ports `ResponsesDelegation`.
+    Responses { settings: pipecat.llm.LLMSettings, service_tier: Option<str> = .None },
+    /// A backend, by name. Ports `ClientDelegation`.
+    Client { backend: str, timeout_secs: f64 = 120.0 },
+}
+
+/// Construction options that settings do not cover.
+pub struct LiveOptions {
+    pub name: str = "OpenAILiveLLMService",
+    pub base_url: str = "wss://api.openai.com/v1/live/sessions",
+    pub delegation: LiveDelegation = .Declined,
+    pub store: Option<bool> = .None,
+    pub safety_identifier: Option<str> = .None,
+    pub run_in_parallel: bool = true,
+    pub group_parallel_tools: bool = true,
+    pub function_call_timeout_secs: Option<f64> = .None,
+    /// Keep what `take_events` returns.
+    pub record_events: bool = false,
+}
+
+/// What the application does with its backend, in order. `session` tells one attachment from the next.
+@derive(Eq, Show) pub enum BackendRequest {
+    /// Attach to the backend, and report `.Attached`.
+    Attach { session: u64, backend: str },
+    /// Give the attached backend work.
+    Send { session: u64, request: str },
+    /// Leave the backend, and stop what it does.
+    Detach { session: u64 },
+}
+
+/// What comes of it.
+pub enum BackendEvent {
+    Attached,
+    /// The backend did not take the last request.
+    Refused { error: str },
+    Output { text: str, prefers_spoken: bool = true },
+    /// A phase of a call the backend made, as the `ExternalFunctionCall` frame that reports it.
+    ToolCall { frame: pipecat.FrameKind },
+    /// The backend has nothing left to do.
+    Idle,
+    Failed { error: str },
+    /// The backend went away. Work it has fails when its time is up.
+    Gone,
+}
+
+/// Upstream's event handlers.
+pub enum LiveEvent {
+    SessionStarted { session: std.json.Value },
+    DelegationCreated { delegation: std.json.Value },
+}
+
+/// Fragments of a speaker's transcript that make a turn.
+@derive(std.Default) priv struct Turn { open: bool = false, text: str = "", deadline: Option<u64> = .None }
+
+priv struct Current { id: str, answered: bool = false, deadline: u64 }
+
+/// The attachment to the backend.
+@derive(Copy) priv struct Attachment { id: u64, phase: AttachmentPhase = .Asked }
+@derive(Copy, Eq, Show) priv enum AttachmentPhase { Asked, Attached, Gone }
+
+/// Work for a backend that has yet to attach. `blocks` is whether the provider's events wait with it.
+priv struct Waiting { request: str, deadline: u64, blocks: bool }
+
+/// A delegated response that has made calls, or may.
+priv struct PendingResponse { call_ids: std.Set<str> = std.Set.new<str>(), had_calls: bool = false, finished: bool = false }
+
+/// `EndFrame`, which waits for the session to close.
+priv struct Ending { frame: pipecat.Frame, dir: pipecat.Direction, deadline: u64 }
+
+pub struct LiveLLMService<H> {
+    pub base: RealtimeBase<H>,
+    pub adapter: LiveAdapter = LiveAdapter {},
+    priv api_key: str,
+    priv options: LiveOptions,
+    priv context: Option<pipecat.LLMContext> = .None,
+    priv needs_config: bool = true,
+    /// Configure the session as soon as the connection is there.
+    priv config_on_open: bool = false,
+    priv started: bool = false,
+    /// The session started at some time since connecting: from then on an error leaves the service usable.
+    priv started_here: bool = false,
+    priv sent_tools: Option<str> = .None,
+    priv opening_instruction: Option<str> = .None,
+    priv user_audio: UserAudio = UserAudio {},
+    priv user: Turn = Turn {},
+    priv assistant: Turn = Turn {},
+    /// The last fragment was the user's. Of turns due together, the one that was heard from first ends first.
+    priv user_last: bool = false,
+    /// Calls the delegated model waits for, with the response each belongs to.
+    priv open_calls: Map<str, str> = Map.new<str, str>(),
+    priv pending: Map<str, PendingResponse> = Map.new<str, PendingResponse>(),
+    /// What was said since the last delegation, by role.
+    priv fragments: Vec<(str, str)> = [],
+    priv delegated_before: bool = false,
+    priv current: Option<Current> = .None,
+    priv queued: Vec<(str, str)> = [],
+    priv waiting: Option<Waiting> = .None,
+    /// Provider events that came while delegated work waited for the backend.
+    priv held: std.VecDeque<str> = std.VecDeque.new<str>(),
+    priv session: Option<Attachment> = .None,
+    priv requests: Vec<BackendRequest> = [],
+    priv reports: Vec<(u64, BackendEvent)> = [],
+    priv events: Vec<LiveEvent> = [],
+    priv outbox: Vec<std.json.Value> = [],
+    priv ending: Option<Ending> = .None,
+    priv reset_wanted: bool = false,
+}
+
+/// Why a service could not be made.
+@derive(Eq, Show) pub struct LiveError { pub message: str }
+
+/// `settings` are an `OpenAILiveLLMSettings` as JSON: `model`, `system_instruction`, `voice`, `speech_eagerness`.
+pub fn LiveLLMService.new<H: pipecat.llm.ToolHandler>(api_key: str, move handler: H, settings: std.json.Value, move options: LiveOptions) -> LiveLLMService<H> fails { LiveError } {
+    let initial = pipecat.llm.LLMSettings.from_json(pipecat.context.object_value([
+        ("model", .Str(DEFAULT_LIVE_MODEL)), ("system_instruction", .Null), ("voice", .Null), ("speech_eagerness", .Null), ("store", .Null),
+        ("temperature", .Null), ("max_tokens", .Null), ("top_p", .Null), ("top_k", .Null), ("frequency_penalty", .Null), ("presence_penalty", .Null),
+        ("seed", .Null), ("filter_incomplete_user_turns", .Bool(false)), ("user_turn_completion_config", .Null),
+    ]))
+    let changed = initial.apply_update(pipecat.llm.LLMSettings.from_json(settings))
+    if options.delegation is .Responses { settings: backend, .. } && backend.model().is_empty() { fail LiveError { message: "ResponsesDelegation.settings.model is required" } }
+    if initial.model().is_empty() { fail LiveError { message: "settings.model is required" } }
+    let service = pipecat.llm.ServiceOptions {
+        run_in_parallel: options.run_in_parallel, group_parallel_tools: options.group_parallel_tools,
+        function_call_timeout_secs: options.function_call_timeout_secs,
+    }
+    let s = LiveLLMService<H> { base: RealtimeBase.new(options.name, move handler, move initial, service), api_key: api_key.clone(), options: move options }
+    s.take_store(changed)
+    s.base.settings_changed()
+    s
+}
+
+/// Let the delegated model call `name`. As `RealtimeLLMService.register_function`.
+pub fn LiveLLMService.register_function<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.base.calls.register(.Some(name.clone()), options)?
+}
+
+pub fn LiveLLMService.register_catch_all<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.base.calls.register(.None, options)?
+}
+
+/// Report the result of a pending call, or its failure.
+pub fn LiveLLMService.resolve_call<H: pipecat.llm.ToolHandler>(
+    mut s: LiveLLMService<H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str>,
+) { s.base.calls.queue_report(id, value, properties, error) }
+
+/// Start over with a new session, from the last context the service was given: a context is a value, so what was added
+/// to it since is not in it. Ports `reset_conversation`.
+pub fn LiveLLMService.reset_conversation<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>) { s.reset_wanted = true }
+
+/// Send an event of the Live API, as `client_event` makes, when the pipeline next runs timers.
+pub fn LiveLLMService.send_client_event<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, event: std.json.Value) { s.outbox.push(event.clone()) }
+
+/// What to do with the backend, since the last time.
+pub fn LiveLLMService.take_backend_requests<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>) -> Vec<BackendRequest> { std.mem.take(mut s.requests) }
+
+/// Tell what the backend attached as `session` did. The service acts on it when the pipeline next runs timers.
+pub fn LiveLLMService.report_backend<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, session: u64, move event: BackendEvent) { s.reports.push((session, move event)) }
+
+/// The events since the last time, with `record_events` on.
+pub fn LiveLLMService.take_events<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>) -> Vec<LiveEvent> { std.mem.take(mut s.events) }
+
+/// What the application should know, for its log, since the last time.
+pub fn LiveLLMService.take_warnings<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>) -> Vec<str> {
+    let out = std.mem.take(mut s.base.warnings)
+    out.append_move(std.mem.take(mut s.adapter.base.warnings))
+    out
+}
+
+/// Take `store` from settings, which is deprecated.
+priv fn LiveLLMService.take_store<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, changed: Vec<str>) {
+    if !changed.contains("store") { return }
+    s.base.warnings.push("`OpenAILiveLLMService.Settings.store` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `OpenAILiveLLMService(store=...)` instead.")
+    s.options.store = if s.base.settings.get("store") is .Some(v) { v.as_bool() } else { .None }
+}
+
+// The session
+
+priv fn LiveLLMService.send<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, kind: str, move fields: Vec<(str, std.json.Value)>, mut ctx: pipecat.Ctx) {
+    s.base.send(client_event(kind, move fields, mut ctx), true, mut ctx)
+}
+
+priv fn LiveLLMService.params<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>) -> Option<LiveParams> {
+    let .Some(context) = s.context else { return .None }
+    s.adapter.base.builtin_tools = s.base.calls.cancel_tools()
+    .Some(s.adapter.params(context, s.base.system_instruction()))
+}
+
+/// The tools a session has, to tell when they change.
+priv fn tools_snapshot(p: LiveParams) -> str {
+    pipecat.context.json_dumps(pipecat.context.object_value([("tools", pipecat.context.list_value(p.tools)), ("tool_choice", p.tool_choice.clone())]), true)
+}
+
+/// Start the session with what the context holds. Ports `_send_session_config`.
+priv fn LiveLLMService.configure<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    let .Some(p) = s.params() else { return }
+    // An instruction at the end of the history is one to act on now.
+    s.opening_instruction = trailing_developer_text(p.input)
+    let input = p.input.clone()
+    if s.opening_instruction.is_some() { input = input.slice(0, input.len() - 1) }
+    let f = Fields {}
+    f.put("model", .Str(s.base.settings.model()))
+    f.text("instructions", p.instructions)
+    if s.base.settings.text("voice") is .Some(v) && !v.is_empty() {
+        f.put("audio", pipecat.context.object_value([("output", pipecat.context.object_value([("voice", .Str(v.to_owned()))]))]))
+    }
+    f.put("delegation", s.delegation_config(p))
+    if !input.is_empty() { f.put("input", pipecat.context.list_value(input)) }
+    if s.base.settings.text("speech_eagerness") is .Some(e) { f.put("speech_eagerness", .Str(e.to_owned())) }
+    f.flag("store", s.options.store)
+    f.text("safety_identifier", s.options.safety_identifier)
+    s.sent_tools = .Some(tools_snapshot(p))
+    s.needs_config = false
+    s.config_on_open = !s.base.link.is_open() && s.base.link.is_dialing()
+    if !s.config_on_open { s.send("session.start", [("session", f.done())], mut ctx) }
+}
+
+priv fn responses_config(responses: std.json.Value) -> std.json.Value {
+    pipecat.context.object_value([("type", .Str("responses")), ("responses", responses.clone())])
+}
+
+/// Ports `_delegation_config` and `_responses_delegation_config`.
+priv fn LiveLLMService.delegation_config<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, p: LiveParams) -> std.json.Value {
+    let .Responses { settings, service_tier } = s.options.delegation else { return pipecat.context.object_value([("type", .Str("client"))]) }
+    let f = Fields {}
+    f.put("model", .Str(settings.model()))
+    if settings.get("system_instruction") is .Some(i) { f.put("instructions", i.to_owned()) }
+    if settings.get("max_completion_tokens") is .Some(n) && n.as_i64().is_some() { f.put("max_output_tokens", n.to_owned()) }
+    if settings.get("reasoning") is .Some(r) && r.is_object() { f.put("reasoning", r.to_owned()) }
+    f.text("service_tier", service_tier)
+    let unsupported: Vec<str> = []
+    for name in ["temperature", "top_p", "frequency_penalty", "presence_penalty", "seed", "top_k", "max_tokens", "user_turn_completion_config"] {
+        if settings.get(name) is .Some(v) && !v.is_null() { unsupported.push("'$name'") }
+    }
+    if settings.get("filter_incomplete_user_turns") is .Some(.Bool(on)) && on { unsupported.push("'filter_incomplete_user_turns'") }
+    let responses = f.done()
+    for (name, value) in settings.extra() {
+        if name != "max_completion_tokens" && name != "reasoning" { responses = pipecat.context.with_field(responses, name, value) }
+    }
+    if !p.tools.is_empty() { responses = pipecat.context.with_field(responses, "tools", pipecat.context.list_value(p.tools)) }
+    if !p.tool_choice.is_null() { responses = pipecat.context.with_field(responses, "tool_choice", p.tool_choice) }
+    if !unsupported.is_empty() {
+        s.base.warnings.push("Dropping Responses settings the OpenAI Live API doesn't accept for a delegated model: [${std.text.join(unsupported, ", ")}]")
+    }
+    responses_config(responses)
+}
+
+/// Tell the delegated model's tools if they changed since the session has them. Ports `_maybe_send_tools_update`.
+priv fn LiveLLMService.update_tools<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    if !s.started || !(s.options.delegation is .Responses { .. }) { return }
+    let .Some(p) = s.params() else { return }
+    let snapshot = tools_snapshot(p)
+    if s.sent_tools is .Some(sent) && sent == snapshot { return }
+    s.sent_tools = .Some(move snapshot)
+    let f = Fields {}
+    f.put("tools", pipecat.context.list_value(p.tools))
+    f.put("tool_choice", p.tool_choice.clone())
+    s.send("session.update", [("session", pipecat.context.object_value([("delegation", responses_config(f.done()))]))], mut ctx)
+}
+
+priv fn LiveLLMService.connect<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.attach_backend(mut ctx)
+    if !s.base.link.is_down() { return }
+    s.base.link.dial(RealtimeEndpoint { url: s.options.base_url.clone(), headers: [pipecat.Header { name: "Authorization", value: "Bearer ${s.api_key}" }] }, mut ctx)
+}
+
+priv fn LiveLLMService.disconnect<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.started = false
+    s.started_here = false
+    s.config_on_open = false
+    s.base.out.stop_clocks(mut ctx)
+    s.base.link.close(mut ctx)
+    s.queued = []
+    s.current = .None
+    s.waiting = .None
+    s.held = std.VecDeque.new<str>()
+    s.detach_backend()
+    s.fragments = []
+    s.delegated_before = false
+    s.sent_tools = .None
+    s.open_calls = Map.new<str, str>()
+    s.pending = Map.new<str, PendingResponse>()
+}
+
+/// Append context to the conversation. The model says `spoken` text in its own words, and keeps other text in mind.
+/// Ports `_send_context_append`.
+priv fn LiveLLMService.append_context<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, delegation: Option<str>, text: str, spoken: bool, mut ctx: pipecat.Ctx) {
+    let kind = if spoken { "session.commentary.append" } else { "session.thinking.append" }
+    for chunk in chunk_text(text, MAX_CONTEXT_APPEND_TOKENS) {
+        // The API wants the id even when it is null.
+        let id: std.json.Value = if delegation is .Some(d) { .Str(d.clone()) } else { .Null }
+        s.send(kind, [("delegation_id", id), ("content", .Str(chunk.clone()))], mut ctx)
+    }
+}
+
+// Turns
+
+priv fn LiveLLMService.on_fragment<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, event: std.json.Value, by_user: bool, mut ctx: pipecat.Ctx) {
+    let delta = text_of(event, "delta")
+    if delta.is_empty() { return }
+    s.remember(if by_user { "user" } else { "assistant" }, delta)
+    let turn = if by_user { std.mem.take(mut s.user) } else { std.mem.take(mut s.assistant) }
+    if !turn.open {
+        turn.open = true
+        if by_user { s.base.out.broadcast(.ProposedUserStartedSpeaking(pipecat.ProposedUserStartedSpeakingFrame {}), mut ctx) }
+        else {
+            s.base.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx)
+            s.base.out.down(.TTSStarted(pipecat.TTSStartedFrame {}), mut ctx)
+        }
+    }
+    turn.text = "${turn.text}$delta"
+    s.user_last = by_user
+    turn.deadline = .Some(ctx.now() + pipecat.stt.nanos(TURN_GAP_SECS))
+    if by_user {
+        if !pipecat.context.python_strip(turn.text).is_empty() {
+            s.base.out.push(pipecat.Frame.new(.InterimTranscription(pipecat.InterimTranscriptionFrame {
+                text: turn.text.clone(), timestamp: pipecat.stt.iso_time(ctx), result: event.clone(),
+            })), .Upstream, mut ctx)
+        }
+        s.user = move turn
+    } else {
+        s.base.push_spoken(delta, .None, mut ctx)
+        s.assistant = move turn
+    }
+}
+
+priv fn LiveLLMService.end_user_turn<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    let turn = std.mem.take(mut s.user)
+    if !turn.open { return }
+    if !pipecat.context.python_strip(turn.text).is_empty() {
+        s.base.out.push(pipecat.Frame.new(.Transcription(pipecat.TranscriptionFrame { text: turn.text.clone(), timestamp: pipecat.stt.iso_time(ctx) })), .Upstream, mut ctx)
+    }
+    s.base.out.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {}), mut ctx)
+}
+
+priv fn LiveLLMService.end_assistant_turn<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    let turn = std.mem.take(mut s.assistant)
+    if !turn.open { return }
+    s.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx)
+    s.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+}
+
+priv fn LiveLLMService.end_due_turns<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    let user = s.user.deadline is .Some(t) && t <= ctx.now()
+    let assistant = s.assistant.deadline is .Some(t) && t <= ctx.now()
+    let assistant_first = assistant && s.assistant.deadline is .Some(a) && s.user.deadline is .Some(u) && (a < u || (a == u && s.user_last))
+    if assistant_first { s.end_assistant_turn(mut ctx) }
+    if user { s.end_user_turn(mut ctx) }
+    if assistant { s.end_assistant_turn(mut ctx) }
+}
+
+/// Keep what was said, for the backend.
+priv fn LiveLLMService.remember<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, role: str, delta: str) {
+    if !(s.options.delegation is .Client { .. }) { return }
+    let n = s.fragments.len()
+    if n > 0 && s.fragments[n - 1].0 == role {
+        s.fragments[n - 1].1 = "${s.fragments[n - 1].1}$delta"
+        return
+    }
+    let text = pipecat.context.python_strip(delta)
+    if text.is_empty() { return }
+    // Only the space before it goes.
+    let from = std.text.find(delta, text) ?? 0
+    s.fragments.push((role.clone(), delta[from..].clone()))
+}
+
+// Delegated work
+
+/// What was said since the last delegation, for a backend to act on. Ports `_render_transcript_request`.
+pub fn transcript_request(conversation: Vec<(str, str)>, first: bool) -> str {
+    let lines: Vec<str> = []
+    if !conversation.is_empty() {
+        lines.push(if first { "Voice conversation so far:" } else { "Voice conversation since the previous delegation:" })
+        for (role, text) in conversation { lines.push("${role.upper()}: $text") }
+        lines.push("")
+    }
+    lines.push("Act on the user's most recent request in the conversation above. If it asks for something, tell the user the result as soon as you have it, before going on with other work, in a message that begins with >>. If it only stops or changes work already under way, tell them nothing: the assistant already has.")
+    std.text.join(lines, "\n")
+}
+
+priv fn LiveLLMService.on_client_delegation<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, id: str, mut ctx: pipecat.Ctx) {
+    if !(s.options.delegation is .Client { .. }) {
+        s.base.warn("was delegated work but no backend is configured to handle client delegations; declining")
+        s.append_context(.Some(id.clone()), "No backend is available to handle delegated work in this session.", true, mut ctx)
+        return
+    }
+    let said: Vec<(str, str)> = []
+    for (role, text) in std.mem.take(mut s.fragments) {
+        let clean = pipecat.context.python_strip(text)
+        if !clean.is_empty() { said.push((role.clone(), move clean)) }
+    }
+    let request = transcript_request(said, !s.delegated_before)
+    s.delegated_before = true
+    if s.current.is_none() { s.start_delegation(id, request, true, mut ctx) } else { s.queued.push((id.clone(), move request)) }
+}
+
+priv fn LiveLLMService.start_delegation<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, id: str, request: str, blocks: bool, mut ctx: pipecat.Ctx) {
+    let timeout = if s.options.delegation is .Client { timeout_secs, .. } { timeout_secs } else { 0.0 }
+    s.current = .Some(Current { id: id.clone(), deadline: std.u64.saturating_add(ctx.now(), pipecat.stt.nanos(timeout)) })
+    if s.session is .Some(a) && a.phase == .Attached {
+        s.requests.push(.Send { session: a.id, request: request.clone() })
+    } else {
+        s.waiting = .Some(Waiting { request: request.clone(), deadline: ctx.now() + pipecat.stt.nanos(BACKEND_ATTACH_TIMEOUT_SECS), blocks })
+    }
+}
+
+/// Go on with the next delegation.
+priv fn LiveLLMService.finish_delegation<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, blocks: bool, mut ctx: pipecat.Ctx) {
+    s.current = .None
+    s.waiting = .None
+    let .Ok((id, request)) = try s.queued.remove(0) else { return }
+    s.start_delegation(id, request, blocks, mut ctx)
+}
+
+/// Tell the model, which waits for an answer, and the application that the current work failed.
+priv fn LiveLLMService.fail_delegation<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, why: str, blocks: bool, mut ctx: pipecat.Ctx) {
+    let .Some(current) = s.current else { return }
+    let id = current.id.clone()
+    s.append_context(.Some(id.clone()), "The delegated work could not be completed.", true, mut ctx)
+    s.base.fail("Delegation $id failed: $why", .Unknown, false, mut ctx)
+    s.finish_delegation(blocks, mut ctx)
+}
+
+priv fn LiveLLMService.attach_backend<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    let .Client { backend, .. } = s.options.delegation else { return }
+    if s.session.is_some() { return }
+    let session = ctx.next_id()
+    s.session = .Some(Attachment { id: session })
+    s.requests.push(.Attach { session, backend: backend.clone() })
+}
+
+priv fn LiveLLMService.detach_backend<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>) {
+    let .Some(a) = s.session.take() else { return }
+    if a.phase != .Gone { s.requests.push(.Detach { session: a.id }) }
+}
+
+priv fn LiveLLMService.on_backend<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, move event: BackendEvent, mut ctx: pipecat.Ctx) {
+    match move event {
+        .Attached => {
+            let .Some(a) = s.session else { return }
+            let session = a.id
+            s.session = .Some(Attachment { id: session, phase: .Attached })
+            if s.waiting.take() is .Some(w) { s.requests.push(.Send { session, request: w.request.clone() }) }
+        },
+        .Refused { error } => s.fail_delegation(error, true, mut ctx),
+        .Failed { error } => s.fail_delegation(error, false, mut ctx),
+        .ToolCall { frame } => s.base.out.down(move frame, mut ctx),
+        .Output { text, prefers_spoken } => {
+            if text.is_empty() { return }
+            let id: Option<str> = .None
+            if s.current.take() is .Some(c) {
+                id = .Some(c.id.clone())
+                if prefers_spoken { c.answered = true }
+                s.current = .Some(move c)
+            }
+            s.append_context(id, text, prefers_spoken, mut ctx)
+        },
+        .Idle => {
+            let .Some(c) = s.current else { return }
+            let (id, answered) = (c.id.clone(), c.answered)
+            if !answered { s.append_context(.Some(id), "The delegated work finished without an answer.", true, mut ctx) }
+            s.finish_delegation(false, mut ctx)
+        },
+        .Gone => {
+            s.base.warn("lost its backend")
+            if s.session is .Some(a) { s.session = .Some(Attachment { id: a.id, phase: .Gone }) }
+        },
+    }
+}
+
+/// Give up on work whose time is over, and leave the backend, so that it stops.
+priv fn LiveLLMService.expire_delegation<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    if s.current is .Some(c) && c.deadline <= ctx.now() {
+        let id = c.id.clone()
+        s.base.warn("abandons delegation $id, which timed out")
+        s.detach_backend()
+        s.attach_backend(mut ctx)
+        s.append_context(.Some(move id), "The delegated work could not be completed.", true, mut ctx)
+        s.finish_delegation(false, mut ctx)
+    } else if s.waiting is .Some(w) && w.deadline <= ctx.now() {
+        let blocks = w.blocks
+        s.fail_delegation("", blocks, mut ctx)
+    }
+}
+
+// The delegated model's responses and calls
+
+priv fn correlation_key(event: std.json.Value) -> str {
+    let id = text_of(event, "delegation_id")
+    if id.is_empty() { "uncorrelated" } else { move id }
+}
+
+priv fn LiveLLMService.track_response<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, event: std.json.Value) -> str {
+    let key = correlation_key(event)
+    if !s.pending.contains(key) { s.pending.insert(key.clone(), PendingResponse {}) }
+    key
+}
+
+priv fn LiveLLMService.on_response<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, event: std.json.Value, mut ctx: pipecat.Ctx) {
+    let inner = event.get("event") ?? .Null
+    let kind = text_of(inner, "type")
+    match kind {
+        "response.created" => { let _ = s.track_response(event) },
+        "response.output_item.done" => s.on_response_call(event, inner.get("item") ?? .Null, mut ctx),
+        "response.completed" | "response.incomplete" | "response.failed" => {
+            let response = inner.get("response") ?? .Null
+            if kind == "response.completed" { s.report_backend_usage(response, mut ctx) }
+            else {
+                let error = first_true([field_or_null(response, "error"), field_or_null(response, "incomplete_details")])
+                let why = first_true([field_or_null(error, "message"), field_or_null(error, "reason"), response.get("status") ?? .Str("unknown")])
+                s.base.fail("Delegated response ${kind[9..]}: ${pipecat.context.python_str(why)}", .Unknown, false, mut ctx)
+            }
+            let key = correlation_key(event)
+            let .Some(p) = s.pending.remove(key) else { return }
+            p.finished = true
+            s.pending.insert(key.clone(), move p)
+            s.continue_response(key, mut ctx)
+        },
+        _ => {},
+    }
+}
+
+priv fn field_or_null(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+/// The first value Python takes for true, or else the last.
+priv fn first_true(values: [std.json.Value]) -> std.json.Value {
+    for i in 0..values.len() { if i + 1 == values.len() || pipecat.stt.is_truthy(values[i]) { return values[i].clone() } }
+    .Null
+}
+
+priv fn LiveLLMService.on_response_call<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, event: std.json.Value, item: std.json.Value, mut ctx: pipecat.Ctx) {
+    if text_of(item, "type") != "function_call" || text_of(item, "status") != "completed" { return }
+    let id = text_of(item, "call_id")
+    let name = text_of(item, "name")
+    if id.is_empty() || name.is_empty() { return s.base.warn("ignores a function call item without call_id or name") }
+    if s.open_calls.contains(id) { return s.base.warn("ignores function call $id, which is already in progress") }
+    let given = text_of(item, "arguments")
+    let arguments = std.json.Value.parse(if given.is_empty() { "{}" } else { given }) catch {
+        std.json.Bad { .. } => return s.base.fail("Invalid arguments for function call $name: they are not JSON", .Unknown, false, mut ctx),
+    }
+    let key = s.track_response(event)
+    if s.pending.remove(key) is .Some(p) {
+        let _ = p.call_ids.insert(id.clone())
+        p.had_calls = true
+        s.pending.insert(key.clone(), move p)
+    }
+    s.open_calls.insert(id.clone(), move key)
+    if s.context is .Some(c) { s.base.context = c.clone() }
+    s.base.calls.request([pipecat.FunctionCall { function_name: move name, tool_call_id: move id, arguments: move arguments }], mut s.base.out, mut ctx)
+}
+
+/// Have the delegated model go on once every call it made has its output. Ports `_maybe_continue_response`.
+priv fn LiveLLMService.continue_response<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, key: str, mut ctx: pipecat.Ctx) {
+    let .Some(p) = s.pending.remove(key) else { return }
+    if !p.finished || !p.had_calls || !p.call_ids.is_empty() {
+        s.pending.insert(key.clone(), move p)
+        return
+    }
+    s.send("response.create", [], mut ctx)
+}
+
+priv fn LiveLLMService.send_output<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, id: str, output: str, mut ctx: pipecat.Ctx) {
+    let .Some(key) = s.open_calls.remove(id) else { return }
+    let item = pipecat.context.object_value([("type", .Str("function_call_output")), ("call_id", .Str(id.clone())), ("output", .Str(output.clone()))])
+    s.send("response.item.create", [("item", item)], mut ctx)
+    if s.pending.remove(key) is .Some(p) {
+        let _ = p.call_ids.remove(id)
+        s.pending.insert(key.clone(), move p)
+    }
+    s.continue_response(key, mut ctx)
+}
+
+/// Start the calls that may run, and tell the delegated model what became of calls. Ports `_handle_function_call_result`
+/// and `_handle_function_call_cancel`.
+priv fn LiveLLMService.settle_calls<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, from: u64, mut ctx: pipecat.Ctx) {
+    s.base.start_calls(mut ctx)
+    for kind in call_frames_since(from, ctx) {
+        match kind {
+            .FunctionCallResult(f) => if s.open_calls.contains(f.tool_call_id) {
+                if f.properties is .Some(p) && !p.is_final {
+                    s.base.warn("drops an intermediate result of ${f.function_name}:${f.tool_call_id}: the Live API accepts one output per function call")
+                } else {
+                    s.send_output(f.tool_call_id, if f.result.is_null() { "COMPLETED" } else { pipecat.context.json_dumps(f.result, false) }, mut ctx)
+                }
+            },
+            .FunctionCallCancel(f) => s.send_output(f.tool_call_id, "{\"error\": \"The function call was cancelled before it produced a result.\"}", mut ctx),
+            _ => {},
+        }
+    }
+}
+
+/// The tokens of the delegated model. What the live model uses is counted in seconds, which upstream only logs.
+priv fn LiveLLMService.report_backend_usage<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, response: std.json.Value, mut ctx: pipecat.Ctx) {
+    let .Some(usage) = at_path(response, ["usage"]) else { return }
+    let total = whole_at(usage, ["total_tokens"])
+    if total == 0 { return }
+    s.base.out.report_usage(.Some(pipecat.TokenUsage {
+        prompt_tokens: whole_at(usage, ["input_tokens"]), completion_tokens: whole_at(usage, ["output_tokens"]), total_tokens: total,
+        cache_read_input_tokens: .Some(whole_at(usage, ["input_tokens_details", "cached_tokens"])),
+        reasoning_tokens: .Some(whole_at(usage, ["output_tokens_details", "reasoning_tokens"])),
+    }), mut ctx)
+}
+
+priv fn whole_at(v: std.json.Value, path: [str]) -> u64 { if at_path(v, path) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
+
+// The provider's events
+
+priv fn LiveLLMService.note<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, move event: LiveEvent) { if s.options.record_events { s.events.push(move event) } }
+
+priv fn LiveLLMService.on_message<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, text: str, mut ctx: pipecat.Ctx) {
+    let event: std.json.Value = std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+    let .Some(kind) = pipecat.context.str_field(event, "type") else { return s.base.warn("ignores an unparseable server event") }
+    if !is_live_event(event) { return s.base.warn("ignores a malformed $kind event") }
+    match kind {
+        "session.started" => {
+            s.started = true
+            s.started_here = true
+            s.update_tools(mut ctx)
+            s.note(.SessionStarted { session: event.get("session") ?? .Null })
+            if s.opening_instruction.take() is .Some(i) { s.append_context(.None, i, true, mut ctx) }
+        },
+        "session.output_audio.delta" => {
+            let .Some(audio) = pipecat.context.base64_decode_loose(text_of(event, "delta")) else { return s.base.warn("ignores audio that is not base64") }
+            s.base.out.down(.SpeechOutputAudioRaw(pipecat.SpeechOutputAudioRawFrame { audio: move audio, sample_rate: OPENAI_SAMPLE_RATE, num_channels: 1 }), mut ctx)
+        },
+        "session.input_transcript.delta" => s.on_fragment(event, true, mut ctx),
+        "session.output_transcript.delta" => s.on_fragment(event, false, mut ctx),
+        "session.delegation.created" => {
+            let delegation = event.get("delegation") ?? .Null
+            let (id, target) = (text_of(delegation, "id"), text_of(delegation, "target"))
+            s.note(.DelegationCreated { delegation: move delegation })
+            if target == "client" { s.on_client_delegation(id, mut ctx) }
+        },
+        "response.event" => s.on_response(event, mut ctx),
+        "session.closed" => s.started = false,
+        "error" => {
+            let error = event.get("error") ?? .Null
+            let kind = first_true([field_or_null(error, "type"), .Str("error")])
+            let code = first_true([field_or_null(error, "code"), .Str("unknown")])
+            let details = "${pipecat.context.python_str(kind)}/${pipecat.context.python_str(code)}: ${pipecat.context.python_str(field_or_null(error, "message"))}"
+            if !text_of(error, "param").is_empty() { details = "$details (param: ${text_of(error, "param")})" }
+            if s.started_here { s.base.fail(details, .Unknown, false, mut ctx) } else { s.base.fail("Session startup failed: $details", .Unknown, true, mut ctx) }
+        },
+        _ => {},
+    }
+}
+
+/// Handle the events that waited while the backend attached.
+priv fn LiveLLMService.catch_up<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    while !s.is_blocked() {
+        let .Some(text) = s.held.pop_front() else { return }
+        s.on_message(text, mut ctx)
+    }
+}
+
+priv fn LiveLLMService.is_blocked<H: pipecat.llm.ToolHandler>(s: LiveLLMService<H>) -> bool { s.waiting is .Some(w) && w.blocks }
+
+// The processor
+
+priv fn LiveLLMService.metadata<H: pipecat.llm.ToolHandler>(s: LiveLLMService<H>) -> pipecat.LLMServiceMetadataFrame {
+    // The live model handles being interrupted by itself.
+    pipecat.LLMServiceMetadataFrame { service_name: s.base.name.clone(), kind: .Some("cascade"), user_turn_strategies: .Some(.External { enable_interruptions: false }) }
+}
+
+/// The session closed, or took too long to: let `EndFrame` go.
+priv fn LiveLLMService.end<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+    let .Some(Ending { frame, dir, .. }) = s.ending.take() else { return }
+    s.disconnect(mut ctx)
+    s.base.out.push(move frame, dir, mut ctx)
+    ctx.release_frames()
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for LiveLLMService<H> {
+    fn name(s: LiveLLMService<H>) -> str { s.base.name.clone() }
+
+    fn setup(mut s: LiveLLMService<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.base.set_up(setup, mut ctx)
+        s.connect(mut ctx)
+    }
+
+    fn process(mut s: LiveLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let from = pushed_count(ctx)
+        if s.base.begin(frame, mut ctx) == .Consumed { return s.settle_calls(from, mut ctx) }
+        match frame.kind {
+            .LLMUpdateSettings(f) => if s.base.delta_of(f) is .Some(delta) {
+                let changed = s.base.settings.apply_update(pipecat.llm.LLMSettings.from_json(delta))
+                if !changed.is_empty() { s.base.settings_changed() }
+                s.take_store(changed)
+                s.base.warn_unhandled(move changed)
+            },
+            .LLMContext(f) => {
+                s.context = .Some(f.context.clone())
+                if s.needs_config { s.configure(mut ctx) }
+            },
+            .InputAudioRaw(f) => s.hear(f.audio, f.sample_rate, mut ctx),
+            .UserAudioRaw(f) => s.hear(f.audio, f.sample_rate, mut ctx),
+            .LLMSetTools(f) => if s.context.take() is .Some(c) {
+                c.tools = f.tools.clone()
+                c.custom_tools = f.custom_tools.clone()
+                s.context = .Some(move c)
+                s.update_tools(mut ctx)
+            },
+            .End(_) => {
+                s.end_user_turn(mut ctx)
+                s.end_assistant_turn(mut ctx)
+                if s.base.link.is_open() && s.started {
+                    s.send("session.close", [], mut ctx)
+                    ctx.hold_frames()
+                    s.ending = .Some(Ending { frame: move frame, dir, deadline: ctx.now() + pipecat.stt.nanos(SESSION_CLOSE_TIMEOUT_SECS) })
+                    return s.settle_calls(from, mut ctx)
+                }
+                s.disconnect(mut ctx)
+            },
+            .Cancel(_) => {
+                if s.ending.take().is_some() { ctx.release_frames() }
+                s.disconnect(mut ctx)
+            },
+            _ => {},
+        }
+        if s.base.finish(move frame, dir, s.metadata(), mut ctx) == .Connect { s.connect(mut ctx) }
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn on_io(mut s: LiveLLMService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let .Some(what) = s.base.link.on_io(move event) else { return }
+        let from = pushed_count(ctx)
+        match move what {
+            .Opened => {
+                s.base.connected(mut ctx)
+                if s.config_on_open { s.configure(mut ctx) }
+            },
+            .Refused { message, category } => {
+                s.base.fail("Error connecting: $message", category, true, mut ctx)
+                s.config_on_open = false
+                s.base.connected(mut ctx)
+            },
+            .Text { text } => if s.is_blocked() { s.held.push_back(move text) } else { s.on_message(text, mut ctx) },
+            .Binary { data } => {
+                // A message that is not text is no JSON either.
+                let text = std.text.from_utf8(data) catch { std.Malformed { .. } => "" }
+                if s.is_blocked() { s.held.push_back(move text) } else { s.on_message(text, mut ctx) }
+            },
+            .Lost { message, clean } => {
+                if !clean { s.base.fail("Connection closed: $message", .Unknown, true, mut ctx) }
+                // Nobody is left to close the session.
+                if s.ending.is_some() { s.end(mut ctx) }
+            },
+        }
+        if s.ending.is_some() && !s.started { s.end(mut ctx) }
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn on_timer(mut s: LiveLLMService<H>, mut ctx: pipecat.Ctx) {
+        let from = pushed_count(ctx)
+        if std.mem.replace(mut s.reset_wanted, false) && !s.base.stopped {
+            s.end_user_turn(mut ctx)
+            s.end_assistant_turn(mut ctx)
+            s.disconnect(mut ctx)
+            s.needs_config = true
+            s.connect(mut ctx)
+            if s.context.is_some() { s.configure(mut ctx) }
+        }
+        for e in move std.mem.take(mut s.outbox) { s.base.send(e, true, mut ctx) }
+        for (session, event) in move std.mem.take(mut s.reports) {
+            // An attachment that was left, or a backend that went, has nothing more to say.
+            if s.session is .Some(a) && a.id == session && a.phase != .Gone { s.on_backend(move event, mut ctx) }
+        }
+        s.end_due_turns(mut ctx)
+        s.expire_delegation(mut ctx)
+        s.catch_up(mut ctx)
+        if s.ending is .Some(e) && (e.deadline <= ctx.now() || !s.started) {
+            if s.started { s.base.warn("timed out waiting for session.closed") }
+            s.end(mut ctx)
+        }
+        s.base.tick(mut ctx)
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn deadline(s: LiveLLMService<H>) -> Option<u64> {
+        if s.reset_wanted || !s.outbox.is_empty() || !s.reports.is_empty() { return .Some(0) }
+        let out = s.base.calls.deadline()
+        for t in [
+            s.user.deadline, s.assistant.deadline, if s.current is .Some(c) { .Some(c.deadline) } else { .None },
+            if s.waiting is .Some(w) { .Some(w.deadline) } else { .None }, if s.ending is .Some(e) { .Some(e.deadline) } else { .None },
+        ] {
+            if t is .Some(x) && !(out is .Some(o) && o <= x) { out = .Some(x) }
+        }
+        out
+    }
+}
+
+/// Send the user's audio. Before the session starts there is nobody to hear it.
+priv fn LiveLLMService.hear<H: pipecat.llm.ToolHandler>(mut s: LiveLLMService<H>, audio: Vec<u8>, rate: u64, mut ctx: pipecat.Ctx) {
+    if !s.started { return }
+    let pcm = s.user_audio.take(audio, rate, OPENAI_SAMPLE_RATE)
+    if !pcm.is_empty() { s.send("session.input_audio.append", [("audio", encode_audio(pcm))], mut ctx) }
+}

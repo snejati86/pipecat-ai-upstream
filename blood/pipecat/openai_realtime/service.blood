@@ -1,0 +1,789 @@
+/// The realtime service for providers that speak OpenAI's Realtime protocol.
+/// Ports `services/openai/realtime/llm.py`.
+namespace pipecat.openai_realtime
+
+pub const DEFAULT_REALTIME_MODEL: str = "gpt-realtime-2.1"
+/// How much recent audio to send again after an interruption clears the provider's buffer.
+pub const DEFAULT_PREROLL_SECS: f64 = 0.5
+/// Added to the VAD's `start_secs` when the length follows it.
+pub const PREROLL_MARGIN_SECS: f64 = 0.3
+
+/// Construction options that settings do not cover.
+pub struct RealtimeOptions {
+    /// The dialect's label for `.None`.
+    pub name: Option<str> = .None,
+    pub start_audio_paused: bool = false,
+    pub start_video_paused: bool = false,
+    /// `auto`, `low` or `high`.
+    pub video_frame_detail: str = "auto",
+    /// How much recent audio to replay after an interruption when the pipeline decides the turns. By default it
+    /// follows the VAD's `start_secs`. Set it when something else than a VAD starts turns.
+    pub user_audio_preroll_secs: Option<f64> = .None,
+    pub run_in_parallel: bool = true,
+    pub group_parallel_tools: bool = true,
+    pub function_call_timeout_secs: Option<f64> = .None,
+    /// Keep what `take_events` returns.
+    pub record_events: bool = false,
+}
+
+/// Upstream's event handlers, and the answers to `retrieve_item`.
+pub enum RealtimeEvent {
+    ItemCreated { id: str, item: std.json.Value },
+    /// `item` is null when only its transcript came.
+    ItemUpdated { id: str, item: std.json.Value },
+    ItemRetrieved { id: str, item: std.json.Value },
+    /// `retrieve_item` found nothing.
+    ItemMissing { id: str, message: str },
+}
+
+/// The audio of the answer that is playing.
+priv struct CurrentAudio { item_id: str, content_index: u64, start_ms: u64, size: u64 = 0 }
+
+/// The service without its context sync, whose target it is.
+pub struct RealtimeCore<D, H> {
+    pub dialect: D,
+    pub base: RealtimeBase<H>,
+    pub adapter: RealtimeAdapter = RealtimeAdapter {},
+    priv options: RealtimeOptions,
+    /// The session's own tools, for a context that has none.
+    priv tools: pipecat.context.ToolsSchema = pipecat.context.ToolsSchema {},
+    priv user_audio: UserAudio = UserAudio {},
+    priv audio_paused: bool,
+    priv video_paused: bool,
+    priv events: Vec<RealtimeEvent> = [],
+    /// The provider's conversation does not hold the context yet.
+    priv needs_setup: bool = true,
+    /// The provider has taken our session.
+    priv ready: bool = false,
+    priv run_when_ready: bool = false,
+    /// An error ended the session, and the service listens no more.
+    priv deaf: bool = false,
+    priv responding: bool = false,
+    priv audio: Option<CurrentAudio> = .None,
+    priv preroll: Vec<u8> = [],
+    priv preroll_secs: f64 = DEFAULT_PREROLL_SECS,
+    /// Items of ours that the provider has yet to confirm.
+    priv added: std.Set<str> = std.Set.new<str>(),
+    /// Calls whose arguments are still coming, by id: their names.
+    priv pending_calls: Map<str, str> = Map.new<str, str>(),
+    /// Calls the provider waits for the result of.
+    priv open_calls: std.Set<str> = std.Set.new<str>(),
+    priv response_owed: bool = false,
+    priv response_active: bool = false,
+    priv last_video_ms: Option<u64> = .None,
+    priv retrieving: Vec<str> = [],
+    /// Events from the application, to send when timers next run.
+    priv outbox: Vec<std.json.Value> = [],
+    priv reset_wanted: bool = false,
+    priv warned_no_turn_frames: bool = false,
+    /// The pipeline's rates, once known.
+    priv rates: Option<(u64, u64)> = .None,
+}
+
+/// A speech-to-speech service. `D` is the provider and `H` holds the application's functions.
+pub struct RealtimeLLMService<D, H> { pub core: RealtimeCore<D, H>, pub sync: ContextSync }
+
+/// The settings of a realtime service: `model`, `system_instruction` and `session_properties`, which is
+/// `SessionProperties.to_json()`. Other fields of a session may be given directly too. Ports `from_mapping`.
+pub fn realtime_settings<D: RealtimeDialect>(dialect: D, v: std.json.Value) -> pipecat.llm.LLMSettings {
+    let top = std.json.object()
+    let session: Vec<(str, std.json.Value)> = []
+    let whole: Option<std.json.Value> = .None
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "session_properties" { whole = .Some(values[i].clone()) }
+            else if is_session_field(keys[i]) { session.push((keys[i].clone(), values[i].clone())) }
+            else { top.push(if keys[i] == "model_name" { "model" } else { keys[i] }, values[i]) }
+        }
+    }
+    // Fields given directly win over the whole.
+    if !session.is_empty() {
+        top.push("session_properties", dialect.normalize(pipecat.context.object_value(move session)))
+    } else if whole is .Some(w) && !w.is_null() {
+        top.push("session_properties", dialect.normalize(w))
+    }
+    pipecat.llm.LLMSettings.from_json(top.finish())
+}
+
+priv fn is_session_field(name: str) -> bool {
+    if name == "model" { return false }
+    for f in SESSION_FIELDS { if f == name { return true } }
+    false
+}
+
+/// A service speaking `dialect`. `settings` are as in `realtime_settings`, on top of the default model.
+pub fn RealtimeLLMService.new<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(move dialect: D, move handler: H, settings: std.json.Value, move options: RealtimeOptions) -> RealtimeLLMService<D, H> {
+    let name = options.name ?? dialect.label()
+    let initial = pipecat.llm.LLMSettings.from_json(pipecat.context.object_value([("model", .Str(DEFAULT_REALTIME_MODEL))]))
+    initial.set("system_instruction", .Null)
+    initial.set("session_properties", dialect.normalize(std.json.object().finish()))
+    let sync = ContextSync.new(name, dialect.sync_options())
+    let given = realtime_settings(dialect, settings)
+    let service = pipecat.llm.ServiceOptions {
+        run_in_parallel: options.run_in_parallel, group_parallel_tools: options.group_parallel_tools,
+        function_call_timeout_secs: options.function_call_timeout_secs,
+    }
+    let core = RealtimeCore<D, H> {
+        dialect: move dialect, base: RealtimeBase.new(name, move handler, move initial, service),
+        audio_paused: options.start_audio_paused,
+        video_paused: options.start_video_paused, preroll_secs: options.user_audio_preroll_secs ?? DEFAULT_PREROLL_SECS,
+        options: move options,
+    }
+    let _ = core.apply_settings(given)
+    let _ = core.omit_whisper_prompt()
+    core.base.settings_changed()
+    RealtimeLLMService<D, H> { core: move core, sync: move sync }
+}
+
+/// Tools for the model when the context has none.
+pub fn RealtimeLLMService.with_tools<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(move s: RealtimeLLMService<D, H>, move tools: pipecat.context.ToolsSchema) -> RealtimeLLMService<D, H> {
+    s.core.tools = move tools
+    s
+}
+
+/// Let the model call `name`. The definition the model sees comes with the tools.
+pub fn RealtimeLLMService.register_function<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.core.base.calls.register(.Some(name.clone()), options)?
+}
+
+/// Send every call that no registered name matches to the handler.
+pub fn RealtimeLLMService.register_catch_all<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.core.base.calls.register(.None, options)?
+}
+
+/// Report the result of a pending call, or its failure. As `LLMService.resolve_call`.
+pub fn RealtimeLLMService.resolve_call<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(
+    mut s: RealtimeLLMService<D, H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str>,
+) { s.core.base.calls.queue_report(id, value, properties, error) }
+
+/// Stop or go on sending the user's audio.
+pub fn RealtimeLLMService.set_audio_input_paused<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, paused: bool) { s.core.audio_paused = paused }
+
+/// Stop or go on sending the user's video.
+pub fn RealtimeLLMService.set_video_input_paused<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, paused: bool) { s.core.video_paused = paused }
+
+/// `auto`, `low` or `high`.
+pub fn RealtimeLLMService.set_video_frame_detail<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, detail: str) {
+    if detail != "auto" && detail != "low" && detail != "high" {
+        s.core.base.warnings.push("Invalid video detail '$detail', must be one of ('auto', 'low', 'high')")
+        return
+    }
+    s.core.options.video_frame_detail = detail.clone()
+}
+
+/// Send an event of the provider's protocol, as `client_event` makes, when the pipeline next runs timers.
+pub fn RealtimeLLMService.send_client_event<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, event: std.json.Value) { s.core.outbox.push(event.clone()) }
+
+/// Ask the provider for an item. The answer is an event: `ItemRetrieved` or `ItemMissing`.
+pub fn RealtimeLLMService.retrieve_item<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, item_id: str) {
+    if s.core.retrieving.contains(item_id) { return }
+    s.core.retrieving.push(item_id.clone())
+    s.core.outbox.push(pipecat.context.object_value([
+        ("event_id", .Str("rci_$item_id")), ("type", .Str("conversation.item.retrieve")), ("item_id", .Str(item_id.clone())),
+    ]))
+}
+
+/// Start over with a new session, which gets the context when it next has to answer. Ports `reset_conversation`.
+pub fn RealtimeLLMService.reset_conversation<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>) { s.core.reset_wanted = true }
+
+/// The events since the last time, with `record_events` on.
+pub fn RealtimeLLMService.take_events<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>) -> Vec<RealtimeEvent> { std.mem.take(mut s.core.events) }
+
+/// What the application should know, for its log, since the last time.
+pub fn RealtimeLLMService.take_warnings<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>) -> Vec<str> {
+    let out = std.mem.take(mut s.core.base.warnings)
+    out.append_move(std.mem.take(mut s.core.adapter.base.warnings))
+    out.append_move(std.mem.take(mut s.sync.warnings))
+    out
+}
+
+// Settings
+
+priv fn RealtimeCore.session<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(c: RealtimeCore<D, H>) -> std.json.Value {
+    if c.base.settings.get("session_properties") is .Some(s) { s.to_owned() } else { std.json.object().finish() }
+}
+
+/// Take a change of settings, keeping `model` and `system_instruction` the same as the session's `model` and
+/// `instructions`. Returns the names of what changed. Ports `OpenAIRealtimeLLMSettings.apply_update`.
+priv fn RealtimeCore.apply_settings<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, delta: pipecat.llm.LLMSettings) -> Vec<str> {
+    let base: std.json.Value = if c.base.settings.text("system_instruction") is .Some(t) { .Str(t.to_owned()) } else { .Null }
+    // Upstream compares with the prompt it composed, and a session given without instructions gets that one.
+    let composed: std.json.Value = if c.base.system_instruction() is .Some(t) { .Str(t) } else { .Null }
+    c.base.settings.set("system_instruction", composed)
+    let changed = c.base.settings.apply_update(delta)
+    let session = c.session()
+    if changed.contains("session_properties") {
+        c.tools = pipecat.context.ToolsSchema {}
+        for (top, inner) in [("model", "model"), ("system_instruction", "instructions")] {
+            if changed.contains(top) { continue }
+            let .Some(v) = pipecat.context.str_field(session, inner) else { continue }
+            if c.base.settings.text(top) is .Some(old) && old == v { continue }
+            c.base.settings.set(top, .Str(v.to_owned()))
+            changed.push(top.clone())
+        }
+    }
+    if c.base.settings.text("model") is .Some(m) { session = pipecat.context.with_field(session, "model", .Str(m.to_owned())) }
+    session = if c.base.settings.text("system_instruction") is .Some(i) {
+        pipecat.context.with_field(session, "instructions", .Str(i.to_owned()))
+    } else {
+        pipecat.context.without_field(session, "instructions")
+    }
+    c.base.settings.set("session_properties", session)
+    if !changed.contains("system_instruction") { c.base.settings.set("system_instruction", base) }
+    changed
+}
+
+/// Leave out a transcription prompt the model does not take. Whether there was one.
+priv fn RealtimeCore.omit_whisper_prompt<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>) -> bool {
+    let .Some(session) = without_whisper_prompt(c.session()) else { return false }
+    c.base.settings.set("session_properties", session)
+    c.base.warnings.push("$WHISPER_MODEL does not support the prompt parameter; omitting prompt from OpenAI Realtime input audio transcription settings.")
+    true
+}
+
+priv fn RealtimeCore.update_settings<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, delta: std.json.Value, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let changed = c.apply_settings(realtime_settings(c.dialect, delta))
+    if !changed.is_empty() { c.base.settings_changed() }
+    if changed.contains("session_properties") && c.rates is .Some((input, output)) {
+        c.base.settings.set("session_properties", c.dialect.prepare(c.session(), input, output))
+    }
+    let omitted = c.omit_whisper_prompt()
+    if omitted || changed.contains("session_properties") || changed.contains("system_instruction") { c.send_session_update(sync, mut ctx) }
+    c.base.warn_unhandled([n.clone() for n in changed if n != "session_properties" && n != "system_instruction"])
+}
+
+/// What the session gets as output, `["audio"]` or `["text"]`.
+priv fn RealtimeCore.speaks<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(c: RealtimeCore<D, H>) -> bool {
+    let .Some(.List { items }) = at_path(c.session(), ["output_modalities"]) else { return true }
+    for m in items.view_of() { if m.as_str_view() is .Some(t) && t == "audio" { return true } }
+    items.len() == 0
+}
+
+priv fn RealtimeCore.manual_turns<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(c: RealtimeCore<D, H>) -> bool { c.dialect.manual_turns(c.session()) }
+
+// Sending
+
+priv fn RealtimeCore.send<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, kind: str, move fields: Vec<(str, std.json.Value)>, mut ctx: pipecat.Ctx) {
+    c.base.send(client_event(kind, move fields, mut ctx), false, mut ctx)
+}
+
+/// Tell the provider the session's configuration, as it now is.
+priv fn RealtimeCore.send_session_update<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let session = c.session()
+    c.adapter.base.builtin_tools = c.base.calls.cancel_tools()
+    let native = at_path(session, ["tools"])
+    let own: ServiceTools = if native is .Some(.List { items }) { .Native { tools: [t.clone() for t in items.view_of()] } } else { .Schema { tools: c.tools.clone() } }
+    let context = sync.current_context()
+    let tools = c.adapter.session_tools(context, own)
+    if context is .Some(k) {
+        let instructions = c.adapter.instructions(k, c.base.system_instruction())
+        if instructions is .Some(i) { session = pipecat.context.with_field(session, "instructions", .Str(i.clone())) }
+        if tools.is_none() { tools = .Some([]) }
+    }
+    if tools is .Some(list) { session = pipecat.context.with_field(session, "tools", pipecat.context.list_value(list)) }
+    session = c.dialect.outgoing(session, mut c.base.warnings)
+    // The API turns its turn detection off for a null.
+    if turn_detection_is_off(session) {
+        let audio = at_path(session, ["audio"]) ?? .Null
+        let input = at_path(audio, ["input"]) ?? .Null
+        session = pipecat.context.with_field(session, "audio", pipecat.context.with_field(audio, "input", pipecat.context.with_field(input, "turn_detection", .Null)))
+    }
+    c.send("session.update", [("session", session)], mut ctx)
+}
+
+/// Add an item to the conversation.
+priv fn RealtimeCore.create_item<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, item: std.json.Value, previous: Option<str>, mut ctx: pipecat.Ctx) {
+    let fields: Vec<(str, std.json.Value)> = []
+    if previous is .Some(p) { fields.push(("previous_item_id", .Str(p.clone()))) }
+    fields.push(("item", item.clone()))
+    c.send("conversation.item.create", move fields, mut ctx)
+}
+
+/// Add the items that say what a message says, after `previous`.
+priv fn RealtimeCore.send_message<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, message: SyncMessage, previous: Option<str>, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let after = previous.clone()
+    for item in conversation_items(message.value, mut ctx) {
+        let id = text_of(item, "id")
+        let _ = c.added.insert(id.clone())
+        c.create_item(item, after, mut ctx)
+        if pipecat.context.str_field(item, "call_id") is .Some(call) { sync.record_call_item(id, call.to_owned()) } else { sync.record_item(id, message) }
+        if after.is_some() { after = .Some(move id) }
+    }
+}
+
+/// Say something about a function call that the provider does not wait on.
+priv fn RealtimeCore.send_call_message<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, tool_call_id: str, message: std.json.Value, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let item = message_item(text_of(message, "content"), c.dialect.call_message_role(), mut ctx)
+    let id = text_of(item, "id")
+    let _ = c.added.insert(id.clone())
+    c.create_item(item, .None, mut ctx)
+    sync.record_call_item(id, tool_call_id)
+}
+
+priv fn RealtimeCore.send_output<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, tool_call_id: str, output: str, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let _ = c.open_calls.remove(tool_call_id)
+    let item = function_output_item(tool_call_id, output, mut ctx)
+    c.create_item(item, .None, mut ctx)
+    sync.record_call_item(text_of(item, "id"), tool_call_id)
+}
+
+/// Ask for a response, once the session is ready for one. Ports `_create_response`.
+priv fn RealtimeCore.create_response<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    if !c.ready {
+        c.run_when_ready = true
+        return
+    }
+    if c.response_active {
+        // The provider makes one response at a time.
+        c.response_owed = true
+        return
+    }
+    if c.needs_setup {
+        let .Some(context) = sync.current_context() else { return }
+        let (_, first) = c.adapter.opening_system(context)
+        let messages = sync.current_messages().to_owned()
+        for i in first..messages.len() { c.send_message(messages[i], .None, mut sync, mut ctx) }
+        sync.conversation_set_up()
+        // The context may have brought instructions and tools.
+        c.send_session_update(sync, mut ctx)
+        c.needs_setup = false
+    }
+    c.response_active = true
+    c.base.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx)
+    c.base.out.start_clocks(ctx.now())
+    let modality = if c.speaks() { "audio" } else { "text" }
+    c.send("response.create", [("response", pipecat.context.object_value([("output_modalities", string_list([modality]))]))], mut ctx)
+}
+
+impl<D: RealtimeDialect, H: pipecat.llm.ToolHandler> SyncTarget for RealtimeCore<D, H> {
+    fn seed_session(mut c: RealtimeCore<D, H>, mut sync: ContextSync, mut ctx: pipecat.Ctx) { c.create_response(mut sync, mut ctx) }
+    fn request_response(mut c: RealtimeCore<D, H>, mut sync: ContextSync, mut ctx: pipecat.Ctx) { c.create_response(mut sync, mut ctx) }
+    fn append_messages(mut c: RealtimeCore<D, H>, messages: Vec<SyncMessage>, run_llm: Option<bool>, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+        // The session is seeded with the messages later.
+        if !sync.conversation_is_set_up() { return }
+        for m in messages { c.send_message(m, .None, mut sync, mut ctx) }
+    }
+    fn insert_message(mut c: RealtimeCore<D, H>, message: SyncMessage, previous_item_id: Option<str>, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+        let after = if previous_item_id.is_some() { previous_item_id.clone() } else { c.dialect.root_item() }
+        c.send_message(message, after, mut sync, mut ctx)
+    }
+    fn delete_item(mut c: RealtimeCore<D, H>, item_id: str, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+        c.send("conversation.item.delete", [("item_id", .Str(item_id.clone()))], mut ctx)
+    }
+    fn send_result(mut c: RealtimeCore<D, H>, result: SyncResult, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+        let id = result.tool_call_id.clone()
+        // The API takes one output for a call. Whatever else there is to say goes in as a message.
+        if !result.is_final {
+            c.send_call_message(id, pipecat.context.async_intermediate_message(id, result.result), mut sync, mut ctx)
+        } else if c.open_calls.contains(id) {
+            c.send_output(id, result.result, mut sync, mut ctx)
+        } else {
+            c.send_call_message(id, pipecat.context.async_final_message(id, result.result), mut sync, mut ctx)
+        }
+    }
+    fn cancel_call(mut c: RealtimeCore<D, H>, tool_call_id: str, run_llm: bool, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+        c.send_output(tool_call_id, "CANCELLED", mut sync, mut ctx)
+    }
+}
+
+// The connection
+
+priv fn RealtimeCore.connect<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, mut ctx: pipecat.Ctx) {
+    if !c.base.link.is_down() { return }
+    c.deaf = false
+    let endpoint = c.dialect.endpoint(c.base.settings.model())
+    c.base.link.dial(move endpoint, mut ctx)
+}
+
+priv fn RealtimeCore.disconnect<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    c.ready = false
+    c.base.out.stop_clocks(mut ctx)
+    c.base.link.close(mut ctx)
+    sync.session_ended()
+    c.open_calls = std.Set.new<str>()
+    c.response_active = false
+    c.response_owed = false
+}
+
+priv fn RealtimeCore.prepare<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, frame: pipecat.StartFrame) {
+    c.rates = .Some((frame.audio_in_sample_rate, frame.audio_out_sample_rate))
+    c.base.settings.set("session_properties", c.dialect.prepare(c.session(), frame.audio_in_sample_rate, frame.audio_out_sample_rate))
+}
+
+// What the pipeline does
+
+priv fn RealtimeCore.interrupt<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, mut ctx: pipecat.Ctx) {
+    let manual = c.manual_turns()
+    if manual {
+        c.send("input_audio_buffer.clear", [], mut ctx)
+        // The user began to talk before the interruption, and those words were just cleared.
+        if !c.preroll.is_empty() { c.send("input_audio_buffer.append", [("audio", encode_audio(c.preroll))], mut ctx) }
+    }
+    if manual || c.dialect.always_cancels() { c.send("response.cancel", [], mut ctx) }
+    c.truncate(mut ctx)
+    c.response_owed = false
+    if c.responding {
+        c.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+        if c.speaks() { c.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx) }
+    }
+}
+
+/// Tell the provider how much of the answer the user heard, so that its conversation has no more than that.
+/// The provider sends audio faster than it plays: no more than what came can have been heard, or than fits the time.
+priv fn RealtimeCore.truncate<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, mut ctx: pipecat.Ctx) {
+    let .Some(current) = c.audio.take() else { return }
+    if !c.dialect.truncates() { return }
+    let rate = c.dialect.output_rate(c.session())
+    // Upstream's arithmetic, which for some sizes comes out a millisecond short of the whole number.
+    let duration = (current.size.to_f64() / 2.0 / rate.to_f64() * 1000.0).to_u64()
+    let elapsed = std.u64.saturating_sub(ctx.wall_time_ms(), current.start_ms)
+    c.send("conversation.item.truncate", [
+        ("item_id", .Str(current.item_id.clone())), ("content_index", std.json.Value.from_u64(current.content_index)),
+        ("audio_end_ms", std.json.Value.from_u64(std.num.min(elapsed, duration))),
+    ], mut ctx)
+}
+
+priv fn RealtimeCore.hear<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, f: pipecat.InputAudioRawFrame, mut ctx: pipecat.Ctx) {
+    let session = c.session()
+    let rate = c.dialect.input_rate(session)
+    let audio = c.user_audio.take(f.audio, f.sample_rate, rate)
+    if audio.is_empty() { return }
+    c.send("input_audio_buffer.append", [("audio", encode_audio(audio))], mut ctx)
+    if !c.dialect.manual_turns(session) { return }
+    c.preroll.append_move(move audio)
+    let keep = ((rate * f.num_channels * 2).to_f64() * c.preroll_secs).to_u64()
+    if c.preroll.len() > keep { c.preroll = c.preroll[c.preroll.len() - keep..].to_vec() }
+}
+
+/// Send one picture a second, at most.
+priv fn RealtimeCore.see<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, f: pipecat.InputImageRawFrame, mut ctx: pipecat.Ctx) {
+    if !c.base.link.is_open() { return }
+    let now = ctx.wall_time_ms()
+    if c.last_video_ms is .Some(last) && now < last + 1000 { return }
+    c.last_video_ms = .Some(now)
+    let (jpeg, _) = pipecat.context.encode_image(pipecat.ImageData { image: f.image.clone(), size: f.size, format: f.format.clone() }) catch {
+        pipecat.context.ImageError { reason } => {
+            c.base.fail("Send error: $reason", .Unknown, false, mut ctx)
+            return
+        }
+    }
+    let url = "data:image/jpeg;base64,${std.enc.base64_str(jpeg.view_of(), .Standard)}"
+    let part = pipecat.context.object_value([("type", .Str("input_image")), ("image_url", .Str(url)), ("detail", .Str(c.options.video_frame_detail.clone()))])
+    let id = client_id("item", mut ctx)
+    let _ = c.added.insert(id.clone())
+    let picture = item(id, [("type", .Str("message")), ("role", .Str("user")), ("content", pipecat.context.list_value([part]))])
+    c.create_item(picture, .None, mut ctx)
+}
+
+priv fn RealtimeCore.metadata<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>) -> pipecat.LLMServiceMetadataFrame {
+    let decides = !c.manual_turns()
+    if !decides && !c.warned_no_turn_frames {
+        c.warned_no_turn_frames = true
+        c.base.warn("is not emitting turn frames (UserStartedSpeakingFrame/UserStoppedSpeakingFrame): it isn't configured to emit them. Other processors may expect turn frames, which local VAD or turn detection in the user aggregator gives them.")
+    }
+    pipecat.LLMServiceMetadataFrame {
+        service_name: c.base.name.clone(), kind: .Some("realtime"),
+        user_turn_strategies: if decides { .Some(.External { enable_interruptions: true }) } else { .None },
+    }
+}
+
+// What the provider says
+
+priv fn RealtimeCore.note<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, move event: RealtimeEvent) {
+    if c.options.record_events { c.events.push(move event) }
+}
+
+priv fn RealtimeCore.on_event<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, text: str, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let event = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return c.base.warn("ignoring a message that is not JSON"),
+    }
+    let name = c.dialect.event_name(text_of(event, "type"))
+    match name {
+        "session.created" => c.send_session_update(sync, mut ctx),
+        "session.updated" => {
+            c.ready = true
+            if std.mem.replace(mut c.run_when_ready, false) { c.create_response(mut sync, mut ctx) }
+        },
+        "response.created" => {
+            c.response_active = true
+            sync.response_started()
+        },
+        "response.output_audio.delta" => c.on_audio(event, mut ctx),
+        "conversation.item.added" => c.on_item_added(event, mut sync, mut ctx),
+        "conversation.item.done" => {
+            let item = event.get("item") ?? .Null
+            c.note(.ItemUpdated { id: text_of(item, "id"), item: move item })
+        },
+        "conversation.item.input_audio_transcription.delta" => c.base.out.push(pipecat.Frame.new(.InterimTranscription(pipecat.InterimTranscriptionFrame {
+            text: text_of(event, "delta"), timestamp: pipecat.stt.iso_time(ctx), result: event.clone(),
+        })), .Upstream, mut ctx),
+        "conversation.item.input_audio_transcription.completed" => {
+            let id = text_of(event, "item_id")
+            c.note(.ItemUpdated { id: id.clone(), item: .Null })
+            c.base.out.push(pipecat.Frame.new(.Transcription(pipecat.TranscriptionFrame {
+                text: text_of(event, "transcript"), timestamp: pipecat.stt.iso_time(ctx), result: event.clone(), llm_provider_item_id: .Some(move id),
+            })), .Upstream, mut ctx)
+        },
+        "conversation.item.retrieved" => {
+            let item = event.get("item") ?? .Null
+            let id = text_of(item, "id")
+            if c.retrieving.contains(id) { c.note(.ItemRetrieved { id: id.clone(), item: move item }) }
+            c.retrieving.retain { r => r != id }
+        },
+        "response.done" => c.on_response_done(event, mut sync, mut ctx),
+        "input_audio_buffer.speech_started" => {
+            // The provider answers the turn that begins, and whatever was owed before with it.
+            c.response_owed = false
+            c.truncate(mut ctx)
+            c.base.out.broadcast(.ProposedUserStartedSpeaking(pipecat.ProposedUserStartedSpeakingFrame {}), mut ctx)
+        },
+        "input_audio_buffer.speech_stopped" => {
+            c.base.out.start_clocks(ctx.now())
+            c.base.out.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {}), mut ctx)
+        },
+        "response.output_text.delta" => {
+            let delta = text_of(event, "delta")
+            if !delta.is_empty() {
+                c.base.out.down(.LLMText(pipecat.LLMTextFrame { text: move delta, llm_provider_item_id: .Some(text_of(event, "item_id")) }), mut ctx)
+            }
+        },
+        "response.output_audio_transcript.delta" => c.base.push_spoken(text_of(event, "delta"), .Some(text_of(event, "item_id")), mut ctx),
+        "response.function_call_arguments.done" => c.on_call(event, sync, mut ctx),
+        "error" => c.on_error(event, mut ctx),
+        _ => { let _ = c.dialect.on_other_event(name, event, mut c.base.out, mut ctx) },
+    }
+}
+
+/// Push words of an answer that is speech. The text for display does not go in the context: the spoken one does.
+/// Ports `_push_output_transcript_text_frames`.
+pub fn RealtimeBase.push_spoken<H: pipecat.llm.ToolHandler>(mut b: RealtimeBase<H>, text: str, item_id: Option<str>, mut ctx: pipecat.Ctx) {
+    if text.is_empty() { return }
+    b.out.down(.LLMText(pipecat.LLMTextFrame { text: text.clone(), append_to_context: false, llm_provider_item_id: item_id.clone() }), mut ctx)
+    b.out.down(.TTSText(pipecat.TTSTextFrame {
+        text: text.clone(), text_type: "sentence", includes_inter_frame_spaces: true, llm_provider_item_id: item_id.clone(),
+    }), mut ctx)
+}
+
+priv fn RealtimeCore.on_audio<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, event: std.json.Value, mut ctx: pipecat.Ctx) {
+    c.base.out.stop_ttfb(mut ctx)
+    let item_id = text_of(event, "item_id")
+    let content_index = count_of(event, "content_index") ?? 0
+    let size: u64 = 0
+    let start_ms = ctx.wall_time_ms()
+    match c.audio {
+        .None => c.base.out.down(.TTSStarted(pipecat.TTSStartedFrame {}), mut ctx),
+        // An answer may have several audio items. They play as one, but are truncated one by one.
+        .Some(a) => if a.item_id == item_id {
+            size = a.size
+            start_ms = a.start_ms
+            content_index = a.content_index
+        },
+    }
+    let audio: Vec<u8> = []
+    if pipecat.context.base64_decode_loose(text_of(event, "delta")) is .Some(pcm) { audio = move pcm } else { c.base.warn("ignoring audio that is not base64") }
+    c.audio = .Some(CurrentAudio { item_id: move item_id, content_index, start_ms, size: size + audio.len() })
+    c.base.out.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate: c.dialect.output_rate(c.session()), num_channels: 1 }), mut ctx)
+}
+
+priv fn RealtimeCore.on_item_added<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, event: std.json.Value, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let item = event.get("item") ?? .Null
+    let id = text_of(item, "id")
+    if text_of(item, "type") == "function_call" && !c.added.contains(id) {
+        let call = text_of(item, "call_id")
+        sync.record_call_item(id, call)
+        // The arguments come later, without the name.
+        if c.pending_calls.contains(call) {
+            c.base.warnings.push("Function call $call already tracked, skipping")
+        } else {
+            c.pending_calls.insert(move call, text_of(item, "name"))
+        }
+    }
+    let role = text_of(item, "role")
+    c.note(.ItemCreated { id: id.clone(), item: move item })
+    if c.added.remove(id) { return }
+    if role == "assistant" {
+        c.responding = true
+        c.base.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx)
+    } else if role == "user" {
+        sync.record_speech_item(id)
+    }
+}
+
+/// The tokens a response used.
+priv fn usage_of(usage: std.json.Value) -> pipecat.TokenUsage {
+    let tokens = pipecat.TokenUsage {
+        prompt_tokens: count_of(usage, "input_tokens") ?? 0, completion_tokens: count_of(usage, "output_tokens") ?? 0,
+        total_tokens: count_of(usage, "total_tokens") ?? 0,
+    }
+    if at_path(usage, ["input_token_details"]) is .Some(d) {
+        tokens.cache_read_input_tokens = count_of(d, "cached_tokens")
+        tokens.input_audio_tokens = count_of(d, "audio_tokens")
+        if at_path(d, ["cached_tokens_details"]) is .Some(k) { tokens.cache_read_input_audio_tokens = count_of(k, "audio_tokens") }
+    }
+    if at_path(usage, ["output_token_details"]) is .Some(d) { tokens.output_audio_tokens = count_of(d, "audio_tokens") }
+    tokens
+}
+
+priv fn RealtimeCore.on_response_done<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, event: std.json.Value, mut sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let response = event.get("response") ?? .Null
+    if at_path(response, ["usage"]) is .Some(u) { c.base.out.report_usage(.Some(usage_of(u)), mut ctx) }
+    c.base.out.stop_processing(mut ctx)
+    if c.audio.is_some() { c.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx) }
+    c.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+    c.responding = false
+    c.response_active = false
+    if std.mem.replace(mut c.response_owed, false) && sync.has_unanswered_content() { c.create_response(mut sync, mut ctx) }
+    if text_of(response, "status") == "failed" {
+        let message = if at_path(response, ["status_details", "error", "message"]) is .Some(.Str(m)) && !m.is_empty() { m } else { "Response failed" }
+        return c.base.fail(message, .Unknown, false, mut ctx)
+    }
+    if at_path(response, ["output"]) is .Some(.List { items }) {
+        for i in items.view_of() { c.note(.ItemUpdated { id: text_of(i, "id"), item: i.clone() }) }
+    }
+}
+
+priv fn RealtimeCore.on_call<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, event: std.json.Value, sync: ContextSync, mut ctx: pipecat.Ctx) {
+    let id = text_of(event, "call_id")
+    let arguments = std.json.Value.parse(text_of(event, "arguments")) catch {
+        std.json.Bad { .. } => return c.base.warnings.push("Failed to process function call arguments: they are not JSON"),
+    }
+    let .Some(name) = c.pending_calls.remove(id) else { return c.base.warnings.push("No tracked function call found for call_id: $id") }
+    let _ = c.open_calls.insert(id.clone())
+    if sync.current_context() is .Some(k) { c.base.context = k }
+    c.base.calls.request([pipecat.FunctionCall { function_name: move name, tool_call_id: move id, arguments: move arguments }], mut c.base.out, mut ctx)
+}
+
+priv fn shown(v: std.json.Value, key: str) -> str {
+    let x: std.json.Value = v.get(key) ?? .Null
+    if x is .Str(t) { pipecat.context.python_repr(t) } else { pipecat.context.python_str(x) }
+}
+
+/// `error` as upstream prints the event.
+priv fn describe_error(event: std.json.Value) -> str {
+    let error = event.get("error") ?? .Null
+    let code = if error.get_view("code").is_some() { shown(error, "code") } else { "''" }
+    let inner = "type=${shown(error, "type")}, code=$code, message=${shown(error, "message")}, param=${shown(error, "param")}, event_id=${shown(error, "event_id")}"
+    "Error: event_id=${shown(event, "event_id")} type=${shown(event, "type")} error=RealtimeError($inner)"
+}
+
+priv fn RealtimeCore.on_error<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut c: RealtimeCore<D, H>, event: std.json.Value, mut ctx: pipecat.Ctx) {
+    let error = event.get("error") ?? .Null
+    let code = text_of(error, "code")
+    let message = text_of(error, "message")
+    if code == "item_retrieve_invalid_item_id" {
+        let cause = text_of(error, "event_id")
+        let id = if cause.starts_with("rci_") { cause[4..].clone() } else { move cause }
+        if c.retrieving.contains(id) { c.note(.ItemMissing { id: id.clone(), message: move message }) }
+        c.retrieving.retain { r => r != id }
+        return
+    }
+    match c.dialect.error_level(code) {
+        .Expected => {},
+        .Warning => c.base.warn(message),
+        .Fatal => {
+            c.base.fail(describe_error(event), .Unknown, false, mut ctx)
+            c.deaf = true
+        },
+    }
+}
+
+// The processor
+
+/// Tell the provider about the function calls that were announced since `from`, and start those that may run.
+priv fn RealtimeLLMService.settle_calls<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, from: u64, mut ctx: pipecat.Ctx) {
+    s.core.base.start_calls(mut ctx)
+    for kind in call_frames_since(from, ctx) { s.hear_call(kind, mut ctx) }
+}
+
+priv fn RealtimeLLMService.hear_call<D: RealtimeDialect, H: pipecat.llm.ToolHandler>(mut s: RealtimeLLMService<D, H>, kind: pipecat.FrameKind, mut ctx: pipecat.Ctx) {
+    // Only a call the provider waits on needs an answer when it is cancelled.
+    let wanted = !(kind is .FunctionCallCancel(f) && !s.core.open_calls.contains(f.tool_call_id))
+    s.sync.on_pushed(kind, wanted, mut s.core, mut ctx)
+}
+
+impl<D: RealtimeDialect, H: pipecat.llm.ToolHandler> pipecat.Processor for RealtimeLLMService<D, H> {
+    fn name(s: RealtimeLLMService<D, H>) -> str { s.core.base.name.clone() }
+
+    fn setup(mut s: RealtimeLLMService<D, H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.core.prepare(setup.start_frame())
+        s.core.base.set_up(setup, mut ctx)
+        s.core.connect(mut ctx)
+    }
+
+    fn process(mut s: RealtimeLLMService<D, H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let from = pushed_count(ctx)
+        if s.core.base.begin(frame, mut ctx) == .Consumed { return s.settle_calls(from, mut ctx) }
+        for kind in call_frames_since(from, ctx) { s.hear_call(kind, mut ctx) }
+        match frame.kind {
+            .Start(f) => if s.core.rates.is_none() { s.core.prepare(f) },
+            .LLMUpdateSettings(f) => if s.core.base.delta_of(f) is .Some(delta) { s.core.update_settings(delta, mut s.sync, mut ctx) },
+            .LLMSetTools(f) => s.sync.set_tools(f),
+            .End(_) | .Cancel(_) => s.core.disconnect(mut s.sync, mut ctx),
+            _ => {},
+        }
+        let whole = s.sync.on_frame(move frame, dir, mut s.core, mut ctx)
+        match whole.kind {
+            .InputAudioRaw(f) => if !s.core.audio_paused { s.core.hear(f, mut ctx) },
+            .UserAudioRaw(f) => if !s.core.audio_paused {
+                s.core.hear(pipecat.InputAudioRawFrame { audio: f.audio.clone(), sample_rate: f.sample_rate, num_channels: f.num_channels }, mut ctx)
+            },
+            .InputImageRaw(f) => if !s.core.video_paused { s.core.see(f, mut ctx) },
+            .UserImageRaw(f) => if !s.core.video_paused {
+                s.core.see(pipecat.InputImageRawFrame { image: f.image.clone(), size: f.size, format: f.format.clone() }, mut ctx)
+            },
+            .Interruption(_) => s.core.interrupt(mut ctx),
+            .UserStoppedSpeaking(_) => if s.core.manual_turns() {
+                s.core.send("input_audio_buffer.commit", [], mut ctx)
+                s.core.send("response.create", [], mut ctx)
+            },
+            .BotStoppedSpeaking(_) => { s.core.audio = .None },
+            .SpeechControlParams(f) => if s.core.options.user_audio_preroll_secs.is_none() && f.vad_params is .Some(p) { s.core.preroll_secs = p.start_secs + PREROLL_MARGIN_SECS },
+            .LLMSetTools(_) => s.core.send_session_update(s.sync, mut ctx),
+            _ => {},
+        }
+        // The frame itself may be about a call: another service's result passes through here, and the provider hears of it.
+        let after = pushed_count(ctx)
+        let metadata = if wants_metadata(whole.kind) { s.core.metadata() } else { pipecat.LLMServiceMetadataFrame {} }
+        if s.core.base.finish(move whole, dir, metadata, mut ctx) == .Connect { s.core.connect(mut ctx) }
+        s.settle_calls(after, mut ctx)
+    }
+
+    fn on_io(mut s: RealtimeLLMService<D, H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let .Some(what) = s.core.base.link.on_io(move event) else { return }
+        let from = pushed_count(ctx)
+        match move what {
+            .Opened => s.core.base.connected(mut ctx),
+            .Refused { message, category } => {
+                s.core.base.fail("Error connecting: $message", category, false, mut ctx)
+                s.core.base.connected(mut ctx)
+            },
+            .Text { text } => if !s.core.deaf { s.core.on_event(text, mut s.sync, mut ctx) },
+            .Binary { data } => if !s.core.deaf {
+                // JSON may come in either kind of message. What is not text is no JSON either.
+                s.core.on_event(std.text.from_utf8(data) catch { std.Malformed { .. } => "" }, mut s.sync, mut ctx)
+            },
+            .Lost { .. } => {},
+        }
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn on_timer(mut s: RealtimeLLMService<D, H>, mut ctx: pipecat.Ctx) {
+        let from = pushed_count(ctx)
+        if std.mem.replace(mut s.core.reset_wanted, false) && !s.core.base.stopped {
+            s.core.disconnect(mut s.sync, mut ctx)
+            s.core.needs_setup = true
+            s.core.connect(mut ctx)
+        }
+        for e in move std.mem.take(mut s.core.outbox) { s.core.base.send(e, false, mut ctx) }
+        s.core.base.tick(mut ctx)
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn deadline(s: RealtimeLLMService<D, H>) -> Option<u64> {
+        if s.core.reset_wanted || !s.core.outbox.is_empty() { return .Some(0) }
+        s.core.base.calls.deadline()
+    }
+}
+
+/// Whether the service describes itself when this frame passes.
+priv fn wants_metadata(kind: pipecat.FrameKind) -> bool { kind is .Start(_) || kind is .ServiceSwitcherRequestMetadata(_) }

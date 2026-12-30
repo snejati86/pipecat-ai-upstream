@@ -1,0 +1,690 @@
+/// Keeps a realtime provider's own conversation in step with the pipeline's context.
+/// Ports `services/realtime_context_sync.py`.
+///
+/// The provider keeps the conversation, so an edit of the context has to be made there too. `ContextSync` decides
+/// what each frame means for the provider, and has a `SyncTarget`, the service, act on it.
+///
+/// Upstream shares the context with the aggregators and tells messages apart by object. Here a frame carries a copy,
+/// so the sync keeps its own list, `SyncMessage`s with ids, and finds them again in each copy that comes. Between
+/// copies it writes down what it knows the aggregators to have written.
+namespace pipecat.openai_realtime
+
+/// What a provider can do to its conversation. Upstream's constructor arguments and which handlers are registered.
+pub struct SyncOptions {
+    /// Sending a function call's result makes the model answer, so nobody has to ask for a response.
+    pub function_call_results_trigger_response: bool = false,
+    pub can_delete: bool = true,
+    pub can_insert: bool = true,
+    pub removes_from_end_only: bool = false,
+    pub inserts_after_an_item_only: bool = false,
+    pub cannot_add_roles: Vec<str> = [],
+}
+
+/// A message of the context, with an id that stays the same while the context keeps it.
+pub struct SyncMessage { pub id: u64 = 0, pub value: std.json.Value = .Null }
+
+/// The service's part. Record in `sync` the provider items that are made.
+pub trait SyncTarget {
+    /// The first context came: set the conversation up from `sync.current_context()` and answer it.
+    fn seed_session(mut t: Self, mut sync: ContextSync, mut ctx: pipecat.Ctx)
+    /// Add messages at the end of the conversation.
+    fn append_messages(mut t: Self, messages: Vec<SyncMessage>, run_llm: Option<bool>, mut sync: ContextSync, mut ctx: pipecat.Ctx)
+    /// Put a message after an item, or at the start for none.
+    fn insert_message(mut t: Self, message: SyncMessage, previous_item_id: Option<str>, mut sync: ContextSync, mut ctx: pipecat.Ctx)
+    fn delete_item(mut t: Self, item_id: str, mut sync: ContextSync, mut ctx: pipecat.Ctx)
+    fn send_result(mut t: Self, result: SyncResult, mut sync: ContextSync, mut ctx: pipecat.Ctx)
+    /// A call was cancelled. `run_llm` is whether the cancellation wants an answer.
+    fn cancel_call(mut t: Self, tool_call_id: str, run_llm: bool, mut sync: ContextSync, mut ctx: pipecat.Ctx)
+    /// The conversation holds something the model has not answered, and an answer is due.
+    fn request_response(mut t: Self, mut sync: ContextSync, mut ctx: pipecat.Ctx)
+}
+
+/// A function call's result, for the provider. `result` is its JSON text.
+@derive(Eq, Show) pub struct SyncResult { pub tool_call_id: str = "", pub result: str = "", pub is_final: bool = true, pub run_llm: bool = true }
+
+/// What an item at the provider stands for.
+priv enum Stands {
+    /// Messages, by id. None yet for speech the context has no transcript of.
+    Messages { ids: Vec<u64> },
+    /// All messages about a function call.
+    Call { id: str },
+}
+
+/// A patch in terms of `SyncMessage`s.
+priv struct Edit { removals: Vec<u64> = [], insertions: Vec<Placed> = [] }
+/// Messages to go after message `after`, or at the start.
+priv struct Placed { after: Option<u64> = .None, messages: Vec<SyncMessage> = [] }
+
+/// Why an edit can't be made at the provider.
+priv struct EditError { reason: str }
+
+/// The provider item to write after, and the last one written there.
+priv struct Tail { after: Option<str>, last: Option<str> }
+
+pub struct ContextSync {
+    pub options: SyncOptions = SyncOptions {},
+    /// Things the application should know, for its log.
+    pub warnings: Vec<str> = [],
+    priv name: str = "",
+    /// The last context that came. Its messages are in `recorded`.
+    priv context: Option<pipecat.LLMContext> = .None,
+    /// A context was attached, and no context frame has come yet.
+    priv attached: bool = false,
+    /// The context's messages, as far as they are known.
+    priv recorded: Vec<std.json.Value> = [],
+    /// `recorded` with the patches the context has yet to apply.
+    priv messages: Vec<SyncMessage> = [],
+    priv unapplied: Vec<pipecat.context.RealtimePatch> = [],
+    priv unanswered: bool = false,
+    priv set_up: bool = false,
+    priv items: std.OrderedMap<str, Stands> = std.OrderedMap.new<str, Stands>(),
+    /// Speech deleted at the provider before its transcript was written.
+    priv deleted_speech: Vec<str> = [],
+    /// Messages known to have no item at the provider, by id.
+    priv without_item: Vec<u64> = [],
+    priv last_id: u64 = 0,
+}
+
+/// The sync of the service called `name`.
+pub fn ContextSync.new(name: str, move options: SyncOptions) -> ContextSync { ContextSync { name: name.clone(), options: move options } }
+
+/// Whether a context frame has come.
+pub fn ContextSync.has_context(s: ContextSync) -> bool { s.context.is_some() }
+
+/// The conversation as it stands, with the edits the pipeline's context has yet to apply. Ports `current_context`.
+pub fn ContextSync.current_context(s: ContextSync) -> Option<pipecat.LLMContext> {
+    let .Some(c) = s.context else { return .None }
+    let context = c.clone()
+    context.messages = [m.value.clone() for m in s.messages]
+    .Some(move context)
+}
+
+/// The messages of `current_context`, with their ids.
+pub fn ContextSync.current_messages(s: ContextSync) -> view Vec<SyncMessage> { s.messages }
+
+/// Whether the provider has something the model has not answered.
+pub fn ContextSync.has_unanswered_content(s: ContextSync) -> bool { s.unanswered }
+
+pub fn ContextSync.conversation_is_set_up(s: ContextSync) -> bool { s.set_up }
+
+/// The model began to answer, so it takes in all that was delivered.
+pub fn ContextSync.response_started(mut s: ContextSync) { s.unanswered = false }
+
+/// The provider's conversation now holds the context.
+pub fn ContextSync.conversation_set_up(mut s: ContextSync) {
+    s.set_up = true
+    if s.context.is_some() { s.note_without_item(s.messages.clone()) }
+}
+
+/// The provider's conversation is gone.
+pub fn ContextSync.session_ended(mut s: ContextSync) {
+    s.set_up = false
+    s.items = std.OrderedMap.new<str, Stands>()
+    s.deleted_speech = []
+    s.without_item = []
+}
+
+/// An item was made for a message.
+pub fn ContextSync.record_item(mut s: ContextSync, item_id: str, message: SyncMessage) { s.record_id(item_id, message.id) }
+
+priv fn ContextSync.record_id(mut s: ContextSync, item_id: str, id: u64) {
+    let ids: Vec<u64> = if s.items.get_view(item_id) is .Some(.Messages { ids: known }) { known.clone() } else { [] }
+    ids.push(id)
+    s.items.insert(item_id.clone(), .Messages { ids: move ids })
+}
+
+/// An item was made for a function call, its result or something said about it.
+pub fn ContextSync.record_call_item(mut s: ContextSync, item_id: str, tool_call_id: str) {
+    s.items.insert(item_id.clone(), .Call { id: tool_call_id.clone() })
+}
+
+/// The provider made an item of the user's speech. The context's message comes later.
+pub fn ContextSync.record_speech_item(mut s: ContextSync, item_id: str) {
+    if !s.items.contains(item_id) { s.items.insert(item_id.clone(), .Messages { ids: [] }) }
+}
+
+/// Take the tools of an `LLMSetTools` frame, which the user aggregator puts in the context.
+pub fn ContextSync.set_tools(mut s: ContextSync, frame: pipecat.LLMSetToolsFrame) {
+    let .Some(c) = s.context.take() else { return }
+    c.tools = frame.tools.clone()
+    c.custom_tools = frame.custom_tools.clone()
+    s.context = .Some(move c)
+}
+
+/// Act on a frame that arrives at the service, and return it with the patch it now carries.
+pub fn ContextSync.on_frame<T: SyncTarget>(mut s: ContextSync, move frame: pipecat.Frame, dir: pipecat.Direction, mut target: T, mut ctx: pipecat.Ctx) -> pipecat.Frame {
+    let name = frame.name()
+    let pipecat.Frame { meta, kind } = move frame
+    let patched = false
+    let out: pipecat.FrameKind = match move kind {
+        .LLMContext(f) => {
+            s.on_context(f.context, meta.metadata, dir, mut target, mut ctx)
+            .LLMContext(move f)
+        },
+        .LLMContextRealtimeAttach(f) => {
+            if s.context.is_none() {
+                s.attached = true
+                s.take_context(f.context, meta.metadata)
+            }
+            .LLMContextRealtimeAttach(move f)
+        },
+        .LLMContextRealtimeMessageWritten(f) => {
+            if applied_ids(meta.metadata) is .Some(known) { s.catch_up(known) }
+            s.on_written(f)
+            .LLMContextRealtimeMessageWritten(move f)
+        },
+        .LLMMessagesAppend(f) => {
+            if f.realtime_patch.is_null() {
+                f.realtime_patch = s.append(f.messages, f.run_llm, name, mut target, mut ctx)
+                patched = true
+            }
+            .LLMMessagesAppend(move f)
+        },
+        .LLMMessagesUpdate(f) => {
+            if f.realtime_patch.is_null() && s.knows_context() {
+                f.realtime_patch = s.replace(f.messages, f.run_llm, name, mut target, mut ctx)
+                patched = true
+            }
+            .LLMMessagesUpdate(move f)
+        },
+        .LLMMessagesTransform(f) => {
+            if f.realtime_patch.is_null() && s.knows_context() {
+                let copy = pipecat.LLMContext { messages: s.values() }
+                pipecat.context.transform_messages(mut copy, f.transform)
+                f.realtime_patch = s.replace(copy.messages, f.run_llm, name, mut target, mut ctx)
+                patched = true
+            }
+            .LLMMessagesTransform(move f)
+        },
+        other => move other,
+    }
+    // An interruption must not lose an edit the provider has already made.
+    if patched { meta.interruptible = false }
+    pipecat.Frame { meta: move meta, kind: move out }
+}
+
+/// Act on a frame the service pushes downstream about one of its function calls. Ports `handle_pushed_frame`.
+/// Hold back a cancellation the provider has no use for with `to_provider: false`.
+pub fn ContextSync.on_pushed<T: SyncTarget>(mut s: ContextSync, kind: pipecat.FrameKind, to_provider: bool, mut target: T, mut ctx: pipecat.Ctx) {
+    match kind {
+        .FunctionCallInProgress(f) => s.write_started(f),
+        .FunctionCallResult(f) => {
+            s.write_result(f)
+            if !to_provider { return }
+            let p = f.properties ?? pipecat.FunctionCallResultProperties {}
+            let result = if f.result is .Null { "COMPLETED" } else { pipecat.context.json_dumps(f.result, false) }
+            let run_llm = p.run_llm ?? (f.run_llm ?? true)
+            target.send_result(SyncResult { tool_call_id: f.tool_call_id.clone(), result: move result, is_final: p.is_final, run_llm }, mut s, mut ctx)
+            if !s.options.function_call_results_trigger_response { s.unanswered = true }
+        },
+        .FunctionCallCancel(f) => {
+            s.write_cancelled(f)
+            if !to_provider { return }
+            if !s.options.function_call_results_trigger_response { s.unanswered = true }
+            target.cancel_call(f.tool_call_id, f.run_llm, mut s, mut ctx)
+        },
+        _ => {},
+    }
+}
+
+// The context
+
+priv fn ContextSync.values(s: ContextSync) -> Vec<std.json.Value> { [m.value.clone() for m in s.messages] }
+
+priv fn ContextSync.knows_context(s: ContextSync) -> bool { s.attached || s.context.is_some() }
+
+priv fn ContextSync.fresh(mut s: ContextSync, value: std.json.Value) -> SyncMessage {
+    s.last_id += 1
+    SyncMessage { id: s.last_id, value: value.clone() }
+}
+
+/// The index of the message `r` refers to.
+priv fn find_ref(messages: Vec<SyncMessage>, r: pipecat.context.MessageRef) -> Option<u64> {
+    let left = r.nth
+    for i in 0..messages.len() {
+        if pipecat.context.values_equal(messages[i].value, r.value) {
+            if left == 0 { return .Some(i) }
+            left -= 1
+        }
+    }
+    .None
+}
+
+/// What `patch`, made for the current messages, does to them.
+priv fn ContextSync.resolve(mut s: ContextSync, patch: pipecat.context.RealtimePatch) -> Edit {
+    let edit = Edit {}
+    for r in patch.removals {
+        if find_ref(s.messages, r) is .Some(i) { edit.removals.push(s.messages[i].id) }
+    }
+    for g in patch.insertions {
+        let after: Option<u64> = .None
+        if g.after is .Some(r) {
+            if find_ref(s.messages, r) is .Some(i) { after = .Some(s.messages[i].id) }
+        }
+        edit.insertions.push(Placed { after, messages: [s.fresh(m) for m in g.messages] })
+    }
+    edit
+}
+
+priv fn Edit.apply(e: Edit, messages: Vec<SyncMessage>) -> Vec<SyncMessage> {
+    let out: Vec<SyncMessage> = []
+    for g in e.insertions { if g.after.is_none() { out.append_cloned(g.messages) } }
+    for m in messages {
+        if !e.removals.contains(m.id) { out.push(m.clone()) }
+        for g in e.insertions { if g.after == .Some(m.id) { out.append_cloned(g.messages) } }
+    }
+    out
+}
+
+/// Take the messages to be `values`, keeping the ids of those that stayed.
+priv fn ContextSync.align(mut s: ContextSync, values: Vec<std.json.Value>) {
+    let edit = s.resolve(pipecat.context.RealtimePatch.from_diff(s.values(), values, 0))
+    s.messages = edit.apply(s.messages)
+}
+
+/// Work out the current messages again from `recorded` and the patches it lacks.
+priv fn ContextSync.refresh(mut s: ContextSync) {
+    let values = s.recorded.clone()
+    for p in s.unapplied { p.apply(mut values) }
+    s.align(values)
+}
+
+/// How many messages differ between two lists.
+priv fn distance(a: Vec<std.json.Value>, b: Vec<std.json.Value>) -> u64 {
+    let patch = pipecat.context.RealtimePatch.from_diff(a, b, 0)
+    let n = patch.removals.len()
+    for g in patch.insertions { n += g.messages.len() }
+    n
+}
+
+/// The ids of the patches the context has applied, if the frame's sender listed them. Frames carry copies of a context,
+/// which upstream's log of applied patches does not travel with.
+priv fn applied_ids(metadata: std.json.Value) -> Option<Vec<u64>> {
+    let .Some(.List { items }) = metadata.get_view("applied_realtime_patches") else { return .None }
+    .Some([x.as_u64() ?? 0 for x in items.view_of()])
+}
+
+/// How many of the patches `messages` has applied, in the order they were made: the number that explains the copy best.
+priv fn ContextSync.applied_in(s: ContextSync, messages: Vec<std.json.Value>) -> u64 {
+    let guess = s.recorded.clone()
+    let best: u64 = 0
+    let least = distance(guess, messages)
+    for i in 0..s.unapplied.len() {
+        s.unapplied[i].apply(mut guess)
+        let d = distance(guess, messages)
+        if d <= least {
+            least = d
+            best = i + 1
+        }
+    }
+    best
+}
+
+/// Take in that the context has applied these patches, and has nothing else new.
+priv fn ContextSync.catch_up(mut s: ContextSync, applied: Vec<u64>) {
+    for i in 0..s.unapplied.len() { if applied.contains(s.unapplied[i].id) { s.unapplied[i].apply(mut s.recorded) } }
+    s.unapplied.retain { p => !applied.contains(p.id) }
+}
+
+priv fn ContextSync.take_context(mut s: ContextSync, context: pipecat.LLMContext, metadata: std.json.Value) {
+    if !s.unapplied.is_empty() {
+        if applied_ids(metadata) is .Some(known) {
+            s.unapplied.retain { p => !known.contains(p.id) }
+        } else {
+            let applied = s.applied_in(context.messages)
+            s.unapplied = [s.unapplied[i].clone() for i in applied..s.unapplied.len()]
+        }
+    }
+    s.recorded = context.messages.clone()
+    s.refresh()
+}
+
+priv fn ContextSync.on_context<T: SyncTarget>(mut s: ContextSync, context: pipecat.LLMContext, metadata: std.json.Value, dir: pipecat.Direction, mut target: T, mut ctx: pipecat.Ctx) {
+    let seeding = s.context.is_none()
+    s.take_context(context, metadata)
+    let kept = context.clone()
+    kept.messages = []
+    s.context = .Some(move kept)
+    if seeding { return target.seed_session(mut s, mut ctx) }
+    // A context going downstream follows the user's turn, which the provider answers by itself.
+    if dir == .Upstream && s.unanswered { target.request_response(mut s, mut ctx) }
+}
+
+// What the aggregators write
+
+/// An aggregator wrote what these items say. Ports `_handle_message_written`.
+priv fn ContextSync.on_written(mut s: ContextSync, f: pipecat.LLMContextRealtimeMessageWrittenFrame) {
+    let id = s.written_message(f.message)
+    let deleted = [i.clone() for i in f.provider_item_ids if s.deleted_speech.contains(i)]
+    for item in f.provider_item_ids { if !deleted.contains(item) { s.record_id(item, id) } }
+    if deleted.is_empty() { return }
+    s.deleted_speech.retain { i => !deleted.contains(i) }
+    if !f.provider_item_ids.any({ i => !deleted.contains(i) }) { s.without_item.push(id) }
+}
+
+/// The id of a message an aggregator just wrote. Aggregators tell of it before they send a context with it, so it is
+/// a new one, even if it repeats an older one word for word.
+priv fn ContextSync.written_message(mut s: ContextSync, value: std.json.Value) -> u64 {
+    s.recorded.push(value.clone())
+    s.refresh()
+    let i = s.messages.len()
+    while i > 0 {
+        i -= 1
+        if pipecat.context.values_equal(s.messages[i].value, value) && s.items_of(s.messages[i]).is_empty() { return s.messages[i].id }
+    }
+    0
+}
+
+/// The assistant aggregator records a function call as it starts.
+priv fn ContextSync.write_started(mut s: ContextSync, f: pipecat.FunctionCallInProgressFrame) {
+    if !s.knows_context() { return }
+    let arguments = if f.arguments is .Null { "{}" } else { pipecat.context.json_dumps(f.arguments, false) }
+    s.recorded.push(pipecat.context.tool_call_message(f.tool_call_id, f.function_name, arguments))
+    s.recorded.push(if f.cancel_on_interruption {
+        pipecat.context.tool_message(f.tool_call_id, "IN_PROGRESS")
+    } else {
+        pipecat.context.async_started_message(f.tool_call_id)
+    })
+    s.refresh()
+}
+
+/// Where a call's tool message is.
+priv fn ContextSync.tool_message_at(s: ContextSync, tool_call_id: str) -> Option<u64> {
+    for i in 0..s.recorded.len() {
+        let m = s.recorded[i]
+        if pipecat.context.field_is(m, "role", "tool") && pipecat.context.field_is(m, "tool_call_id", tool_call_id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ContextSync.write_result(mut s: ContextSync, f: pipecat.FunctionCallResultFrame) {
+    let .Some(at) = s.tool_message_at(f.tool_call_id) else { return }
+    let is_final = !(f.properties is .Some(p) && !p.is_final)
+    let text = pipecat.context.json_dumps(f.result, false)
+    if !is_final {
+        if f.result is .Null { return }
+        s.recorded.push(pipecat.context.async_intermediate_message(f.tool_call_id, text))
+        return s.refresh()
+    }
+    let result = if f.result is .Null { "COMPLETED" } else { text }
+    let is_async = !pipecat.context.field_is(s.recorded[at], "content", "IN_PROGRESS")
+    if is_async && s.moved_on(f.tool_call_id, at) {
+        s.recorded.push(pipecat.context.async_final_message(f.tool_call_id, result))
+        return s.refresh()
+    }
+    s.settle(at, result)
+}
+
+/// Whether the user, new instructions or the call itself said something after its tool message.
+priv fn ContextSync.moved_on(s: ContextSync, tool_call_id: str, at: u64) -> bool {
+    for i in at + 1..s.recorded.len() {
+        let m = s.recorded[i]
+        if pipecat.context.is_specific(m) || pipecat.context.field_is(m, "role", "tool") || pipecat.context.field_is(m, "role", "assistant") { continue }
+        if pipecat.context.parse_async_message(m) is .Some(p) && p.tool_call_id != tool_call_id { continue }
+        return true
+    }
+    false
+}
+
+/// Write a call's result in its tool message, which stays the same message.
+priv fn ContextSync.settle(mut s: ContextSync, at: u64, content: str) {
+    let before = s.recorded[at].clone()
+    let after = pipecat.context.with_field(before, "content", .Str(content.clone()))
+    s.recorded[at] = after.clone()
+    for i in 0..s.messages.len() {
+        if pipecat.context.values_equal(s.messages[i].value, before) { s.messages[i].value = after.clone() }
+    }
+    s.refresh()
+}
+
+priv fn ContextSync.write_cancelled(mut s: ContextSync, f: pipecat.FunctionCallCancelFrame) {
+    let .Some(at) = s.tool_message_at(f.tool_call_id) else { return }
+    if pipecat.context.field_is(s.recorded[at], "content", "IN_PROGRESS") { return s.settle(at, "CANCELLED") }
+    s.recorded.push(pipecat.context.async_cancelled_message(f.tool_call_id))
+    s.refresh()
+}
+
+// Edits
+
+/// Ports `_handle_messages_append`. Returns the patch for the frame.
+priv fn ContextSync.append<T: SyncTarget>(mut s: ContextSync, messages: Vec<std.json.Value>, run_llm: Option<bool>, frame_name: str, mut target: T, mut ctx: pipecat.Ctx) -> std.json.Value {
+    let patch = pipecat.context.RealtimePatch { id: ctx.next_id(), appends: messages.clone() }
+    let added = [s.fresh(m) for m in messages]
+    s.messages.append_cloned(added)
+    let json = patch.to_json()
+    s.unapplied.push(move patch)
+    try {
+        s.check_takes(added)?
+        s.send_appended(added, run_llm, mut target, mut ctx)
+        s.unanswered = true
+    } catch {
+        EditError { reason } => s.warn_context_only(frame_name, reason)
+    }
+    json
+}
+
+/// Ports `_handle_messages_update` and `_handle_messages_transform`.
+priv fn ContextSync.replace<T: SyncTarget>(mut s: ContextSync, messages: Vec<std.json.Value>, run_llm: Option<bool>, frame_name: str, mut target: T, mut ctx: pipecat.Ctx) -> std.json.Value {
+    let before = s.messages.clone()
+    let patch = pipecat.context.RealtimePatch.from_diff(s.values(), messages, ctx.next_id())
+    let edit = s.resolve(patch)
+    s.messages = edit.apply(before)
+    let json = patch.to_json()
+    s.unapplied.push(move patch)
+    if s.edit_conversation(edit, before, run_llm, frame_name, mut target, mut ctx) { s.unanswered = true }
+    json
+}
+
+/// The changes to make at the provider for an edit.
+priv struct Plan { delete: Vec<str>, speech: Vec<str>, after: Vec<Option<str>> }
+
+/// Make an edit at the provider. False if only the context changes. Ports `_edit_conversation`.
+priv fn ContextSync.edit_conversation<T: SyncTarget>(
+    mut s: ContextSync, edit: Edit, before: Vec<SyncMessage>, run_llm: Option<bool>, frame_name: str, mut target: T, mut ctx: pipecat.Ctx,
+) -> bool {
+    // The session will be seeded from the edited context.
+    if !s.set_up { return true }
+    let kept = [m.clone() for m in before if !edit.removals.contains(m.id)]
+    let opening = opening_system_message(edit)
+    let insertions: Vec<Placed> = []
+    for g in edit.insertions {
+        let messages = [m.clone() for m in g.messages if opening != .Some(m.id)]
+        if !messages.is_empty() { insertions.push(Placed { after: g.after, messages: move messages }) }
+    }
+    let appended: Vec<SyncMessage> = []
+    if !s.options.can_insert {
+        let last: Option<u64> = if kept.is_empty() { .None } else { .Some(kept[kept.len() - 1].id) }
+        let rest: Vec<Placed> = []
+        for g in move insertions {
+            if g.after == last && appended.is_empty() { appended = g.messages.clone() } else { rest.push(move g) }
+        }
+        insertions = move rest
+    }
+    let plan = s.plan(edit, insertions, before, kept) catch {
+        EditError { reason } => {
+            s.warn_context_only(frame_name, reason)
+            for g in edit.insertions { for m in g.messages { s.without_item.push(m.id) } }
+            s.without_item.retain { id => !edit.removals.contains(id) }
+            return false
+        }
+    }
+    s.without_item.retain { id => !edit.removals.contains(id) }
+    if opening is .Some(id) {
+        s.warnings.push("${s.name}: $frame_name puts a system message at the start of the context, which the provider doesn't get. A system message at the start of the context is deprecated: set a session's instructions with `system_instruction` on the LLM service.")
+        s.without_item.push(id)
+    }
+    for item in plan.delete {
+        target.delete_item(item, mut s, mut ctx)
+        let _ = s.items.remove(item)
+    }
+    s.deleted_speech.append_cloned(plan.speech)
+    // Several groups may follow the same item. Each goes after the one before.
+    let tails: Vec<Tail> = []
+    for i in 0..insertions.len() {
+        let after = plan.after[i].clone()
+        let previous = after.clone()
+        let slot = tails.len()
+        for t in 0..tails.len() { if tails[t].after == after { slot = t } }
+        if slot < tails.len() { previous = tails[slot].last.clone() }
+        for m in insertions[i].messages {
+            target.insert_message(m, previous, mut s, mut ctx)
+            match s.item_for(m) {
+                .Some(item) => { previous = .Some(item) },
+                .None => s.without_item.push(m.id),
+            }
+        }
+        if slot < tails.len() { tails[slot].last = move previous } else { tails.push(Tail { after: move after, last: move previous }) }
+    }
+    if !appended.is_empty() { s.send_appended(appended, run_llm, mut target, mut ctx) }
+    true
+}
+
+priv fn ContextSync.plan(s: ContextSync, edit: Edit, insertions: Vec<Placed>, before: Vec<SyncMessage>, kept: Vec<SyncMessage>) -> Plan fails { EditError } {
+    for g in edit.insertions { s.check_takes(g.messages)? }
+    let delete = s.items_to_delete(edit, before, kept)?
+    let speech: Vec<str> = []
+    // With the end of the conversation gone, speech that has no transcript yet goes too.
+    if !before.is_empty() && edit.removals.contains(before[before.len() - 1].id) {
+        for (item, stands) in s.items.entries() { if stands is .Messages { ids } && ids.is_empty() { speech.push(item.clone()) } }
+        speech.reverse()
+        let all = speech.clone()
+        all.append_move(move delete)
+        delete = move all
+    }
+    let after: Vec<Option<str>> = []
+    for g in insertions { after.push(s.item_to_follow(g.after, before, kept)?) }
+    if s.options.inserts_after_an_item_only && after.contains(.None) && s.items.keys().any({ k => !delete.contains(k) }) {
+        fail EditError { reason: "this service can't add messages at the start of the provider's conversation" }
+    }
+    Plan { delete: move delete, speech: move speech, after: move after }
+}
+
+/// The items to delete for an edit's removals. Ports `_items_to_delete`.
+priv fn ContextSync.items_to_delete(s: ContextSync, edit: Edit, before: Vec<SyncMessage>, kept: Vec<SyncMessage>) -> Vec<str> fails { EditError } {
+    if edit.removals.is_empty() { return [] }
+    if !s.options.can_delete { fail EditError { reason: "this service can't remove messages at the provider" } }
+    if s.options.removes_from_end_only {
+        for i in kept.len()..before.len() {
+            if !edit.removals.contains(before[i].id) { fail EditError { reason: "this service can only remove messages from the end of the provider's conversation" } }
+        }
+    }
+    let out: Vec<str> = []
+    for m in before {
+        if !edit.removals.contains(m.id) { continue }
+        let items = s.items_of(m)
+        if items.is_empty() {
+            if s.without_item.contains(m.id) { continue }
+            fail EditError { reason: "it removes a message whose item at the provider isn't known" }
+        }
+        for item in items {
+            if out.contains(item) { continue }
+            if s.messages_of(item, before).any({ id => kept.any({ k => k.id == id }) }) {
+                if s.items.get_view(item) is .Some(.Call { .. }) {
+                    fail EditError { reason: "it removes some of a function call's messages and keeps others, and a call's messages go together at the provider" }
+                }
+                fail EditError { reason: "it removes a message that shares an item at the provider with messages it keeps" }
+            }
+            out.push(item.clone())
+        }
+    }
+    if s.options.removes_from_end_only { out.reverse() }
+    out
+}
+
+/// The item a message inserted after `after` follows, `.None` for the start. Ports `_item_to_insert_after`.
+priv fn ContextSync.item_to_follow(s: ContextSync, after: Option<u64>, before: Vec<SyncMessage>, kept: Vec<SyncMessage>) -> Option<str> fails { EditError } {
+    if !s.options.can_insert { fail EditError { reason: "this service can only add messages at the end of the provider's conversation" } }
+    let at: u64 = 0
+    // One past the message to follow. Those with no item at the provider are passed over.
+    for i in 0..kept.len() { if after == .Some(kept[i].id) { at = i + 1 } }
+    while at > 0 && s.without_item.contains(kept[at - 1].id) { at -= 1 }
+    if at == 0 { return .None }
+    let items = s.items_of(kept[at - 1])
+    if items.is_empty() { fail EditError { reason: "it inserts after a message whose item at the provider isn't known" } }
+    let item = items[items.len() - 1].clone()
+    let together = s.messages_of(item, before)
+    if together[together.len() - 1] == kept[at - 1].id { return .Some(move item) }
+    fail EditError { reason: "it inserts between messages that share an item at the provider" }
+}
+
+priv fn ContextSync.send_appended<T: SyncTarget>(mut s: ContextSync, messages: Vec<SyncMessage>, run_llm: Option<bool>, mut target: T, mut ctx: pipecat.Ctx) {
+    target.append_messages(messages, run_llm, mut s, mut ctx)
+    if s.set_up { s.note_without_item(messages) }
+}
+
+/// Remember which of these messages the provider has no item for.
+priv fn ContextSync.note_without_item(mut s: ContextSync, messages: Vec<SyncMessage>) {
+    for m in messages { if s.items_of(m).is_empty() { s.without_item.push(m.id) } }
+}
+
+priv fn ContextSync.check_takes(s: ContextSync, messages: Vec<SyncMessage>) fails { EditError } {
+    if !s.set_up { return }
+    for m in messages {
+        if pipecat.context.is_specific(m.value) { continue }
+        let .Some(role) = pipecat.context.str_field(m.value, "role") else { continue }
+        if s.options.cannot_add_roles.contains(role) {
+            let article = if role == "assistant" { "an" } else { "a" }
+            fail EditError { reason: "this service can't add $article $role message to the provider's conversation" }
+        }
+    }
+}
+
+priv fn ContextSync.warn_context_only(mut s: ContextSync, frame_name: str, reason: str) {
+    s.warnings.push("${s.name}: $frame_name changes the context only: $reason. The provider's conversation is unchanged, so the model still has the earlier messages.")
+}
+
+// Items
+
+/// The items that stand for a message, in the order they were recorded.
+priv fn ContextSync.items_of(s: ContextSync, m: SyncMessage) -> Vec<str> {
+    let calls = function_call_ids(m.value)
+    let out: Vec<str> = []
+    for (item, stands) in s.items.entries() {
+        if stands.covers(m.id, calls) { out.push(item.clone()) }
+    }
+    out
+}
+
+/// The item recorded last for a message.
+priv fn ContextSync.item_for(s: ContextSync, m: SyncMessage) -> Option<str> {
+    let items = s.items_of(m)
+    if items.is_empty() { .None } else { .Some(items[items.len() - 1].clone()) }
+}
+
+/// The ids of the messages an item stands for, among `messages` if it is a function call's.
+priv fn ContextSync.messages_of(s: ContextSync, item: str, messages: Vec<SyncMessage>) -> Vec<u64> {
+    match s.items.get_view(item) {
+        .Some(.Messages { ids }) => ids.clone(),
+        .Some(.Call { id }) => [m.id for m in messages if function_call_ids(m.value).contains(id)],
+        .None => [],
+    }
+}
+
+priv fn Stands.covers(s: Stands, id: u64, calls: Vec<str>) -> bool {
+    match s {
+        .Messages { ids } => ids.contains(id),
+        .Call { id: call } => calls.contains(call),
+    }
+}
+
+/// The function calls a message is about. Ports `_function_call_ids`.
+priv fn function_call_ids(m: std.json.Value) -> Vec<str> {
+    if pipecat.context.is_specific(m) { return [] }
+    let out: Vec<str> = []
+    if m.get_view("tool_calls") is .Some(.List { items }) {
+        for c in items.view_of() { if pipecat.context.str_field(c, "id") is .Some(id) { out.push(id.to_owned()) } }
+    }
+    if pipecat.context.str_field(m, "tool_call_id") is .Some(id) && !id.is_empty() { out.push(id.to_owned()) }
+    if pipecat.context.parse_async_message(m) is .Some(p) { out.push(p.tool_call_id) }
+    out
+}
+
+/// The system message an edit puts at the start of the context, if it does.
+priv fn opening_system_message(edit: Edit) -> Option<u64> {
+    for g in edit.insertions {
+        if g.after.is_some() || g.messages.is_empty() { continue }
+        let first = g.messages[0]
+        if !pipecat.context.is_specific(first.value) && pipecat.context.field_is(first.value, "role", "system") { return .Some(first.id) }
+    }
+    .None
+}
