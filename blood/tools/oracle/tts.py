@@ -16,6 +16,8 @@ import sys
 import warnings
 import zlib
 from contextlib import asynccontextmanager
+from dataclasses import asdict
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -440,6 +442,12 @@ def frame_of(step: dict):
         "end": lambda: F.EndFrame(),
         "cancel": lambda: F.CancelFrame(),
         "transcription": lambda: F.TranscriptionFrame(step["text"], "user", "now"),
+        "interim": lambda: F.InterimTranscriptionFrame(step["text"], "user", "now"),
+        "translation": lambda: F.TranslationFrame(step["text"], "user", "now"),
+        "input_text": lambda: F.InputTextRawFrame(text=step["text"]),
+        "vision_start": lambda: F.VisionFullResponseStartFrame(),
+        "vision": lambda: F.VisionTextFrame(step["text"]),
+        "vision_end": lambda: F.VisionFullResponseEndFrame(),
     }[kind]()
     if step.get("skip"):
         frame.skip_tts = True
@@ -741,6 +749,14 @@ def mock_scenarios() -> list:
         ("expression tokens", "mock", {"options": timed, **tagged, "token": True}, [do("llm_start"), *(do("llm", text=t) for t in ["<<ex", "cited>>", " Wow", " so", " [[la", "ugh]]", " nice", "."]), do("llm_end")]),
         ("expression only tags", "mock", {"options": timed, **lively}, [*say("<<unknown_mood>> [[cough]]")]),
         ("expression without an adapter", "mock", {"options": ws, "expressive": True}, [*say("<<happy>> Hi there. [[laugh]]")]),
+        ("ws a vision service's reply", "mock", {"options": timed}, [
+            do("vision_start"), do("vision", text="A cat. On", item="i1"), do("vision", text=" a mat"), do("vision_end"), server(ctx="$c1$", audio=48, words=[["A", 0.1], ["cat.", 0.3, 0.5], ["On", 0.6], ["a", 0.7], ["mat", 0.8, 1.0]]), server(ctx="$c1$", done=True),
+            do("vision_start", skip=True), do("vision", text="Not this. Nor", skip=True, item="i2"), do("vision_end", skip=True), *say("Bye.")]),
+        ("ws texts of other kinds", "mock", {"options": ws}, [
+            do("translation", text="Hola. ", item="i1"), do("translation", text="Adios. ", skip=True), do("input_text", text="Read this. "), do("input_text", text="Not this. ", skip=True), do("transcription", text="Heard. "), do("transcription", text="Heard. ", skip=True), do("interim", text="Hea", skip=True)]),
+        ("ws a sound with no words", "mock", {"options": {**timed, "push_stop_frames": True}, "expressive": True, "adapter": "elevenlabs"}, [
+            *say("<<warm>>Stra\u00dfe ^^stra\u00dfe \ufb01^^ [[laugh]]"), audio(48), do("tick", secs=0.5), server(ctx="$c1$", end=True), do("speak", text="[[pause 9]]"), server(ctx="$c2$", audio=10, done=True)]),
+        ("http wav without a rate", "mock_http", {"options": ws}, [*say("Hello."), do("head", status=200), do("data", b64=base64.b64encode(b"RIFF" + bytes(40) + tone(20)).decode()), do("done")]),
     ]
     return out
 
@@ -881,6 +897,9 @@ def provider_scenarios() -> list:
         ("openai_realtime interrupted", "openai_realtime", {"settings": {"model": "gpt-realtime", "speed": 1.25}}, [
             *say("Hello there. ", "Bye."), server(type="response.created", response={"id": "r1", "metadata": {"context_id": "$c1$"}}), INTERRUPT, server(type="response.created", response={"id": "r2", "metadata": {"context_id": "$c2$"}}),
             server(type="error", error={"code": "response_cancel_not_active", "message": "late"}), server(type="error", error={"message": "odd"}), do("update", delta={"speed": 0.9}), do("update", delta={"model": "gpt-realtime-2"})]),
+        ("openai_realtime response named twice", "openai_realtime", {}, [
+            *say("Hello there. ", "Bye."), server(type="response.created", response={"id": "r1", "metadata": {"context_id": "$c1$"}}), server(type="response.created", response={"id": "r1", "metadata": {"context_id": "$c2$"}}),
+            server(type="response.output_audio.delta", response_id="r1", delta=b64(20)), server(type="response.done", response={"id": "r1", "status": "completed"}), INTERRUPT]),
     ]
 
 
@@ -892,10 +911,10 @@ async def tables() -> dict:
     rates = [[r, output_format_from_sample_rate(r)] for r in (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 96000)]
     words = {
         "Metformin": "/mɛtˈfɔɹmɪn/", "New York": "nuː ˈjɔːk", "York": "jɔːk", "crème": "kʁɛm", "tschüss": "t͡ʃʏs", "vin": "vɛ̃", "day.off": "ˈdeɪ.ɒf", "A&B": "eɪ ænd biː", "oh": "", "g": "ɡ",
-        "O'Neil": "oʊˈniːl", "<b>": "biː", "two words": "tuː", "c++": "siː plʌs plʌs", "naïve": "[naɪˈiːv]",
+        "O'Neil": "oʊˈniːl", "<b>": "biː", "two words": "tuː", "c++": "siː plʌs plʌs", "naïve": "[naɪˈiːv]", "Νίκος": "ˈnikos", "İzmir": "ˈizmiɾ", "ſo": "soʊ",
     }
     texts = [
-        "Take metformin, METFORMIN or Metformin-XR.", "New york and York, new  york.", "Une crème, crèmes, day.off! dayoff", "A&B and A&BC; oh, O'Neil's c++ (c++)", "two words <b> naïve. tschüss vin", "g_g g gg G.", "", "NEW YORK-based",
+        "Take metformin, METFORMIN or Metformin-XR.", "New york and York, new  york.", "Une crème, crèmes, day.off! dayoff", "A&B and A&BC; oh, O'Neil's c++ (c++)", "two words <b> naïve. tschüss vin", "g_g g gg G.", "", "NEW YORK-based", "ΝΊΚΟΣ, νίκοσ και Νίκος. İzmir, izmir, So.",
     ]
     said = {}
     for name, cls in (("cartesia", CartesiaTTSService), ("elevenlabs", ElevenLabsTTSService)):
@@ -903,11 +922,14 @@ async def tables() -> dict:
         said[name] = {"formats": [cls.format_pronunciation(w, i) for w, i in words.items()], "texts": [await transform(t, "sentence") for t in texts]}
     cartesia = CartesiaTTSService(api_key="k", settings=CartesiaTTSService.Settings(voice="v"))
     tagged = [
-        "<spell>A.", "B.</spell>", "<spell>A</spell>,", "one<break time=\"1s\"/>two", "<emotion value=\"happy\" />", "[laughter]", "a <b> c", "x<spell>y</spell>z", "<volume ratio=\"1.5\" /> loud", "<speed ratio=\"1\"/>fast", "a  b", "<break time=\"1s\"", "é<spell>é</spell>é", "<spelling>x",
+        "<spell>A.", "B.</spell>", "<spell>A</spell>,", "one<break time=\"1s\"/>two", "<emotion value=\"happy\" />", "[laughter]", "a <b> c", "x<spell>y</spell>z", "<volume ratio=\"1.5\" /> loud", "<speed ratio=\"1\"/>fast", "a  b", "<break time=\"1s\"", "é<spell>é</spell>é", "<spelling>x", "a\nb", "a \n<break/> b\t",
     ]
     markers = [CartesiaTTSService.SPELL("ab"), CartesiaTTSService.PAUSE_TAG(1.0), CartesiaTTSService.PAUSE_TAG(0.25), CartesiaTTSService.VOLUME_TAG(1.5), CartesiaTTSService.SPEED_TAG(2)]
+    adapters = {}
+    for name, cls in (("cartesia", CartesiaExpressionAdapter), ("elevenlabs", ElevenLabsAudioTagExpressionAdapter)):
+        adapters[name] = {k: v.value if isinstance(v, Enum) else v for k, v in asdict(cls().capabilities()).items()}
     return {
-        "languages": languages, "codes": codes, "rates": rates, "pronunciations": {"words": [[k, v] for k, v in words.items()], "texts": texts, **said},
+        "adapters": adapters, "languages": languages, "codes": codes, "rates": rates, "pronunciations": {"words": [[k, v] for k, v in words.items()], "texts": texts, **said},
         "stripped": [[t, cartesia._strip_cartesia_tags(t)] for t in tagged], "markers": markers,
     }
 

@@ -118,7 +118,7 @@ to `tools/oracle/tts.py` and its constructor to `differences` in `testkit_tests.
 
 `tools/oracle/tts.py` drives upstream's services with scripted sockets and responses. It records every message sent and
 frame pushed after each step, and `oracle_tests.blood` compares all of it. The recordings hold the base class with mock
-providers, each provider here, random delivery markup, and random series of input for the base class.
+providers, each provider here, what each adapter offers, random delivery markup, and random series of input for the base class.
 
 ## Not ported
 
@@ -141,8 +141,16 @@ providers, each provider here, random delivery markup, and random series of inpu
   interruption can catch it before its context is marked, and cut it off.
 - When a connection is closed on purpose, contexts that end with it are reported to `on_completed` after it is closed,
   so what a provider sends there is dropped. Upstream may get to send it first.
-- A `TTSStopped` frame without words before it has no PTS, where upstream sets 0.
+- A `TTSStopped` frame without words before it has no PTS, where upstream sets 0. The same goes for sounds reported with it.
 - The words of an error about a malformed message, and of the OpenAI SDK's errors other than status 400, are not Python's.
+- A field of a provider's message that is null or of the wrong type counts as absent. Upstream raises on many of these,
+  which reconnects a WebSocket and is an error over HTTP.
+- The body of a failed response that is not UTF-8 is shown with replacement characters. Upstream reports that it cannot
+  decode it.
+- `InputTextRaw` that is to be spoken waits its turn, and gives way to an interruption. In upstream it is a system frame:
+  it is spoken at once, beside a request that is running, and an interruption waits for it.
+- A frame that is pushed at once and one that plays from a context at the same moment may come in the other order.
+- After three connections that failed at once, the last socket is closed. Upstream leaves it.
 - A 2xx status other than 200 from OpenAI counts as success.
 - ElevenLabs's connection is closed right after `close_socket` is sent. Upstream first waits up to two seconds for the
   server to close it.

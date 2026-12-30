@@ -78,15 +78,18 @@ priv fn TtsService.next<B: TtsBackend>(mut s: TtsService<B>, move items: Vec<Wor
 priv fn TtsService.settle<B: TtsBackend>(mut s: TtsService<B>, mut ctx: pipecat.Ctx) {
     while !s.stopped {
         s.advance(mut ctx)
+        // The end closed the connection for good.
+        if s.stopped { break }
         if std.mem.replace(mut s.core.reconnect, false) {
             s.backend.disconnect(mut s.core, mut ctx)
             s.backend.connect(mut s.core, mut ctx)
             s.next([.Settle])
             continue
         }
+        let had_ended = s.ended
         s.play(mut ctx)
         // The end of playback is the only thing here that lets more work go on.
-        if !s.core.reconnect && (!s.ended || s.work.is_empty()) { break }
+        if !s.core.reconnect && (had_ended || !s.ended) { break }
     }
     let waiting = !s.stopped && (!s.work.is_empty() || s.backend.is_busy())
     if waiting && !s.holding { ctx.hold_frames() } else if !waiting && s.holding { ctx.release_frames() }
@@ -434,11 +437,13 @@ priv fn item_of(kind: pipecat.FrameKind) -> Option<str> {
         .Text(f) => f.llm_provider_item_id.clone(),
         .LLMText(f) => f.llm_provider_item_id.clone(),
         .VisionText(f) => f.llm_provider_item_id.clone(),
+        .Translation(f) => f.llm_provider_item_id.clone(),
+        .InputTextRaw(f) => f.llm_provider_item_id.clone(),
         _ => .None,
     }
 }
 
-/// Whether a text frame is not for speaking.
+/// Whether a text frame, or a reply's start or end, is not for speaking.
 priv fn skips_tts(kind: pipecat.FrameKind) -> bool {
     let flag: Option<bool> = match kind {
         .Text(f) => f.skip_tts,
@@ -446,6 +451,15 @@ priv fn skips_tts(kind: pipecat.FrameKind) -> bool {
         .VisionText(f) => f.skip_tts,
         .AggregatedText(f) => f.skip_tts,
         .TTSText(f) => f.skip_tts,
+        .Translation(f) => f.skip_tts,
+        .InputTextRaw(f) => f.skip_tts,
+        .Transcription(f) => f.skip_tts,
+        .InterimTranscription(f) => f.skip_tts,
+        .EagerTranscription(f) => f.skip_tts,
+        .LLMFullResponseStart(f) => f.skip_tts,
+        .LLMFullResponseEnd(f) => f.skip_tts,
+        .VisionFullResponseStart(f) => f.skip_tts,
+        .VisionFullResponseEnd(f) => f.skip_tts,
         _ => .None,
     }
     flag == .Some(true)
@@ -481,6 +495,30 @@ priv fn TtsService.pass<B: TtsBackend>(mut s: TtsService<B>, move f: pipecat.Fra
     }
 }
 
+/// Give the reply that starts a context. Ports `_handle_llm_response_start`.
+priv fn TtsService.start_reply<B: TtsBackend>(mut s: TtsService<B>, move frame: pipecat.Frame, skip: bool, mut ctx: pipecat.Ctx) {
+    s.core.started_speech = false
+    if !skip {
+        let id = s.core.create_context_id(mut ctx)
+        s.core.turn_context_id = .Some(id.clone())
+        s.backend.on_turn_created(id, mut s.core, mut ctx)
+    }
+    s.core.manager.put_frame(move frame)
+}
+
+/// Speak what is left of a reply. Ports `_handle_llm_response_end` and `_handle_skipped_llm_response_end`.
+priv fn TtsService.end_reply<B: TtsBackend>(mut s: TtsService<B>, move frame: pipecat.Frame, skip: bool, mut ctx: pipecat.Ctx) {
+    if skip {
+        s.core.end_skipped_text(mut ctx)
+        s.core.manager.put_frame(move frame)
+        return
+    }
+    let rest = s.core.aggregator.take_rest()
+    s.core.stop_aggregation(mut ctx)
+    if rest is .Some(text) { s.work.push_back(.Text { piece: s.core.piece_of(text, mut ctx), context_id: .None }) }
+    s.work.push_back(.ReplyEnd(move frame))
+}
+
 impl<B: TtsBackend> pipecat.Processor for TtsService<B> {
     fn name(s: TtsService<B>) -> str { s.core.name.clone() }
 
@@ -492,6 +530,11 @@ impl<B: TtsBackend> pipecat.Processor for TtsService<B> {
 
     fn process(mut s: TtsService<B>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
         let skip = skips_tts(frame.kind)
+        if starts_reply(frame.kind) || ends_reply(frame.kind) {
+            if starts_reply(frame.kind) { s.start_reply(move frame, skip, mut ctx) } else { s.end_reply(move frame, skip, mut ctx) }
+            s.settle(mut ctx)
+            return
+        }
         let pipecat.Frame { meta, kind } = move frame
         match move kind {
             .Start(f) => {
@@ -503,31 +546,12 @@ impl<B: TtsBackend> pipecat.Processor for TtsService<B> {
                     s.start(begin, mut ctx)
                 }
             }
-            .LLMFullResponseStart(f) => {
-                s.core.started_speech = false
-                if f.skip_tts != .Some(true) {
-                    let id = s.core.create_context_id(mut ctx)
-                    s.core.turn_context_id = .Some(id.clone())
-                    s.backend.on_turn_created(id, mut s.core, mut ctx)
-                }
-                s.core.manager.put_frame(pipecat.Frame { meta: move meta, kind: .LLMFullResponseStart(move f) })
-            }
             .LLMText(f) => if skip { s.core.skip_llm_text(f.text, f.llm_provider_item_id, mut ctx) } else {
                 s.pass(pipecat.Frame { meta: move meta, kind: .LLMText(move f) }, dir, skip, mut ctx)
             },
-            .LLMFullResponseEnd(f) => {
-                let quiet = f.skip_tts == .Some(true)
-                let end = pipecat.Frame { meta: move meta, kind: .LLMFullResponseEnd(move f) }
-                if quiet {
-                    s.core.end_skipped_text(mut ctx)
-                    s.core.manager.put_frame(move end)
-                } else {
-                    let rest = s.core.aggregator.take_rest()
-                    s.core.stop_aggregation(mut ctx)
-                    if rest is .Some(text) { s.work.push_back(.Text { piece: s.core.piece_of(text, mut ctx), context_id: .None }) }
-                    s.work.push_back(.ReplyEnd(move end))
-                }
-            }
+            .VisionText(f) => if skip { s.core.skip_llm_text(f.text, f.llm_provider_item_id, mut ctx) } else {
+                s.pass(pipecat.Frame { meta: move meta, kind: .VisionText(move f) }, dir, skip, mut ctx)
+            },
             .AggregatedText(f) => if skip { ctx.push(pipecat.Frame { meta: move meta, kind: .AggregatedText(move f) }, dir) } else {
                 s.work.push_back(.Text { piece: Piece { meta: move meta, f: move f }, context_id: .None })
             },
