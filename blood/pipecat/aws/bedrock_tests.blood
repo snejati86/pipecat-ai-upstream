@@ -1,0 +1,138 @@
+/// Replays what upstream's Bedrock service did, as recorded by `tools/oracle/aws_bedrock.py`.
+namespace pipecat.aws
+
+priv fn settings_at(v: std.json.Value) -> pipecat.llm.LLMSettings {
+    let s = bedrock_settings()
+    let _ = s.apply_update(pipecat.llm.LLMSettings.from_json(at(v, "settings")))
+    s
+}
+
+priv fn credentials_at(options: std.json.Value) -> AwsCredentials {
+    let keys = at(options, "keys")
+    if keys.is_null() { return example_credentials("us-east-1", "") }
+    example_credentials(text_at(keys, "aws_region"), text_at(keys, "aws_session_token"))
+}
+
+/// This port's words where upstream has Python's own.
+priv fn own_words(message: str) -> str {
+    let start = "Error mapping context messages to provider format: "
+    if message.contains("(char ") { return "${start}The arguments of a tool call are not JSON" }
+    if message.contains("Unresolved file URL") { return "${message[0..message.find(" (await") ?? 0]} (store it in the adapter's FileCache, as pending_files asks)" }
+    if message.contains("Malformed data URL") { return "${start}Malformed data URL" }
+    if message.contains("list index out of range") && message.contains(start) { return "${start}list index out of range" }
+    message.clone()
+}
+
+priv fn context_at(c: std.json.Value) -> pipecat.LLMContext {
+    let context = pipecat.llm.context_of(at(c, "context"))
+    context.tool_choice = at(at(c, "context"), "tool_choice")
+    context
+}
+
+/// The request as the oracle records it, or the error that kept it from being sent.
+priv fn request_for(c: std.json.Value) -> std.json.Value {
+    let credentials = credentials_at(at(c, "options"))
+    let service = pipecat.llm.LLMService.new(BedrockDialect { credentials: credentials.clone() }, pipecat.llm.NoTools {}, settings_at(c), pipecat.llm.ServiceOptions {})
+    let inference = at(c, "inference")
+    if inference.is_null() {
+        let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+        p.set_time(0, EXAMPLE_TIME)
+        p.send_kind(.Start(pipecat.StartFrame {}))
+        p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: context_at(c) }))
+        for io in move p.take_io() {
+            if move io.command is .Http { op: _, request } { return described(request) }
+        }
+        for f in p.take_up() {
+            if f.kind is .Error(e) { return wrapped("error", text(e.error)) }
+        }
+        return .Null
+    }
+    let r = service.inference_request(context_at(c), pipecat.llm.InferenceOptions {
+        max_tokens: at(inference, "max_tokens").as_u64(), system_instruction: at(inference, "system_instruction").as_str(), response_schema: at(inference, "response_schema"),
+    }) catch { e => return wrapped("error", text(e.text())) }
+    Signer { credentials, service: "bedrock" }.sign(mut r, EXAMPLE_TIME)
+    described(r)
+}
+
+priv fn described(r: pipecat.HttpRequest) -> std.json.Value {
+    let headers = [(std.text.ascii_lower_str(h.name), text(h.value)) for h in r.headers]
+    object([("method", text(r.method)), ("url", text(r.url)), ("headers", object(move headers)), ("body", body_json(r.body))])
+}
+
+test "requests match the ones upstream's Bedrock client sends" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let cases = pipecat.stt.json_items(recorded("bedrock_requests")?)
+        for c in cases {
+            let want = at(c, "request")
+            let got = request_for(c)
+            if at(want, "error").as_str() is .Some(e) { want = wrapped("error", text(own_words(e))) } else {
+                for key in ["method", "url", "headers"] { if want.get_view(key).is_none() { got = pipecat.context.without_field(got, key) } }
+            }
+            if !pipecat.context.values_equal(got, want) { wrong.push("${text_at(c, "name")}\n got  ${got.encode()}\n want ${want.encode()}") }
+            if c.get_view("log") is .Some(log) {
+                let a = BedrockAdapter {}
+                let shown = list(a.messages_for_logging(context_at(c))?)
+                if !pipecat.context.values_equal(shown, log) { wrong.push("${text_at(c, "name")} logged\n got  ${shown.encode()}\n want ${log.encode()}") }
+            }
+        }
+        assert cases.len() > 100
+        for l in wrong { std.sys.Stdio.eprintln(l) }
+        assert wrong.is_empty()
+    }
+}
+
+test "streamed replies match upstream step by step" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let cases = pipecat.stt.json_items(recorded("bedrock_streams")?)
+        for c in cases {
+            // The replay's silence lasts 600 seconds.
+            let difference = pipecat.llm.replay_with(c, BedrockDialect { credentials: example_credentials("us-east-1", ""), timeout_secs: 600.0 }, settings_at(c))
+            if !difference.is_empty() { wrong.push(move difference) }
+        }
+        assert cases.len() > 80
+        for l in wrong { std.sys.Stdio.eprintln(l) }
+        assert wrong.is_empty()
+    }
+}
+
+test "the names of documents keep what Bedrock allows" {
+    provide { std.sys.Host } {
+        for p in pairs_at(wrapped("names", recorded("bedrock_names")?), "names") { std.test.assert_eq_str(p.0, document_name(p.0), p.1) }
+    }
+}
+
+test "without keys nothing is sent" {
+    let service = pipecat.llm.LLMService.new(BedrockDialect {}, pipecat.llm.NoTools {}, bedrock_settings(), pipecat.llm.ServiceOptions {})
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Hi")] } }))
+    assert p.take_io().is_empty()
+    let errors = [e.error.clone() for f in p.take_up() if f.kind is .Error(e)]
+    std.test.assert_eq_str("error", std.text.join(errors, "; "), "Unknown error occurred: Unable to locate credentials")
+}
+
+test "a damaged stream ends the reply with an error" {
+    let r = ConverseReply {}
+    let warnings: Vec<str> = []
+    let bytes = EventMessage.new([(":message-type", "event"), (":event-type", "messageStart")], std.bytes.of_str("{}")).encode()
+    bytes[bytes.len() - 1] ^= 1
+    let deltas = r.take_chunk(bytes, mut warnings)
+    assert deltas.len() == 1 && deltas[0] is .Failed { message } && message.starts_with("The response stream is damaged: ")
+}
+
+test "a file that was fetched goes out as its bytes" {
+    let a = BedrockAdapter {}
+    let part = object([("type", text("file_url")), ("file", object([("url", text("https://x.test/doc.pdf")), ("mime_type", text("application/pdf"))]))])
+    let context = pipecat.LLMContext { messages: [turn("user", [move part])] }
+    let error = ""
+    let _ = a.invocation_params(context, .None, false) catch { e => { error = e.text()
+        BedrockParams {} } }
+    assert error.contains("Unresolved file URL")
+    let files = pipecat.context.FileCache.new()
+    files.set_bytes("https://x.test/doc.pdf", std.bytes.of_str("hello"))
+    a.base.files = .Some(move files)
+    let content = field(a.invocation_params(context, .None, false)?.messages[0], "content").at(0)?
+    std.test.assert_eq_str("bytes", field_text(field(field(content, "document"), "source"), "bytes"), "aGVsbG8=")
+}

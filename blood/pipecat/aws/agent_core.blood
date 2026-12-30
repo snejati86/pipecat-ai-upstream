@@ -1,0 +1,201 @@
+/// Agents hosted on Amazon Bedrock AgentCore Runtime. Ports `services/aws/agent_core.py`.
+namespace pipecat.aws
+
+/// Seconds after its last text before an answer counts as over.
+const ANSWER_GAP: f64 = 1.0
+
+/// Translates between a context and what an agent takes and gives.
+pub trait AgentFormat {
+    /// The body of the request for a context, or `.None` when there is nothing to ask.
+    fn payload(f: Self, context: pipecat.LLMContext) -> Option<str>
+    /// The text in one piece of the agent's answer, if it has any, or what is wrong with the piece.
+    fn text(f: Self, piece: str) -> Result<Option<str>, str>
+}
+
+/// `{"prompt": ".."}` with the last message of the user's, answered by `{"response": ".."}`.
+pub struct PromptFormat {}
+
+impl AgentFormat for PromptFormat {
+    /// Ports `default_context_to_payload_transformer`.
+    fn payload(f: PromptFormat, context: pipecat.LLMContext) -> Option<str> {
+        if context.messages.is_empty() { return .None }
+        let last = context.messages[context.messages.len() - 1]
+        let is_asked = pipecat.context.field_is(last, "role", "user") || pipecat.context.field_is(last, "role", "system")
+        if pipecat.context.is_specific(last) || !is_asked { return .None }
+        let content = field(last, "content")
+        if !pipecat.context.python_truth(content) { return .None }
+        let prompt = match content {
+            .Str(s) => s.clone(),
+            .List { items } => std.text.join([field_text(i, "text") for i in items.view_of()], " "),
+            _ => return .None,
+        }
+        .Some(pipecat.context.json_dumps(wrapped("prompt", text(prompt)), true))
+    }
+    /// Ports `default_response_to_output_transformer`.
+    fn text(f: PromptFormat, piece: str) -> Result<Option<str>, str> {
+        let answer = pipecat.llm.parse_json(piece) catch { std.json.Bad {..} => return .Err("The agent's answer is not JSON") }
+        if !answer.is_object() { return .Err("The agent's answer is not an object") }
+        .Ok(field(answer, "response").as_str())
+    }
+}
+
+pub struct AgentCoreOptions {
+    pub name: str = "AWSAgentCoreProcessor",
+    pub agent_arn: str,
+    /// `resolve_credentials` fills in what the environment gives.
+    pub credentials: AwsCredentials = AwsCredentials {},
+    /// Makes the ids of sessions repeat from run to run, for tests.
+    pub id_seed: Option<u64> = .None,
+}
+
+/// Asks the agent about each `LLMContext` frame, and pushes its answers as an LLM would. Ports `AWSAgentCoreProcessor`.
+pub struct AgentCoreProcessor<F> {
+    pub format: F,
+    priv options: AgentCoreOptions,
+    priv ids: Ids,
+    priv exchange: Option<pipecat.llm.Exchange> = .None,
+    /// The answer is server-sent events rather than one JSON text.
+    priv in_events: bool = false,
+    /// What came of a line, or of an answer in one piece.
+    priv rest: Vec<u8> = [],
+    /// An answer was begun and not ended.
+    priv is_open: bool = false,
+    priv close_at: Option<u64> = .None,
+}
+
+pub fn AgentCoreProcessor.new<F: AgentFormat>(move options: AgentCoreOptions, move format: F) -> AgentCoreProcessor<F> {
+    let ids = Ids { seed: options.id_seed }
+    AgentCoreProcessor<F> { format: move format, options: move options, ids: move ids }
+}
+
+/// The usual agent.
+pub fn agent_core(move options: AgentCoreOptions) -> AgentCoreProcessor<PromptFormat> { AgentCoreProcessor.new(move options, PromptFormat {}) }
+
+priv fn AgentCoreProcessor.fail_with<F: AgentFormat>(mut p: AgentCoreProcessor<F>, message: str, mut ctx: pipecat.Ctx) {
+    p.stop_asking(mut ctx)
+    ctx.push_error("Error processing frame: $message", .Unknown)
+}
+
+/// Read no more of the answer under way.
+priv fn AgentCoreProcessor.stop_asking<F: AgentFormat>(mut p: AgentCoreProcessor<F>, mut ctx: pipecat.Ctx) {
+    p.rest = []
+    if p.exchange.take() is .Some(x) {
+        x.close(mut ctx)
+        ctx.release_frames()
+    }
+}
+
+priv fn AgentCoreProcessor.ask<F: AgentFormat>(mut p: AgentCoreProcessor<F>, context: pipecat.LLMContext, mut ctx: pipecat.Ctx) {
+    let payload = p.format.payload(context) ?? ""
+    if payload.is_empty() { return }
+    let c = p.options.credentials
+    if credentials_problem(c) is .Some(why) { return p.fail_with(why, mut ctx) }
+    let request = pipecat.HttpRequest {
+        method: "POST", url: "https://bedrock-agentcore.${c.region_name}.amazonaws.com/runtimes/${uri_encode(p.options.agent_arn)}/invocations",
+        // AWS's client starts a session of its own for each request.
+        headers: [pipecat.Header { name: "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id", value: p.ids.uuid(mut ctx) }],
+        body: std.bytes.of_str(payload), follow_redirects: false,
+    }
+    let policy = client_policy(c, "bedrock-agentcore", CLIENT_RETRIES, CLIENT_TIMEOUT)
+    policy.wraps_stream_errors = false
+    p.exchange = .Some(pipecat.llm.start_exchange(move request, .None, false, policy, mut ctx))
+    ctx.hold_frames()
+}
+
+/// Pass on what a piece of the answer says. False when that ends it.
+priv fn AgentCoreProcessor.take_piece<F: AgentFormat>(mut p: AgentCoreProcessor<F>, piece: str, mut ctx: pipecat.Ctx) -> bool {
+    match p.format.text(piece) {
+        .Ok(.Some(t)) => { if !t.is_empty() { p.say(t, mut ctx) } },
+        .Ok(.None) => {},
+        .Err(e) => {
+            p.fail_with(e, mut ctx)
+            return false
+        },
+    }
+    true
+}
+
+priv fn AgentCoreProcessor.say<F: AgentFormat>(mut p: AgentCoreProcessor<F>, said: str, mut ctx: pipecat.Ctx) {
+    if !p.is_open { ctx.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {})) }
+    p.is_open = true
+    ctx.down(.LLMText(pipecat.LLMTextFrame { text: said.clone() }))
+    p.close_at = .Some(ctx.now() + pipecat.stt.nanos(ANSWER_GAP))
+}
+
+priv fn AgentCoreProcessor.end_answer<F: AgentFormat>(mut p: AgentCoreProcessor<F>, mut ctx: pipecat.Ctx) {
+    p.close_at = .None
+    if !p.is_open { return }
+    p.is_open = false
+    ctx.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}))
+}
+
+/// Read the events whose lines are complete. False when one of them ended the answer.
+priv fn AgentCoreProcessor.read_lines<F: AgentFormat>(mut p: AgentCoreProcessor<F>, data: Vec<u8>, mut ctx: pipecat.Ctx) -> bool {
+    for b in data {
+        if b != '\n' {
+            p.rest.push(b)
+            continue
+        }
+        let bytes = std.mem.take(mut p.rest)
+        let line = std.text.from_utf8_lossy(bytes)
+        if line.starts_with("data: ") && !p.take_piece(line[6..], mut ctx) { return false }
+    }
+    true
+}
+
+priv fn AgentCoreProcessor.progress<F: AgentFormat>(mut p: AgentCoreProcessor<F>, move x: pipecat.llm.Exchange, move change: pipecat.llm.Progress, mut ctx: pipecat.Ctx) {
+    p.exchange = .Some(move x)
+    match move change {
+        .Nothing => {},
+        .Data { chunk } => if p.in_events { let _ = p.read_lines(chunk, mut ctx) } else { p.rest.append_move(move chunk) },
+        .Finished => {
+            if p.in_events {
+                if !p.read_lines(['\n'], mut ctx) { return }
+            } else if !p.rest.is_empty() {
+                let whole = std.mem.take(mut p.rest)
+                if !p.take_piece(std.text.from_utf8_lossy(whole), mut ctx) { return }
+            }
+            p.end_answer(mut ctx)
+            p.stop_asking(mut ctx)
+        },
+        .Failed { failure } => p.fail_with(if failure.status.is_none() && failure.url.is_empty() { failure.message.clone() } else { client_error("InvokeAgentRuntime", failure.url, failure) }, mut ctx),
+    }
+}
+
+impl<F: AgentFormat> pipecat.Processor for AgentCoreProcessor<F> {
+    fn name(p: AgentCoreProcessor<F>) -> str { p.options.name.clone() }
+
+    fn process(mut p: AgentCoreProcessor<F>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .LLMContext(f) => return p.ask(f.context, mut ctx),
+            // The answer so far ends when its time is up.
+            .Interruption(_) => { if !ctx.keeps_frame() { p.stop_asking(mut ctx) } },
+            .End(_) | .Cancel(_) => {
+                p.stop_asking(mut ctx)
+                p.close_at = .None
+            },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+
+    fn on_io(mut p: AgentCoreProcessor<F>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let .Some(x) = p.exchange.take() else { return }
+        if event.op() != x.op {
+            p.exchange = .Some(move x)
+            return
+        }
+        if event is .HttpHead { op: _, status: _, headers } { p.in_events = (pipecat.stt.header_value(headers, "content-type") ?? "").contains("text/event-stream") }
+        let change = x.on_event(move event, mut ctx)
+        p.progress(move x, move change, mut ctx)
+    }
+
+    fn on_timer(mut p: AgentCoreProcessor<F>, mut ctx: pipecat.Ctx) {
+        if p.close_at is .Some(at) && at <= ctx.now() { p.end_answer(mut ctx) }
+        let .Some(x) = p.exchange.take() else { return }
+        let change = x.on_timer(mut ctx)
+        p.progress(move x, move change, mut ctx)
+    }
+
+    fn deadline(p: AgentCoreProcessor<F>) -> Option<u64> { pipecat.earlier(p.close_at, if p.exchange is .Some(x) { x.deadline() } else { .None }) }
+}

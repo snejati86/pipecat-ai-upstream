@@ -1,0 +1,171 @@
+/// Bedrock's Converse API as a dialect of `pipecat.llm.LLMService`. Ports `services/aws/llm.py` and what it relies on in
+/// `botocore`.
+namespace pipecat.aws
+
+pub const BEDROCK_DEFAULT_MODEL: str = "us.amazon.nova-lite-v1:0"
+/// Further tries of a request that failed.
+const BEDROCK_RETRIES: u64 = 3
+/// Seconds without a byte before a request counts as lost.
+const BEDROCK_TIMEOUT: f64 = 300.0
+const NO_OPERATION: str = "no_operation"
+
+/// `AWSBedrockLLMService` as a dialect: `pipecat.llm.LLMService.new(BedrockDialect { credentials }, .., bedrock_settings(model), ..)`.
+///
+/// Besides `max_tokens`, `temperature`, `top_p` and the system instruction it reads the settings `stop_sequences`,
+/// `latency`, `effort`, `service_tier`, `enable_prompt_caching` and `additional_model_request_fields`.
+pub struct BedrockDialect {
+    /// `resolve_credentials` fills in what the environment gives.
+    pub credentials: AwsCredentials = AwsCredentials {},
+    /// Holds the files to inline.
+    pub adapter: BedrockAdapter = BedrockAdapter {},
+    /// How long AWS may stay silent, in seconds.
+    pub timeout_secs: f64 = BEDROCK_TIMEOUT,
+    /// What the log of upstream has about lost calls. Drain with `std.mem.take`.
+    pub warnings: Vec<str> = [],
+    priv reply: ConverseReply = ConverseReply {},
+}
+
+/// The settings of a service that chooses nothing but its model.
+pub fn bedrock_settings(model: str = BEDROCK_DEFAULT_MODEL) -> pipecat.llm.LLMSettings { pipecat.llm.LLMSettings.from_json(wrapped("model", text(model))) }
+
+/// Whether `model` cannot go on from a last message of the assistant's, and needs one of the user's after it. Ports
+/// `_should_inject_trailing_user_message`.
+fn ends_with_user(model: str) -> bool {
+    if !model.contains("claude") { return false }
+    let able = [
+        "claude-2", "claude-instant", "claude-3", "claude-opus-4-0", "claude-opus-4-1", "claude-sonnet-4-0", "claude-sonnet-4-5", "claude-haiku-4-5",
+    ]
+    !able.any { p => model.contains(p) }
+}
+
+impl pipecat.llm.Dialect for BedrockDialect {
+    fn stream_request(d: BedrockDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let own = d.convert(context, tools, settings)?
+        let body = d.opening(own, settings, .None)
+        if !own.system.is_null() { body = pipecat.context.with_field(body, "system", with_cache_point(own.system, settings)) }
+        let idle = own.tools.is_empty() && own.messages.any { m => holds_call(m) }
+        let offered: Vec<std.json.Value> = if idle { [tool_spec(NO_OPERATION, "Internal placeholder function. Do not call this function.", .Null, [])] } else { own.tools.clone() }
+        if !offered.is_empty() {
+            let config = wrapped("tools", with_cache_point(list(move offered), settings))
+            if !idle && tool_choice(context.tool_choice) is .Some(choice) { config = pipecat.context.with_field(config, "toolChoice", choice) }
+            body = pipecat.context.with_field(body, "toolConfig", config)
+        }
+        let latency = settings.text("latency") ?? ""
+        if latency == "standard" || latency == "optimized" { body = pipecat.context.with_field(body, "performanceConfig", wrapped("latency", text(latency.to_owned()))) }
+        d.request("converse-stream", tuned(body, settings), settings)?
+    }
+    fn begin_response(mut d: BedrockDialect) { d.reply = ConverseReply {} }
+    /// The answer is no server-sent events: `read` takes the bytes.
+    fn map_event(mut d: BedrockDialect, event: pipecat.llm.SseEvent) -> Vec<pipecat.llm.LlmDelta> { [] }
+    fn read(mut d: BedrockDialect, mut parser: pipecat.llm.SseParser, chunk: Vec<u8>) -> Vec<pipecat.llm.LlmDelta> { d.reply.take_chunk(chunk, mut d.warnings) }
+    fn inference_request(d: BedrockDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, options: pipecat.llm.InferenceOptions) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let asked = settings.clone()
+        if options.system_instruction is .Some(i) && !i.is_empty() { asked.set("system_instruction", text(i)) }
+        let own = d.convert(context, context.tools, asked)?
+        let body = tuned(d.opening(own, asked, options.max_tokens), asked)
+        if !own.system.is_null() { body = pipecat.context.with_field(body, "system", own.system) }
+        d.request("converse", body, asked)?
+    }
+    fn inference_text(d: BedrockDialect, body: std.json.Value) -> Option<str> {
+        let content = field(field(field(body, "output"), "message"), "content")
+        for item in pipecat.stt.json_items(content) {
+            if field(item, "text").as_str() is .Some(t) && !t.is_empty() { return .Some(t) }
+        }
+        .None
+    }
+    fn classify(d: BedrockDialect, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> { .Some(.Unknown) }
+    /// Upstream finds no status in the exceptions of `botocore`. Only a file that the model refused has a category.
+    fn category(d: BedrockDialect, failure: pipecat.llm.HttpFailure, context: pipecat.LLMContext) -> pipecat.ErrorCategory {
+        if std.text.ascii_lower_str(error_code(failure)) == "validationexception" && pipecat.llm.has_unaccepted_file(context) { .Application } else { .Unknown }
+    }
+    fn error_prefix(d: BedrockDialect) -> str { "Unknown error occurred: " }
+    fn error_message(d: BedrockDialect, failure: pipecat.llm.HttpFailure) -> str { 
+        // A connection that broke off in the middle of an answer, in the words of the transport.
+        if failure.status.is_none() && failure.url.is_empty() { return failure.message.clone() }
+        client_error(if failure.url.ends_with("/converse") { "Converse" } else { "ConverseStream" }, failure.url, failure)
+    }
+    fn policy(d: BedrockDialect) -> pipecat.llm.ClientPolicy {
+        let own = client_policy(d.credentials, "bedrock", BEDROCK_RETRIES, d.timeout_secs)
+        own.reports_stall = false
+        own.silent_head_stalls = true
+        own.wraps_stream_errors = false
+        own.usage_time = .AfterEnd
+        own
+    }
+    fn end_response(mut d: BedrockDialect, completed: bool) -> Vec<pipecat.llm.LlmDelta> { if completed { d.reply.flush_text() } else { [] } }
+    fn closing_frames(mut d: BedrockDialect) -> Vec<pipecat.FrameKind> { d.reply.close() }
+    fn keeps_call(d: BedrockDialect, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> bool { call.function_name != NO_OPERATION || !context.tools.is_empty() }
+    fn final_usage(d: BedrockDialect, seen: Option<pipecat.TokenUsage>, cut: bool) -> Option<pipecat.TokenUsage> { d.reply.usage(cut) }
+    fn settings_frame(d: BedrockDialect, kind: pipecat.FrameKind) -> Option<pipecat.llm.LLMSettings> {
+        let .LLMEnablePromptCaching(f) = kind else { return .None }
+        .Some(pipecat.llm.LLMSettings.from_json(wrapped("enable_prompt_caching", .Bool(f.enable))))
+    }
+}
+
+priv fn BedrockDialect.convert(d: BedrockDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings) -> BedrockParams fails { pipecat.llm.ConversionError } {
+    let whole = pipecat.LLMContext { messages: context.messages.clone(), tools: tools.clone(), custom_tools: context.custom_tools.clone() }
+    let adapter = BedrockAdapter { base: d.adapter.base.clone() }
+    let instruction: Option<str> = if settings.text("system_instruction") is .Some(i) { .Some(i.to_owned()) } else { .None }
+    adapter.invocation_params(whole, instruction, ends_with_user(settings.model()))?
+}
+
+/// The fields every request has, and the limits of the answer.
+priv fn BedrockDialect.opening(d: BedrockDialect, own: BedrockParams, settings: pipecat.llm.LLMSettings, max_tokens: Option<u64>) -> std.json.Value {
+    let extra = if settings.get("additional_model_request_fields") is .Some(v) && !v.is_null() { v.to_owned() } else { object([]) }
+    let body = object([("messages", list([without_mark(m) for m in own.messages])), ("additionalModelRequestFields", move extra)])
+    let limits = object([])
+    for (theirs, ours) in [("max_tokens", "maxTokens"), ("temperature", "temperature"), ("top_p", "topP"), ("stop_sequences", "stopSequences")] {
+        let .Some(v) = settings.get(theirs) else { continue }
+        if v.is_null() || (theirs == "stop_sequences" && v.len() == 0) { continue }
+        limits = pipecat.context.with_field(limits, ours, v.to_owned())
+    }
+    if max_tokens is .Some(n) { limits = pipecat.context.with_field(limits, "maxTokens", std.json.Value.from_u64(n)) }
+    if limits.len() > 0 { body = pipecat.context.with_field(body, "inferenceConfig", limits) }
+    body
+}
+
+/// `body` with the effort and the service tier that the settings ask for.
+priv fn tuned(body: std.json.Value, settings: pipecat.llm.LLMSettings) -> std.json.Value {
+    let out = body.clone()
+    if settings.get("effort") is .Some(e) && pipecat.context.python_truth(e) { out = pipecat.context.with_field(out, "outputConfig", wrapped("effort", e.to_owned())) }
+    if settings.get("service_tier") is .Some(t) && pipecat.context.python_truth(t) { out = pipecat.context.with_field(out, "serviceTier", wrapped("type", t.to_owned())) }
+    out
+}
+
+/// `items` with a mark behind them to cache up to there, if the settings want that.
+priv fn with_cache_point(items: std.json.Value, settings: pipecat.llm.LLMSettings) -> std.json.Value {
+    if !(settings.get("enable_prompt_caching") is .Some(on) && pipecat.context.python_truth(on)) { return items.clone() }
+    let own = pipecat.stt.json_items(items)
+    if own.any({ i => i.get_view("cachePoint").is_some() }) { return items.clone() }
+    own.push(wrapped("cachePoint", wrapped("type", text("default"))))
+    list(move own)
+}
+
+priv fn holds_call(message: std.json.Value) -> bool {
+    pipecat.stt.json_items(field(message, "content")).any { i => i.get_view("toolUse").is_some() || i.get_view("toolResult").is_some() }
+}
+
+/// `message` with its texts as Bedrock takes them: nothing but the text.
+priv fn without_mark(message: std.json.Value) -> std.json.Value {
+    let .Some(content) = message.get_view("content") else { return message.clone() }
+    let .List { items } = content else { return message.clone() }
+    let own: Vec<std.json.Value> = [if is_marked(i) { pipecat.context.without_field(i, "type") } else { i.clone() } for i in items.view_of()]
+    pipecat.context.with_field(message, "content", list(move own))
+}
+
+priv fn is_marked(item: std.json.Value) -> bool { pipecat.context.field_is(item, "type", "text") && item.get_view("text").is_some() }
+
+priv fn tool_choice(choice: std.json.Value) -> Option<std.json.Value> {
+    if choice.as_str() == .Some("auto") { return .Some(wrapped("auto", object([]))) }
+    let name = choice.get_view("function")?.get_view("name")?
+    .Some(wrapped("tool", wrapped("name", name.to_owned())))
+}
+
+priv fn BedrockDialect.url(d: BedrockDialect, operation: str, model: str) -> str {
+    "https://bedrock-runtime.${d.credentials.region_name}.amazonaws.com/model/${uri_encode(model)}/$operation"
+}
+
+priv fn BedrockDialect.request(d: BedrockDialect, operation: str, body: std.json.Value, settings: pipecat.llm.LLMSettings) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+    if credentials_problem(d.credentials) is .Some(why) { fail pipecat.llm.ConversionError { cause: move why, missing: true } }
+    json_post(d.url(operation, settings.model()), body)
+}
