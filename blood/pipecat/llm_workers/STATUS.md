@@ -26,7 +26,13 @@ Ports `workers/llm/`, `workers/ui/`, `workers/base_ui_worker.py`, `workers/proxy
   the classifier sees, tool call and output messages, and 60 random screens rendered and searched.
 - No provider and no real WebSocket has been used. The proxies are tested against their I/O commands, and joined to each
   other in one test.
-- Only the pure functions are compared with upstream directly. No recorded upstream session is replayed here.
+- `testdata/llm_workers/sessions.json`, recorded by `tools/oracle/llm_workers_sessions.py`, replayed by
+  `sessions_tests.blood`: 120 random sessions of a `BackendLLMWorker` with an attached frontend. After each step the test
+  compares what the frontend heard, what the model was asked and whether work is left. No other worker's sessions are
+  replayed; `LLMWithBackend` is covered by the ported tests only.
+- `testdata/llm_workers/hostile.json`, recorded by `tools/oracle/llm_workers_hostile.py`, replayed by
+  `hostile_tests.blood`: the `screen` job, cancel events, updates and call phases with values of the wrong type,
+  odd conversations and odd line ends.
 
 ## Different here
 
@@ -50,6 +56,17 @@ Ports `workers/llm/`, `workers/ui/`, `workers/base_ui_worker.py`, `workers/proxy
   clean one only once the next message can't be sent. The proxies' events are taken with `take_events`.
 - **`forward_messages` of the proxies are class names**, so a base class doesn't stand for the classes below it.
 - **The server proxy doesn't accept connections.** It is given the number by which the program that did calls one.
+- **A context frame holds the conversation as it was when it was sent.** Upstream passes the context itself, so a run
+  that had to wait for the model also sees messages that came meanwhile. Here those get a run of their own, which can
+  mean one inference more.
+- **Parallel calls start together.** Upstream starts them one after another, so the frontend hears the phases of
+  different calls interleaved in another order. The order for each call is the same.
+- **A run after an interruption is counted right.** Upstream's worker also counts the end frame that its services push
+  for an interrupted response, and can report `idle` while the next run is still going.
+- **Predictive delegation knows a raced message by its place and content**, upstream by identity. After a context is
+  reset, the same message in the same place isn't raced again.
+- **A worker of a `Session` can't build child workers**: `JobHandler.make_worker` isn't asked. Add children to the
+  staff; `WorkerCore.add_workers` then adopts them by name.
 - Job groups are cancelled and answered at one instant, so a requester can't be cancelled halfway through sending one
   out (upstream `TestJobGroupCancelledWhileDispatching`).
 

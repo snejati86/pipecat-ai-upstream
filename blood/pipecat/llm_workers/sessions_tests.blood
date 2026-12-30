@@ -1,0 +1,107 @@
+// Replays testdata/llm_workers/sessions.json, recorded from upstream by tools/oracle/llm_workers_sessions.py.
+namespace pipecat.llm_workers
+
+/// A worker with a frontend's session, which writes down what it hears.
+priv struct Caller { session: BackendSession, heard: Vec<str> = [] }
+
+impl pipecat.workers.JobHandler for Caller {
+    fn on_event(mut f: Caller, move event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) {
+        for e in f.session.on_event(event, mut core) {
+            match e {
+                .Produced(.ToolCall(c)) => f.heard.push("${c.phase.value()} ${c.function_name} ${c.tool_call_id}"),
+                .Produced(.Error(_)) => f.heard.push("error"),
+                .Produced(x) => f.heard.push(shown(x)),
+                .Answered { status, .. } => f.heard.push("answered $status"),
+                .Refused { error, .. } => f.heard.push("refused: $error"),
+                .Ended { detached, error } => if !detached { f.heard.push("failed: ${error ?? "-"}") },
+            }
+        }
+    }
+}
+impl WorkerIo for Caller {}
+
+/// What was heard, with the phases of the calls that ran side by side one call after the other: upstream has each start
+/// as the one before it first waits, the port starts them together.
+priv fn by_call(heard: Vec<str>, last_call: u64) -> std.json.Value {
+    let in_a_call: fn(str) -> bool = { h => h.starts_with("in_progress ") || h.starts_with("result ") || h.starts_with("cancelled ") }
+    let out: Vec<std.json.Value> = [.Str(h.clone()) for h in heard if !in_a_call(h)]
+    for n in 1..last_call + 1 { for h in heard { if in_a_call(h) && h.ends_with(" c$n") { out.push(.Str(h.clone())) } } }
+    pipecat.context.list_value(out)
+}
+
+priv fn heard_in(step: std.json.Value) -> Vec<str> {
+    let list = step.at(1) ?? .Null
+    [text_at(list, i) for i in 0..list.len()]
+}
+
+priv fn text_at(v: std.json.Value, i: u64) -> str { (v.at(i) ?? .Null).as_str() ?? "" }
+
+priv fn user_texts(asked: Asked) -> std.json.Value {
+    let messages = asked.body.get("messages") catch { _ => .Null }
+    let all = [messages.at(i) ?? .Null for i in 0..messages.len()]
+    pipecat.context.list_value([.Str(pipecat.context.message_text(m)) for m in all if pipecat.context.field_is(m, "role", "user")])
+}
+
+/// Where the port first goes another way than the recorded session, or "".
+priv fn replay(steps: std.json.Value) -> str fails { BuildError, pipecat.workers.DuplicateRoute } {
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("system", "s")] }
+    let host = backend_worker(openai(), move context, pipecat.flow_control.NoObserver {}, Bench {}, BackendOptions { name: "backend" })?
+    let caller = member(pipecat.workers.WorkerOptions { name: "requester" }, Caller { session: BackendSession.new("backend", .Some(30.0)) })
+    let s = started(team(host.member(), move caller))?
+    let current: Option<Asked> = .None
+    for i in 0..steps.len() {
+        let step = steps.at(i) ?? .Null
+        let did = step.at(0) ?? .Null
+        let act = text_at(did, 0)
+        if act == "close" || act == "restart" {
+            let _ = s.with_core("requester", { mut t, mut core, move _x => t.second.worker.session.close(mut core) }, true)
+            current = .None
+        }
+        if act == "open" || act == "restart" { let _ = s.with_core("requester", { mut t, mut core, move _x => t.second.worker.session.open(mut core) }, true) }
+        if act == "send" || act == "restart" { let _ = s.with_core("requester", { mut t, mut core, move text => t.second.worker.session.send(text, mut core) }, text_at(did, 1)) }
+        if act == "finish" {
+            let _ = s.with_core("backend", { mut t, mut core, move id =>
+                t.first.worker.act(mut core, { mut _app, mut desk, mut _core, move id => desk.finish_tool(id, .Result(parsed("{\"found\":true}"))) }, move id)
+            }, text_at(did, 1))
+        }
+        if act == "answer" {
+            let events: Vec<str> = []
+            if !text_at(did, 1).is_empty() { events.push(text_event(text_at(did, 1))) }
+            let calls = did.at(2) ?? .Null
+            for k in 0..calls.len() {
+                let call = calls.at(k) ?? .Null
+                events.push(call_event(k, text_at(call, 0), text_at(call, 1), "{}"))
+            }
+            let .Some(asked) = move current.take() else { return "step $i: the model was not asked" }
+            if text_at(did, 1) == "error" {
+                s.deliver("backend", asked.node, .HttpHead { op: asked.op, status: 400, headers: [] })
+                s.deliver("backend", asked.node, .HttpDone { op: asked.op })
+            } else { s.answer(asked, events) }
+        }
+        let begun = s.take_asked()
+        let heard = std.mem.take(mut s.staff.second.worker.heard)
+        let got = "heard ${by_call(heard, 60).encode()} asked ${pipecat.context.list_value([user_texts(a) for a in begun]).encode()} working ${s.staff.first.worker.app.working()}"
+        let want = "heard ${by_call(heard_in(step), 60).encode()} asked ${(step.at(2) ?? .Null).encode()} working ${(step.at(3) ?? .Null).encode()}"
+        if got != want { return "step $i ${did.encode()}\n  got  $got\n  want $want" }
+        if !begun.is_empty() { current = .Some(begun[begun.len() - 1].clone()) }
+    }
+    ""
+}
+
+priv fn recorded_sessions(file: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("testdata/llm_workers/$file.json")?)?
+}
+
+test "sessions with a backend go as upstream's" {
+    provide { std.sys.Host } {
+        let sessions = recorded_sessions("sessions")?
+        assert sessions.len() >= 40
+        let wrong: Vec<str> = []
+        for i in 0..sessions.len() {
+            let difference = replay(sessions.at(i)?)?
+            if !difference.is_empty() { wrong.push("session $i $difference") }
+        }
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        std.test.assert_eq_str("differences", std.text.join(wrong, "\n"), "")
+    }
+}
