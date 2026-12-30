@@ -98,7 +98,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 
 | Need | Use |
 |---|---|
-| Collecting a conversation: user turns, replies, function calls, context edits | `pipecat.aggregators`: `LLMContextAggregatorPair.new(..).around(llm_and_the_rest)`, with `PairOptions.realtime_service_mode` for a speech-to-speech service |
+| Collecting a conversation: user turns, replies, function calls, context edits | `pipecat.aggregators`: `LLMContextAggregatorPair.new(..).around(llm_and_the_rest)`, with `PairOptions.realtime_service_mode` for a speech-to-speech service. `assistant.behind(..)` if the user half is inside a transport |
 | A conversation as a graph of nodes | `pipecat.flows`: `FlowManager` with a `FlowHandler`, `FlowRunner` to run it on a `PipelineWorker`, `FlowConfig` and `Flow` for one written in JSON or YAML. An action of the app is a `FunctionActionFrame` |
 | Talking to a client | `pipecat.rtvi`: `RTVIProcessor` first in the pipeline and an `RTVIObserver` on its `PipelineWorker`. Push an `RTVIServerMessageFrame` to tell the client something, and an `RTVIBotReadyFrame` when the bot is ready if `auto_bot_ready` is off. RTVI frames are kinds like all others |
 | Running a pipeline as upstream's worker does | `pipecat.flow_control.PipelineWorker`; `pipecat.workers` for several on a bus |
@@ -114,7 +114,8 @@ a default: a literal works only inside its own namespace, so give yours one.
 | A wire format | Implement `pipecat.serializers.FrameSerializer`, with `serialize_all` and `deserialize_all` when one frame or message can become several. `Wire` is the message type everywhere; `pipecat.audio.WireAudio` converts the rates; events wait in a `take_events` of your own |
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
 | A transport | `pipecat.transports.WebsocketTransport` (server, accepted client, client, RTVI client) between two ends of a pipeline; implement `FrameWriter` for `InputTransport` and `OutputTransport` on another kind of connection |
-| Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt` |
+| Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt`; for many at once `pipecat.live.Switchboard` |
+| A complete bot to start from | `pipecat.bots`: phone, app, realtime and flow |
 | Files by URL, with checks of the host | `pipecat.extensions.FileResolver` |
 
 ### Small things
