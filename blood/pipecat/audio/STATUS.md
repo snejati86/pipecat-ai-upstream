@@ -38,6 +38,7 @@ This is the only copy of G.711, resampling and WAV code; other areas call it.
 
 ## Differences
 
+- Audio that a change of rate would stretch 64 times or more, to over a million samples, is refused.
 - `EnergyConfidence` is new. It detects sound above the noise floor, not speech, so it is no substitute for
   Silero in noisy rooms.
 - `SoundfileMixer` reads WAV only; `soundfile` also reads FLAC, Ogg and MP3. When one chunk is longer than the

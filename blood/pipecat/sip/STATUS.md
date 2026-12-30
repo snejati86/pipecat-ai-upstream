@@ -58,6 +58,8 @@ upstream reports to event handlers comes from `SipTransport.take_events`.
 
 ## Different
 
+- Someone who connects over TCP has 32 s for a first message and may then be silent for 15 minutes, as with libre. When a
+  connection cannot be accepted, the port is not watched for 200 ms.
 - `transfer` and `attended_transfer` return once the request is sent. The outcome is an event: the call closes as
   `transferred`, or `TransferFailed` arrives. Upstream's coroutine waits for it.
 - A digit sent takes the place of 100 ms of audio, as RFC 4733 permits.
