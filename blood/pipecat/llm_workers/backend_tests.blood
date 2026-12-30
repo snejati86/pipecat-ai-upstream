@@ -1,0 +1,246 @@
+// Ports the attached contract of tests/test_backend_llm_worker.py, with a real LLM service whose answers the tests write.
+namespace pipecat.llm_workers
+
+/// A worker that attaches to the backend and writes down what it hears.
+struct Front { session: BackendSession, heard: Vec<str> = [] }
+
+fn shown(event: BackendEvent) -> str {
+    match event {
+        .Output(o) => "${if o.is_thought { "thought" } else if o.prefers_spoken { "spoken" } else { "note" }}: ${o.text}",
+        .ToolCall(c) => "${c.phase.value()} ${c.function_name}",
+        .Idle => "idle",
+        .Error(e) => "error: $e",
+    }
+}
+
+impl pipecat.workers.JobHandler for Front {
+    fn on_event(mut f: Front, move event: pipecat.workers.WorkerEvent, mut core: pipecat.workers.WorkerCore) {
+        for e in f.session.on_event(event, mut core) {
+            f.heard.push(match e {
+                .Produced(x) => shown(x),
+                .Answered { status, .. } => "answered $status",
+                .Refused { error, .. } => "refused: $error",
+                .Ended { detached, error } => "ended $detached ${error ?? "-"}",
+            })
+        }
+    }
+}
+impl WorkerIo for Front {}
+
+fn front(name: str) -> Member<Front> { member(pipecat.workers.WorkerOptions { name: name.clone() }, Front { session: BackendSession.new("backend", .Some(30.0)) }) }
+
+priv struct Run { s: Session<Team<Member<PipelineHost<pipecat.aggregators.Pair<pipecat.audio.VADAnalyzer<pipecat.audio.EnergyConfidence>, pipecat.turns.NoTurnAnalyzer, pipecat.turns.NoTurnClassifier, Inlet<pipecat.Node<pipecat.llm.LLMService<pipecat.llm.OpenAIDialect, WorkerTools>>>>, pipecat.flow_control.NoObserver, BackendApp<Bench>>>, Member<Front>>> }
+
+priv fn run(move options: BackendOptions) -> Run fails { BuildError, pipecat.workers.DuplicateRoute } {
+    let context = pipecat.LLMContext { messages: [pipecat.context.text_message("system", "You are the backend.")] }
+    let host = backend_worker(openai(), move context, pipecat.flow_control.NoObserver {}, Bench {}, move options)?
+    Run { s: started(team(host.member(), front("requester")))? }
+}
+
+/// A backend with a frontend attached.
+priv fn attached() -> Run fails { BuildError, pipecat.workers.DuplicateRoute } {
+    let r = run(BackendOptions { name: "backend" })?
+    r.open()
+    r
+}
+
+priv fn Run.open(mut r: Run) { let _ = r.s.with_core("requester", { mut t, mut core, move _x => t.second.worker.session.open(mut core) }, true) }
+priv fn Run.close(mut r: Run) { let _ = r.s.with_core("requester", { mut t, mut core, move _x => t.second.worker.session.close(mut core) }, true) }
+priv fn Run.send(mut r: Run, text: str) { let _ = r.s.with_core("requester", { mut t, mut core, move text => t.second.worker.session.send(text, mut core) }, text.clone()) }
+
+priv fn Run.finish(mut r: Run, id: str) {
+    let _ = r.s.with_core("backend", { mut t, mut core, move id =>
+        t.first.worker.act(mut core, { mut _app, mut desk, mut _core, move id => desk.finish_tool(id, .Result(parsed("{\"found\":true}"))) }, move id)
+    }, id.clone())
+}
+
+/// What the frontend heard since the last call.
+priv fn Run.heard(mut r: Run) -> str { std.text.join(std.mem.take(mut r.s.staff.second.worker.heard), " | ") }
+
+priv fn Run.working(r: Run) -> bool { r.s.staff.first.worker.app.working() }
+
+/// The user messages of the request the model got, and the answer it is given.
+priv fn Run.reply(mut r: Run, events: Vec<str>) -> str {
+    let asked = r.s.take_asked()
+    if asked.len() != 1 { return "${asked.len()} requests" }
+    r.s.answer(asked[0], events)
+    let out: Vec<str> = []
+    let messages = asked[0].body.get("messages") catch { _ => .Null }
+    for i in 0..messages.len() {
+        let m = messages.at(i) ?? .Null
+        if pipecat.context.field_is(m, "role", "user") { out.push(pipecat.context.message_text(m)) }
+    }
+    std.text.join(out, " + ")
+}
+
+test "an attached frontend hears the backend work a request through" {
+    let r = attached()?
+    std.test.assert_eq_str("can", r.s.staff.second.worker.session.capabilities().encode(), "{\"steering\":true,\"progress\":true}")
+    r.send("what's the weather in seattle")
+    std.test.assert_eq_str("request", r.reply([text_event("Let me check."), call_event(0, "c1", "quick", "{}")]), "what's the weather in seattle")
+    std.test.assert_eq_str("at work", r.heard(), "answered idle | started quick | note: Let me check. | in_progress quick | result quick")
+    assert r.working()
+    let _ = r.reply([text_event(">> It's 62 and raining"), text_event(" in Seattle.")])
+    std.test.assert_eq_str("done", r.heard(), "spoken: It's 62 and raining in Seattle. | idle")
+    assert !r.working()
+}
+
+test "the model is told how to work with the assistant and thinks as its provider does" {
+    let r = attached()?
+    r.send("hi")
+    let asked = r.s.take_asked()
+    assert asked[0].body.encode().contains("You are the backend of a voice assistant.")
+    let llm = r.s.staff.first.worker.stage().middle.stage.inner.settings()
+    assert llm.get("use_provider_thinking_default") is .Some(.Bool(true))
+}
+
+test "a message sent while the model runs is taken up by the next run" {
+    let r = attached()?
+    r.send("First")
+    let asked = r.s.take_asked()
+    r.send("Second")
+    r.s.answer(asked[0], [call_event(0, "c1", "quick", "{}")])
+    std.test.assert_eq_str("both", r.reply([text_event(">> Done with both.")]), "First + Second")
+    assert r.s.take_asked().is_empty()
+    std.test.assert_eq_str("heard", r.heard(), "answered idle | answered working | started quick | in_progress quick | result quick | spoken: Done with both. | idle")
+}
+
+test "a message sent while a run that calls nothing is at work gets a run of its own" {
+    let r = attached()?
+    r.send("First")
+    let asked = r.s.take_asked()
+    r.send("Second")
+    r.s.answer(asked[0], [text_event(">> One.")])
+    std.test.assert_eq_str("then", r.reply([text_event(">> Two.")]), "First + Second")
+    // As upstream, which announces the lull before the run it has just queued.
+    std.test.assert_eq_str("heard", r.heard(), "answered idle | answered working | spoken: One. | idle | spoken: Two.")
+}
+
+test "a message sent during a synchronous call waits for its result" {
+    let r = attached()?
+    r.send("First")
+    let _ = r.reply([call_event(0, "c1", "slow", "{}")])
+    r.send("Second")
+    assert r.s.take_asked().is_empty()
+    r.finish("c1")
+    std.test.assert_eq_str("both", r.reply([text_event(">> The lookup is done.")]), "First + Second")
+    std.test.assert_eq_str("heard", r.heard(), "answered idle | started slow | in_progress slow | answered working | result slow | spoken: The lookup is done. | idle")
+}
+
+test "a message sent during an asynchronous call runs at once" {
+    let r = attached()?
+    r.send("First")
+    let _ = r.reply([call_event(0, "c1", "background", "{}")])
+    r.send("Second")
+    let _ = r.reply([text_event(">> On the second thing now.")])
+    std.test.assert_eq_str("so far", r.heard(), "answered idle | started background | in_progress background | answered working | spoken: On the second thing now.")
+    r.finish("c1")
+    let _ = r.reply([text_event(">> And the lookup is done.")])
+    std.test.assert_eq_str("then", r.heard(), "result background | spoken: And the lookup is done. | idle")
+}
+
+test "closing the session stops the backend, and the next one starts clean" {
+    let r = attached()?
+    r.send("First")
+    let _ = r.reply([call_event(0, "c1", "slow", "{}"), call_event(1, "c2", "background", "{}")])
+    r.send("Held")
+    let _ = r.heard()
+    r.close()
+    std.test.assert_eq_str("ended", r.heard(), "ended true -")
+    std.test.assert_eq_str("cancelled", std.text.join(r.s.staff.first.worker.app.app.cancelled, " "), "c1 c2")
+    assert !r.working()
+    assert r.s.take_asked().is_empty()
+    r.open()
+    r.send("Second")
+    let _ = r.reply([text_event(">> Second time round.")])
+    std.test.assert_eq_str("again", r.heard(), "answered idle | spoken: Second time round. | idle")
+}
+
+test "a message needs a frontend that is attached and has to say something" {
+    let r = run(BackendOptions { name: "backend" })?
+    r.send("Anyone there?")
+    std.test.assert_eq_str("not attached", r.heard(), "refused: worker 'backend' errored: no frontend is attached; open an attach job first")
+    r.open()
+    r.send("  ")
+    std.test.assert_eq_str("empty", r.heard(), "refused: worker 'backend' errored: the message has no request")
+}
+
+test "a second frontend cannot attach" {
+    let host = backend_worker(openai(), pipecat.LLMContext {}, pipecat.flow_control.NoObserver {}, Bench {}, BackendOptions { name: "backend" })?
+    let s = started(team(host.member(), team(front("a"), front("b"))))?
+    let _ = s.with_core("a", { mut t, mut core, move _x => t.second.first.worker.session.open(mut core) }, true)
+    let _ = s.with_core("b", { mut t, mut core, move _x => t.second.second.worker.session.open(mut core) }, true)
+    assert s.staff.second.first.worker.heard.is_empty()
+    std.test.assert_eq_str("refused", std.text.join(s.staff.second.second.worker.heard, " | "), "ended false worker 'backend' errored: a frontend is already attached")
+}
+
+test "a provider's error reaches the frontend, and the stream goes on" {
+    let r = attached()?
+    r.send("First")
+    let asked = r.s.take_asked()
+    r.s.deliver("backend", asked[0].node, .HttpHead { op: asked[0].op, status: 400, headers: [] })
+    r.s.deliver("backend", asked[0].node, .HttpDone { op: asked[0].op })
+    let heard = r.heard()
+    std.test.assert_eq_str("error", heard, "answered idle | error: Error during completion: Error code: 400 | idle")
+    r.send("Second")
+    let _ = r.reply([text_event(">> Back again.")])
+    std.test.assert_eq_str("then", r.heard(), "answered idle | spoken: Back again. | idle")
+}
+
+test "a tool that fails is no failure of the backend" {
+    let r = attached()?
+    r.send("Try")
+    let _ = r.reply([call_event(0, "c1", "broken", "{}")])
+    let _ = r.reply([text_event(">> It didn't work.")])
+    std.test.assert_eq_str("heard", r.heard(), "answered idle | started broken | in_progress broken | result broken | spoken: It didn't work. | idle")
+}
+
+test "what the application says goes out as it is, unless it asks for the transform" {
+    let shout: fn(BackendOutput) -> Option<BackendOutput> = { o => if o.text == "Quiet." { .None } else { .Some(BackendOutput { text: o.text.upper(), is_thought: o.is_thought, prefers_spoken: o.prefers_spoken }) } }
+    let r = run(BackendOptions { name: "backend", transform_output: .Some(shout) })?
+    r.open()
+    r.send("Do it")
+    let _ = r.reply([text_event("Quiet."), call_event(0, "c1", "report", "{}")])
+    let _ = r.reply([text_event(">> Done.")])
+    std.test.assert_eq_str("heard", r.heard(), "answered idle | started report | in_progress report | spoken: Halfway there. | spoken: SHAPED | result report | spoken: DONE. | idle")
+}
+
+test "a marked message beside calls is spoken, and what precedes a mark is a note" {
+    let r = attached()?
+    r.send("Fix it")
+    let _ = r.reply([text_event("Found it: a fixed backoff.\n\n>> Check the status page first."), call_event(0, "c1", "quick", "{}")])
+    let asked = r.s.take_asked()
+    // The model sees what it wrote, mark and all.
+    assert asked[0].messages().contains(">> Check the status page first.")
+    r.s.answer(asked[0], [text_event(">> Fixed.")])
+    std.test.assert_eq_str("heard", r.heard(), "answered idle | started quick | note: Found it: a fixed backoff. | spoken: Check the status page first. | in_progress quick | result quick | spoken: Fixed. | idle")
+}
+
+/// A backend that is no LLM and says things the session does not know.
+priv struct Contract {}
+impl pipecat.workers.JobHandler for Contract {
+    fn job_routes(c: Contract) -> Vec<pipecat.workers.JobRoute> { [pipecat.workers.JobRoute { name: "attach" }] }
+    fn on_job(mut c: Contract, request: pipecat.workers.JobRequest, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        for update in ["{\"type\":\"progress\",\"percent\":50}", "{}", "{\"text\":\"Done.\"}", "{\"type\":\"idle\"}"] {
+            core.send_job_update(request.job_id, parsed(update), false) catch { _ => {} }
+        }
+        .Running
+    }
+}
+impl WorkerIo for Contract {}
+
+test "a session ignores updates it does not know" {
+    let s = started(team(member(pipecat.workers.WorkerOptions { name: "backend" }, Contract {}), front("requester")))?
+    let _ = s.with_core("requester", { mut t, mut core, move _x => t.second.worker.session.open(mut core) }, true)
+    std.test.assert_eq_str("heard", std.text.join(s.staff.second.worker.heard, " | "), "spoken: Done. | idle")
+}
+
+test "a message that nobody answers fails after its time" {
+    let s = started(front("requester"))?
+    let _ = s.with_core("requester", { mut m, mut core, move _x => m.worker.session.send("hello", mut core) }, true)
+    s.wait_ms(29_999)
+    assert s.staff.worker.heard.is_empty()
+    s.wait_ms(1)
+    assert s.staff.worker.heard.len() == 1
+    assert s.staff.worker.heard[0].starts_with("refused: ")
+}

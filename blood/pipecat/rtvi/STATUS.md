@@ -60,4 +60,4 @@ compared to 1e-12.
 | `handle_function_call`, `llm-function-call`, `skip_aggregator_types`, `aggregation_type`, `transport=` | Deprecated, with nothing to be compatible with. Deprecated messages that clients still use are sent |
 | `bot-tts-audio` (`BotTTSAudioMessage`) | Nothing upstream sends it |
 | `RTVIObserver.cleanup`, and logging the client's `about` | There is no sink to remove and no logger |
-| The worker adding its RTVI processor and observer itself, and wiring the bus | A pipeline's stages are its type, so the app names them. `ui_event_for_bus` and `frame_from_bus` are the two ends |
+| The worker adding its RTVI processor and observer itself, and wiring the bus | `pipecat.llm_workers.PipelineHost` does, with `ui_event_for_bus` and `frame_from_bus`. A bare `PipelineWorker`'s stages are its type, so there the app names them |

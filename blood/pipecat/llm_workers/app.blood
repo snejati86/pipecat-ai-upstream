@@ -1,0 +1,136 @@
+/// What a worker with a pipeline does of its own, and how it asks its pipeline for things.
+namespace pipecat.llm_workers
+
+/// A tool the worker's LLM can call. Upstream marks a method with `@tool` and reads the schema off its signature.
+pub struct WorkerTool { pub schema: pipecat.ToolSchema, pub options: pipecat.llm.FunctionOptions = pipecat.llm.FunctionOptions {} }
+
+/// A tool with `parameters`, a JSON schema object. Upstream's `@tool` takes the same two options, with these defaults.
+pub fn tool(schema: pipecat.ToolSchema, cancel_on_interruption: bool, timeout_secs: Option<f64>) -> WorkerTool {
+    WorkerTool { schema: schema.clone(), options: pipecat.llm.FunctionOptions { cancel_on_interruption, timeout_secs } }
+}
+
+/// The handler of an LLM service whose tools a worker runs: the worker sees each call begin and reports its result
+/// through the pipeline. Upstream's tools are methods of the worker that the service calls directly.
+@derive(Copy) pub struct WorkerTools {}
+
+impl pipecat.llm.ToolHandler for WorkerTools {
+    fn call(mut h: WorkerTools, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> pipecat.llm.ToolOutcome { .Pending }
+    fn client_result(mut h: WorkerTools, call: pipecat.FunctionCall, result: std.json.Value) -> pipecat.llm.ToolOutcome { .Result(result.clone()) }
+    fn cancelled(mut h: WorkerTools, call: pipecat.FunctionCall) {}
+}
+
+/// Register the worker's tools with its LLM service. Ports `LLMWorker._register_tools`.
+pub fn register_tools<D: pipecat.llm.Dialect>(mut llm: pipecat.llm.LLMService<D, WorkerTools>, tools: Vec<WorkerTool>) fails { pipecat.llm.RegisterError } {
+    for t in tools { llm.register_function(t.schema.name, t.options)? }
+}
+
+enum DeskOp {
+    /// `from_tool` holds the frame until the worker's tools are done.
+    Queue { frame: pipecat.Frame, direction: pipecat.Direction, from_tool: bool },
+    Note { note: StageNote },
+    /// Report the result of a call that goes on.
+    Report { tool_call_id: str, outcome: pipecat.llm.ToolOutcome },
+    /// The tool is done, with its result if it has not been reported.
+    Finish { tool_call_id: str, outcome: pipecat.llm.ToolOutcome },
+    End { reason: Option<str> },
+    Activate { worker_name: str, args: std.json.Value, deactivate_self: bool },
+    Cancel { reason: Option<str> },
+}
+
+/// Where a worker's behaviour puts what it wants of its pipeline. It is carried out, in order, once the hook returns.
+/// Ports the methods `PipelineWorker` and `LLMWorker` give to a subclass.
+pub struct Desk {
+    priv ops: Vec<DeskOp> = [],
+    priv in_tool: bool = false,
+    /// Tools of the worker's that are running.
+    priv running_tools: u64 = 0,
+    priv name: str = "",
+    /// What `send_output` was given, for a `BackendApp`.
+    priv outputs: Vec<(BackendOutput, bool)> = [],
+}
+
+/// Queue a frame at the beginning of the pipeline, or its end when it goes upstream. From inside `on_tool` it is held
+/// until the last running tool is done. Ports `LLMWorker.queue_frame`.
+pub fn Desk.queue_frame(mut d: Desk, move frame: pipecat.Frame, direction: pipecat.Direction) {
+    d.ops.push(.Queue { frame: move frame, direction, from_tool: d.in_tool })
+}
+
+/// Queue a new frame downstream.
+pub fn Desk.queue(mut d: Desk, move kind: pipecat.FrameKind) { d.queue_frame(pipecat.Frame.new(move kind), .Downstream) }
+
+/// As `queue`, for a tool that returned `.Pending` and is still at work.
+pub fn Desk.queue_from_tool(mut d: Desk, move kind: pipecat.FrameKind) {
+    d.ops.push(.Queue { frame: pipecat.Frame.new(move kind), direction: .Downstream, from_tool: true })
+}
+
+/// Tell the stages something outside the frame path.
+pub fn Desk.note(mut d: Desk, move note: StageNote) { d.ops.push(.Note(move note)) }
+
+/// Give a call's result while the tool goes on. Upstream's `params.result_callback(result)`.
+pub fn Desk.report_result(mut d: Desk, tool_call_id: str, move outcome: pipecat.llm.ToolOutcome) {
+    d.ops.push(.Report { tool_call_id: tool_call_id.clone(), outcome: move outcome })
+}
+
+/// A tool that returned `.Pending` is done. Pass `.Detached` when its result has been reported.
+pub fn Desk.finish_tool(mut d: Desk, tool_call_id: str, move outcome: pipecat.llm.ToolOutcome) {
+    d.ops.push(.Finish { tool_call_id: tool_call_id.clone(), outcome: move outcome })
+}
+
+/// End the session gracefully: once the worker's running tools are done and the pipeline has drained. Ports `end`.
+pub fn Desk.end(mut d: Desk, reason: Option<str>) { d.ops.push(.End(reason.clone())) }
+
+/// Activate another worker, once the worker's running tools are done. With `deactivate_self` the pipeline drains first.
+/// Ports `activate_worker`.
+pub fn Desk.activate_worker(mut d: Desk, worker_name: str, args: std.json.Value, deactivate_self: bool) {
+    d.ops.push(.Activate { worker_name: worker_name.clone(), args: args.clone(), deactivate_self })
+}
+
+/// Cancel the worker's own pipeline. Ports `PipelineWorker.cancel`.
+pub fn Desk.cancel(mut d: Desk, reason: Option<str>) { d.ops.push(.Cancel(reason.clone())) }
+
+/// Send the attached frontend an output of the application's own, from a hook of a backend's behaviour. It goes out as
+/// given unless `transform`, which applies `BackendOptions.transform_output`, as to what the model writes. Without a
+/// frontend it is dropped. Ports `BackendLLMWorker.send_output`.
+pub fn Desk.send_output(mut d: Desk, output: BackendOutput, transform: bool) { d.outputs.push((output.clone(), transform)) }
+
+/// Whether any of the worker's tools is running.
+pub fn Desk.tool_call_active(d: Desk) -> bool { d.running_tools > 0 }
+
+/// The behaviour of a worker with a pipeline: upstream's subclass of `PipelineWorker` or `LLMWorker`. `PipelineHost`
+/// runs it.
+pub trait WorkerApp {
+    /// The tools of the worker's LLM. Ports `build_tools`.
+    fn tools(a: Self) -> Vec<WorkerTool> { [] }
+    /// Run a tool, or start it and return `.Pending` to go on until `Desk.finish_tool`.
+    fn on_tool(mut a: Self, call: pipecat.FunctionCall, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.llm.ToolOutcome {
+        .Failed("no handler for ${call.function_name}")
+    }
+    /// A running tool was cancelled or ran out of time.
+    fn on_tool_cancelled(mut a: Self, tool_call_id: str, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// Look over the frames that tools queued, before they go into the pipeline.
+    fn process_deferred_tool_frames(mut a: Self, move frames: Vec<(pipecat.Frame, pipecat.Direction)>) -> Vec<(pipecat.Frame, pipecat.Direction)> { frames }
+    fn job_routes(a: Self) -> Vec<pipecat.workers.JobRoute> { [] }
+    fn watched_workers(a: Self) -> Vec<str> { [] }
+    /// A job with a route.
+    fn on_job(mut a: Self, request: pipecat.workers.JobRequest, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } { .Done }
+    fn on_job_request(mut a: Self, request: pipecat.workers.JobRequest, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } { .Done }
+    fn on_event(mut a: Self, event: pipecat.workers.WorkerEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// What `PipelineWorker` reports about the pipeline.
+    fn on_pipeline_event(mut a: Self, event: pipecat.flow_control.WorkerEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// What happened in the pipeline: turns, function calls, and the frames that `HostOptions.watch` picks.
+    fn on_seen(mut a: Self, seen: Seen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// What the client sent, in a worker with an RTVI processor.
+    fn on_client_event(mut a: Self, event: pipecat.rtvi.RtviEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// A group of jobs that this worker asked for was cancelled.
+    fn on_job_group_cancelled(mut a: Self, group: pipecat.workers.JobGroup, reason: Option<str>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// I/O commands of the behaviour's own.
+    fn take_io(mut a: Self) -> Vec<pipecat.IoCommand> { [] }
+    fn on_io(mut a: Self, move event: pipecat.IoEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+    /// When `on_timer` is due, on `WorkerCore.now`'s clock.
+    fn deadline(a: Self) -> Option<u64> { .None }
+    fn on_timer(mut a: Self, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {}
+}
+
+/// A worker that only runs its pipeline.
+@derive(Copy) pub struct NoApp {}
+impl WorkerApp for NoApp {}

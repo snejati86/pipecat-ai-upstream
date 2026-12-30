@@ -1,0 +1,456 @@
+/// An LLM that does the work a conversational frontend hands off. Ports `workers/llm/backend_llm_worker.py`.
+namespace pipecat.llm_workers
+
+/// The job that attaches a frontend to a backend.
+pub const ATTACH_JOB_NAME: str = "attach"
+/// The job that puts a message to an attached backend.
+pub const MESSAGE_JOB_NAME: str = "message"
+
+/// The model puts this at the start of a message that it wants the user told. At the start of a later line it splits
+/// the message: what precedes it is a note.
+pub const SPOKEN_MARK: str = ">>"
+
+/// Something a backend has to say.
+@derive(Eq, Show) pub struct BackendOutput {
+    pub text: str,
+    /// Whether this is a reasoning summary rather than a response.
+    pub is_thought: bool = false,
+    /// Whether the backend would like the user to hear this. The frontend may decide otherwise.
+    pub prefers_spoken: bool = true,
+}
+
+/// The payload of the job update that carries it.
+pub fn BackendOutput.to_payload(o: BackendOutput) -> std.json.Value {
+    pipecat.context.object_value([("type", .Str("output")), ("text", .Str(o.text.clone())), ("is_thought", .Bool(o.is_thought)), ("prefers_spoken", .Bool(o.prefers_spoken))])
+}
+
+priv fn flag(payload: std.json.Value, name: str, default: bool) -> bool {
+    if payload.get_view(name) is .Some(v) { pipecat.context.python_truth(v) } else { default }
+}
+
+/// `str(payload.get(name) or "")`
+priv fn text_of(payload: std.json.Value, name: str) -> str {
+    if payload.get_view(name) is .Some(v) && pipecat.context.python_truth(v) { pipecat.context.python_str(v) } else { "" }
+}
+
+pub fn BackendOutput.from_payload(payload: std.json.Value) -> BackendOutput {
+    BackendOutput { text: text_of(payload, "text"), is_thought: flag(payload, "is_thought", false), prefers_spoken: flag(payload, "prefers_spoken", true) }
+}
+
+@derive(Copy, Eq, Show) pub enum ToolPhase { Started, InProgress, Result, Cancelled }
+
+/// The upstream string, such as `in_progress`.
+pub fn ToolPhase.value(p: ToolPhase) -> str {
+    match p { .Started => "started", .InProgress => "in_progress", .Result => "result", .Cancelled => "cancelled" }
+}
+
+/// A phase of a function call that a backend made, for the frontend to show.
+pub struct BackendToolCall {
+    pub phase: ToolPhase,
+    pub function_name: str,
+    pub tool_call_id: str,
+    /// `.Null` until known.
+    pub arguments: std.json.Value = .Null,
+    pub result: std.json.Value = .Null,
+    /// False for one of a stream of intermediate results.
+    pub is_final: bool = true,
+}
+
+pub fn BackendToolCall.to_payload(c: BackendToolCall) -> std.json.Value {
+    pipecat.context.object_value([
+        ("type", .Str("tool_call")), ("phase", .Str(c.phase.value())), ("function_name", .Str(c.function_name.clone())),
+        ("tool_call_id", .Str(c.tool_call_id.clone())), ("arguments", c.arguments.clone()), ("result", c.result.clone()), ("is_final", .Bool(c.is_final)),
+    ])
+}
+
+/// Without a phase it is `InProgress`. A phase nobody knows is reported as `Cancelled`, as upstream's `to_frame` does.
+pub fn BackendToolCall.from_payload(payload: std.json.Value) -> BackendToolCall {
+    BackendToolCall {
+        phase: match text_of(payload, "phase") { "" | "in_progress" => .InProgress, "started" => .Started, "result" => .Result, _ => .Cancelled },
+        function_name: text_of(payload, "function_name"), tool_call_id: text_of(payload, "tool_call_id"),
+        arguments: payload.get("arguments") catch { _ => .Null }, result: payload.get("result") catch { _ => .Null }, is_final: flag(payload, "is_final", true),
+    }
+}
+
+/// The frame that reports this phase in the frontend's pipeline.
+pub fn BackendToolCall.to_frame(c: BackendToolCall) -> pipecat.FrameKind {
+    let (function_name, tool_call_id, arguments) = (c.function_name.clone(), c.tool_call_id.clone(), c.arguments.clone())
+    match c.phase {
+        .Started => .ExternalFunctionCallsStarted(pipecat.ExternalFunctionCallsStartedFrame { function_calls: [pipecat.FunctionCall { function_name, tool_call_id }] }),
+        .InProgress => .ExternalFunctionCallInProgress(pipecat.ExternalFunctionCallInProgressFrame { function_name, tool_call_id, arguments }),
+        .Result => .ExternalFunctionCallResult(pipecat.ExternalFunctionCallResultFrame { function_name, tool_call_id, arguments, result: c.result.clone(), is_final: c.is_final }),
+        .Cancelled => .ExternalFunctionCallCancel(pipecat.ExternalFunctionCallCancelFrame { function_name, tool_call_id }),
+    }
+}
+
+/// What a backend produces.
+pub enum BackendEvent {
+    Output { output: BackendOutput },
+    ToolCall { call: BackendToolCall },
+    /// It has nothing left to do.
+    Idle,
+    /// It could not go on.
+    Error { error: str },
+}
+
+/// Where the first line that begins with the mark starts, and where what follows its mark does.
+priv fn find_mark(text: str) -> Option<(u64, u64)> {
+    let bytes = std.bytes.of_str(text)
+    let start = 0
+    while start <= bytes.len() {
+        let i = start
+        while i < bytes.len() && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+        if i + 1 < bytes.len() && bytes[i] == 62 && bytes[i + 1] == 62 {
+            i += 2
+            while i < bytes.len() && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+            return .Some((start, i))
+        }
+        while i < bytes.len() && bytes[i] != 10 { i += 1 }
+        start = i + 1
+    }
+    .None
+}
+
+/// A message of the model's as its note and its spoken part. Ports `_split_spoken`.
+pub fn split_spoken(text: str) -> (str, str) {
+    let .Some((at, after)) = find_mark(text) else { return (text.clone(), "") }
+    let spoken = ""
+    // The pattern matches anew at the start of what follows the first mark, so a mark right after it goes too.
+    let rest = text[after..text.len()].clone()
+    while find_mark(rest) is .Some((from, to)) {
+        spoken.push(rest[0..from])
+        // Past a removed mark only a later line can begin with another.
+        let line = to
+        let bytes = std.bytes.of_str(rest)
+        while line < bytes.len() && bytes[line] != 10 { line += 1 }
+        if line < bytes.len() { line += 1 }
+        spoken.push(rest[to..line])
+        rest = rest[line..rest.len()].clone()
+    }
+    spoken.push(rest)
+    (pipecat.context.python_strip(text[0..at]), pipecat.context.python_strip(spoken))
+}
+
+/// A request that the frontend worded, with what to do with it. Ports `_render_explicit_request`.
+pub fn render_explicit_request(request: str, instruction: str) -> str { "$request\n\n$instruction" }
+
+/// A conversation as a labelled transcript with what to do with it. Only what the user and the assistant said is in
+/// it. `first` says whether nothing was delegated before. Ports `_render_transcript_request`.
+pub fn render_transcript_request(conversation: Vec<std.json.Value>, instruction: str, first: bool) -> str {
+    let lines: Vec<str> = []
+    if !conversation.is_empty() {
+        lines.push(if first { "Voice conversation so far:" } else { "Voice conversation since the previous delegation:" })
+        for m in conversation {
+            if pipecat.context.is_specific(m) { continue }
+            let text = pipecat.context.message_text(m)
+            if text.is_empty() { continue }
+            if pipecat.context.field_is(m, "role", "user") { lines.push("USER: $text") }
+            if pipecat.context.field_is(m, "role", "assistant") { lines.push("ASSISTANT: $text") }
+        }
+        lines.push("")
+    }
+    lines.push(instruction.clone())
+    std.text.join(lines, "\n")
+}
+
+/// What `backend_worker` takes besides the LLM and its context.
+pub struct BackendOptions {
+    pub name: str,
+    /// How the model works with the assistant. One of your own must say what this one says.
+    pub pairing_instruction: str = BACKEND_PAIRING_INSTRUCTION,
+    /// Shapes each output of the model's before it is sent, or drops it.
+    pub transform_output: Option<fn(BackendOutput) -> Option<BackendOutput>> = .None,
+    pub assistant_params: pipecat.aggregators.LLMAssistantAggregatorParams = pipecat.aggregators.LLMAssistantAggregatorParams {},
+}
+
+/// The attached contract around the backend's own behaviour `app`. Ports `BackendLLMWorker`.
+///
+/// A frontend attaches once, for as long as it lives, and hears everything the backend produces. Its requests join the
+/// backend's conversation. Closing the `attach` job stops the backend's work.
+pub struct BackendApp<A> {
+    pub app: A,
+    /// The name of the backend's LLM service.
+    priv llm: str,
+    priv transform: Option<fn(BackendOutput) -> Option<BackendOutput>>,
+    /// The `attach` job of the frontend.
+    priv attached: Option<str> = .None,
+    /// Requests that are queued and not in the context yet.
+    priv requests_pending: u64 = 0,
+    /// Contexts sent to the LLM, and turns that ended.
+    priv runs_requested: u64 = 0,
+    priv runs_completed: u64 = 0,
+    /// Whether the frontend knows of the present lull.
+    priv idle_announced: bool = false,
+    /// Where in the context a request is that came while the model was busy: the run that follows takes it up.
+    priv awaiting: Option<u64> = .None,
+    /// The function calls in flight, and whether the model waits for each.
+    priv calls: Vec<(str, bool)> = [],
+    /// The error frames that the frontend was told of last.
+    priv told_errors: Vec<u64> = [],
+}
+
+pub fn BackendApp.new<A: WorkerApp>(move app: A, llm: str, transform: Option<fn(BackendOutput) -> Option<BackendOutput>>) -> BackendApp<A> {
+    BackendApp<A> { app: move app, llm: llm.clone(), transform }
+}
+
+priv fn BackendApp.model_busy<A: WorkerApp>(b: BackendApp<A>) -> bool { b.runs_requested > b.runs_completed }
+
+priv fn BackendApp.waits_for_call<A: WorkerApp>(b: BackendApp<A>) -> bool { b.calls.any({ c => c.1 }) }
+
+/// Whether the backend has a request or a run in hand, or a call in flight.
+pub fn BackendApp.working<A: WorkerApp>(b: BackendApp<A>) -> bool { b.requests_pending > 0 || b.model_busy() || !b.calls.is_empty() }
+
+/// Whether a frontend is attached.
+pub fn BackendApp.is_attached<A: WorkerApp>(b: BackendApp<A>) -> bool { b.attached.is_some() }
+
+priv fn BackendApp.update<A: WorkerApp>(b: BackendApp<A>, move payload: std.json.Value, mut core: pipecat.workers.WorkerCore) {
+    if b.attached is .Some(id) { core.send_job_update(id, payload, false) catch { _ => {} } }
+}
+
+priv fn BackendApp.emit<A: WorkerApp>(b: BackendApp<A>, output: BackendOutput, transform: bool, mut core: pipecat.workers.WorkerCore) {
+    if transform && b.transform is .Some(change) {
+        if change(output) is .Some(shaped) { b.update(shaped.to_payload(), mut core) }
+    } else {
+        b.update(output.to_payload(), mut core)
+    }
+}
+
+/// Send what the application's behaviour said meanwhile.
+priv fn BackendApp.pass_outputs<A: WorkerApp>(b: BackendApp<A>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+    for (output, transform) in move std.mem.take(mut desk.outputs) { b.emit(output, transform, mut core) }
+}
+
+priv fn refuse(job_id: str, reason: str, mut core: pipecat.workers.WorkerCore) {
+    core.send_job_response(job_id, pipecat.context.object_value([("error", .Str(reason.clone()))]), .Error, false) catch { _ => {} }
+}
+
+/// Append a request, and run the model on it if it is idle.
+priv fn BackendApp.queue_request<A: WorkerApp>(mut b: BackendApp<A>, request: str, mut desk: Desk) {
+    b.requests_pending += 1
+    b.idle_announced = false
+    // A run during a synchronous call would see it without its result.
+    let run_llm = !b.model_busy() && !b.waits_for_call()
+    desk.queue(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [pipecat.context.text_message("user", request)], run_llm: .Some(run_llm) }))
+}
+
+/// Run the model on a request that waited for the current step, if nothing else will.
+priv fn BackendApp.run_awaiting<A: WorkerApp>(b: BackendApp<A>, mut desk: Desk) {
+    if b.awaiting.is_some() && !b.model_busy() && !b.waits_for_call() { desk.queue(.LLMRun(pipecat.LLMRunFrame {})) }
+}
+
+priv fn BackendApp.announce_idle<A: WorkerApp>(mut b: BackendApp<A>, mut core: pipecat.workers.WorkerCore) {
+    if b.attached.is_none() || b.working() || b.idle_announced { return }
+    b.idle_announced = true
+    b.update(pipecat.context.object_value([("type", .Str("idle"))]), mut core)
+}
+
+/// Interrupt the model and cancel every call. Requests that wait are dropped, so that no cancellation runs them.
+priv fn BackendApp.stop_work<A: WorkerApp>(mut b: BackendApp<A>, reason: str, mut desk: Desk) {
+    b.requests_pending = 0
+    b.awaiting = .None
+    desk.queue(.Interruption(pipecat.InterruptionFrame {}))
+    let ids = [c.0.clone() for c in b.calls]
+    if !ids.is_empty() { desk.queue(.LLMCancelFunctionCalls(pipecat.LLMCancelFunctionCallsFrame { tool_call_ids: move ids, reason: .Some(reason.clone()) })) }
+}
+
+priv fn BackendApp.relay<A: WorkerApp>(b: BackendApp<A>, call: BackendToolCall, mut core: pipecat.workers.WorkerCore) { b.update(call.to_payload(), mut core) }
+
+/// Tell the frontend, once, that the backend can't go on. A tool that failed is no failure of the backend: the model
+/// gets an error result and goes on.
+priv fn BackendApp.tell_error<A: WorkerApp>(mut b: BackendApp<A>, frame: pipecat.Frame, mut core: pipecat.workers.WorkerCore) {
+    let .Error(e) = frame.kind else { return }
+    if e.category == .Some(.Application) || b.told_errors.contains(frame.meta.id) { return }
+    if b.told_errors.len() >= 16 { let _ = b.told_errors.try_remove(0) }
+    if frame.meta.id != 0 { b.told_errors.push(frame.meta.id) }
+    b.update(pipecat.context.object_value([("type", .Str("error")), ("error", .Str(e.error.clone()))]), mut core)
+}
+
+/// The frames `BackendApp.on_seen` counts by. A backend's `HostOptions.watch`.
+pub fn watch_backend(event: pipecat.FrameEvent) -> bool {
+    if event.destination.is_some() { return event.frame.kind is .LLMContext(_) | .Error(_) }
+    event.frame.kind is .Interruption(_) | .LLMMessagesAppend(_) || is_call_frame(event.frame.kind)
+}
+
+/// Follow one of the pipeline's frames.
+priv fn BackendApp.follow<A: WorkerApp>(mut b: BackendApp<A>, event: pipecat.FrameEvent, context_len: u64, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+    if event.destination is .Some(to) {
+        if event.frame.kind is .LLMContext(f) && to == b.llm {
+            b.runs_requested += 1
+            if b.awaiting is .Some(at) && f.context.messages.len() > at { b.awaiting = .None }
+        }
+        // As it sets out, before the end of the turn that it cut short.
+        b.tell_error(event.frame, mut core)
+        return
+    }
+    if event.source == b.llm && event.frame.kind is .Interruption(_) {
+        // The run in progress ends as an interrupted turn, which doesn't count, and one behind it is dropped.
+        b.runs_requested = 0
+        b.runs_completed = 0
+    }
+    if event.source == "LLMUserAggregator" && event.frame.kind is .LLMMessagesAppend(f) && b.requests_pending > 0 {
+        b.requests_pending -= 1
+        if f.run_llm != .Some(true) {
+            b.awaiting = .Some(if context_len > f.messages.len() { context_len - f.messages.len() } else { 0 })
+            // The call it was held for may be over by now.
+            b.run_awaiting(mut desk)
+        }
+    }
+    if event.source != "LLMAssistantAggregator" { return }
+    match event.frame.kind {
+        .FunctionCallsStarted(f) => for c in f.function_calls {
+            if !b.calls.any({ x => x.0 == c.tool_call_id }) { b.calls.push((c.tool_call_id.clone(), true)) }
+            b.relay(BackendToolCall { phase: .Started, function_name: c.function_name.clone(), tool_call_id: c.tool_call_id.clone() }, mut core)
+        },
+        .FunctionCallInProgress(f) => {
+            b.calls.retain { c => c.0 != f.tool_call_id }
+            b.calls.push((f.tool_call_id.clone(), f.cancel_on_interruption))
+            b.relay(BackendToolCall { phase: .InProgress, function_name: f.function_name.clone(), tool_call_id: f.tool_call_id.clone(), arguments: f.arguments.clone() }, mut core)
+        }
+        .FunctionCallResult(f) => {
+            let is_final = if f.properties is .Some(p) { p.is_final } else { true }
+            if is_final { b.calls.retain { c => c.0 != f.tool_call_id } }
+            b.relay(BackendToolCall {
+                phase: .Result, function_name: f.function_name.clone(), tool_call_id: f.tool_call_id.clone(), arguments: f.arguments.clone(), result: f.result.clone(), is_final,
+            }, mut core)
+            // Any other result brings a run of its own.
+            if f.properties is .Some(p) && p.run_llm == .Some(false) { b.settled(mut desk, mut core) }
+        }
+        .FunctionCallCancel(f) => {
+            b.calls.retain { c => c.0 != f.tool_call_id }
+            b.relay(BackendToolCall { phase: .Cancelled, function_name: f.function_name.clone(), tool_call_id: f.tool_call_id.clone() }, mut core)
+            b.settled(mut desk, mut core)
+        }
+        _ => {}
+    }
+}
+
+priv fn BackendApp.settled<A: WorkerApp>(mut b: BackendApp<A>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+    b.run_awaiting(mut desk)
+    b.announce_idle(mut core)
+}
+
+impl<A: WorkerApp> WorkerApp for BackendApp<A> {
+    fn tools(b: BackendApp<A>) -> Vec<WorkerTool> { b.app.tools() }
+    fn on_tool(mut b: BackendApp<A>, call: pipecat.FunctionCall, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.llm.ToolOutcome {
+        let out = b.app.on_tool(call, mut desk, mut core)
+        b.pass_outputs(mut desk, mut core)
+        out
+    }
+    fn on_tool_cancelled(mut b: BackendApp<A>, tool_call_id: str, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        b.app.on_tool_cancelled(tool_call_id, mut desk, mut core)
+        b.pass_outputs(mut desk, mut core)
+    }
+    fn process_deferred_tool_frames(mut b: BackendApp<A>, move frames: Vec<(pipecat.Frame, pipecat.Direction)>) -> Vec<(pipecat.Frame, pipecat.Direction)> {
+        b.app.process_deferred_tool_frames(move frames)
+    }
+    fn job_routes(b: BackendApp<A>) -> Vec<pipecat.workers.JobRoute> {
+        let out = b.app.job_routes()
+        out.push(pipecat.workers.JobRoute { name: ATTACH_JOB_NAME })
+        out.push(pipecat.workers.JobRoute { name: MESSAGE_JOB_NAME })
+        out
+    }
+    fn watched_workers(b: BackendApp<A>) -> Vec<str> { b.app.watched_workers() }
+    fn on_job(mut b: BackendApp<A>, request: pipecat.workers.JobRequest, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        if request.job_name == .Some(ATTACH_JOB_NAME) {
+            if b.attached.is_some() {
+                refuse(request.job_id, "a frontend is already attached", mut core)
+                return .Done
+            }
+            b.attached = .Some(request.job_id.clone())
+            // All that a frontend may ask of a backend that is an LLM.
+            let capabilities = pipecat.context.object_value([("steering", .Bool(true)), ("progress", .Bool(true))])
+            b.update(pipecat.context.object_value([("type", .Str("attached")), ("capabilities", move capabilities)]), mut core)
+            return .Running
+        }
+        if request.job_name == .Some(MESSAGE_JOB_NAME) {
+            if b.attached.is_none() {
+                refuse(request.job_id, "no frontend is attached; open an attach job first", mut core)
+                return .Done
+            }
+            let text = pipecat.context.python_strip(text_of(request.payload, "request"))
+            if text.is_empty() {
+                refuse(request.job_id, "the message has no request", mut core)
+                return .Done
+            }
+            let status = if b.working() { "working" } else { "idle" }
+            b.queue_request(text, mut desk)
+            core.send_job_response(request.job_id, pipecat.context.object_value([("backend", .Str(status))]), .Completed, false) catch { _ => {} }
+            return .Done
+        }
+        let flow = b.app.on_job(request, mut desk, mut core)?
+        b.pass_outputs(mut desk, mut core)
+        flow
+    }
+    fn on_job_request(mut b: BackendApp<A>, request: pipecat.workers.JobRequest, mut desk: Desk, mut core: pipecat.workers.WorkerCore) -> pipecat.workers.JobFlow fails { pipecat.workers.JobFailed } {
+        let flow = b.app.on_job_request(request, mut desk, mut core)?
+        b.pass_outputs(mut desk, mut core)
+        flow
+    }
+    fn on_event(mut b: BackendApp<A>, event: pipecat.workers.WorkerEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        let gone: Option<str> = match event {
+            .JobCancelled { job_id, .. } => .Some(job_id.clone()),
+            .JobInterrupted(job_id) => .Some(job_id.clone()),
+            _ => .None
+        }
+        if gone.is_some() && gone == b.attached {
+            b.attached = .None
+            b.stop_work("frontend detached", mut desk)
+        }
+        b.app.on_event(event, mut desk, mut core)
+        b.pass_outputs(mut desk, mut core)
+    }
+    fn on_pipeline_event(mut b: BackendApp<A>, event: pipecat.flow_control.WorkerEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        if event is .Error(frame) { b.tell_error(frame, mut core) }
+        b.app.on_pipeline_event(event, mut desk, mut core)
+        b.pass_outputs(mut desk, mut core)
+    }
+    fn on_seen(mut b: BackendApp<A>, seen: Seen, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        match seen {
+            .Frame { event, context_len } => b.follow(event, context_len, mut desk, mut core),
+            .Assistant(.TurnStopped { content, interrupted: false, .. }) => {
+                b.runs_completed += 1
+                let (note, spoken) = split_spoken(pipecat.context.python_strip(content))
+                if !note.is_empty() { b.emit(BackendOutput { text: note, prefers_spoken: false }, true, mut core) }
+                if !spoken.is_empty() { b.emit(BackendOutput { text: spoken }, true, mut core) }
+                b.settled(mut desk, mut core)
+            }
+            .Assistant(.Thought { content, .. }) => {
+                let text = pipecat.context.python_strip(content)
+                if !text.is_empty() { b.emit(BackendOutput { text, is_thought: true, prefers_spoken: false }, true, mut core) }
+            }
+            _ => {}
+        }
+        b.app.on_seen(seen, mut desk, mut core)
+        b.pass_outputs(mut desk, mut core)
+    }
+    fn on_client_event(mut b: BackendApp<A>, event: pipecat.rtvi.RtviEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) { b.app.on_client_event(event, mut desk, mut core) }
+    fn on_job_group_cancelled(mut b: BackendApp<A>, group: pipecat.workers.JobGroup, reason: Option<str>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        b.app.on_job_group_cancelled(group, reason, mut desk, mut core)
+        b.pass_outputs(mut desk, mut core)
+    }
+    fn take_io(mut b: BackendApp<A>) -> Vec<pipecat.IoCommand> { b.app.take_io() }
+    fn on_io(mut b: BackendApp<A>, move event: pipecat.IoEvent, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        b.app.on_io(move event, mut desk, mut core)
+        b.pass_outputs(mut desk, mut core)
+    }
+    fn deadline(b: BackendApp<A>) -> Option<u64> { b.app.deadline() }
+    fn on_timer(mut b: BackendApp<A>, mut desk: Desk, mut core: pipecat.workers.WorkerCore) {
+        b.app.on_timer(mut desk, mut core)
+        b.pass_outputs(mut desk, mut core)
+    }
+}
+
+/// A backend: `llm` with a conversation of its own, `context`, which carries its tools' schemas unless `app` has tools.
+/// `app` runs the tools and may do more. Its LLM runs at the provider's default thinking unless its settings say
+/// otherwise. Ports `BackendLLMWorker.__init__`.
+pub fn backend_worker<D: pipecat.llm.Dialect + std.Storable, O: pipecat.flow_control.Observer, A: WorkerApp>(
+    move llm: pipecat.llm.LLMService<D, WorkerTools>, move context: pipecat.LLMContext, move observer: O, move app: A, move options: BackendOptions,
+) -> PipelineHost<pipecat.aggregators.Pair<pipecat.audio.VADAnalyzer<pipecat.audio.EnergyConfidence>, pipecat.turns.NoTurnAnalyzer, pipecat.turns.NoTurnClassifier, Inlet<pipecat.Node<pipecat.llm.LLMService<D, WorkerTools>>>>, O, BackendApp<A>> fails { BuildError } {
+    llm.apply_settings(pipecat.llm.LLMSettings.from_json(pipecat.context.object_value([("use_provider_thinking_default", .Bool(true))])))
+    llm.append_system_instruction(options.pairing_instruction)
+    let behaviour = BackendApp.new(move app, llm.options.name, options.transform_output)
+    let host = llm_options(options.name)
+    host.active = true
+    host.watch = .Some(watch_backend)
+    llm_context_worker(move llm, move context, options.assistant_params, move observer, move behaviour, move host)?
+}
