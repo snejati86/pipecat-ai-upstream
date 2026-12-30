@@ -1,0 +1,395 @@
+/// AssemblyAI's streaming transcription. Ports `AssemblyAISTTService`.
+///
+/// With `vad_force_turn_endpoint`, the pipeline's VAD ends the turns. Without it AssemblyAI does, and
+/// the service passes that on as proposals for the pipeline's turn strategies.
+namespace pipecat.stt_streaming
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const ASSEMBLYAI_TTFS_P99: f64 = 0.42
+
+/// The characters of agent context AssemblyAI takes.
+priv const MAX_AGENT_CONTEXT_CHARS: u64 = 1500
+priv const MAX_LANGUAGE_CODES: u64 = 10
+/// AssemblyAI rejects longer lists, and then the terms of the session stay as they were.
+priv const MAX_AAI_KEYTERMS: u64 = 100
+/// The least and usual milliseconds of audio in a message.
+priv const MIN_AUDIO_CHUNK_MS: u64 = 20
+priv const AUDIO_CHUNK_MS: u64 = 50
+/// Seconds AssemblyAI has to send what is left once the session is being ended.
+priv const TERMINATION_TIMEOUT: f64 = 5.0
+/// Below this confidence a detected language is taken for English.
+priv const LANGUAGE_CONFIDENCE: f64 = 0.7
+priv const MANUAL_MODE_MODEL: str = "assemblyai-stt-3-7-realtime-agent"
+
+priv const ASSEMBLYAI_LANGUAGES: str = " af ar ca da de en es et fa fi fr gl he hi it ja ko mr nl nn no pt ro ru sv tr ur vi xh yue zh zu "
+
+/// Ports `language_to_assemblyai_language`.
+pub fn assemblyai_language(code: str) -> str { pipecat.stt.resolve_language(code, ASSEMBLYAI_LANGUAGES) }
+
+/// The codes AssemblyAI takes for these languages, each once.
+fn assemblyai_codes(languages: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in languages {
+        let code = assemblyai_language(pipecat.stt.query_text(l))
+        if !out.contains(code) { out.push(move code) }
+    }
+    out
+}
+
+/// Whether this is one of the U3 Pro models, which take prompts, agent context and more.
+pub fn is_u3_pro_model(model: str) -> bool {
+    for prefix in ["u3-rt-pro", "universal-3-5-pro", "universal-3-6-pro", "assemblyai-stt-3-7-realtime-agent"] {
+        if std.text.starts_with(model, prefix) { return true }
+    }
+    false
+}
+
+priv fn is_manual_mode_model(model: str) -> bool { std.text.starts_with(model, MANUAL_MODE_MODEL) }
+
+pub struct AssemblyAIOptions {
+    pub api_key: str = "",
+    pub base_url: str = "wss://streaming.assemblyai.com/v3/ws",
+    pub encoding: str = "pcm_s16le",
+    /// Whether the pipeline's VAD ends the turns, rather than AssemblyAI.
+    pub vad_force_turn_endpoint: bool = true,
+    /// `should_interrupt`, when AssemblyAI ends the turns.
+    pub enable_interruptions: bool = true,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct AssemblyAIDialect {
+    pub options: AssemblyAIOptions,
+    /// Whether the session is in manual mode, where only a `ForceEndpoint` ends a turn.
+    priv manual: bool,
+    /// Audio short of a message.
+    priv pending: Vec<u8>,
+}
+
+/// An AssemblyAI streaming service.
+pub fn assemblyai_stt(
+    move options: AssemblyAIOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<AssemblyAIDialect> fails { ConfigError } {
+    let defaults: Vec<(str, std.json.Value)> = [
+        ("model", .Str(MANUAL_MODE_MODEL)), ("language", .Str("en")), ("formatted_finals", .Bool(true)),
+        ("format_turns", .Bool(true)), ("continuous_partials", .Bool(true)),
+    ]
+    for name in [
+        "word_finalization_max_wait_time", "end_of_turn_confidence_threshold", "min_turn_silence", "max_turn_silence", "keyterms_prompt",
+        "prompt", "language_detection", "language_code", "language_codes", "speaker_labels", "max_speakers", "speaker_format",
+        "filter_profanity", "vad_threshold", "domain", "interruption_delay", "agent_context", "previous_context_n_turns", "voice_focus",
+        "voice_focus_threshold", "mode",
+    ] {
+        defaults.push((name.clone(), .Null))
+    }
+    let settings = configured(move defaults, options.settings)
+    let force = options.vad_force_turn_endpoint
+    check_assemblyai(settings, force)?
+    let manual = uses_manual_mode(settings, force)
+    if force && !manual { pipecat_turn_mode(mut settings) }
+    let enable_interruptions = options.enable_interruptions
+    let service = pipecat.stt.SttStream.new(
+        AssemblyAIDialect { options: move options, manual, pending: [] }, move stt, move settings, move link, ASSEMBLYAI_TTFS_P99,
+    )
+    if !force { service.session.core.turn_strategies = .Some(.External { enable_interruptions }) }
+    service
+}
+
+/// Refuse settings AssemblyAI would refuse.
+priv fn check_assemblyai(s: pipecat.stt.SttSettings, force: bool) fails { ConfigError } {
+    let model = s.text("model") ?? ""
+    let u3 = is_u3_pro_model(model)
+    if !force && !u3 {
+        fail .Bad("AssemblyAI turn detection mode (vad_force_turn_endpoint=False) requires a U3 Pro model for SpeechStarted support. Either set vad_force_turn_endpoint=True for $model, or use model='$MANUAL_MODE_MODEL'.")
+    }
+    if !u3 && !s.value("prompt").is_null() {
+        fail .Bad("prompt is only supported by U3 Pro models and will be rejected by the server for model $model. Use keyterms_prompt instead, or switch to a U3 Pro model to use prompt (optionally combined with keyterms_prompt). For more info go to: https://www.assemblyai.com/docs/streaming/universal-3-pro")
+    }
+    if s.number("interruption_delay") is .Some(x) && (x < 0.0 || x > 1000.0) { fail .Bad("interruption_delay must be between 0 and 1000 ms") }
+    if s.number("previous_context_n_turns") is .Some(x) && (x < 0.0 || x > 100.0) {
+        fail .Bad("previous_context_n_turns must be between 0 and 100")
+    }
+    if s.number("voice_focus_threshold") is .Some(x) && (x < 0.0 || x > 1.0) { fail .Bad("voice_focus_threshold must be between 0.0 and 1.0") }
+    if s.text("mode") == .Some("manual") {
+        if !is_manual_mode_model(model) { fail .Bad("mode='manual' is only supported with the $MANUAL_MODE_MODEL model, not '$model'.") }
+        if !force {
+            fail .Bad("mode='manual' requires vad_force_turn_endpoint=True: Pipecat's VAD ends each turn with a ForceEndpoint.")
+        }
+        if pipecat.stt.is_truthy(s.value("speaker_labels")) { fail .Bad("mode='manual' can't be combined with speaker_labels yet.") }
+    }
+    let codes = assemblyai_codes(s.items("language_codes")).len()
+    if codes > MAX_LANGUAGE_CODES { fail .Bad("language_codes accepts at most $MAX_LANGUAGE_CODES languages, got $codes.") }
+}
+
+/// Whether these settings call for manual mode: asked for, or the default where the model has it.
+/// Ports `_uses_manual_mode`.
+priv fn uses_manual_mode(s: pipecat.stt.SttSettings, force: bool) -> bool {
+    if s.text("mode") == .Some("manual") { return true }
+    force && s.value("mode").is_null() && is_manual_mode_model(s.text("model") ?? "") && !pipecat.stt.is_truthy(s.value("speaker_labels"))
+}
+
+/// Outside manual mode, have AssemblyAI answer the pipeline's end of turn without waits of its own.
+/// Ports `_configure_pipecat_turn_mode`.
+priv fn pipecat_turn_mode(mut s: pipecat.stt.SttSettings) {
+    if is_u3_pro_model(s.text("model") ?? "") {
+        if s.value("min_turn_silence").is_null() { let _ = s.set("min_turn_silence", std.json.Value.from_u64(100)) }
+        // Equal, so that a turn ends at the first silence and not at a guess about its text.
+        let silence = s.value("min_turn_silence")
+        let _ = s.set("max_turn_silence", move silence)
+    } else {
+        // Only the forced endpoint is to end a turn, not the model's confidence.
+        let _ = s.set("end_of_turn_confidence_threshold", std.json.Value.from_f64(1.0))
+        let _ = s.set("min_turn_silence", std.json.Value.from_u64(160))
+    }
+}
+
+/// The query of a connection with the current settings. Ports `_build_ws_url`.
+pub fn AssemblyAIDialect.query(d: AssemblyAIDialect, core: pipecat.stt.SttCore) -> str {
+    let s = core.settings
+    let query = ""
+    pipecat.stt.add_query(mut query, "sample_rate", std.json.Value.from_u64(core.sample_rate))
+    pipecat.stt.add_query(mut query, "encoding", .Str(d.options.encoding.clone()))
+    pipecat.stt.add_query(mut query, "speech_model", s.value("model"))
+    for name in [
+        "formatted_finals", "word_finalization_max_wait_time", "end_of_turn_confidence_threshold", "min_turn_silence", "max_turn_silence",
+        "prompt", "language_detection", "language_code", "format_turns", "speaker_labels", "max_speakers", "filter_profanity",
+        "vad_threshold", "domain",
+    ] {
+        pipecat.stt.add_query(mut query, name, s.value(name))
+    }
+    let u3 = is_u3_pro_model(s.text("model") ?? "")
+    if u3 {
+        for name in ["continuous_partials", "interruption_delay", "previous_context_n_turns", "voice_focus", "voice_focus_threshold"] {
+            pipecat.stt.add_query(mut query, name, s.value(name))
+        }
+        pipecat.stt.add_query(mut query, "mode", if d.manual { std.json.Value.Str("manual") } else { s.value("mode") })
+        if s.text("agent_context") is .Some(text) {
+            pipecat.stt.add_query(mut query, "agent_context", .Str(last_chars(text, MAX_AGENT_CONTEXT_CHARS)))
+        }
+    }
+    if !s.value("keyterms_prompt").is_null() {
+        let terms = [pipecat.stt.query_text(t) for t in s.items("keyterms_prompt")]
+        pipecat.stt.add_query(mut query, "keyterms_prompt", .Str(python_list(terms)))
+    }
+    if u3 && s.value("language_codes").is_array() {
+        pipecat.stt.add_query(mut query, "language_codes", .Str(python_list(assemblyai_codes(s.items("language_codes")))))
+    }
+    query
+}
+
+/// Tell the session of a setting without reconnecting.
+priv fn update_configuration(name: str, move value: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let message = pipecat.stt.json_object([("type", .Str("UpdateConfiguration")), (name.clone(), move value)])
+    let _ = s.link.send_text(message.encode(), mut ctx)
+}
+
+/// Give AssemblyAI the agent's last words, for transcribing the answer to them. Ports `update_agent_context`.
+priv fn update_agent_context(text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if text == "" || !is_u3_pro_model(s.core.settings.text("model") ?? "") { return }
+    let clipped = last_chars(text, MAX_AGENT_CONTEXT_CHARS)
+    let _ = s.core.settings.set("agent_context", .Str(clipped.clone()))
+    update_configuration("agent_context", .Str(move clipped), mut s, mut ctx)
+}
+
+priv fn chunk_bytes(ms: u64, core: pipecat.stt.SttCore) -> u64 { ms * core.sample_rate * 2 / 1000 }
+
+/// The error for a message without what its type should have, if any is missing. Upstream's text is
+/// pydantic's.
+priv fn missing_member(data: std.json.Value, kind: str) -> Option<str> {
+    let needed: Vec<str> = match kind {
+        "Begin" => ["id", "expires_at"],
+        "Turn" => ["turn_order", "turn_is_formatted", "end_of_turn", "transcript", "end_of_turn_confidence", "words"],
+        "SpeechStarted" => ["timestamp"],
+        "Termination" => ["audio_duration_seconds", "session_duration_seconds"],
+        _ => [],
+    }
+    for name in needed { if member(data, name).is_null() { return .Some("$kind message without $name") } }
+    .None
+}
+
+/// A speaker's label, unless it stands for one not known yet.
+priv fn assigned(label: Option<str>) -> Option<str> {
+    if label is .Some(l) && l != "" && l != "PENDING" && l != "UNKNOWN" { .Some(l.clone()) } else { .None }
+}
+
+/// The turn split by speaker, by its words where they tell more than the turn. Ports `_turn_runs`.
+priv fn turn_runs(data: std.json.Value, transcript: str, mut core: pipecat.stt.SttCore) -> Vec<pipecat.stt.SpeakerRun> {
+    let label = assigned(pipecat.stt.member_text(data, "speaker_label"))
+    let words: Vec<pipecat.stt.Word> = []
+    let labelled = false
+    for w in pipecat.stt.json_items(member(data, "words")) {
+        let speaker = pipecat.stt.member_text(w, "speaker")
+        if speaker is .Some(l) && l != "" { labelled = true }
+        let own = assigned(speaker)
+        words.push(pipecat.stt.Word { text: pipecat.stt.member_text(w, "text") ?? "", speaker: if own.is_some() { move own } else { label.clone() } })
+    }
+    if labelled {
+        let runs = core.diarized_runs(transcript, .Some(move words))
+        if runs[0].speaker.is_some() { return runs }
+    }
+    let .Some(l) = label else { return [pipecat.stt.SpeakerRun { speaker: .None, text: transcript.clone() }] }
+    let speaker = core.speaker(l)
+    let format = core.settings.text("speaker_format") ?? ""
+    let text = if format == "" { transcript.clone() } else { pipecat.stt.format_speaker(format, speaker, transcript) }
+    [pipecat.stt.SpeakerRun { speaker: .Some(move speaker), text: move text }]
+}
+
+/// A turn's transcript so far, or its last. Ports `_handle_transcription`.
+priv fn AssemblyAIDialect.heard(d: AssemblyAIDialect, data: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let formatted = pipecat.stt.member_flag(data, "turn_is_formatted")
+    let last = pipecat.stt.member_flag(data, "end_of_turn") && (!s.core.settings.flag("format_turns") || formatted)
+    let force = d.options.vad_force_turn_endpoint
+    let transcript = pipecat.stt.member_text(data, "transcript") ?? ""
+    if transcript == "" {
+        // The turn was forced to end and had nothing more to say.
+        if force && last {
+            s.core.confirm_finalize()
+            s.core.push_finalized(mut ctx)
+        }
+        return
+    }
+    let language = "en"
+    if pipecat.stt.member_text(data, "language_code") is .Some(code) && (member(data, "language_confidence").as_f64() ?? 0.0) >= LANGUAGE_CONFIDENCE {
+        let lower = std.text.lower(code)
+        if pipecat.stt.is_language(lower) { language = move lower }
+    }
+    if !last {
+        s.core.push_interim(move transcript, .Some(move language), data.clone(), mut ctx)
+        return
+    }
+    let runs = turn_runs(data, transcript, mut s.core)
+    if force && formatted { s.core.confirm_finalize() }
+    s.core.emit_usage(mut ctx)
+    s.core.push_runs(runs, .Some(move language), data, !force, mut ctx)
+    if !force { propose_stop(mut ctx) }
+}
+
+impl pipecat.stt.SttDialect for AssemblyAIDialect {
+    fn label(d: AssemblyAIDialect) -> str { "AssemblyAISTTService" }
+
+    fn connect(mut d: AssemblyAIDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        pipecat.stt.WsEndpoint {
+            url: "${d.options.base_url}?${d.query(core)}",
+            headers: [
+                pipecat.Header { name: "Authorization", value: d.options.api_key.clone() },
+                pipecat.Header { name: "User-Agent", value: "AssemblyAI/1.0 (integration=Pipecat/$CLIENT_VERSION)" },
+            ],
+        }
+    }
+
+    fn describe(d: AssemblyAIDialect, error: pipecat.stt.ConnectError) -> str { "Unable to connect to AssemblyAI: ${error.message}" }
+
+    fn keeps_audio(d: AssemblyAIDialect) -> bool { true }
+
+    fn send_audio(mut d: AssemblyAIDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        pipecat.stt.push_bytes(mut d.pending, pcm)
+        if !s.link.is_open() { return }
+        let size = chunk_bytes(AUDIO_CHUNK_MS, s.core)
+        let at = 0u64
+        while size > 0 && d.pending.len() - at >= size {
+            let _ = s.link.send_binary(std.slice.to_vec(d.pending[at..at + size]), mut ctx)
+            at += size
+        }
+        if at > 0 { d.pending = std.slice.to_vec(d.pending[at..]) }
+    }
+
+    fn on_speech_stopped(mut d: AssemblyAIDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if !d.options.vad_force_turn_endpoint || !s.link.is_open() { return }
+        s.core.request_finalize()
+        // AssemblyAI refuses less than this. A shorter rest goes with the next audio.
+        if !d.pending.is_empty() && d.pending.len() >= chunk_bytes(MIN_AUDIO_CHUNK_MS, s.core) {
+            let _ = s.link.send_binary(std.mem.take(mut d.pending), mut ctx)
+        }
+        let _ = s.link.send_text("{\"type\": \"ForceEndpoint\"}", mut ctx)
+    }
+
+    /// Send the rest of the audio, and let AssemblyAI finish with it.
+    fn on_closing(mut d: AssemblyAIDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<f64> {
+        if !d.pending.is_empty() {
+            let tail = std.mem.take(mut d.pending)
+            let silence = if d.options.encoding == "pcm_mulaw" { 0xffu8 } else { 0u8 }
+            while tail.len() < chunk_bytes(MIN_AUDIO_CHUNK_MS, s.core) { tail.push(silence) }
+            let _ = s.link.send_binary(move tail, mut ctx)
+        }
+        let _ = s.link.send_text("{\"type\": \"Terminate\"}", mut ctx)
+        .Some(TERMINATION_TIMEOUT)
+    }
+
+    fn on_assistant_turn(mut d: AssemblyAIDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        // Without carried context there is nothing for the agent's words to add to.
+        if s.core.settings.number("previous_context_n_turns") != .Some(0.0) { update_agent_context(text, mut s, mut ctx) }
+    }
+
+    /// Leave out what AssemblyAI would refuse, and changes manual mode does not allow. Upstream logs a warning for each.
+    fn revise(mut d: AssemblyAIDialect, delta: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> std.json.Value {
+        let out = delta.clone()
+        let codes = member(out, "language_codes")
+        if codes.is_array() && assemblyai_codes(pipecat.stt.json_items(codes)).len() > MAX_LANGUAGE_CODES { out = without(out, ["language_codes"]) }
+        let terms = member(out, "keyterms_prompt")
+        if terms.is_array() && pipecat.stt.json_items(terms).len() > MAX_AAI_KEYTERMS { out = without(out, ["keyterms_prompt"]) }
+        if pipecat.stt.member_text(out, "mode") == .Some("manual") && !d.manual { out = without(out, ["mode"]) }
+        let stays = out.get_view("mode").is_none() || pipecat.stt.member_text(out, "mode") == .Some("manual")
+        if s.core.settings.text("mode") == .Some("manual") && stays {
+            if pipecat.stt.is_truthy(member(out, "speaker_labels")) { out = without(out, ["speaker_labels"]) }
+            if out.get_view("model").is_some() && !is_manual_mode_model(pipecat.stt.member_text(out, "model") ?? "") { out = without(out, ["model"]) }
+        }
+        out
+    }
+
+    fn on_settings(mut d: AssemblyAIDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if d.manual && !uses_manual_mode(s.core.settings, d.options.vad_force_turn_endpoint) {
+            d.manual = false
+            pipecat_turn_mode(mut s.core.settings)
+        }
+        for c in changes {
+            match c.name {
+                "agent_context" | "keyterms_prompt" | "language_codes" | "speaker_format" => {}
+                _ => {
+                    s.core.request_immediate_reconnect()
+                    return
+                }
+            }
+        }
+        if pipecat.stt.changed(changes, "agent_context") {
+            if s.core.settings.text("agent_context") is .Some(text) { update_agent_context(text, mut s, mut ctx) }
+        }
+        let codes = s.core.settings.value("language_codes")
+        if pipecat.stt.changed(changes, "language_codes") && codes.is_array() && is_u3_pro_model(s.core.settings.text("model") ?? "") {
+            update_configuration("language_codes", pipecat.stt.json_strs(assemblyai_codes(pipecat.stt.json_items(codes))), mut s, mut ctx)
+        }
+        if pipecat.stt.changed(changes, "keyterms_prompt") {
+            update_configuration("keyterms_prompt", pipecat.stt.json_list(s.core.settings.items("keyterms_prompt")), mut s, mut ctx)
+        }
+    }
+
+    fn on_message(mut d: AssemblyAIDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        // Upstream logs a message that is not JSON and moves on.
+        let data = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+        let kind = python_text(member(data, "type"))
+        if missing_member(data, kind) is .Some(why) {
+            s.core.error("Unknown error occurred: $why", .Unknown, false, mut ctx)
+            return .None
+        }
+        match kind {
+            // A `SpeakerRevision` corrects turns whose transcripts are already out.
+            "Begin" | "SpeakerRevision" => {}
+            "Turn" => d.heard(data, mut s, mut ctx),
+            "SpeechStarted" => if !d.options.vad_force_turn_endpoint { propose_start(mut ctx) },
+            "Termination" => s.finish_closing(),
+            "Error" => {
+                let code = member(data, "error_code")
+                let label = if code.is_null() { "" } else { " [${pipecat.stt.query_text(code)}]" }
+                let category: pipecat.ErrorCategory = match code.as_u64() ?? 0 {
+                    1008 => .Authentication,
+                    3006 | 3007 => .InvalidRequest,
+                    3009 => .RateLimit,
+                    _ => .Unknown,
+                }
+                s.core.error("AssemblyAI STT error$label: ${pipecat.stt.member_text(data, "error") ?? ""}", category, false, mut ctx)
+            }
+            _ => s.core.error("Unknown error occurred: Unknown message type: $kind", .Unknown, false, mut ctx),
+        }
+        .None
+    }
+}

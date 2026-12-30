@@ -1,0 +1,305 @@
+/// Gladia's live transcription. Ports `GladiaSTTService`.
+///
+/// A request opens a session and answers with its WebSocket address, which stays the same when the
+/// connection is reopened. Audio is kept until Gladia acknowledges it, and sent again on a new
+/// connection.
+namespace pipecat.stt_streaming
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const GLADIA_TTFS_P99: f64 = 1.49
+
+/// Gladia Connect's addresses. A key works only at the address of the region it was made in.
+pub const GLADIA_EU_URL: str = "https://eu.api.gladia.io/v2/live"
+pub const GLADIA_US_URL: str = "https://us.api.gladia.io/v2/live"
+/// The address of Gladia Classic, which serves other models, such as `solaria-1`.
+pub const GLADIA_CLASSIC_URL: str = "https://api.gladia.io/v2/live"
+
+priv const GLADIA_LANGUAGES: str = " af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu hy id is it ja jv ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my mymr=my ne nl nn no oc pa pl ps pt ro ru sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh "
+
+/// Ports `language_to_gladia_language`.
+pub fn gladia_language(code: str) -> str { pipecat.stt.resolve_language(code, GLADIA_LANGUAGES) }
+
+pub struct GladiaOptions {
+    pub api_key: str = "",
+    /// Where sessions are opened. Empty for Gladia Connect's EU address.
+    pub url: str = "",
+    /// Sent as a query parameter to an address other than Gladia Connect's.
+    pub r#region: str = "",
+    pub encoding: str = "wav/pcm",
+    pub bit_depth: u64 = 16,
+    pub channels: u64 = 1,
+    /// Bytes of unacknowledged audio kept. The oldest goes first.
+    pub max_buffer_size: u64 = 20971520,
+    /// `should_interrupt`, with the `enable_vad` setting.
+    pub enable_interruptions: bool = true,
+    /// Settings that differ from the defaults, by upstream's names. The configuration objects are JSON objects.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct GladiaDialect {
+    pub options: GladiaOptions,
+    /// The session's WebSocket address and id, once it is open.
+    pub session_url: str = "",
+    pub session_id: str = "",
+    /// Audio not yet acknowledged.
+    priv kept: Vec<u8> = [],
+    /// How many bytes of this connection's audio were acknowledged.
+    priv acknowledged: u64 = 0,
+    priv speaking: bool = false,
+}
+
+/// A Gladia service.
+pub fn gladia_stt(
+    move options: GladiaOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<GladiaDialect> {
+    let settings = configured([
+        ("model", .Str("solaria-3")), ("language", .Null), ("profile", .Null), ("language_config", .Null), ("custom_metadata", .Null),
+        ("endpointing", .Null), ("maximum_duration_without_endpointing", std.json.Value.from_u64(5)), ("pre_processing", .Null),
+        ("realtime_processing", .Null), ("messages_config", .Null), ("diarization", .Null), ("diarization_config", .Null),
+        ("speaker_format", .Null), ("enable_vad", .Bool(false)),
+    ], options.settings)
+    if options.url == "" {
+        options.url = if options.r#region == "us-west" { GLADIA_US_URL } else { GLADIA_EU_URL }
+        options.r#region = ""
+    } else if options.url == GLADIA_EU_URL || options.url == GLADIA_US_URL {
+        // The address already selects the region.
+        options.r#region = ""
+    }
+    let service = pipecat.stt.SttStream.new(
+        GladiaDialect { options: move options }, with_keepalive(move stt, 20.0, 5.0), move settings, move link, GLADIA_TTFS_P99,
+    )
+    let strategies = service.dialect.strategies(service.session.core)
+    service.session.core.turn_strategies = strategies
+    service
+}
+
+/// Gladia ends the turns when its VAD is on.
+priv fn GladiaDialect.strategies(d: GladiaDialect, core: pipecat.stt.SttCore) -> Option<pipecat.RecommendedTurnStrategies> {
+    if core.settings.flag("enable_vad") { .Some(.External { enable_interruptions: d.options.enable_interruptions }) } else { .None }
+}
+
+/// `v` without the members that are null, at any depth, as `model_dump(exclude_none=True)`.
+fn pruned(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() { if !values[i].is_null() { out.push((keys[i].clone(), pruned(values[i]))) } }
+            pipecat.stt.json_object(move out)
+        }
+        .List { .. } => pipecat.stt.json_list([pruned(x) for x in pipecat.stt.json_items(v)]),
+        _ => v.clone(),
+    }
+}
+
+/// The session's settings. Ports `_prepare_settings`.
+pub fn GladiaDialect.session_settings(d: GladiaDialect, core: pipecat.stt.SttCore) -> std.json.Value {
+    let s = core.settings
+    let out: Vec<(str, std.json.Value)> = [
+        ("encoding", .Str(if d.options.encoding == "" { "wav/pcm" } else { d.options.encoding.clone() })),
+        ("bit_depth", std.json.Value.from_u64(if d.options.bit_depth == 0 { 16 } else { d.options.bit_depth })),
+        ("sample_rate", std.json.Value.from_u64(core.sample_rate)),
+        ("channels", std.json.Value.from_u64(if d.options.channels == 0 { 1 } else { d.options.channels })),
+    ]
+    for name in ["model", "profile"] { if pipecat.stt.is_truthy(s.value(name)) { out.push((name.clone(), s.value(name))) } }
+    let metadata: Vec<(str, std.json.Value)> = []
+    if s.value("custom_metadata") is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != "pipecat" { metadata.push((keys[i].clone(), values[i].clone())) } }
+    }
+    metadata.push(("pipecat", .Str(CLIENT_VERSION)))
+    out.push(("custom_metadata", pipecat.stt.json_object(move metadata)))
+    for name in ["endpointing", "maximum_duration_without_endpointing"] {
+        if !s.value(name).is_null() { out.push((name.clone(), s.value(name))) }
+    }
+    for name in ["language_config", "pre_processing", "realtime_processing", "messages_config"] {
+        if s.value(name).is_object() { out.push((name.clone(), pruned(s.value(name)))) }
+    }
+    if !s.value("diarization").is_null() { out.push(("diarization", s.value("diarization"))) }
+    if s.value("diarization_config").is_object() { out.push(("diarization_config", pruned(s.value("diarization_config")))) }
+    pipecat.stt.json_object(move out)
+}
+
+/// Where else a key rejected at `url` may belong. Ports `_unauthorized_hint`.
+priv fn unauthorized_hint(url: str) -> str {
+    let classic = "a Gladia Classic key needs url='$GLADIA_CLASSIC_URL' and model='solaria-1'"
+    if url == GLADIA_EU_URL {
+        " (a US Gladia Connect key needs url='$GLADIA_US_URL'; $classic)"
+    } else if url == GLADIA_US_URL {
+        " (an EU Gladia Connect key needs url='$GLADIA_EU_URL'; $classic)"
+    } else if url == GLADIA_CLASSIC_URL {
+        " (a Gladia Connect key needs its region's address: url='$GLADIA_EU_URL' or url='$GLADIA_US_URL')"
+    } else {
+        ""
+    }
+}
+
+/// The error of a message, whose `error` is text or an object with a `message`. Ports `_error_message`.
+priv fn gladia_error(data: std.json.Value) -> str {
+    let error = member(data, if pipecat.stt.member_flag(data, "error") { "error" } else { "data" })
+    if error.is_object() { error = member(error, "message") }
+    if pipecat.stt.is_truthy(error) { python_text(error) } else { "Unknown error" }
+}
+
+/// Gladia has the audio up to byte `end` of this connection.
+priv fn GladiaDialect.acknowledge(mut d: GladiaDialect, end: u64) {
+    if end <= d.acknowledged { return }
+    let n = std.num.min(end - d.acknowledged, d.kept.len())
+    d.kept = std.slice.to_vec(d.kept[n..])
+    d.acknowledged = end
+}
+
+/// A transcript, or the name of a member it lacks.
+priv fn GladiaDialect.heard(mut d: GladiaDialect, message: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+    let data = member(message, "data")
+    let utterance = member(data, "utterance")
+    let .Some(text) = pipecat.stt.member_text(utterance, "text") else { return .Some("'text'") }
+    if utterance.get_view("language").is_none() { return .Some("'language'") }
+    let language = pipecat.stt.member_text(utterance, "language")
+    if !pipecat.stt.member_flag(data, "is_final") {
+        s.core.push_interim(move text, move language, message.clone(), mut ctx)
+        return .None
+    }
+    if pipecat.stt.member_flag(data, "from_finalize") { s.core.confirm_finalize() }
+    s.core.emit_usage(mut ctx)
+    let words: Option<Vec<pipecat.stt.Word>> = .None
+    if s.core.settings.flag("diarization") {
+        let found: Vec<pipecat.stt.Word> = []
+        for w in pipecat.stt.json_items(member(utterance, "words")) {
+            let speaker = member(w, "speaker")
+            found.push(pipecat.stt.Word {
+                text: pipecat.stt.strip(pipecat.stt.member_text(w, "word") ?? ""),
+                speaker: if speaker.is_null() { .None } else { .Some(pipecat.stt.query_text(speaker)) },
+            })
+        }
+        words = .Some(move found)
+    }
+    let runs = s.core.diarized_runs(text, words)
+    s.core.push_runs(runs, language, message, false, mut ctx)
+    .None
+}
+
+priv fn GladiaDialect.translated(d: GladiaDialect, message: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let data = member(message, "data")
+    if pipecat.stt.member_flag(message, "error") || data.is_null() {
+        s.core.error("Gladia translation addon error: ${gladia_error(message)}", .Unknown, false, mut ctx)
+        return
+    }
+    let utterance = member(data, "translated_utterance")
+    let language = pipecat.stt.member_text(utterance, "language")
+    if language == pipecat.stt.member_text(data, "original_language") { return }
+    ctx.down(.Translation(pipecat.TranslationFrame {
+        text: pipecat.stt.member_text(utterance, "text") ?? "", timestamp: pipecat.stt.iso_time(ctx), language: move language,
+    }))
+}
+
+impl pipecat.stt.SttDialect for GladiaDialect {
+    fn label(d: GladiaDialect) -> str { "GladiaSTTService" }
+
+    fn language(d: GladiaDialect, code: str) -> str { gladia_language(code) }
+
+    fn prepare(mut d: GladiaDialect, core: pipecat.stt.SttCore) -> Option<pipecat.HttpRequest> {
+        if d.session_url != "" { return .None }
+        let url = d.options.url.clone()
+        if d.options.r#region != "" { url.push("?region=${quote(d.options.r#region)}") }
+        .Some(pipecat.HttpRequest {
+            method: "POST", url: move url,
+            headers: [
+                pipecat.Header { name: "x-gladia-key", value: d.options.api_key.clone() },
+                pipecat.Header { name: "Content-Type", value: "application/json" },
+            ],
+            body: std.slice.to_vec(std.bytes.of_str(d.session_settings(core).encode())),
+        })
+    }
+
+    /// Upstream raises these errors out of `setup`. Here they are reported, and the service stays unconnected.
+    fn prepared(mut d: GladiaDialect, response: Result<pipecat.stt.HttpReply, str>, core: pipecat.stt.SttCore) -> Option<(str, pipecat.ErrorCategory)> {
+        let failed = "${core.name} Failed to initialize Gladia session: "
+        let reply = match response {
+            .Ok(r) => r.clone(),
+            .Err(why) => return .Some(("$failed$why", .Connectivity)),
+        }
+        if reply.status >= 400 {
+            let hint = if reply.status == 401 { unauthorized_hint(d.options.url) } else { "" }
+            return .Some(("$failed${reply.status} - ${reply.body}$hint", pipecat.stt.classify_http_status(reply.status)))
+        }
+        let session = std.json.Value.parse(reply.body) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let .Some(url) = pipecat.stt.member_text(session, "url") else { return .Some(("${failed}the response has no url", .Unknown)) }
+        d.session_url = move url
+        d.session_id = pipecat.stt.member_text(session, "id") ?? ""
+        .None
+    }
+
+    fn connect(mut d: GladiaDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint { pipecat.stt.WsEndpoint { url: d.session_url.clone() } }
+
+    fn describe(d: GladiaDialect, error: pipecat.stt.ConnectError) -> str { "Unable to connect to Gladia: ${error.message}" }
+
+    fn keeps_audio(d: GladiaDialect) -> bool { true }
+
+    fn send_audio(mut d: GladiaDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        pipecat.stt.push_bytes(mut d.kept, pcm)
+        if d.kept.len() > d.options.max_buffer_size {
+            let over = d.kept.len() - d.options.max_buffer_size
+            d.kept = std.slice.to_vec(d.kept[over..])
+            d.acknowledged -= std.num.min(over, d.acknowledged)
+        }
+        let _ = s.link.send_binary(move pcm, mut ctx)
+    }
+
+    /// The new connection has none of the audio.
+    fn on_open(mut d: GladiaDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.acknowledged = 0
+        if !d.kept.is_empty() { let _ = s.link.send_binary(d.kept.clone(), mut ctx) }
+    }
+
+    fn keep_alive(mut d: GladiaDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let _ = s.link.send_text("{\"type\": \"keep_alive\"}", mut ctx)
+    }
+
+    fn on_speech_stopped(mut d: GladiaDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if s.link.send_text("{\"type\": \"finalize\"}", mut ctx) { s.core.request_finalize() }
+    }
+
+    fn on_end(mut d: GladiaDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let _ = s.link.send_text("{\"type\": \"stop_recording\"}", mut ctx)
+    }
+
+    /// Settings apply to the next session, so there is nothing to tell Gladia.
+    fn on_settings(mut d: GladiaDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        s.core.turn_strategies = d.strategies(s.core)
+    }
+
+    fn on_message(mut d: GladiaDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        // Upstream logs a message that is not JSON and moves on.
+        let message = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+        // A message without what it should have ends upstream's receive loop.
+        let .Some(kind) = pipecat.stt.member_text(message, "type") else { return .Some("'type'") }
+        match kind {
+            "audio_chunk" => if pipecat.stt.member_flag(message, "acknowledged") {
+                let range = pipecat.stt.json_items(member(member(message, "data"), "byte_range"))
+                if range.len() < 2 { return .Some("'byte_range'") }
+                d.acknowledge(range[1].as_u64() ?? 0)
+            } else {
+                s.core.error("Gladia rejected an audio chunk: ${gladia_error(message)}", .Unknown, false, mut ctx)
+            },
+            // A final transcript for the open utterance, marked `from_finalize`, already confirmed it.
+            // With nothing open, none came.
+            "finalize" => if !pipecat.stt.member_flag(member(message, "data"), "finalized") {
+                s.core.confirm_finalize()
+                s.core.push_finalized(mut ctx)
+            },
+            "error" => s.core.error("Gladia error: ${gladia_error(message)}", .Unknown, false, mut ctx),
+            "transcript" => return d.heard(message, mut s, mut ctx),
+            "translation" => d.translated(message, mut s, mut ctx),
+            "speech_start" => if s.core.settings.flag("enable_vad") && !d.speaking {
+                d.speaking = true
+                propose_start(mut ctx)
+            },
+            "speech_end" => if s.core.settings.flag("enable_vad") && d.speaking {
+                d.speaking = false
+                propose_stop(mut ctx)
+            },
+            _ => {}
+        }
+        .None
+    }
+}
