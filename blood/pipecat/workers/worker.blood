@@ -91,7 +91,7 @@ pub trait JobHandler {
 enum WorkerOp {
     Send { message: BusMessage },
     Watch { name: str },
-    AddWorker { options: WorkerOptions },
+    AddWorkers { children: Vec<WorkerOptions>, watch: bool },
     Request { wait: JobWait },
 }
 
@@ -106,6 +106,7 @@ pub struct WorkerCore {
     children: Vec<str>,
     started_at: Option<f64>,
     finished: bool,
+    stopping: bool,
     active_jobs: Map<str, JobRequest>,
     groups: Map<str, JobGroup>,
     contexts: Map<str, JobContext>,
@@ -122,7 +123,7 @@ fn WorkerCore.new(options: WorkerOptions) -> WorkerCore {
     WorkerCore {
         name: options.name.clone(), bridged: options.bridged, active: options.active,
         pending_activation: options.active, activation_args: .Null, parent: .None, children: [], started_at: .None,
-        finished: false, active_jobs: Map.new(), groups: Map.new(), contexts: Map.new(), waits: [], ops: [],
+        finished: false, stopping: false, active_jobs: Map.new(), groups: Map.new(), contexts: Map.new(), waits: [], ops: [],
         ended_jobs: [], news: [], now_ns: 0, wall_ms: 0, rng: std.rand.seeded(0),
     }
 }
@@ -138,6 +139,10 @@ pub fn WorkerCore.children(c: WorkerCore) -> Vec<str> { c.children.clone() }
 
 /// Unix seconds, or `.None` before the start.
 pub fn WorkerCore.started_at(c: WorkerCore) -> Option<f64> { c.started_at }
+
+/// Finish this worker, once the running hook returns: its groups are cancelled, and the jobs it has yet to answer are
+/// answered `Cancelled`. Upstream `BaseWorker.stop`.
+pub fn WorkerCore.stop(mut c: WorkerCore) { c.stopping = true }
 
 pub fn WorkerCore.finished(c: WorkerCore) -> bool { c.finished }
 
@@ -181,11 +186,9 @@ pub fn WorkerCore.cancel(mut c: WorkerCore, move reason: Option<str>) {
 }
 
 /// Add children, which `JobHandler.make_worker` builds. A name it does not build is a worker of the runner with no
-/// parent yet, which becomes a child. With `watch`, `WorkerReady` follows for each.
+/// parent yet, which becomes a child. With `watch`, `WorkerReady` follows for each that was added.
 pub fn WorkerCore.add_workers(mut c: WorkerCore, move children: Vec<WorkerOptions>, watch: bool) {
-    let names = [o.name.clone() for o in children]
-    for options in move children { c.ops.push(.AddWorker(move options)) }
-    if watch { c.watch_workers(names) }
+    c.ops.push(.AddWorkers { children: move children, watch })
 }
 
 /// Get `WorkerReady` when each worker registers, at once for those that have.
@@ -233,7 +236,7 @@ pub fn WorkerCore.request_job_group(mut c: WorkerCore, worker_names: Vec<str>, p
         worker_names: worker_names.clone(),
         missing: [],
         params: params.clone(),
-        deadline_ns: match params.timeout_ns { .Some(t) => .Some(c.now_ns + t), .None => .None },
+        deadline_ns: match params.timeout_ns { .Some(t) => .Some(later(c.now_ns, t)), .None => .None },
     }))
     job_id
 }
@@ -248,7 +251,7 @@ pub fn WorkerCore.open_job(mut c: WorkerCore, worker_name: str, params: JobParam
 pub fn WorkerCore.open_job_group(mut c: WorkerCore, worker_names: Vec<str>, params: JobParams) -> str {
     let job_id = c.request_job_group(worker_names, params)
     c.contexts.insert(job_id.clone(), JobContext {
-        events: std.VecDeque.new<JobEvent>(), responses: Map.new(), done: false, error: .None,
+        worker_names: worker_names.clone(), events: std.VecDeque.new<JobEvent>(), responses: Map.new(), done: false, error: .None,
     })
     job_id
 }
@@ -270,11 +273,17 @@ pub fn WorkerCore.close_job_group(mut c: WorkerCore, job_id: str) -> Map<str, st
     x.responses
 }
 
+/// What the workers of an open context have answered so far. After an error, `close_job_group` no longer tells.
+pub fn WorkerCore.job_responses(c: WorkerCore, job_id: str) -> Map<str, std.json.Value> {
+    let .Some(x) = c.contexts.get_view(job_id) else { return Map.new() }
+    if x.done { return x.responses.clone() }
+    if c.groups.get_view(job_id) is .Some(g) { g.responses.clone() } else { Map.new() }
+}
+
 /// `close_job_group` for a job sent to one worker.
 pub fn WorkerCore.close_job(mut c: WorkerCore, job_id: str) -> std.json.Value fails { JobGroupError } {
-    let responses = c.close_job_group(job_id)?
-    for v in responses.values_view() { return v.clone() }
-    std.json.object().finish()
+    let name = match c.contexts.get_view(job_id) { .Some(x) if !x.worker_names.is_empty() => x.worker_names[0].clone(), _ => "" }
+    c.close_job_group(job_id)?.lookup(name) ?? std.json.object().finish()
 }
 
 /// Leave a context because of an error of your own. A group still running is cancelled.
@@ -392,8 +401,11 @@ pub struct Worker<H> {
     pub handler: H,
     routes: Vec<JobRoute>,
     watched: Vec<str>,
-    tasks: Map<str, JobTask>,
-    turns: Map<str, Vec<str>>,
+    /// Handlers at work or about to be, oldest first.
+    tasks: Vec<JobTask>,
+    last_serial: u64,
+    /// For each sequential job, the tasks in line for it.
+    turns: Map<str, Vec<u64>>,
     ending: Option<BusMessage>,
     state: RunState,
 }
@@ -410,7 +422,7 @@ pub fn Worker.new<H: JobHandler>(options: WorkerOptions, move handler: H) -> Wor
     }
     Worker {
         core: WorkerCore.new(options), handler: move handler, routes: move routes, watched: move watched,
-        tasks: Map.new(), turns: Map.new(), ending: .None, state: .Added,
+        tasks: [], last_serial: 0, turns: Map.new(), ending: .None, state: .Added,
     }
 }
 
@@ -425,15 +437,28 @@ fn Worker.emit<H: JobHandler>(mut w: Worker<H>, move event: WorkerEvent) {
     w.handler.on_event(move event, mut w.core)
 }
 
-/// Pass on what the last hook left to do: contexts to announce and handlers that ended.
+/// Do what the last hook asked for: end handlers, and the worker itself.
 fn Worker.follow_up<H: JobHandler>(mut w: Worker<H>) {
-    while !w.core.news.is_empty() || !w.core.ended_jobs.is_empty() {
-        for event in move std.mem.take(mut w.core.news) { w.emit(move event) }
-        for (job_id, error) in move std.mem.take(mut w.core.ended_jobs) {
-            if !w.tasks.contains(job_id) { continue }
-            if error is .Some(message) { w.report_failure(job_id, message) }
-            w.release(job_id)
+    while !w.core.ended_jobs.is_empty() || w.core.stopping {
+        if w.core.stopping {
+            w.core.stopping = false
+            w.stop()
         }
+        for (job_id, error) in move std.mem.take(mut w.core.ended_jobs) {
+            let running = [t.serial for t in w.tasks if t.began && t.request.job_id == job_id]
+            if running.is_empty() { continue }
+            if error is .Some(message) { w.report_failure(job_id, message) }
+            w.release(running[0])
+        }
+    }
+}
+
+/// Announce the contexts that have an outcome. Upstream the code inside a context goes on once the worker has
+/// handled what was waiting for it.
+fn Worker.announce<H: JobHandler>(mut w: Worker<H>) {
+    while !w.core.news.is_empty() {
+        for event in move std.mem.take(mut w.core.news) { w.emit(move event) }
+        w.follow_up()
     }
 }
 
@@ -487,7 +512,8 @@ fn Worker.on_bus_message<H: JobHandler>(mut w: Worker<H>, move message: BusMessa
         }
         .JobCancel { job_id, reason } => {
             if w.core.active_jobs.contains(job_id) {
-                w.cancel_task(job_id)
+                let running = [t.serial for t in w.tasks if t.request.job_id == job_id]
+                if !running.is_empty() { w.cancel_task(running[running.len() - 1]) }
                 w.emit(.JobCancelled { job_id: job_id.clone(), reason })
                 w.answer(job_id, .Null, .Cancelled)
             }
@@ -526,7 +552,12 @@ fn Worker.stop<H: JobHandler>(mut w: Worker<H>) {
     let reason = "worker '${w.core.name}' stopped"
     for job_id in w.core.groups.keys() { w.core.cancel_job_group(job_id, .Some(reason.clone())) }
     for job_id in w.core.active_jobs.keys() { w.answer(job_id, .Null, .Cancelled) }
-    for job_id in w.tasks.keys() { w.cancel_task(job_id) }
+    w.announce()
+    while !w.tasks.is_empty() { 
+        w.cancel_task(w.tasks[0].serial)
+        // Upstream waits for the cancelled one, and those that came with it start meanwhile.
+        let _ = w.begin_waiting()
+    }
     if w.core.finished { return }
     w.core.finished = true
     w.emit(.Stopped)
@@ -538,41 +569,67 @@ fn Worker.answer<H: JobHandler>(mut w: Worker<H>, job_id: str, response: std.jso
 }
 
 fn Worker.on_job_request<H: JobHandler>(mut w: Worker<H>, request: JobRequest) {
-    let id = request.job_id.clone()
-    w.core.active_jobs.insert(id.clone(), request.clone())
-    let turn: Option<str> = .None
+    w.core.active_jobs.insert(request.job_id.clone(), request.clone())
+    w.last_serial += 1
+    let sequential = false
     if request.job_name is .Some(name) {
-        for r in w.routes { if r.sequential && r.name == name { turn = .Some(name.clone()) } }
+        for r in w.routes { if r.sequential && r.name == name && !name.is_empty() { sequential = true } }
+        if sequential { w.turns.push_entry(name.clone(), w.last_serial) }
     }
-    w.tasks.insert(id.clone(), JobTask { request: request.clone(), sequential: turn.is_some(), began: false })
-    if turn is .Some(name) {
-        w.turns.push_entry(name.clone(), id.clone())
-        w.take_turn(name)
-    } else {
-        w.begin(id)
-    }
+    w.tasks.push(JobTask { serial: w.last_serial, request: request.clone(), sequential, began: false })
 }
 
-/// Start the job at the head of a sequential route, if it has not begun.
-fn Worker.take_turn<H: JobHandler>(mut w: Worker<H>, name: str) {
-    let line = w.turns.lookup(name) ?? []
-    if line.is_empty() { return }
-    let id = line[0].clone()
-    let waiting = match w.tasks.get_view(id) { .Some(t) => !t.began, .None => false }
-    if waiting { w.begin(id) }
+/// Start the handlers of the requests that came in, those that need not wait for their turn. Upstream each is a task
+/// of its own, which starts once the worker has handled what was waiting for it.
+fn Worker.begin_waiting<H: JobHandler>(mut w: Worker<H>) -> bool {
+    let any = false
+    for serial in [t.serial for t in w.tasks if !t.began] { if w.begin(serial) { any = true } }
+    any
 }
 
-fn Worker.begin<H: JobHandler>(mut w: Worker<H>, job_id: str) {
-    let .Some(task) = w.tasks.lookup(job_id) else { return }
-    let _ = w.tasks.modify(job_id, { mut t => t.began = true })
+/// Start a handler, unless it has begun, was cancelled, or is not first in line. Then those in line behind it, as long
+/// as each ends at once.
+fn Worker.begin<H: JobHandler>(mut w: Worker<H>, serial: u64) -> bool {
+    let any = false
+    let next: Option<u64> = .Some(serial)
+    while next is .Some(s) {
+        if !w.may_begin(s) { break }
+        any = true
+        next = w.run_job(s)
+    }
+    any
+}
+
+fn Worker.may_begin<H: JobHandler>(w: Worker<H>, serial: u64) -> bool {
+    let .Some(i) = w.task_at(serial) else { return false }
+    if w.tasks[i].began { return false }
+    if !w.tasks[i].sequential { return true }
+    w.first_in_line(w.tasks[i].request.job_name ?? "") == .Some(serial)
+}
+
+fn Worker.first_in_line<H: JobHandler>(w: Worker<H>, name: str) -> Option<u64> {
+    if w.turns.get_view(name) is .Some(line) && !line.is_empty() { .Some(line[0]) } else { .None }
+}
+
+/// Run a handler. Returns who is next if it ended at once.
+fn Worker.run_job<H: JobHandler>(mut w: Worker<H>, serial: u64) -> Option<u64> {
+    let .Some(i) = w.task_at(serial) else { return .None }
+    let task = w.tasks[i].clone()
     let request = task.request
+    w.tasks[i].began = true
     let routed = false
-    if request.job_name is .Some(name) { for r in w.routes { if r.name == name { routed = true } } }
+    if request.job_name is .Some(name) { for r in w.routes { if r.name == name && !name.is_empty() { routed = true } } }
     let flow: JobFlow = .Done
+    let job_id = request.job_id
     try {
         flow = if routed { w.handler.on_job(request, mut w.core)? } else { w.handler.on_job_request(request, mut w.core)? }
     } catch { e => w.report_failure(job_id, e.message) }
-    if flow == .Done { w.release(job_id) }
+    if flow == .Done { w.end_task(serial) } else { .None }
+}
+
+fn Worker.task_at<H: JobHandler>(w: Worker<H>, serial: u64) -> Option<u64> {
+    for i in 0..w.tasks.len() { if w.tasks[i].serial == serial { return .Some(i) } }
+    .None
 }
 
 fn Worker.report_failure<H: JobHandler>(mut w: Worker<H>, job_id: str, message: str) {
@@ -582,18 +639,24 @@ fn Worker.report_failure<H: JobHandler>(mut w: Worker<H>, job_id: str, message: 
 }
 
 /// Forget a handler that ended, and let the next in line begin.
-fn Worker.release<H: JobHandler>(mut w: Worker<H>, job_id: str) {
-    let .Some(task) = w.tasks.shift_remove(job_id) else { return }
-    if !task.sequential { return }
-    let .Some(name) = task.request.job_name else { return }
-    let _ = w.turns.modify(name, { mut line => line.retain { id => id != job_id } })
-    w.take_turn(name)
+fn Worker.release<H: JobHandler>(mut w: Worker<H>, serial: u64) {
+    if w.end_task(serial) is .Some(next) { let _ = w.begin(next) }
 }
 
-fn Worker.cancel_task<H: JobHandler>(mut w: Worker<H>, job_id: str) {
-    let .Some(task) = w.tasks.get_view(job_id) else { return }
-    if task.began { w.emit(.JobInterrupted(job_id.clone())) }
-    w.release(job_id)
+/// Forget a handler. Returns the next in line.
+fn Worker.end_task<H: JobHandler>(mut w: Worker<H>, serial: u64) -> Option<u64> {
+    let .Some(i) = w.task_at(serial) else { return .None }
+    let .Some(task) = w.tasks.try_remove(i) else { return .None }
+    if !task.sequential { return .None }
+    let .Some(name) = task.request.job_name else { return .None }
+    let _ = w.turns.modify(name, { mut line => line.retain { x => x != serial } })
+    w.first_in_line(name)
+}
+
+fn Worker.cancel_task<H: JobHandler>(mut w: Worker<H>, serial: u64) {
+    let .Some(i) = w.task_at(serial) else { return }
+    if w.tasks[i].began { w.emit(.JobInterrupted(w.tasks[i].request.job_id.clone())) }
+    w.release(serial)
 }
 
 fn Worker.on_job_response<H: JobHandler>(mut w: Worker<H>, r: JobResponse) {
@@ -610,8 +673,17 @@ fn Worker.on_job_response<H: JobHandler>(mut w: Worker<H>, r: JobResponse) {
     w.core.cancel_job_group(r.job_id, .Some("worker '${r.source}' errored"))
 }
 
-/// Python's `response or {}`, for the `None` and empty objects a response can be.
-fn or_empty(v: std.json.Value) -> std.json.Value { if v is .Null { std.json.object().finish() } else { v.clone() } }
+/// Python's `response or {}`: another runner may answer with something that is no object.
+fn or_empty(v: std.json.Value) -> std.json.Value {
+    let nothing = match v {
+        .Null => true,
+        .Bool(b) => !b,
+        .Str(s) => s.is_empty(),
+        .List(_) | .Object { .. } => v.len() == 0,
+        number => number.as_f64() == .Some(0.0),
+    }
+    if nothing { std.json.object().finish() } else { v.clone() }
+}
 
 fn Worker.mark_terminated<H: JobHandler>(mut w: Worker<H>, job_id: str, worker_name: str) {
     let _ = w.core.groups.modify(job_id, { mut g =>
@@ -655,6 +727,16 @@ fn Worker.send_request<H: JobHandler>(mut w: Worker<H>, wait: JobWait) {
     }
 }
 
+/// A request ran out of time before it was sent.
+fn Worker.fail_request<H: JobHandler>(mut w: Worker<H>, job_id: str) {
+    let error = JobGroupError { message: "workers not ready within timeout" }
+    if w.core.contexts.contains(job_id) {
+        w.core.settle_context(job_id, Map.new(), .Some(error.message))
+    } else {
+        w.emit(.JobRequestFailed { job_id: job_id.clone(), error })
+    }
+}
+
 /// A worker that request `job_id` waits for is ready.
 fn Worker.on_awaited_ready<H: JobHandler>(mut w: Worker<H>, job_id: str, worker_name: str) {
     for i in 0..w.core.waits.len() {
@@ -675,6 +757,9 @@ fn Worker.next_deadline<H: JobHandler>(w: Worker<H>) -> Option<u64> {
     best
 }
 
+/// `now + ns`, or the end of time.
+fn later(now: u64, ns: u64) -> u64 { if ns > std.u64.MAX - now { std.u64.MAX } else { now + ns } }
+
 fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
@@ -690,12 +775,7 @@ fn Worker.on_time<H: JobHandler>(mut w: Worker<H>) {
     let now = w.core.now_ns
     for x in [x.clone() for x in w.core.waits if is_due(x.deadline_ns, now)] {
         w.core.waits.retain { y => y.job_id != x.job_id }
-        let error = JobGroupError { message: "workers not ready within timeout" }
-        if w.core.contexts.contains(x.job_id) {
-            w.core.settle_context(x.job_id, Map.new(), .Some(error.message))
-        } else {
-            w.emit(.JobRequestFailed { job_id: x.job_id.clone(), error })
-        }
+        w.fail_request(x.job_id)
     }
     for job_id in [g.job_id.clone() for g in w.core.groups.values_view() if is_due(g.deadline_ns, now)] {
         w.core.cancel_job_group(job_id, .Some("timeout"))

@@ -53,6 +53,7 @@ class FakeTime:
 base_worker.time = FakeTime
 
 job_ids = {}
+broken = []  # what `play` ran into: errors inside upstream, not outcomes of a scenario
 
 
 def jid(job_id):
@@ -61,6 +62,10 @@ def jid(job_id):
 
 def show(v):
     return "-" if v is None else json.dumps(v, separators=(",", ":"))
+
+
+# How long each worker works on a job. They differ, so that no two finish at one instant.
+LENGTHS = {"b": 1.03, "c": 1.25, "d": 1.07, "k": 1.11, "l": 1.13, "m": 1.17}
 
 
 class Script(BaseWorker):
@@ -114,7 +119,7 @@ class Script(BaseWorker):
     async def work(self, m):
         self.log.append(f"begin {jid(m.job_id)}")
         try:
-            await asyncio.sleep(1.25 if self.name == "c" else 1.0)
+            await asyncio.sleep(LENGTHS.get(self.name, 1.0))
         except asyncio.CancelledError:
             self.log.append(f"stopped {jid(m.job_id)}")
             raise
@@ -185,17 +190,18 @@ class RecordingBus(AsyncQueueBus):
 
 async def play(steps):
     job_ids.clear()
+    broken.clear()
     bus = RecordingBus()
     runner = WorkerRunner(name="runner", bus=bus, handle_sigint=False)
     workers = {}
     contexts = []
     running = None
-    groups = []
+    groups, asked = {}, 0  # job ids, by the order they were asked for
 
-    async def context(w, targets, params, fail_after):
+    async def context(w, targets, params, fail_after, n):
         try:
             async with w.job_group(*targets, params=params) as g:
-                groups.append(g.job_id)
+                groups[n] = g.job_id
                 if fail_after is not None:
                     await asyncio.sleep(fail_after)
                     raise ValueError("caller failed")
@@ -208,6 +214,8 @@ async def play(steps):
             w.log.append(f"context left: {e}")
 
     for step in steps:
+        if step[0] in ("cancel_group", "request_update") and step[2] not in groups:
+            step[:] = ["advance", 0.001]  # it still waits for a worker
         op, *a = step
         if op == "add":
             worker = Script(a[0], active=a[1])
@@ -216,6 +224,24 @@ async def play(steps):
         elif op == "add_child":
             workers[a[1]] = Script(a[1], active=a[2])
             await workers[a[0]].add_workers(workers[a[1]])
+        elif op == "adopt":
+            await workers[a[0]].add_workers(*[workers[n] for n in a[1]])
+        elif op == "send_all":
+            for text in a[1]:
+                name, _, n = text.partition(":")
+                if name == "end":
+                    m = BusEndWorkerMessage(source="outside", target=a[0])
+                elif name == "cancel":
+                    m = BusCancelWorkerMessage(source="outside", target=a[0])
+                elif name == "deactivate":
+                    m = BusDeactivateWorkerMessage(source="outside", target=a[0])
+                elif name == "cancel_job":
+                    m = BusJobCancelMessage(source="outside", target=a[0], job_id=f"outside-{n}-")
+                else:
+                    m = BusJobRequestMessage(
+                        source="outside", target=a[0], job_id=f"outside-{n}-", job_name=name, payload={"n": n}
+                    )
+                await bus.send(m)
         elif op == "run":
             running = asyncio.ensure_future(runner.run(auto_end=a[0]))
         elif op == "watch":
@@ -228,12 +254,13 @@ async def play(steps):
             await workers[a[0]].deactivate_worker(a[1])
         elif op in ("request", "context", "context_fail"):
             params = JobGroupParams(name=a[2], payload=a[3], timeout=a[4], cancel_on_error=a[5])
-            w = workers[a[0]]
+            w, n = workers[a[0]], asked
+            asked += 1
             if op == "request":
 
-                async def request(w=w, targets=a[1], params=params):
+                async def request(w=w, targets=a[1], params=params, n=n):
                     try:
-                        groups.append(await w.request_job_group(*targets, params=params))
+                        groups[n] = await w.request_job_group(*targets, params=params)
                     except JobGroupError as e:
                         w.log.append(f"request error {e}")
 
@@ -241,7 +268,7 @@ async def play(steps):
             else:
                 contexts.append(
                     asyncio.ensure_future(
-                        context(w, a[1], params, 0.5 if op == "context_fail" else None)
+                        context(w, a[1], params, 0.5 if op == "context_fail" else None, n)
                     )
                 )
         elif op == "cancel_group":
@@ -254,6 +281,15 @@ async def play(steps):
             await workers[a[0]].end(reason=a[1])
         elif op == "cancel":
             await workers[a[0]].cancel(reason=a[1])
+        elif op == "stop":
+            await workers[a[0]].stop()
+        elif op == "run_again":
+            await running
+            running = asyncio.ensure_future(runner.run(auto_end=a[0]))
+        elif op == "runner_end":
+            await runner.end(a[0])
+        elif op == "runner_cancel":
+            await runner.cancel(a[0])
         elif op == "end_worker":
             await bus.send(BusEndWorkerMessage(source="outside", target=a[0], reason=a[1]))
         elif op == "cancel_worker":
@@ -272,9 +308,12 @@ async def play(steps):
         "finished": done,
         "active": {n: w.active for n, w in workers.items()},
     }
-    for t in contexts + ([running] if running else []):
-        t.cancel()
-    await asyncio.gather(*contexts, *([running] if running else []), return_exceptions=True)
+    left = contexts + ([running] if running else [])
+    while left:  # A runner whose workers never finish takes more than one cancel.
+        for t in left:
+            t.cancel()
+        over, left = await asyncio.wait(left, timeout=10)
+        broken.extend(t.exception() for t in over if not t.cancelled() and t.exception())
     return out
 
 
@@ -383,6 +422,33 @@ SCENARIOS = {
     ],
     "a stopped worker still answers": RUN + [["end_worker", "b", None], ask(["b"], "echo", {"x": 1}), GO],
     "events before the wait ends": RUN + [ask(["b", "z"], "echo", op="context"), GO, ["end_worker", "a", None], GO],
+    "no time at all": RUN + [
+        ask(["b"], "echo", timeout=0.0), ask(["b"], "echo", timeout=0.0, op="context"), ask([], "echo", timeout=0.0), GO,
+    ],
+    "deadlines after the session": RUN + [
+        ask(["z"], "echo", timeout=1.5), ask(["z", "b"], "echo", timeout=2.5, op="context"), ["cancel", "a", "x"], GO,
+    ],
+    "a worker stops itself": [
+        ["add", "a", True], ["add", "b", True], ["run", True], ask(["b"], "work"), ["stop", "b"], ["stop", "a"], GO,
+    ],
+    "stopped before the start": [["add", "a", True], ["stop", "a"], ["run", True], GO],
+    "run again": [
+        ["add", "a", True], ["add", "b", False], ["run", True], ["end_worker", "a", None], ["end_worker", "b", None],
+        GO, ["run_again", True], GO,
+    ],
+    "adopt": RUN3 + [
+        ["add_child", "a", "k", True], ["adopt", "b", ["k", "c"]], ["adopt", "a", ["c"]], ["adopt", "a", ["b"]],
+        ["end_worker", "a", "x"], GO,
+    ],
+    "requests in one go": RUN + [["send_all", "b", ["echo:1", "work:2", "raise:3", "other:4"]], GO],
+    "a request, and at once the end": RUN + [["send_all", "b", ["echo:1", "work:2", "end"]], GO],
+    "a request, and at once a cancel": RUN + [["send_all", "b", ["echo:1", "work:2", "cancel"]], GO],
+    "a request, and at once inactive": RUN + [["send_all", "b", ["echo:1", "deactivate", "echo:2"]], GO],
+    "one id twice": RUN + [["send_all", "b", ["echo:1", "echo:1", "work_in_turn:2", "work_in_turn:2"]], GO],
+    "one id for two jobs in turn": RUN + [
+        ["send_all", "b", ["work_in_turn:1", "work_in_turn:2", "work_in_turn:1"]], ["advance", 0.5],
+        ["send_all", "b", ["cancel_job:2"]], GO,
+    ],
     "same name twice": RUN + [["add", "b", True], GO],
 }
 
@@ -399,4 +465,5 @@ def main():
     print()
 
 
-main()
+if __name__ == "__main__":
+    main()

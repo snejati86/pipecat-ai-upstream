@@ -72,7 +72,7 @@ pub fn WorkerRunner.get_worker<H: JobHandler + std.Storable>(r: WorkerRunner<H>,
 pub fn WorkerRunner.with_worker<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, name: str, act: (mut H, mut WorkerCore) -> ()) -> bool {
     let .Some(i) = r.position(name) else { return false }
     r.workers[i].apply(act)
-    r.drain(i)
+    r.after(i)
     r.settle()
     true
 }
@@ -160,15 +160,14 @@ priv fn WorkerRunner.unfinished_roots<H: JobHandler + std.Storable>(r: WorkerRun
 
 /// Move time on by `ns`, stopping at every deadline on the way.
 pub fn WorkerRunner.advance<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, ns: u64) {
-    let end = r.now_ns + ns
+    let end = later(r.now_ns, ns)
     r.settle()
-    while r.running && r.deadline() is .Some(at) && at <= end {
+    while r.deadline() is .Some(at) && at <= end {
         if at > r.now_ns { r.now_ns = at }
         r.sync_clock()
         for i in 0..r.workers.len() {
             r.workers[i].on_time()
-            r.workers[i].follow_up()
-            r.drain(i)
+            r.after(i)
         }
         r.settle()
     }
@@ -207,7 +206,7 @@ priv fn WorkerRunner.start_worker<H: JobHandler + std.Storable>(mut r: WorkerRun
     r.workers[i].follow_up()
     let watched = r.workers[i].watched.clone()
     r.workers[i].core.watch_workers(watched)
-    r.drain(i)
+    r.after(i)
 }
 
 /// Add a worker to the registry and tell those who wait for it.
@@ -228,14 +227,12 @@ priv fn WorkerRunner.notify<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>
         .Worker(name) => {
             let .Some(i) = r.position(name) else { return }
             r.workers[i].emit(.WorkerReady(data.clone()))
-            r.workers[i].follow_up()
-            r.drain(i)
+            r.after(i)
         }
         .JobWait { worker, job_id } => {
             let .Some(i) = r.position(worker) else { return }
             r.workers[i].on_awaited_ready(job_id, data.worker_name)
-            r.workers[i].follow_up()
-            r.drain(i)
+            r.after(i)
         }
         .Other(label) => r.events.push(.WorkerReady { label: label.clone(), data: data.clone() }),
     }
@@ -260,7 +257,10 @@ priv fn WorkerRunner.drain<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>,
                     let own = r.workers[i].core.name.clone()
                     if r.registry.watch(name, .Worker(own.clone())) is .Some(data) { r.notify(.Worker(own), data) }
                 }
-                .AddWorker(options) => r.add_child(i, options),
+                .AddWorkers { children, watch } => {
+                    let added = [o.name.clone() for o in children if r.add_child(i, o)]
+                    if watch { r.workers[i].core.watch_workers(added) }
+                }
                 .Request(wait) => r.request(i, move wait),
             }
         }
@@ -268,18 +268,18 @@ priv fn WorkerRunner.drain<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>,
     }
 }
 
-priv fn WorkerRunner.add_child<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64, options: WorkerOptions) {
+priv fn WorkerRunner.add_child<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64, options: WorkerOptions) -> bool {
     let parent = r.workers[i].core.name.clone()
     if r.position(options.name) is .Some(at) {
         if r.workers[at].core.parent is .Some(other) {
             r.warn("Worker '${options.name}' already has parent '$other', skipping")
-            return
+            return false
         }
         r.workers[at].core.parent = .Some(parent.clone())
     } else {
         let .Some(handler) = r.workers[i].handler.make_worker(options.name) else {
             r.warn("Worker '$parent': cannot make a worker '${options.name}', skipping")
-            return
+            return false
         }
         try {
             let child = Worker.new(options, move handler)?
@@ -287,14 +287,20 @@ priv fn WorkerRunner.add_child<H: JobHandler + std.Storable>(mut r: WorkerRunner
             r.nursery.push(move child)
         } catch { e => {
             r.warn("Worker '${options.name}' has two handlers for '${e.name}', skipping")
-            return
+            return false
         } }
     }
     r.workers[i].core.children.push(options.name.clone())
     r.bus.send(BusMessage.broadcast(parent, .AddWorker(options.name.clone())))
+    true
 }
 
 priv fn WorkerRunner.request<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64, move wait: JobWait) {
+    // With no time at all, upstream's `wait_for` does not even look whether the workers are ready.
+    if wait.params.timeout_ns == .Some(0) && !wait.worker_names.is_empty() {
+        r.workers[i].fail_request(wait.job_id)
+        return
+    }
     let own = r.workers[i].core.name.clone()
     for name in wait.worker_names {
         if wait.missing.contains(name) { continue }
@@ -311,9 +317,10 @@ pub fn WorkerRunner.settle<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>)
     while busy {
         busy = r.step_self()
         r.close_if_due()
-        for i in 0..r.workers.len() {
-            if r.step_worker(i) { busy = true }
-        }
+        // The turns of upstream's event loop: every worker takes in messages, then every new job starts.
+        for i in 0..r.workers.len() { if r.route_to(i) { busy = true } }
+        for i in 0..r.workers.len() { if r.deliver_data(i) { busy = true } }
+        for i in 0..r.workers.len() { if r.begin_jobs(i) { busy = true } }
         if r.shutdown && !r.closing { busy = true }
         // Messages the last workers wrote still arrive.
         if !busy && r.closing && r.workers.all({ w => w.state != .Running }) {
@@ -377,34 +384,49 @@ priv fn WorkerRunner.take_waiting<H: JobHandler + std.Storable>(mut r: WorkerRun
     .None
 }
 
-/// Hand worker `i` its waiting system messages, and one data message unless it is waiting for its children to end.
-priv fn WorkerRunner.step_worker<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64) -> bool {
+/// Hand worker `i` its waiting system messages, and put the data messages in line.
+priv fn WorkerRunner.route_to<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64) -> bool {
     let any = false
     let name = r.workers[i].core.name.clone()
     let active = r.workers[i].core.active
     while r.bus.route(name, { m => reaches(active, m) }) is .Some(m) {
-        r.deliver(i, move m)
+        r.workers[i].on_bus_message(move m)
+        r.carry_out(i)
         active = r.workers[i].core.active
         any = true
     }
-    if r.workers[i].ending.is_some() {
-        if r.children_finished(i) {
-            r.workers[i].complete_end()
-            r.after(i)
-            any = true
-        }
-        return any
-    }
-    if r.bus.next_data(name, { m => reaches(active, m) }) is .Some(m) {
-        r.deliver(i, move m)
-        any = true
-    }
+    if any { r.after(i) }
     any
 }
 
-priv fn WorkerRunner.deliver<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64, move message: BusMessage) {
-    r.workers[i].on_bus_message(move message)
+/// Hand worker `i` the data messages in line, all that wait now. While it waits for its children to end it takes none.
+priv fn WorkerRunner.deliver_data<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64) -> bool {
+    let any = false
+    let name = r.workers[i].core.name.clone()
+    let waiting = r.bus.data_len(name)
+    while true {
+        if r.workers[i].ending.is_some() {
+            if !r.children_finished(i) { break }
+            r.workers[i].complete_end()
+            r.carry_out(i)
+            any = true
+        }
+        if waiting == 0 { break }
+        waiting -= 1
+        let active = r.workers[i].core.active
+        let .Some(m) = r.bus.next_data(name, { m => reaches(active, m) }) else { break }
+        r.workers[i].on_bus_message(move m)
+        r.carry_out(i)
+        any = true
+    }
+    if any { r.after(i) }
+    any
+}
+
+priv fn WorkerRunner.begin_jobs<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64) -> bool {
+    if !r.workers[i].begin_waiting() { return false }
     r.after(i)
+    true
 }
 
 priv fn WorkerRunner.children_finished<H: JobHandler + std.Storable>(r: WorkerRunner<H>, i: u64) -> bool {
@@ -415,8 +437,17 @@ priv fn WorkerRunner.children_finished<H: JobHandler + std.Storable>(r: WorkerRu
     true
 }
 
-/// Finish off a step of worker `i`: send what it wrote, and end the session if it was the last root to run.
+/// Finish off a step of worker `i`, the outcomes of its contexts included.
 priv fn WorkerRunner.after<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64) {
+    r.carry_out(i)
+    while !r.workers[i].core.news.is_empty() {
+        r.workers[i].announce()
+        r.carry_out(i)
+    }
+}
+
+/// Do and send what a hook of worker `i` asked for, and end the session if it was the last root to run.
+priv fn WorkerRunner.carry_out<H: JobHandler + std.Storable>(mut r: WorkerRunner<H>, i: u64) {
     r.workers[i].follow_up()
     r.drain(i)
     if !r.workers[i].core.finished || r.workers[i].state != .Running { return }

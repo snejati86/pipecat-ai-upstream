@@ -122,7 +122,7 @@ MESSAGE = {"frame": "frame", "direction": "direction", "bridge": "opt_text", "te
            "job_id": "text", "job_name": "opt_text", "payload": "value", "status": "job_status", "response": "value",
            "update": "value", "data": "value", "event_name": "text", "command_name": "text", "label": "opt_text",
            "cancellable": "flag", "at": "count", "worker_name": "text", "workers": "entries"}
-FALLBACK = {"text": '""', "flag": "false", "count": "0", "job_status": ".Error"}
+FALLBACK = {"text": '""', "flag": "false", "count": "0"}
 TRUE = {"append_to_context", "cancellable"}
 skip = {"BusMessage", "BusUIDataMessage", "BusLocalMessage", "BusAddWorkerMessage", "BusWorkerLocalErrorMessage"}
 classes = [(m, c) for m in (M, U) for c in vars(m).values()
@@ -173,6 +173,9 @@ for _, c in classes:
         k = codec_of(c, f)
         if k == "frame":
             continue
+        if k == "job_status":
+            parts.append(f)
+            continue
         k = "texts" if k == "opt_texts" else k
         fb = "true" if f in TRUE else ".Downstream" if k == "direction" else FALLBACK.get(k)
         parts.append(f'{f}: {k}_of(o, "{f}")' + (f" ?? {fb}" if fb else ""))
@@ -180,6 +183,12 @@ for _, c in classes:
         w(f'        "{c.__name__}" => {{')
         w('            let .Some(frame) = frame_of(o, "frame") else { return .None }')
         w(f"            .{variant(c)} {{ frame: move frame, {', '.join(parts)} }}")
+        w("        }")
+        continue
+    if "status" in parts:
+        w(f'        "{c.__name__}" => {{')
+        w('            let .Some(status) = job_status_of(o, "status") else { return .None }')
+        w(f"            .{variant(c)} {{ {', '.join(parts)} }}")
         w("        }")
         continue
     line = f'        "{c.__name__}" => .{variant(c)} {{ {", ".join(parts)} }},'

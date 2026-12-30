@@ -62,11 +62,16 @@ const PEER_LIST_TTL_NS: u64 = 1_000_000_000
 /// Upstream waits this long after a failed read.
 const READ_BACKOFF_NS: u64 = 1_000_000_000
 
+/// A call that creates a queue. An isolated backend picks the name, so that it is empty until then.
+@derive(Eq) struct Join { id: u64, name: str }
+
 /// Upstream `PgmqBus`, for a `WorkerBus.networked()`.
 pub struct PgmqBus {
     priv options: PgmqOptions,
     priv queue_name: Option<str>,
-    priv joining: Option<str>,
+    priv joining: Option<Join>,
+    /// Joins that `stop` came before. Their queues are dropped once they exist.
+    priv abandoned: Map<u64, str>,
     priv calls: Vec<PgmqCall>,
     priv pending: Map<u64, PgmqOp>,
     priv last_id: u64,
@@ -94,7 +99,7 @@ pub fn sanitize_channel(channel: str) -> str {
 
 pub fn PgmqBus.new(options: PgmqOptions) -> PgmqBus {
     PgmqBus {
-        options: options.clone(), queue_name: .None, joining: .None, calls: [], pending: Map.new(), last_id: 0,
+        options: options.clone(), queue_name: .None, joining: .None, abandoned: Map.new(), calls: [], pending: Map.new(), last_id: 0,
         peers: [], peers_until_ns: .None, unsent: [], read_at_ns: .None, errors: [],
     }
 }
@@ -121,23 +126,36 @@ pub fn PgmqBus.start(mut b: PgmqBus, seed: u64) {
         .Direct => {
             let rng = std.rand.seeded(seed)
             let name = "${sanitize_channel(b.options.channel)}_${hex_u64(rng.next())[0..12]}"
-            b.joining = .Some(name.clone())
-            b.call(.Join, "SELECT pgmq.create($$1)", [name])
+            b.call(.Join, "SELECT pgmq.create($$1)", [name.clone()])
+            b.joining = .Some(Join { id: b.last_id, name })
         }
         .Isolated => {
-            b.joining = .Some("")
             b.call(.Join, "SELECT public.bus_join($$1)", [b.options.channel.clone()])
+            b.joining = .Some(Join { id: b.last_id, name: "" })
         }
     }
 }
 
-/// Leave the channel. A read still running is of no more use.
+/// Leave the channel. A read still running is of no more use, and its result is ignored: what it found is lost with
+/// the queue, as when upstream cancels its reader.
 pub fn PgmqBus.stop(mut b: PgmqBus) {
-    b.joining = .None
+    if b.joining.take() is .Some(join) { b.abandoned.insert(join.id, join.name) }
+    // A call nobody has taken yet need not be made at all.
+    for c in b.calls {
+        if c.op == .Join {
+            let _ = b.pending.remove(c.id)
+            let _ = b.abandoned.remove(c.id)
+        }
+    }
+    b.calls.retain({ c => c.op != .Join && c.op != .Read && c.op != .ListQueues })
+    for (id, op) in b.pending.entries() { if op == .Read || op == .ListQueues { let _ = b.pending.remove(id) } }
     b.read_at_ns = .None
     b.unsent = []
     b.peers_until_ns = .None
-    let .Some(name) = b.queue_name.take() else { return }
+    if b.queue_name.take() is .Some(name) { b.leave(move name) }
+}
+
+priv fn PgmqBus.leave(mut b: PgmqBus, move name: str) {
     match b.options.backend {
         .Direct => b.call(.Leave, "SELECT pgmq.drop_queue($$1)", [name]),
         .Isolated => b.call(.Leave, "SELECT public.bus_leave($$1, $$2)", [name, b.options.channel.clone()]),
@@ -198,12 +216,18 @@ priv fn PgmqBus.read(mut b: PgmqBus) {
 pub fn PgmqBus.on_result(mut b: PgmqBus, id: u64, result: PgmqResult, mut bus: WorkerBus, now_ns: u64) {
     let .Some(op) = b.pending.remove(id) else { return }
     if result is .Failed(message) {
-        b.on_failure(op, message, now_ns)
+        b.on_failure(id, op, message, now_ns)
         return
     }
     match op {
         .Join => {
-            let .Some(name) = b.joining.take() else { return }
+            if b.abandoned.remove(id) is .Some(name) {
+                if result is .Name(given) { name = given.clone() }
+                if !name.is_empty() { b.leave(move name) }
+                return
+            }
+            let .Some(join) = b.joining.take() else { return }
+            let name = join.name
             if result is .Name(given) { name = given.clone() }
             if name.is_empty() {
                 b.errors.push("bus_join returned no queue name")
@@ -215,11 +239,10 @@ pub fn PgmqBus.on_result(mut b: PgmqBus, id: u64, result: PgmqResult, mut bus: W
         .ListQueues => {
             let prefix = "${sanitize_channel(b.options.channel)}_"
             if result is .Names(names) { b.peers = [n.clone() for n in names if n.starts_with(prefix)] }
-            b.peers_until_ns = .Some(now_ns + PEER_LIST_TTL_NS)
+            b.peers_until_ns = .Some(later(now_ns, PEER_LIST_TTL_NS))
             for data in std.mem.take(mut b.unsent) { b.send_to_peers(data) }
         }
         .Read => {
-            if b.queue_name.is_none() { return }
             if result is .Messages(rows) { for row in rows { b.on_row(row, mut bus) } }
             b.read()
         }
@@ -242,13 +265,13 @@ priv fn PgmqBus.on_row(mut b: PgmqBus, row: PgmqRow, mut bus: WorkerBus) {
     }
 }
 
-priv fn PgmqBus.on_failure(mut b: PgmqBus, op: PgmqOp, message: str, now_ns: u64) {
+priv fn PgmqBus.on_failure(mut b: PgmqBus, id: u64, op: PgmqOp, message: str, now_ns: u64) {
     b.errors.push(message.clone())
     match op {
         // A peer left: look at the list again before the next message.
         .Send => b.peers_until_ns = .None,
-        .Read => if b.queue_name.is_some() { b.read_at_ns = .Some(now_ns + READ_BACKOFF_NS) },
-        .Join => b.joining = .None,
+        .Read => b.read_at_ns = .Some(later(now_ns, READ_BACKOFF_NS)),
+        .Join => if b.joining is .Some(j) && j.id == id { b.joining = .None } else { let _ = b.abandoned.remove(id) },
         .ListQueues => b.unsent = [],
         .Archive | .Leave => {}
     }
