@@ -1,0 +1,278 @@
+/// Port of `pipecat.bus.network.pgmq` and `pgmq_backends`: a worker bus over PGMQ, the Postgres message queue.
+///
+/// `PgmqBus` does no I/O itself. It hands out SQL to run, as `PgmqCall`s, and takes the results back. Every bus on a
+/// channel has a queue of its own, and a message goes to all of them.
+namespace pipecat.workers
+
+/// Upstream's two backends.
+@derive(Copy, Eq, Show) pub enum PgmqBackend {
+    /// Upstream `DirectPgmqBackend`: calls the `pgmq` functions. All peers may use every queue.
+    Direct,
+    /// Upstream `IsolatedPgmqBackend`: calls `public.bus_*` wrappers that the database's owner provides, which check
+    /// that a queue belongs to its channel.
+    Isolated,
+}
+
+/// What upstream's `PgmqBus` takes.
+pub struct PgmqOptions {
+    pub backend: PgmqBackend = .Direct,
+    pub channel: str = "pipecat_bus",
+    /// Seconds before a message that was read but not archived is seen again.
+    pub visibility_timeout: u64 = 30,
+    pub batch_size: u64 = 10,
+    pub poll_interval_ms: u64 = 100,
+    /// How long one read may wait for messages.
+    pub max_poll_seconds: u64 = 5,
+}
+
+/// SQL to run, with its parameters as text. Reads wait, so they want a connection of their own.
+pub struct PgmqCall { pub id: u64, pub op: PgmqOp, pub sql: str, pub params: Vec<str> }
+
+/// What a call is for, which says what result it wants.
+@derive(Copy, Eq, Show) pub enum PgmqOp {
+    /// Create this bus's queue: `Done`, or for an isolated one `Name`.
+    Join,
+    /// The names of all queues: `Names`.
+    ListQueues,
+    /// Send one message: `Done`.
+    Send,
+    /// Wait for messages: `Messages`.
+    Read,
+    /// Remove a message that was handled: `Done`.
+    Archive,
+    /// Drop this bus's queue: `Done`.
+    Leave,
+}
+
+/// A row of a read. `message` is JSON text.
+@derive(Eq, Show) pub struct PgmqRow { pub msg_id: i64, pub message: str }
+
+/// The result of a `PgmqCall`.
+@derive(Eq, Show) pub enum PgmqResult {
+    Done,
+    Name { value: str },
+    Names { values: Vec<str> },
+    Messages { rows: Vec<PgmqRow> },
+    Failed { message: str },
+}
+
+/// Upstream `_PEER_LIST_TTL_S`: how long the list of queues is good for.
+const PEER_LIST_TTL_NS: u64 = 1_000_000_000
+
+/// Upstream waits this long after a failed read.
+const READ_BACKOFF_NS: u64 = 1_000_000_000
+
+/// A call that creates a queue. An isolated backend picks the name, so that it is empty until then.
+@derive(Eq) struct Join { id: u64, name: str }
+
+/// Upstream `PgmqBus`, for a `WorkerBus.networked()`.
+pub struct PgmqBus {
+    priv options: PgmqOptions,
+    priv queue_name: Option<str>,
+    priv joining: Option<Join>,
+    /// Joins that `stop` came before. Their queues are dropped once they exist.
+    priv abandoned: Map<u64, str>,
+    priv calls: Vec<PgmqCall>,
+    priv pending: Map<u64, PgmqOp>,
+    priv last_id: u64,
+    priv peers: Vec<str>,
+    priv peers_until_ns: Option<u64>,
+    /// Messages waiting for the list of queues.
+    priv unsent: Vec<str>,
+    priv read_at_ns: Option<u64>,
+    priv errors: Vec<str>,
+}
+
+/// Upstream `_sanitize_channel`: a queue name prefix that Postgres takes, at most 30 characters long.
+pub fn sanitize_channel(channel: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..channel.len() {
+        let c = channel.byte(i)
+        // One underscore for a character, however many bytes it takes.
+        if c >= 0x80 && c < 0xc0 { continue }
+        if out.is_empty() && std.text.is_ascii_digit(c) { out.push_str("q_") }
+        if out.len() == 30 { break }
+        if std.text.is_ascii_alnum(c) || c == 95 { out.push_byte(c) } else { out.push_str("_") }
+    }
+    if out.is_empty() { "pipecat_bus" } else { std.text.from_utf8_lossy(out) }
+}
+
+pub fn PgmqBus.new(options: PgmqOptions) -> PgmqBus {
+    PgmqBus {
+        options: options.clone(), queue_name: .None, joining: .None, abandoned: Map.new(), calls: [], pending: Map.new(), last_id: 0,
+        peers: [], peers_until_ns: .None, unsent: [], read_at_ns: .None, errors: [],
+    }
+}
+
+/// This bus's own queue, once it has one.
+pub fn PgmqBus.queue_name(b: PgmqBus) -> Option<str> { b.queue_name.clone() }
+
+/// SQL to run now.
+pub fn PgmqBus.take_calls(mut b: PgmqBus) -> Vec<PgmqCall> { std.mem.take(mut b.calls) }
+
+/// What upstream would have logged since the last call.
+pub fn PgmqBus.take_errors(mut b: PgmqBus) -> Vec<str> { std.mem.take(mut b.errors) }
+
+priv fn PgmqBus.call(mut b: PgmqBus, op: PgmqOp, sql: str, params: Vec<str>) {
+    b.last_id += 1
+    b.pending.insert(b.last_id, op)
+    b.calls.push(PgmqCall { id: b.last_id, op, sql: sql.clone(), params: params.clone() })
+}
+
+/// Join the channel. `seed` makes the queue's name, which must differ from every peer's.
+pub fn PgmqBus.start(mut b: PgmqBus, seed: u64) {
+    if b.queue_name.is_some() || b.joining.is_some() { return }
+    match b.options.backend {
+        .Direct => {
+            let rng = std.rand.seeded(seed)
+            let name = "${sanitize_channel(b.options.channel)}_${hex_u64(rng.next())[0..12]}"
+            b.call(.Join, "SELECT pgmq.create($$1)", [name.clone()])
+            b.joining = .Some(Join { id: b.last_id, name })
+        }
+        .Isolated => {
+            b.call(.Join, "SELECT public.bus_join($$1)", [b.options.channel.clone()])
+            b.joining = .Some(Join { id: b.last_id, name: "" })
+        }
+    }
+}
+
+/// Leave the channel. A read still running is of no more use, and its result is ignored: what it found is lost with
+/// the queue, as when upstream cancels its reader.
+pub fn PgmqBus.stop(mut b: PgmqBus) {
+    if b.joining.take() is .Some(join) { b.abandoned.insert(join.id, join.name) }
+    // A call nobody has taken yet need not be made at all.
+    for c in b.calls {
+        if c.op == .Join {
+            let _ = b.pending.remove(c.id)
+            let _ = b.abandoned.remove(c.id)
+        }
+    }
+    b.calls.retain({ c => c.op != .Join && c.op != .Read && c.op != .ListQueues })
+    for (id, op) in b.pending.entries() { if op == .Read || op == .ListQueues { let _ = b.pending.remove(id) } }
+    b.read_at_ns = .None
+    b.unsent = []
+    b.peers_until_ns = .None
+    if b.queue_name.take() is .Some(name) { b.leave(move name) }
+}
+
+priv fn PgmqBus.leave(mut b: PgmqBus, move name: str) {
+    match b.options.backend {
+        .Direct => b.call(.Leave, "SELECT pgmq.drop_queue($$1)", [name]),
+        .Isolated => b.call(.Leave, "SELECT public.bus_leave($$1, $$2)", [name, b.options.channel.clone()]),
+    }
+}
+
+/// Publish what the bus has to send. Before the queue exists messages are dropped, as upstream does.
+pub fn PgmqBus.publish(mut b: PgmqBus, mut bus: WorkerBus, now_ns: u64) {
+    for message in bus.take_outbox() {
+        let .Some(data) = serialize_message(message) else { continue }
+        let .Some(own) = b.queue_name.clone() else {
+            b.errors.push("publish called before start(); dropping message")
+            continue
+        }
+        if b.options.backend == .Isolated {
+            b.call(.Send, "SELECT public.bus_publish($$1, $$2, $$3::jsonb)", [b.options.channel.clone(), own, data])
+        } else if b.peers_until_ns is .Some(until) && now_ns < until {
+            b.send_to_peers(data)
+        } else {
+            if b.unsent.is_empty() { b.call(.ListQueues, "SELECT queue_name FROM pgmq.list_queues()", []) }
+            b.unsent.push(data)
+        }
+    }
+}
+
+priv fn PgmqBus.send_to_peers(mut b: PgmqBus, data: str) {
+    for queue in b.peers.clone() { b.call(.Send, "SELECT pgmq.send($$1, $$2::jsonb)", [queue.clone(), data.clone()]) }
+}
+
+/// When `on_timer` is due: after a failed read.
+pub fn PgmqBus.deadline(b: PgmqBus) -> Option<u64> { b.read_at_ns }
+
+pub fn PgmqBus.on_timer(mut b: PgmqBus, now_ns: u64) {
+    if is_due(b.read_at_ns, now_ns) {
+        b.read_at_ns = .None
+        b.read()
+    }
+}
+
+priv fn PgmqBus.read(mut b: PgmqBus) {
+    let .Some(queue) = b.queue_name.clone() else { return }
+    let o = b.options.clone()
+    match o.backend {
+        .Direct => b.call(
+            .Read,
+            "SELECT msg_id, message FROM pgmq.read_with_poll($$1, $$2::integer, $$3::integer, $$4::integer, $$5::integer)",
+            [queue, "${o.visibility_timeout}", "${o.batch_size}", "${o.max_poll_seconds}", "${o.poll_interval_ms}"],
+        ),
+        .Isolated => b.call(
+            .Read,
+            "SELECT msg_id, message FROM public.bus_subscribe($$1, $$2, $$3::integer, $$4::integer, $$5::integer)",
+            [queue, o.channel, "${o.visibility_timeout}", "${o.batch_size}", "${o.max_poll_seconds}"],
+        ),
+    }
+}
+
+/// Take in the result of a call. Results may come in any order; one that is not awaited is ignored.
+pub fn PgmqBus.on_result(mut b: PgmqBus, id: u64, result: PgmqResult, mut bus: WorkerBus, now_ns: u64) {
+    let .Some(op) = b.pending.remove(id) else { return }
+    if result is .Failed(message) {
+        b.on_failure(id, op, message, now_ns)
+        return
+    }
+    match op {
+        .Join => {
+            if b.abandoned.remove(id) is .Some(name) {
+                if result is .Name(given) { name = given.clone() }
+                if !name.is_empty() { b.leave(move name) }
+                return
+            }
+            let .Some(join) = b.joining.take() else { return }
+            let name = join.name
+            if result is .Name(given) { name = given.clone() }
+            if name.is_empty() {
+                b.errors.push("bus_join returned no queue name")
+                return
+            }
+            b.queue_name = .Some(move name)
+            b.read()
+        }
+        .ListQueues => {
+            let prefix = "${sanitize_channel(b.options.channel)}_"
+            if result is .Names(names) { b.peers = [n.clone() for n in names if n.starts_with(prefix)] }
+            b.peers_until_ns = .Some(later(now_ns, PEER_LIST_TTL_NS))
+            for data in std.mem.take(mut b.unsent) { b.send_to_peers(data) }
+        }
+        .Read => {
+            if result is .Messages(rows) { for row in rows { b.on_row(row, mut bus) } }
+            b.read()
+        }
+        .Send | .Archive | .Leave => {}
+    }
+}
+
+/// Deliver a message, and archive it whether or not it could be read.
+priv fn PgmqBus.on_row(mut b: PgmqBus, row: PgmqRow, mut bus: WorkerBus) {
+    try {
+        if deserialize_message(row.message)? is .Some(message) { bus.on_message_received(message) }
+    } catch { _ => b.errors.push("failed to deserialize message ${row.msg_id}") }
+    let .Some(queue) = b.queue_name.clone() else { return }
+    match b.options.backend {
+        .Direct => b.call(.Archive, "SELECT pgmq.delete($$1, $$2::bigint)", [queue, "${row.msg_id}"]),
+        .Isolated => b.call(
+            .Archive, "SELECT public.bus_archive($$1, $$2, $$3::bigint)",
+            [queue, b.options.channel.clone(), "${row.msg_id}"],
+        ),
+    }
+}
+
+priv fn PgmqBus.on_failure(mut b: PgmqBus, id: u64, op: PgmqOp, message: str, now_ns: u64) {
+    b.errors.push(message.clone())
+    match op {
+        // A peer left: look at the list again before the next message.
+        .Send => b.peers_until_ns = .None,
+        .Read => b.read_at_ns = .Some(later(now_ns, READ_BACKOFF_NS)),
+        .Join => if b.joining is .Some(j) && j.id == id { b.joining = .None } else { let _ = b.abandoned.remove(id) },
+        .ListQueues => b.unsent = [],
+        .Archive | .Leave => {}
+    }
+}
