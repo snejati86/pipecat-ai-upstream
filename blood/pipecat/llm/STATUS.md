@@ -18,7 +18,8 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
   frame, so it does not wait while a response streams. An id the service does not know passes on.
 - A dialect outside this namespace builds on `SseParser.new()`, and a service that is no `LLMService` on `Output.new`,
   `Calls.new` and `SpeculationGate.new`.
-- `inference_request` and `inference_text` are the two halves of upstream's `run_inference`.
+- `inference_request` and `inference_text` are the two halves of upstream's `run_inference`. `Inference` carries the
+  request between them, with its retries and timeouts, for a processor other than the service.
 
 ## Different by design
 
