@@ -1,0 +1,300 @@
+/// Deepgram's Flux voices, over a WebSocket or HTTP. Ports `services/deepgram/flux/tts_base.py` and
+/// `services/deepgram/flux/tts.py`.
+///
+/// Settings: `model`, `voice`, `language`, `speed`, `expressivity`, `normalize_volume`.
+///
+/// Flux keeps the way it speaks from turn to turn as long as the connection lives, so an interruption leaves it
+/// open. Flux is told how much of the audio was heard, answers with the words in it, and the conversation is
+/// corrected to them. A flush of the pipeline waits for that answer, half a second at most.
+namespace pipecat.tts_streaming
+
+/// The rates Flux speaks at.
+pub const FLUX_SAMPLE_RATES: [u64; 6] = [8000, 16000, 24000, 32000, 44100, 48000]
+
+/// Warnings that say an `Interrupt` had nothing to do, so no words come for it.
+priv const IGNORED_INTERRUPTS: [str; 4] = ["NO_ACTIVE_SPEECH", "NO_AUDIO_GENERATED", "INTERRUPT_IN_PROGRESS", "INVALID_INTERRUPT_OFFSET"]
+
+pub struct DeepgramFluxOptions {
+    pub api_key: str = "",
+    /// Changes to the default settings, by name.
+    pub settings: std.json.Value = .Null,
+    pub url: str = "wss://api.deepgram.com/v2/speak",
+    /// Keep requests out of Deepgram's Model Improvement Program, at another price.
+    pub mip_opt_out: Option<bool> = .None,
+    /// Labels for requests in usage reports.
+    pub tag: Vec<str> = [],
+}
+
+pub struct DeepgramFluxHttpOptions {
+    pub api_key: str = "",
+    /// Changes to the default settings, by name.
+    pub settings: std.json.Value = .Null,
+    pub base_url: str = "https://api.deepgram.com",
+    /// Keep requests out of Deepgram's Model Improvement Program, at another price.
+    pub mip_opt_out: Option<bool> = .None,
+    /// Labels for requests in usage reports.
+    pub tag: Vec<str> = [],
+}
+
+/// The context whose audio went out last, and the first of its text. Ports `_PlayedContext`.
+priv struct PlayedContext { id: str, interruptible: bool, prefix: str = "" }
+
+/// Ports `DeepgramFluxTTSService`'s protocol.
+pub struct DeepgramFluxDialect {
+    pub options: DeepgramFluxOptions,
+    priv name: str = "",
+    /// Seconds of audio pushed since the connection opened, and when the last of it will have played.
+    priv pushed: f64 = 0.0,
+    priv ends_at: f64 = 0.0,
+    priv last_offset_ms: i64 = 0,
+    priv played: Option<PlayedContext> = .None,
+    /// For each `Interrupt` not yet answered, the start of the text its answer corrects.
+    priv pending: Vec<str> = [],
+    priv interrupt_sent: bool = false,
+}
+
+/// Ports `DeepgramFluxHttpTTSService`'s requests.
+pub struct DeepgramFluxHttpDialect { pub options: DeepgramFluxHttpOptions, priv pcm: pipecat.tts.PcmStream }
+
+priv fn flux_settings(given: std.json.Value) -> pipecat.stt.SttSettings {
+    let s = pipecat.stt.SttSettings.new([
+        ("model", .Null), ("voice", .Str("flux-heather-en")), ("language", .Null), ("speed", .Null), ("expressivity", .Null), ("normalize_volume", .Null),
+    ])
+    let _ = s.apply(given)
+    let _ = s.set("model", s.value("voice"))
+    s
+}
+
+/// Flux is best given each token as it comes.
+pub fn deepgram_flux_options() -> pipecat.tts.TtsOptions { pipecat.tts.TtsOptions { text_aggregation_mode: .Token } }
+
+/// A Flux service that streams over a WebSocket.
+pub fn deepgram_flux_tts(
+    move options: DeepgramFluxOptions, move tts: pipecat.tts.TtsOptions = deepgram_flux_options(),
+    move link: pipecat.stt.WsLinkOptions = pipecat.tts.tts_link_options(),
+) -> pipecat.tts.TtsService<pipecat.tts.WsBackend<DeepgramFluxDialect>> {
+    let settings = flux_settings(options.settings)
+    pipecat.tts.tts_websocket(DeepgramFluxDialect { options: move options }, move tts, move settings, move link)
+}
+
+/// A Flux service that requests each sentence over HTTP.
+pub fn deepgram_flux_http_tts(
+    move options: DeepgramFluxHttpOptions, move tts: pipecat.tts.TtsOptions = pipecat.tts.TtsOptions {},
+) -> pipecat.tts.TtsService<pipecat.tts.HttpBackend<DeepgramFluxHttpDialect>> {
+    let settings = flux_settings(options.settings)
+    pipecat.tts.tts_http(DeepgramFluxHttpDialect { options: move options, pcm: pipecat.tts.PcmStream.new() }, move tts, move settings)
+}
+
+/// What both ways of asking send in the address.
+priv fn flux_query(core: pipecat.tts.TtsCore, container: bool, mip_opt_out: Option<bool>, tags: Vec<str>) -> str {
+    let query = ""
+    pipecat.stt.add_query(mut query, "model", core.settings.value("voice"))
+    pipecat.stt.add_query(mut query, "encoding", .Str("linear16"))
+    pipecat.stt.add_query(mut query, "sample_rate", number(core.sample_rate))
+    if container { pipecat.stt.add_query(mut query, "container", .Str("none")) }
+    for name in ["speed", "expressivity", "normalize_volume"] { pipecat.stt.add_query(mut query, name, core.settings.value(name)) }
+    if mip_opt_out is .Some(on) { pipecat.stt.add_query(mut query, "mip_opt_out", .Bool(on)) }
+    pipecat.stt.add_query(mut query, "tag", pipecat.stt.json_strs(tags))
+    query
+}
+
+/// Forget what played and what was asked on the last connection.
+priv fn DeepgramFluxDialect.reset(mut d: DeepgramFluxDialect) {
+    d.pushed = 0.0
+    d.ends_at = 0.0
+    d.last_offset_ms = 0
+    d.played = .None
+    d.pending.clear()
+}
+
+/// Whether an answer that corrects the conversation is still to come.
+priv fn DeepgramFluxDialect.owes_words(d: DeepgramFluxDialect) -> bool {
+    for prefix in d.pending { if prefix != "" { return true } }
+    false
+}
+
+/// Take in what was pushed since the last look, and a flush that waited in vain.
+priv fn DeepgramFluxDialect.catch_up(mut d: DeepgramFluxDialect, mut core: pipecat.tts.TtsCore) {
+    for p in core.take_pushed() {
+        if p.context_id != "" && (if d.played is .Some(now) { now.id != p.context_id } else { true }) {
+            d.played = .Some(PlayedContext { id: p.context_id.clone(), interruptible: p.interruptible })
+        }
+        if p.seconds > 0.0 {
+            d.pushed += p.seconds
+            d.ends_at = std.f64.max(pipecat.stt.seconds(p.at), d.ends_at) + p.seconds
+        } else if d.played is .Some(now) && now.prefix == "" && p.text != "" {
+            d.played = .Some(PlayedContext { prefix: std.text.join(pipecat.text.split_words(p.text), " "), ..now.clone() })
+        }
+    }
+    if std.mem.replace(mut core.flush_gave_up, false) {
+        // A correction this late would land after the turn that needed it.
+        for i in 0..d.pending.len() { d.pending[i] = "" }
+    }
+}
+
+/// Seconds of audio still to play.
+priv fn DeepgramFluxDialect.backlog(d: DeepgramFluxDialect, ctx: pipecat.Ctx) -> f64 { std.f64.max(0.0, d.ends_at - pipecat.stt.seconds(ctx.now())) }
+
+/// Stop Flux, and say how much was heard to learn which words that was. Ports `_send_interrupt`.
+priv fn DeepgramFluxDialect.interrupt(mut d: DeepgramFluxDialect, prefix: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+    d.interrupt_sent = true
+    if !link.is_open() { return }
+    let offset = ((d.pushed - d.backlog(ctx)) * 1000.0).to_i64()
+    let message: Vec<(str, std.json.Value)> = [("type", .Str("Interrupt"))]
+    // Flux ignores an offset that does not advance, but a bare Interrupt still stops the speech.
+    let advances = offset > d.last_offset_ms
+    if advances {
+        message.push(("playback_offset", pipecat.stt.json_object([("type", .Str("time_ms")), ("value", number(offset.to_u64()))])))
+        d.last_offset_ms = offset
+    }
+    if link.send_text(pipecat.stt.json_object(move message).encode(), mut ctx) { d.pending.push(if advances { prefix.clone() } else { "" }) }
+    core.hold_flushes(d.owes_words())
+}
+
+priv fn is_ignored_interrupt(code: str) -> bool {
+    for c in IGNORED_INTERRUPTS { if c == code { return true } }
+    false
+}
+
+/// The first `Interrupt` still waiting was answered. Gives the text its answer corrects.
+priv fn DeepgramFluxDialect.answered(mut d: DeepgramFluxDialect) -> str {
+    if d.pending.is_empty() { return "" }
+    d.pending.remove(0) catch { std.NotFound { .. } => "" }
+}
+
+priv fn DeepgramFluxDialect.release(d: DeepgramFluxDialect, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    if !d.owes_words() { core.release_flushes(mut ctx) }
+}
+
+/// Correct the clock and the conversation. Ports `_handle_speech_interrupted`.
+priv fn DeepgramFluxDialect.on_heard(mut d: DeepgramFluxDialect, m: std.json.Value, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let prefix = d.answered()
+    if member(m, "audio_played_ms").as_f64() is .Some(ms) {
+        d.pushed = ms / 1000.0
+        d.ends_at = 0.0
+    }
+    let spoken = pipecat.stt.strip(text_in(m, "text_spoken"))
+    // Flux reports whole words, so none does not mean that nothing was heard.
+    if prefix == "" || spoken == "" { return }
+    let frame = pipecat.Frame.new(.LLMMessagesTransform(pipecat.LLMMessagesTransformFrame {}))
+    frame.meta.metadata = pipecat.stt.json_object([
+        ("assistant_heard", pipecat.stt.json_object([("prefix", .Str(move prefix)), ("spoken", .Str(move spoken))])),
+    ])
+    core.push(move frame, .Downstream, mut ctx)
+}
+
+impl pipecat.tts.TtsWsDialect for DeepgramFluxDialect {
+    fn label(d: DeepgramFluxDialect) -> str { "DeepgramFluxTTSService" }
+    /// Flux joins what it is sent as it is. Tokens bring their own spaces, and sentences get one.
+    fn behavior(d: DeepgramFluxDialect) -> pipecat.tts.TtsBehavior {
+        pipecat.tts.TtsBehavior { pause_frame_processing: true, push_start_frame: true, append_trailing_space: true, notes_pushed: true }
+    }
+    fn connect(mut d: DeepgramFluxDialect, core: pipecat.tts.TtsCore) -> pipecat.stt.WsEndpoint {
+        d.name = core.name.clone()
+        let query = flux_query(core, false, d.options.mip_opt_out, d.options.tag)
+        pipecat.stt.WsEndpoint { url: "${d.options.url}?$query", headers: deepgram_headers(d.options.api_key) }
+    }
+    fn keeps_contexts(d: DeepgramFluxDialect) -> bool { true }
+    fn always_connects(d: DeepgramFluxDialect) -> bool { true }
+    fn describe(d: DeepgramFluxDialect, error: pipecat.stt.ConnectError) -> str { deepgram_refusal(d.name, error) }
+
+    fn speak(mut d: DeepgramFluxDialect, text: str, context_id: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        if link.send_text(pipecat.stt.json_object([("type", .Str("Speak")), ("text", .Str(text.clone()))]).encode(), mut ctx) {
+            core.report_usage(text, mut ctx)
+        } else {
+            core.append_error(context_id, "${core.name} is not connected", .Unknown, mut ctx)
+        }
+    }
+
+    /// Audio names no context, so it belongs to the one that plays. What comes after an interruption finds none.
+    fn on_binary(mut d: DeepgramFluxDialect, data: Vec<u8>, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> Option<str> {
+        d.catch_up(mut core)
+        if core.active_context_id() is .Some(id) { core.append_audio(id, data.clone(), core.sample_rate, mut ctx) }
+        .None
+    }
+
+    fn on_message(mut d: DeepgramFluxDialect, text: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> Option<str> {
+        d.catch_up(mut core)
+        let m = match read_message(text) { .Ok(v) => v.clone(), .Err(why) => return why.clone() }
+        match text_in(m, "type") {
+            "Connected" => {
+                d.reset()
+                core.release_flushes(mut ctx)
+            }
+            // Sent once for each turn, after all of its audio.
+            "SpeechMetadata" => if core.active_context_id() is .Some(id) { core.finish_context(id, mut ctx) },
+            "SpeechInterrupted" => {
+                d.on_heard(m, mut core, mut ctx)
+                d.release(mut core, mut ctx)
+            }
+            // Flux goes on with what it had, so what this means is for the application to decide.
+            "ConfigureFailure" => {
+                let why = member(m, "description")
+                let said = if why.is_null() { "Unknown failure" } else { shown(why) }
+                core.error("${core.name} configuration rejected ${shown(member(m, "code"))} (${shown(member(m, "field"))}=${shown(member(m, "value"))}): $said", .Unknown, false, mut ctx)
+            }
+            "Warning" => if is_ignored_interrupt(text_in(m, "code")) && !d.pending.is_empty() {
+                let _ = d.answered()
+                d.release(mut core, mut ctx)
+            },
+            "Error" => {
+                let why = member(m, "description")
+                core.error("${core.name} error ${shown(member(m, "code"))}: ${if why.is_null() { "Unknown error" } else { shown(why) }}", .Unknown, false, mut ctx)
+            }
+            _ => {}
+        }
+        .None
+    }
+
+    /// Ends the turn: the rest of its audio is made.
+    fn flush(mut d: DeepgramFluxDialect, context_id: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        let _ = link.send_text("{\"type\":\"Flush\"}", mut ctx)
+    }
+
+    fn on_interrupted(mut d: DeepgramFluxDialect, context_id: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        d.catch_up(mut core)
+        let prefix = if d.played is .Some(p) && p.id == context_id { p.prefix.clone() } else { "" }
+        d.interrupt(prefix, mut core, mut link, mut ctx)
+    }
+
+    /// Flux speaks faster than audio plays, so a turn it is done with can still be heard, and it still knows the
+    /// words. Speech that may not be interrupted plays on.
+    fn after_interruption(mut d: DeepgramFluxDialect, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        d.catch_up(mut core)
+        if !std.mem.replace(mut d.interrupt_sent, false) && d.played is .Some(p) && p.interruptible && d.backlog(ctx) > 0.0 {
+            d.interrupt(p.prefix.clone(), mut core, mut link, mut ctx)
+            d.interrupt_sent = false
+        }
+    }
+
+    /// The speed changes on the open connection. Everything else is part of the address.
+    fn on_settings(mut d: DeepgramFluxDialect, changes: Vec<pipecat.stt.Change>, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        sync_model(changes, mut core)
+        for c in changes { if c.name != "speed" { return core.request_reconnect() } }
+        // Flux cannot be asked to forget a speed, and its own is 1.
+        let speed = core.settings.value("speed")
+        if speed.is_null() { speed = std.json.Value.from_f64(1.0) }
+        let _ = link.send_text(pipecat.stt.json_object([("type", .Str("Configure")), ("speed", move speed)]).encode(), mut ctx)
+    }
+}
+
+impl pipecat.tts.TtsHttpDialect for DeepgramFluxHttpDialect {
+    fn label(d: DeepgramFluxHttpDialect) -> str { "DeepgramFluxHttpTTSService" }
+    fn behavior(d: DeepgramFluxHttpDialect) -> pipecat.tts.TtsBehavior { pipecat.tts.TtsBehavior { push_start_frame: true, push_stop_frames: true } }
+    fn request(mut d: DeepgramFluxHttpDialect, r: pipecat.tts.TtsRequest, core: pipecat.tts.TtsCore) -> Result<pipecat.HttpRequest, str> {
+        d.pcm = pipecat.tts.PcmStream.new()
+        let query = flux_query(core, true, d.options.mip_opt_out, d.options.tag)
+        .Ok(deepgram_request("${d.options.base_url}/v2/speak?$query", d.options.api_key, r.text))
+    }
+    /// Every request is measured, not only the first of a turn.
+    fn on_request(mut d: DeepgramFluxHttpDialect, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) { core.start_ttfb(ctx) }
+    fn describe_status(d: DeepgramFluxHttpDialect, status: u64, body: str) -> str { "Error getting audio: HTTP $status: $body" }
+    fn describe_failure(d: DeepgramFluxHttpDialect, failure: pipecat.llm.HttpFailure) -> str { "Error getting audio: ${failure.message}" }
+    fn on_chunk(mut d: DeepgramFluxHttpDialect, move data: Vec<u8>, r: pipecat.tts.TtsRequest, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        play_pcm(d.pcm.push(data), r, mut core, mut ctx)
+    }
+    fn on_end(mut d: DeepgramFluxHttpDialect, r: pipecat.tts.TtsRequest, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) { play_pcm(d.pcm.finish(), r, mut core, mut ctx) }
+    /// The wait for audio goes on after a failure.
+    fn on_closed(mut d: DeepgramFluxHttpDialect, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {}
+    fn on_settings(mut d: DeepgramFluxHttpDialect, changes: Vec<pipecat.stt.Change>, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) { sync_model(changes, mut core) }
+}

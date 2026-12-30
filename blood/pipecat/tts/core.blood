@@ -21,7 +21,32 @@ pub struct TtsBehavior {
     pub skip_tags: Vec<pipecat.text.TagPair> = [],
     /// Report how long requests take. For providers whose request ends with its audio.
     pub processing_metrics: bool = false,
+    /// Keep note of the audio and text pushed, for a provider that asks how much of it was heard.
+    /// See `TtsCore.take_pushed`.
+    pub notes_pushed: bool = false,
+    /// Give each connection or request an id, in `TtsCore.request_id`.
+    pub request_ids: bool = false,
+    /// The provider's own names for settings, and the names they have here.
+    pub setting_aliases: Vec<(str, str)> = [],
 }
+
+/// Audio or text of a context that was pushed. See `TtsBehavior.notes_pushed`.
+pub struct PushedSpeech {
+    /// When, by the pipeline's clock.
+    pub at: u64,
+    pub context_id: str,
+    pub interruptible: bool,
+    /// The seconds of audio, or 0 for text.
+    pub seconds: f64 = 0.0,
+    /// Text that goes to the conversation.
+    pub text: str = "",
+}
+
+/// Probes of a pipeline flush that wait for the provider. See `TtsCore.hold_flushes`.
+priv struct HeldFlushes { on: bool = false, frames: Vec<pipecat.Frame> = [], until: Option<u64> = .None }
+
+/// Seconds a flush of the pipeline waits for the provider. Ports `_FLUSH_HOLD_TIMEOUT_S`.
+priv const FLUSH_HOLD_TIMEOUT: f64 = 0.5
 
 /// What an application chooses. Everything has upstream's default.
 pub struct TtsOptions {
@@ -151,6 +176,12 @@ pub struct TtsCore {
     priv reconnect: bool = false,
     /// Frames pushed that a backend may want to know of.
     priv landmarks: Vec<pipecat.FrameClass> = [],
+    priv pushed: Vec<PushedSpeech> = [],
+    priv flushes: HeldFlushes = HeldFlushes {},
+    /// A new UUID for each connection or request, for a behavior with `request_ids`.
+    pub request_id: str = "",
+    /// The provider took too long, and the flushes held for it went on.
+    pub flush_gave_up: bool = false,
 }
 
 fn TtsCore.new(
@@ -188,6 +219,9 @@ fn TtsCore.start(mut c: TtsCore, frame: pipecat.StartFrame) {
     }
 }
 
+/// The language whose sentences the text is split into. Ports `text_aggregation_language`.
+pub fn TtsCore.sentence_language(c: TtsCore) -> str { c.aggregator.language() }
+
 /// Bytes in half a second of audio, a good size to read a response in. Ports `chunk_size`.
 pub fn TtsCore.chunk_size(c: TtsCore) -> u64 { c.sample_rate }
 
@@ -201,6 +235,9 @@ pub fn TtsCore.is_expressive(c: TtsCore) -> bool { c.expressive }
 pub fn TtsCore.current_speaker(c: TtsCore, context_id: str) -> Option<pipecat.Speaker> {
     if c.context(context_id) is .Some(i) { c.contexts[i].speaker.clone() } else { .None }
 }
+
+/// Whether what a context says goes to the conversation.
+pub fn TtsCore.appends_to_context(c: TtsCore, context_id: str) -> bool { if c.context(context_id) is .Some(i) { c.contexts[i].append_to_context } else { true } }
 
 /// Close the connection and open another with the current settings, once the hook returns.
 /// For services on a WebSocket.
@@ -230,6 +267,9 @@ priv fn TtsCore.next_uuid(mut c: TtsCore, mut ctx: pipecat.Ctx) -> str {
     let l = std.text.fmt_hex_u64(b, 16)
     "${h[0..8]}-${h[8..12]}-${h[12..16]}-${l[0..4]}-${l[4..16]}"
 }
+
+/// A connection or a request is about to be made.
+fn TtsCore.new_request(mut c: TtsCore, mut ctx: pipecat.Ctx) { if c.behavior.request_ids { c.request_id = c.next_uuid(mut ctx) } }
 
 /// The id for the next text: the turn's, or a new one.
 pub fn TtsCore.create_context_id(mut c: TtsCore, mut ctx: pipecat.Ctx) -> str {
@@ -448,6 +488,11 @@ pub fn TtsCore.push(mut c: TtsCore, move frame: pipecat.Frame, dir: pipecat.Dire
         other => kind = move other,
     }
     // When the text starts to be spoken, as far as is known before its audio.
+    if kind is .PipelineFlush(probe) && c.flushes.on && dir == .Downstream && !probe.returning {
+        if c.flushes.until.is_none() { c.flushes.until = .Some(ctx.now() + pipecat.stt.nanos(FLUSH_HOLD_TIMEOUT)) }
+        c.flushes.frames.push(pipecat.Frame { meta: move meta, kind: move kind })
+        return
+    }
     if spoken && meta.pts.is_none() && !c.behavior.push_text_frames { meta.pts = .Some(c.tracker.baseline(ctx.now())) }
     if kind is .TTSText(f) {
         for sound in sounds {
@@ -455,9 +500,42 @@ pub fn TtsCore.push(mut c: TtsCore, move frame: pipecat.Frame, dir: pipecat.Dire
             c.push(move out, dir, mut ctx)
         }
     }
+    if c.behavior.notes_pushed && dir == .Downstream { c.note_pushed(kind, meta, ctx) }
     if kind is .TTSStopped(_) { c.landmarks.push(.TTSStopped) }
     if ends_reply(kind) { c.landmarks.push(.LLMFullResponseEnd) }
     ctx.push(pipecat.Frame { meta: move meta, kind: move kind }, dir)
+}
+
+priv fn TtsCore.note_pushed(mut c: TtsCore, kind: pipecat.FrameKind, meta: pipecat.FrameMeta, ctx: pipecat.Ctx) {
+    let context_id = context_id_of(kind) ?? ""
+    if kind is .TTSAudioRaw(f) {
+        let secs = f.audio.len().to_f64() / (2 * std.num.max(f.num_channels, 1) * std.num.max(f.sample_rate, 1)).to_f64()
+        c.pushed.push(PushedSpeech { at: ctx.now(), context_id: move context_id, interruptible: meta.interruptible, seconds: secs })
+    } else if kind is .TTSText(f) {
+        c.pushed.push(PushedSpeech { at: ctx.now(), context_id: move context_id, interruptible: meta.interruptible, text: if f.append_to_context { f.text.clone() } else { "" } })
+    }
+}
+
+/// What was pushed since the last call. For services whose behavior is `notes_pushed`.
+pub fn TtsCore.take_pushed(mut c: TtsCore) -> Vec<PushedSpeech> { std.mem.take(mut c.pushed) }
+
+/// Whether a flush of the pipeline waits here, for a provider that is about to correct the conversation.
+/// Ports `_hold_flush_probe`.
+pub fn TtsCore.hold_flushes(mut c: TtsCore, on: bool) { c.flushes.on = on }
+
+/// Let the flushes that waited go on.
+pub fn TtsCore.release_flushes(mut c: TtsCore, mut ctx: pipecat.Ctx) {
+    c.flushes.on = false
+    c.flushes.until = .None
+    for f in std.mem.take(mut c.flushes.frames) { ctx.push(f.clone(), .Downstream) }
+}
+
+/// Stop waiting for the provider once it took too long.
+fn TtsCore.expire_flushes(mut c: TtsCore, mut ctx: pipecat.Ctx) {
+    if c.flushes.until is .Some(at) && at <= ctx.now() {
+        c.flush_gave_up = true
+        c.release_flushes(mut ctx)
+    }
 }
 
 /// What comes before a context's `TTSStopped` frame.
@@ -550,11 +628,20 @@ fn service_language(code: Option<str>, convert: str -> Option<str>) -> Option<st
 fn TtsCore.delta_of(c: TtsCore, frame: pipecat.TTSUpdateSettingsFrame) -> Option<std.json.Value> {
     if frame.service is .Some(s) && s != c.name { return .None }
     let given = if frame.delta.is_null() { frame.settings.clone() } else { frame.delta.clone() }
-    // `voice_id` is an older name of `voice`.
-    let .Object { keys, values } = given else { return .Some(move given) }
+    .Some(rename_settings(given, c.behavior.setting_aliases))
+}
+
+/// `given` with each alias replaced by the setting's name. `voice_id` is an older name of `voice` everywhere.
+/// Ports `ServiceSettings.from_mapping`.
+pub fn rename_settings(given: std.json.Value, aliases: Vec<(str, str)>) -> std.json.Value {
+    let .Object { keys, values } = given else { return given.clone() }
     let o = std.json.object()
-    for i in 0..keys.len() { o.push(if keys[i] == "voice_id" { "voice" } else { keys[i].clone() }, values[i]) }
-    .Some(std.json.ObjectBuilder.finish(move o))
+    for i in 0..keys.len() {
+        let name = if keys[i] == "voice_id" { "voice" } else { keys[i].clone() }
+        for a in aliases { if a.0 == keys[i] { name = a.1.clone() } }
+        o.push(name, values[i])
+    }
+    std.json.ObjectBuilder.finish(move o)
 }
 
 /// Say who speaks, and what expression the service can perform. Ports `service_metadata_frame`.
