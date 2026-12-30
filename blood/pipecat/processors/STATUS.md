@@ -1,6 +1,7 @@
 # pipecat.processors
 
-Ports upstream's small processors, compared with upstream by `tools/oracle/processors.py`.
+Ports upstream's small processors, compared with upstream by `tools/oracle/processors.py` and, for
+timers, storage failures and odd text, `tools/oracle/processors_timed.py`.
 
 ## Ported
 
@@ -38,7 +39,7 @@ These traits are shaped like the types other areas own. Each needs a short `impl
   uses `SimpleTextAggregator`.
 - `SentenceEnd`, for the text area's sentence matching. `PunctuationEnd` lacks the
   language rules upstream gets from `sentencex`. A Latin mark ends a sentence only as the last thing in the
-  text, so "Hello. How" is held until the next mark where upstream finds "Hello.".
+  text, or before a blank line, so "Hello. How" is held until the next mark where upstream finds "Hello.".
 - `RecordingResampler`, for the audio area's streaming resampler. `SameRate` refuses to change the rate.
 - `PayloadSerializer`, for the serializers area.
 
@@ -56,3 +57,10 @@ These traits are shaped like the types other areas own. Each needs a short `impl
 
 - After `CancelFrame` the kernel gives a processor no more I/O events or timers, so a recording that needs
   the network is not finished when a pipeline is cancelled. Upstream waits up to 60 seconds for it.
+- A `ConsumerProcessor` pushes what it receives at once. Upstream puts it in the consumer's own queue, where it
+  waits while the consumer is paused, and an interruption can drop it.
+- `describe` writes the numbers in a transport message as the JSON has them (`1e16`), not as Python does
+  (`1e+16`), and leaves unprintable characters past Latin-1 unescaped.
+- `Uppercase` and `Lowercase` map one letter to one letter: `ß` stays, and a final `Σ` becomes `σ`.
+- Wake phrases use the language's Unicode tables, which are newer than those of Python 3.12, so letters added
+  since Unicode 15 count as letters here.
