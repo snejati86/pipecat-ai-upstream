@@ -182,16 +182,19 @@ fn LLMService.begin<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, move f:
     s.out.gate.begin_speculation(f.speculation)
     s.context = f.context
     s.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx)
-    s.out.start_response(ctx.now())
+    s.out.start_processing(ctx.now())
+    let style = s.dialect.style()
+    if !style.ttfb_after_conversion { s.out.start_ttfb(ctx.now()) }
     let request = s.dialect.stream_request(s.context, s.tools_for(s.context), s.composed_settings()) catch {
         e => {
-            s.out.fail(e.message(), .Unknown, mut ctx)
+            s.out.fail(if e.missing { "${style.error_prefix}${e.cause}" } else { e.text() }, .Unknown, mut ctx)
             return s.end_response(mut ctx)
         },
     }
+    if style.ttfb_after_conversion { s.out.start_ttfb(ctx.now()) }
     s.dialect.begin_response()
     let limit: Option<f64> = if s.options.retry_on_timeout { .Some(s.options.retry_timeout_secs) } else { .None }
-    s.completion = .Some(Completion { exchange: start_exchange(move request, limit, false, mut ctx), interruptible })
+    s.completion = .Some(Completion { exchange: start_exchange(move request, limit, false, move style, mut ctx), interruptible })
     ctx.hold_frames()
 }
 
@@ -200,12 +203,19 @@ fn LLMService.end_response<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, 
     s.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
 }
 
+/// Report what a response used, when this is the moment its provider's service does so: `ended` tells whether the
+/// response's last frame is out.
+priv fn LLMService.report_usage<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, c: Completion, cut: bool, ended: bool, mut ctx: pipecat.Ctx) {
+    if s.dialect.style().usage_last == ended { s.out.report_usage(s.dialect.final_usage(c.usage, cut), mut ctx) }
+}
+
 /// Stop streaming, reporting what was used. The caller settles the queue behind the response.
 fn LLMService.abort<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, mut ctx: pipecat.Ctx) {
     let .Some(c) = s.completion.take() else { return }
     c.exchange.close(mut ctx)
-    s.out.report_usage(c.usage, mut ctx)
+    s.report_usage(c, true, false, mut ctx)
     s.end_response(mut ctx)
+    s.report_usage(c, true, true, mut ctx)
 }
 
 fn LLMService.progress<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, move c: Completion, move p: Progress, mut ctx: pipecat.Ctx) {
@@ -213,15 +223,20 @@ fn LLMService.progress<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, move
         .Nothing => { s.completion = .Some(move c) },
         .Finished => s.complete(move c, mut ctx),
         .Failed { failure } => {
-            if failure.stalled { return s.fail_response(move c, "LLM completion timeout", .Unknown, mut ctx) }
+            let style = s.dialect.style()
+            if failure.stalled {
+                let report: Option<str> = if style.reports_stall { .Some("LLM completion timeout") } else { .None }
+                return s.fail_response(move c, report, .Unknown, mut ctx)
+            }
             let category = s.category_of(failure)
-            s.fail_response(move c, "Error during completion: ${failure.message}", category, mut ctx)
+            s.fail_response(move c, .Some("${style.error_prefix}${s.failure_text(failure)}"), category, mut ctx)
         },
         .Data { chunk } => {
             for event in c.parser.feed(chunk) {
                 for d in move s.dialect.map_event(event) {
                     match move d {
                         .Output => s.out.stop_ttfb(mut ctx),
+                        .Answer => s.out.stop_ttfat(mut ctx),
                         .Text { text } => {
                             s.out.stop_ttfat(mut ctx)
                             s.out.down(.LLMText(pipecat.LLMTextFrame { text: move text }), mut ctx)
@@ -239,14 +254,14 @@ fn LLMService.progress<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, move
                         },
                         .Failed { message } => {
                             c.exchange.close(mut ctx)
-                            return s.fail_response(move c, "Error during completion: $message", .Unknown, mut ctx)
+                            return s.fail_response(move c, .Some("${s.dialect.style().error_prefix}$message"), .Unknown, mut ctx)
                         },
                     }
                 }
             }
             if c.parser.is_broken() {
                 c.exchange.close(mut ctx)
-                return s.fail_response(move c, "Error during completion: The response stream holds bytes that are not UTF-8", .Unknown, mut ctx)
+                return s.fail_response(move c, .Some("${s.dialect.style().error_prefix}The response stream holds bytes that are not UTF-8"), .Unknown, mut ctx)
             }
             s.completion = .Some(move c)
         },
@@ -269,7 +284,7 @@ fn Completion.add_part(mut c: Completion, index: Option<u64>, move id: Option<st
 
 /// The response is over: report it, and queue the calls it made.
 fn LLMService.complete<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, move c: Completion, mut ctx: pipecat.Ctx) {
-    s.out.report_usage(c.usage, mut ctx)
+    s.report_usage(c, false, false, mut ctx)
     if !c.current.name.is_empty() {
         let calls: Vec<pipecat.FunctionCall> = []
         c.calls.push(std.mem.take(mut c.current))
@@ -281,7 +296,13 @@ fn LLMService.complete<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, move
         s.calls.request(move calls, mut s.out, mut ctx)
     }
     s.end_response(mut ctx)
+    s.report_usage(c, false, true, mut ctx)
     ctx.release_frames()
+}
+
+/// The text of upstream's exception for a failed request.
+fn LLMService.failure_text<D: Dialect, H: ToolHandler>(s: LLMService<D, H>, failure: HttpFailure) -> str {
+    if failure.status.is_some() { s.dialect.error_text(failure) } else { failure.message.clone() }
 }
 
 /// The category of a failed request. Ports `classify_openai_error` and the handling around it.
@@ -293,10 +314,12 @@ fn LLMService.category_of<D: Dialect, H: ToolHandler>(s: LLMService<D, H>, failu
     category_of_status(status)
 }
 
-fn LLMService.fail_response<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, move c: Completion, message: str, category: pipecat.ErrorCategory, mut ctx: pipecat.Ctx) {
-    s.out.report_usage(c.usage, mut ctx)
-    s.out.fail(message, category, mut ctx)
+/// End a response that broke off, with an error frame if there is a `message` for one.
+fn LLMService.fail_response<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, move c: Completion, message: Option<str>, category: pipecat.ErrorCategory, mut ctx: pipecat.Ctx) {
+    s.report_usage(c, false, false, mut ctx)
+    if message is .Some(m) { s.out.fail(m, category, mut ctx) }
     s.end_response(mut ctx)
+    s.report_usage(c, false, true, mut ctx)
     ctx.release_frames()
 }
 
@@ -330,13 +353,13 @@ fn LLMService.summarize<D: Dialect, H: ToolHandler>(mut s: LLMService<D, H>, f: 
     }
     let options = InferenceOptions { max_tokens: .Some(f.target_context_tokens), system_instruction: .Some(f.summarization_prompt.clone()) }
     let request = s.inference_request(context, options) catch {
-        e => return s.fail_summary(f.request_id, e.message(), .Unknown, mut ctx),
+        e => return s.fail_summary(f.request_id, e.text(), .Unknown, mut ctx),
     }
     let timeout = if f.summarization_timeout is .Some(t) && t != 0.0 { t } else { DEFAULT_SUMMARIZATION_TIMEOUT }
     // Less than no time is not enough to ask for anything.
     if timeout < 0.0 { return s.time_out_summary(f.request_id, timeout, mut ctx) }
     s.summaries.push(Summary {
-        request_id: f.request_id.clone(), last_index: found.last_index, exchange: start_exchange(move request, .None, true, mut ctx),
+        request_id: f.request_id.clone(), last_index: found.last_index, exchange: start_exchange(move request, .None, true, s.dialect.style(), mut ctx),
         timeout, give_up_at: after(ctx.now(), timeout),
     })
 }
@@ -361,7 +384,7 @@ fn LLMService.progress_summary<D: Dialect, H: ToolHandler>(mut s: LLMService<D, 
         .Failed { failure } => {
             let summary = s.summaries.remove(at) catch { std.NotFound {..} => return }
             let category = if failure.status is .Some(status) { s.dialect.classify(status, failure.body) ?? category_of_status(status) } else { pipecat.ErrorCategory.Unknown }
-            s.fail_summary(summary.request_id, failure.message, category, mut ctx)
+            s.fail_summary(summary.request_id, s.failure_text(failure), category, mut ctx)
         },
         .Finished => {
             let summary = s.summaries.remove(at) catch { std.NotFound {..} => return }
@@ -409,6 +432,10 @@ impl<D: Dialect, H: ToolHandler> pipecat.Processor for LLMService<D, H> {
         if frame.kind is .LLMContext(_) {
             let interruptible = frame.meta.interruptible
             if move frame.kind is .LLMContext(f) { s.begin(move f, interruptible, mut ctx) }
+            return s.start_calls(mut ctx)
+        }
+        if s.dialect.settings_frame(frame.kind) is .Some(own) {
+            let _ = s.settings.apply_update(own)
             return s.start_calls(mut ctx)
         }
         if frame.kind is .ServiceSwitcherRequestMetadata(_) { s.broadcast_metadata(mut ctx) }
