@@ -39,7 +39,15 @@ and what surrounds the models of the voice and tone classifiers.
 - The words after "not valid JSON" are this parser's, not Python's. `NaN` and `Infinity` in a reply are not valid JSON.
 - Where upstream lets an `AttributeError`, `TypeError`, `ValueError` or a validation error out for a malformed reply,
   the reply is a `ClassifierError`.
-- Token counts can't be negative. A provider's negative count is 0.
+- Token counts can't be negative. A provider's negative count is 0, and one past 64 bits is the largest there is.
+- JSON nested more than 128 deep is not valid here. Python reads about 1,000 levels. Bodies must be UTF-8, where
+  Python's `json.loads` also recognizes UTF-16 and UTF-32.
+- When Google's connecting request fails with a body that isn't UTF-8, upstream gives up at once with a
+  `UnicodeDecodeError`. Here it is tried again as usual.
+- A Google `Retry-After` of infinity ends the request with upstream's `OverflowError`. A finite wait that is too long
+  ends at the timeout.
+- The live driver follows redirects, and drops only `Authorization` and cookies for another host, not `x-api-key` or
+  `x-goog-api-key`. Upstream's httpx clients don't follow them.
 - Numbers in text are read in ASCII digits only. Python's `float` takes the digits of any script.
 - google-genai varies its waits at random, which would make a pipeline unrepeatable. Here they are the full backoff.
 - `User-Agent` and `x-goog-api-client` name this package, without Python's or httpx's version.
@@ -50,13 +58,16 @@ and what surrounds the models of the voice and tone classifiers.
 ## Checked against upstream
 
 `tools/oracle/classifiers.py` runs upstream's classifiers against a scripted transport and records them in
-`testdata/classifiers/`. The tests replay about 2,000 cases.
+`testdata/classifiers/`. The tests replay about 2,200 cases.
 
 - `requests.json`: method, URL, headers and the exact body for every kind of question, state and input.
 - `inputs.json`: which images, clips and files each classifier refuses.
 - `replies.json`: odd answers, probabilities, usage and bodies.
 - `failures.json`: error statuses, `Retry-After` in many forms, lost connections, the number of tries and each wait.
 - `connects.json`: the request that opens the connection.
+- `fuzz.json` and `llm_fuzz.json`: replies and errors with damaged values, bytes and headers, from
+  `tools/oracle/classifiers_fuzz.py`. It takes a number of cases and a seed; about 5,600 cases for each of three seeds
+  were compared, and a small set is kept.
 - `llm.json`: prompts, schemas and replies. `voice.json` and `tone.json`: readings around a network of fixed values.
 
 Google's `Retry-After` beyond its timeout isn't recorded, because the script's clock doesn't run google-genai's timeout.

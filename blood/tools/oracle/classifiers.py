@@ -189,7 +189,7 @@ async def play(case, *, requests):
         return httpx.Response(
             step["status"],
             headers=step.get("headers", {}),
-            content=step.get("body", "").encode(),
+            content=bytes.fromhex(step["hex"]) if "hex" in step else step.get("body", "").encode(),
         )
 
     def client(**kwargs):
@@ -515,7 +515,9 @@ def brief(case):
         del case["inputs"]
     steps = []
     for s in case["steps"]:
-        if s.get("headers") == {"Content-Type": "application/json"}:
+        if "hex" in s:
+            s = [s["hex"], s["status"], s["headers"], "hex"]
+        elif s.get("headers") == {"Content-Type": "application/json"}:
             s = [s["body"]] if s["status"] == 200 else [s["body"], s["status"]]
         elif "status" in s:
             s = [s["body"], s["status"], s["headers"]]
