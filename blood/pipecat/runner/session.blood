@@ -126,6 +126,10 @@ pub struct TalkOptions {
     pub rtvi: pipecat.rtvi.RtviObserverParams = pipecat.rtvi.RtviObserverParams {},
     /// Frames to start with once the user is connected, such as an `LLMRunFrame` for a greeting.
     pub opening: Vec<pipecat.Frame> = [],
+    /// Log what both sides say, turn by turn.
+    pub transcript: bool = false,
+    /// Record the talk to a WAV file in this folder.
+    pub recordings: Option<str> = .None,
 }
 
 priv const HANDSHAKE_NS: u64 = 30_000_000_000
@@ -234,14 +238,14 @@ priv fn meet(move s: Session, params: pipecat.transports.TransportParams) -> Tal
 /// Talk until the user leaves or the bot ends it. `bot` stands between the transport's input and its output: for most bots
 /// speech recognition, the context aggregators around the LLM, and speech synthesis.
 pub fn Talk.run<B: pipecat.Stage>(move t: Talk, move options: TalkOptions, move bot: B) -> TalkReport
-    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { RunnerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls, http.HostLookup } fails { RunnerError } {
     let env = t.env.clone()
     provide { std.sys.Env.Fixed(env) } { talk_on(move t, move options, move bot)? }
 }
 
 priv fn talk_on<B: pipecat.Stage>(move t: Talk, move options: TalkOptions, move bot: B) -> TalkReport
-    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { RunnerError } {
-    let Talk { net, client, params, socket, codec, idle_timeout_secs, .. } = move t
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, tls.Tls, http.HostLookup } fails { RunnerError } {
+    let Talk { id, net, client, params, socket, codec, idle_timeout_secs, .. } = move t
     let made = try pipecat.transports.WebsocketTransport.new(.Accepted { client }, move socket, params, move codec, pipecat.transports.plain_media(), move bot)
     let transport = match move made {
         .Ok(x) => x,
@@ -250,10 +254,10 @@ priv fn talk_on<B: pipecat.Stage>(move t: Talk, move options: TalkOptions, move 
             fail RunnerError { message: e.message }
         },
     }
-    let TalkOptions { worker: config, rtvi, opening } = move options
+    let TalkOptions { worker: config, rtvi, opening, transcript, recordings } = move options
     config.idle_timeout_secs = idle_timeout_secs
-    let stages = pipecat.chain(pipecat.Node.new(pipecat.rtvi.RTVIProcessor.new(pipecat.rtvi.RtviConfig {})), move transport)
-    let worker = pipecat.flow_control.PipelineWorker.new(move stages, pipecat.rtvi.RTVIObserver.new(move rtvi), move config)
+    let stages = pipecat.chain(pipecat.Node.new(pipecat.rtvi.RTVIProcessor.new(pipecat.rtvi.RtviConfig {})), pipecat.chain(move transport, pipecat.Node.new(tape(recordings.is_some()))))
+    let worker = pipecat.flow_control.PipelineWorker.new(move stages, pipecat.flow_control.both(pipecat.rtvi.RTVIObserver.new(move rtvi), Transcript {}), move config)
     let rt = pipecat.live.WorkerRuntime.adopt(move worker, move net)
     let dns = pipecat.live.Resolver.in_place()
     rt.start()
@@ -266,7 +270,7 @@ priv fn talk_on<B: pipecat.Stage>(move t: Talk, move options: TalkOptions, move 
             lost = .Some(e.message.clone())
             break
         }
-        for e in rt.worker.take_from_stage({ s => s.second.take_events() }) {
+        for e in rt.worker.take_from_stage({ s => s.second.first.take_events() }) {
             match e {
                 .Connected => for f in move std.mem.take(mut opening) { rt.queue(move f, .Downstream) },
                 .Disconnected => if !rt.worker.has_finished() {
@@ -278,6 +282,7 @@ priv fn talk_on<B: pipecat.Stage>(move t: Talk, move options: TalkOptions, move 
                 _ => {},
             }
         }
+        if transcript { tell_transcript(mut rt.worker) }
         for e in rt.worker.take_events() {
             match e {
                 .IdleTimeout => { report.idle = true },
@@ -300,13 +305,34 @@ priv fn talk_on<B: pipecat.Stage>(move t: Talk, move options: TalkOptions, move 
         }
     }
     dns.release()
-    let _ = rt.close()
+    let worker = rt.close()
+    if transcript {
+        worker.with_observer { o => o.second.finish() }
+        tell_transcript(mut worker)
+    }
+    if recordings is .Some(folder) {
+        let saved = try save_recordings(worker.take_from_stage({ s => std.mem.take(mut s.second.second.inner.handler.events) }), folder, id)
+        match saved {
+            .Ok(paths) => for p in paths { tell(Note.info("Audio saved to $p")) },
+            .Err(e) => tell(Note.error(e.message)),
+        }
+    }
     if lost is .Some(message) { fail RunnerError { message } }
     report
+}
+
+priv fn tell_transcript<S: pipecat.Stage, O: pipecat.flow_control.Observer>(mut w: pipecat.flow_control.PipelineWorker<S, pipecat.flow_control.Both<O, Transcript>>) needs { std.sys.Stdio, std.sys.Clock } {
+    for l in w.take_from_observer({ o => std.mem.take(mut o.second.lines) }) { tell(Note.info("Transcript: $l")) }
 }
 
 priv fn seed_number() -> u64 needs { std.sys.Random } fails { RunnerError } {
     let n: u64 = 0
     for b in random_bytes(8)? { n = (n << 8) | b.to_u64() }
     n
+}
+
+/// Hang up without a word. A bot that can fail between `open` and `run` says `errdefer talk.close()`.
+pub fn Talk.close(move t: Talk) needs { std.sys.Net, std.sys.Poll, std.sys.Process, tls.Tls } {
+    let Talk { net, env, .. } = move t
+    provide { std.sys.Env.Fixed(env) } { net.close() }
 }

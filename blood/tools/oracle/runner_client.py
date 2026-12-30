@@ -1,6 +1,6 @@
 """Clients of the runner, for `pipecat/runner/server_tests.blood`. Needs the standard library only.
 
-`runner_client.py PORT http|page|phone|token|hostile` prints a line of JSON about what happened.
+`runner_client.py PORT http|page|phone|token|hostile|refused` prints a line of JSON about what happened.
 """
 
 import base64, json, os, socket, struct, sys, time
@@ -157,7 +157,8 @@ def page(port):
     while len(first) < 2:
         if t := text_of(a.recv()[1]):
             first.append(t)
-    out = {"status": a.status, "first": first, "second": talk(b, "bye")}
+    # The greeting and the answer can overtake each other.
+    out = {"status": a.status, "first": sorted(first), "second": talk(b, "bye")}
     # The first is still there.
     out["last"] = talk(a, "bye", True)
     # One that leaves without a word does no harm.
@@ -203,6 +204,11 @@ def token(port):
     out["good"] = [good.status, talk(good, "bye")]
     out["replay"] = Socket(port, "/ws-client/" + token, [("Origin", "https://a.example")]).status
     return out
+
+
+def refused(port):
+    ws = Socket(port, "/ws-client")
+    return {"open": ws.status, "rest": len(read_all(ws.s))}
 
 
 def hostile(port):
