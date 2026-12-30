@@ -1,0 +1,456 @@
+/// Replays what upstream did with a local server in the provider's place, as `tools/oracle/gemini_live.py` recorded it.
+namespace pipecat.gemini_live
+
+priv fn cases_in(file: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("testdata/gemini_live/$file.json")?)?
+}
+
+fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    if v is .List { items } { [x.clone() for x in items.view_of()] } else { [] }
+}
+
+fn value_at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+fn number_at(v: std.json.Value, key: str) -> f64 { value_at(v, key).as_f64() ?? 0.0 }
+
+fn flag_or(v: std.json.Value, key: str, missing: bool) -> bool { value_at(v, key).as_bool() ?? missing }
+
+fn tools_of(v: std.json.Value) -> Vec<pipecat.ToolSchema> {
+    [pipecat.ToolSchema {
+        name: text_under(t, "name"), description: text_under(t, "description"),
+        properties: if given(t, "properties") is .Some(p) { p.to_owned() } else { empty_object() },
+        required: [r.as_str() ?? "" for r in items_under(t, "required")],
+    } for t in items_of(v)]
+}
+
+fn custom_tools_of(v: std.json.Value) -> Vec<pipecat.CustomTools> {
+    if v.is_null() { [] } else { [pipecat.CustomTools { adapter: .Gemini, tools: items_of(v) }] }
+}
+
+fn context_of(v: std.json.Value) -> pipecat.LLMContext {
+    pipecat.LLMContext { messages: items_under(v, "messages"), tools: tools_of(value_at(v, "tools")), custom_tools: custom_tools_of(value_at(v, "custom_tools")) }
+}
+
+/// Settings as the oracle writes them: `language_enum` is a language upstream knows as such.
+fn settings_of(v: std.json.Value) -> pipecat.llm.LLMSettings {
+    let known = v.clone()
+    if given(v, "language_enum") is .Some(l) { known = pipecat.context.with_field(pipecat.context.without_field(v, "language_enum"), "language", l) }
+    pipecat.llm.LLMSettings.from_json(if known.is_null() { empty_object() } else { known })
+}
+
+/// Leaves every call pending for the script to finish.
+@derive(Copy) struct Scripted {}
+
+impl pipecat.llm.ToolHandler for Scripted {
+    fn call(mut h: Scripted, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> pipecat.llm.ToolOutcome { .Pending }
+    fn client_result(mut h: Scripted, call: pipecat.FunctionCall, result: std.json.Value) -> pipecat.llm.ToolOutcome { .Result(result.clone()) }
+    fn cancelled(mut h: Scripted, call: pipecat.FunctionCall) {}
+}
+
+fn service_of(c: std.json.Value) -> GeminiLive<Scripted> fails { pipecat.llm.RegisterError } {
+    let options = value_at(c, "options")
+    let endpoint = if is_set(c, "vertex") { Endpoint.vertex("tok", "proj", "us-central1") } else { Endpoint.api_key("key") }
+    let s = GeminiLive.new(endpoint, Scripted {}, settings_of(value_at(c, "settings")), LiveOptions {
+        name: "live", tools: pipecat.context.ToolsSchema { standard: tools_of(value_at(options, "tools")), custom: custom_tools_of(value_at(options, "custom_tools")) },
+        inference_on_context_initialization: flag_or(options, "inference_on_context_initialization", true),
+        user_audio_preroll_secs: value_at(options, "user_audio_preroll_secs").as_f64(),
+        start_audio_paused: is_set(options, "start_audio_paused"), start_video_paused: is_set(options, "start_video_paused"),
+    })
+    if given(options, "system_instruction") is .Some(i) { s.settings.set("system_instruction", i.to_owned()) }
+    for f in items_under(c, "functions") {
+        s.register_function(text_under(f, "name"), pipecat.llm.FunctionOptions {
+            cancel_on_interruption: flag_or(f, "cancel_on_interruption", true), timeout_secs: value_at(f, "timeout_secs").as_f64(),
+        })?
+    }
+    s
+}
+
+fn is_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+/// Leave out what the oracle leaves out: JPEG bytes, generated IDs and one long constant.
+fn scrubbed(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str(s) => {
+            if s.starts_with("call_") && is_digits(s[5..s.len()].clone()) { return .Str("<id>") }
+            .Str(s.replace(pipecat.context.ASYNC_TOOL_INSTRUCTIONS, "<async tools>"))
+        },
+        .List { items } => list([scrubbed(x) for x in items.view_of()]),
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = []
+            let is_jpeg = text_under(v, "mime_type") == "image/jpeg" && text_under(v, "data").starts_with("_9j_")
+            for i in 0..keys.len() {
+                out.push((keys[i].clone(), if is_jpeg && keys[i] == "data" { .Str("<jpeg>") } else { scrubbed(values[i]) }))
+            }
+            object(move out)
+        },
+        other => other.clone(),
+    }
+}
+
+fn add_flag(mut o: Vec<(str, std.json.Value)>, name: str, v: Option<bool>) { if v is .Some(b) { o.push((name.clone(), .Bool(b))) } }
+fn add_text(mut o: Vec<(str, std.json.Value)>, name: str, v: Option<str>) { if v is .Some(s) { o.push((name.clone(), text_value(s))) } }
+fn add_count(mut o: Vec<(str, std.json.Value)>, name: str, v: Option<u64>) { if v is .Some(n) { o.push((name.clone(), std.json.Value.from_u64(n))) } }
+fn add_value(mut o: Vec<(str, std.json.Value)>, name: str, v: std.json.Value) { if !v.is_null() { o.push((name.clone(), v.clone())) } }
+
+fn describe_metric(d: pipecat.MetricsData) -> std.json.Value {
+    let o: Vec<(str, std.json.Value)> = []
+    let kind = match d.value {
+        .Ttfb { .. } => "TTFBMetricsData", .Processing { .. } => "ProcessingMetricsData", .LlmUsage { .. } => "LLMUsageMetricsData",
+        .SttUsage { .. } => "STTUsageMetricsData", _ => "other",
+    }
+    add_text(mut o, "type", .Some(kind))
+    add_text(mut o, "processor", .Some(d.processor.clone()))
+    add_text(mut o, "model", d.model)
+    if d.value is .LlmUsage { usage } {
+        let u: Vec<(str, std.json.Value)> = []
+        add_count(mut u, "prompt_tokens", .Some(usage.prompt_tokens))
+        add_count(mut u, "completion_tokens", .Some(usage.completion_tokens))
+        add_count(mut u, "total_tokens", .Some(usage.total_tokens))
+        add_count(mut u, "cache_read_input_tokens", usage.cache_read_input_tokens)
+        add_count(mut u, "cache_creation_input_tokens", usage.cache_creation_input_tokens)
+        add_count(mut u, "reasoning_tokens", usage.reasoning_tokens)
+        add_count(mut u, "input_audio_tokens", usage.input_audio_tokens)
+        add_count(mut u, "output_audio_tokens", usage.output_audio_tokens)
+        add_count(mut u, "cache_read_input_audio_tokens", usage.cache_read_input_audio_tokens)
+        o.push(("usage", object(move u)))
+    }
+    object(move o)
+}
+
+fn category_name(c: pipecat.ErrorCategory) -> str {
+    match c {
+        .Unknown => "UNKNOWN", .Authentication => "AUTHENTICATION", .Authorization => "AUTHORIZATION",
+        .InvalidRequest => "INVALID_REQUEST", .RateLimit => "RATE_LIMIT", .Quota => "QUOTA", .Connectivity => "CONNECTIVITY",
+        .Server => "SERVER", .Application => "APPLICATION", .ContentFiltered => "CONTENT_FILTERED",
+    }
+}
+
+/// A patch as the oracle writes it, which leaves out how often a removed message came before.
+fn describe_patch(v: std.json.Value) -> std.json.Value {
+    object([
+        ("removals", list([value_at(r, "value") for r in items_under(v, "removals")])),
+        ("insertions", list([object([
+            ("after", if given(g, "after") is .Some(a) { value_at(a.to_owned(), "value") } else { .Null }), ("messages", value_at(g, "messages")),
+        ]) for g in items_under(v, "insertions")])),
+        ("appends", value_at(v, "appends")),
+    ])
+}
+
+/// A frame as the oracle's `describe` writes it.
+fn describe(f: pipecat.Frame) -> std.json.Value {
+    let o: Vec<(str, std.json.Value)> = [("frame", .Str(f.kind.class_name()))]
+    match f.kind {
+        .LLMText(v) => {
+            add_text(mut o, "text", .Some(v.text.clone()))
+            add_flag(mut o, "append_to_context", .Some(v.append_to_context))
+            add_flag(mut o, "includes_inter_frame_spaces", .Some(v.includes_inter_frame_spaces))
+            add_flag(mut o, "skip_tts", v.skip_tts)
+        },
+        .TTSText(v) => {
+            add_text(mut o, "text", .Some(v.text.clone()))
+            add_flag(mut o, "append_to_context", .Some(v.append_to_context))
+            add_flag(mut o, "includes_inter_frame_spaces", .Some(v.includes_inter_frame_spaces))
+            add_text(mut o, "text_type", .Some(v.text_type.clone()))
+        },
+        .LLMThoughtText(v) => add_text(mut o, "text", .Some(v.text.clone())),
+        .LLMFullResponseStart(v) => add_flag(mut o, "skip_tts", v.skip_tts),
+        .LLMFullResponseEnd(v) => add_flag(mut o, "skip_tts", v.skip_tts),
+        .Text(v) => add_text(mut o, "text", .Some(v.text.clone())),
+        .InputTextRaw(v) => add_text(mut o, "text", .Some(v.text.clone())),
+        .Transcription(v) => {
+            add_text(mut o, "text", .Some(v.text.clone()))
+            add_text(mut o, "user_id", .Some(v.user_id.clone()))
+            add_text(mut o, "language", v.language)
+            add_flag(mut o, "finalized", .Some(v.finalized))
+        },
+        .InterimTranscription(v) => {
+            add_text(mut o, "text", .Some(v.text.clone()))
+            add_text(mut o, "user_id", .Some(v.user_id.clone()))
+            add_text(mut o, "language", v.language)
+        },
+        .TTSAudioRaw(v) => {
+            add_count(mut o, "bytes", .Some(v.audio.len()))
+            add_count(mut o, "sample_rate", .Some(v.sample_rate))
+            add_count(mut o, "num_channels", .Some(v.num_channels))
+        },
+        .Error(v) => {
+            add_text(mut o, "error", .Some(v.error.clone()))
+            add_text(mut o, "category", .Some(category_name(v.category ?? .Unknown)))
+        },
+        .Metrics(v) => o.push(("data", list([describe_metric(d) for d in v.data]))),
+        .FunctionCallsStarted(v) => o.push(("calls", list([object([
+            ("name", text_value(c.function_name)), ("id", text_value(c.tool_call_id)), ("arguments", c.arguments.clone()),
+        ]) for c in v.function_calls]))),
+        .FunctionCallInProgress(v) => {
+            add_text(mut o, "function_name", .Some(v.function_name.clone()))
+            add_text(mut o, "tool_call_id", .Some(v.tool_call_id.clone()))
+            add_value(mut o, "arguments", v.arguments)
+            add_flag(mut o, "cancel_on_interruption", .Some(v.cancel_on_interruption))
+        },
+        .FunctionCallResult(v) => {
+            add_text(mut o, "function_name", .Some(v.function_name.clone()))
+            add_text(mut o, "tool_call_id", .Some(v.tool_call_id.clone()))
+            add_value(mut o, "result", v.result)
+        },
+        .FunctionCallCancel(v) => {
+            add_text(mut o, "function_name", .Some(v.function_name.clone()))
+            add_text(mut o, "tool_call_id", .Some(v.tool_call_id.clone()))
+            add_flag(mut o, "run_llm", .Some(v.run_llm))
+        },
+        .LLMServiceMetadata(v) => add_text(mut o, "kind", v.kind),
+        .LLMMessagesAppend(v) => {
+            add_flag(mut o, "interruptible", .Some(f.meta.interruptible))
+            if !v.realtime_patch.is_null() { o.push(("patch", describe_patch(v.realtime_patch))) }
+        },
+        .LLMMessagesUpdate(v) => {
+            add_flag(mut o, "interruptible", .Some(f.meta.interruptible))
+            if !v.realtime_patch.is_null() { o.push(("patch", describe_patch(v.realtime_patch))) }
+        },
+        .LLMMessagesTransform(v) => {
+            add_flag(mut o, "interruptible", .Some(f.meta.interruptible))
+            if !v.realtime_patch.is_null() { o.push(("patch", describe_patch(v.realtime_patch))) }
+        },
+        _ => {},
+    }
+    scrubbed(object(move o))
+}
+
+fn frame_of(step: std.json.Value) -> pipecat.FrameKind {
+    match text_under(step, "frame") {
+        "context" => .LLMContext(pipecat.LLMContextFrame { context: context_of(value_at(step, "context")) }),
+        "attach" => .LLMContextRealtimeAttach(pipecat.LLMContextRealtimeAttachFrame { context: context_of(value_at(step, "context")) }),
+        "text" => .InputTextRaw(pipecat.InputTextRawFrame { text: text_under(step, "text") }),
+        "other_text" => .Text(pipecat.TextFrame { text: text_under(step, "text") }),
+        "transcription" => .Transcription(pipecat.TranscriptionFrame { text: text_under(step, "text") }),
+        "audio" => {
+            let value = (count_under(step, "value") ?? 1).to_u8()
+            .InputAudioRaw(pipecat.InputAudioRawFrame {
+                audio: [value for _ in 0..(count_under(step, "bytes") ?? 0)], sample_rate: count_under(step, "rate") ?? 16000, num_channels: 1,
+            })
+        },
+        "image" => .InputImageRaw(pipecat.InputImageRawFrame {
+            image: [[64u8, 128, 192][i % 3] for i in 0..192], size: pipecat.ImageSize { width: 8, height: 8 }, format: .Some("RGB"),
+        }),
+        "interruption" => .Interruption(pipecat.InterruptionFrame {}),
+        "end" => .End(pipecat.EndFrame {}),
+        "cancel" => .Cancel(pipecat.CancelFrame {}),
+        "user_started" => .UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {}),
+        "user_stopped" => .UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {}),
+        "bot_started" => .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}),
+        "vad_started" => .VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame { start_secs: 0.2 }),
+        "vad_stopped" => .VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: 0.2 }),
+        "speech_control" => .SpeechControlParams(pipecat.SpeechControlParamsFrame { vad_params: .Some(pipecat.VADParams { start_secs: number_at(step, "start_secs") }) }),
+        "append" => .LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: items_under(step, "messages") }),
+        "update" => .LLMMessagesUpdate(pipecat.LLMMessagesUpdateFrame { messages: items_under(step, "messages") }),
+        "transform" => .LLMMessagesTransform(pipecat.LLMMessagesTransformFrame {
+            transform: if text_under(step, "transform") == "keep" { .Keep } else { .KeepLast { n: count_under(step, "n") ?? 0 } },
+        }),
+        "set_tools" => .LLMSetTools(pipecat.LLMSetToolsFrame { tools: tools_of(value_at(step, "tools")) }),
+        "configure" => .LLMConfigureOutput(pipecat.LLMConfigureOutputFrame { skip_tts: is_set(step, "skip_tts") }),
+        "settings" => .LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: value_at(step, "delta") }),
+        "stt_settings" => .STTUpdateSettings(pipecat.STTUpdateSettingsFrame { delta: value_at(step, "delta") }),
+        "cancel_calls" => .LLMCancelFunctionCalls(pipecat.LLMCancelFunctionCallsFrame { tool_call_ids: [x.as_str() ?? "" for x in items_under(step, "ids")] }),
+        other => .Text(pipecat.TextFrame { text: "unknown $other" }),
+    }
+}
+
+/// The provider: answers connections as the oracle's server does.
+struct FakeServer {
+    auto_ready: bool = true,
+    metrics: bool = false,
+    /// Which setups to compare whole, rather than what changes between them.
+    whole_setups: bool = false,
+    refusals: Vec<u64> = [],
+    /// The operation of each connection.
+    ops: Vec<u64> = [],
+    /// The connections' URLs and headers.
+    asked: Vec<(str, Vec<pipecat.Header>)> = [],
+    sent: Vec<std.json.Value> = [],
+}
+
+fn status_of(v: std.json.Value) -> u64 { v.as_u64() ?? 0 }
+
+fn FakeServer.hear(mut w: FakeServer, op: u64, text: str) {
+    let message = scrubbed(std.json.Value.parse(text) catch { std.json.Bad {..} => .Str("not JSON") })
+    if !w.whole_setups && given(message, "setup") is .Some(s) {
+        let kept: Vec<(str, std.json.Value)> = []
+        for key in ["model", "sessionResumption", "systemInstruction"] { if given(s, key) is .Some(v) { kept.push((key.clone(), v.to_owned())) } }
+        message = object([("setup", object(move kept))])
+    }
+    let index: u64 = 0
+    for i in 0..w.ops.len() { if w.ops[i] == op { index = i } }
+    w.sent.push(list([std.json.Value.from_u64(index), move message]))
+}
+
+/// Carry out what the service asked for until it asks for nothing more.
+fn FakeServer.serve<P: pipecat.Processor>(mut w: FakeServer, mut p: pipecat.Pipeline<pipecat.Node<P>>) {
+    loop {
+        let asked = p.take_io()
+        if asked.is_empty() { return }
+        for io in move asked {
+            match move io.command {
+                .WsConnect { op, url, headers, .. } => {
+                    w.ops.push(op)
+                    w.asked.push((move url, move headers))
+                    if w.refusals.is_empty() {
+                        p.deliver(1, .WsOpen { op, headers: [] })
+                    } else {
+                        let status = w.refusals.remove(0) catch { std.NotFound {..} => 500 }
+                        p.deliver(1, .WsRefused { op, status, headers: [] })
+                    }
+                },
+                .WsSendText { op, text } => {
+                    w.hear(op, text)
+                    if w.auto_ready && text.starts_with("{\"setup\"") { p.deliver(1, .WsText { op, text: "{\"setupComplete\":{}}" }) }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn FakeServer.last(w: FakeServer) -> u64 { if w.ops.is_empty() { 0 } else { w.ops[w.ops.len() - 1] } }
+
+fn to_ns(secs: f64) -> u64 { (secs * 1_000_000_000.0).to_u64() }
+
+/// Carry out a step that is not about the language model alone.
+fn take_step<P: pipecat.Processor>(step: std.json.Value, mut w: FakeServer, mut p: pipecat.Pipeline<pipecat.Node<P>>) {
+    match text_under(step, "op") {
+        "start" => p.send_kind(.Start(pipecat.StartFrame { enable_metrics: w.metrics, enable_usage_metrics: w.metrics })),
+        "send" => p.send(pipecat.Frame.new(frame_of(step)), if text_under(step, "dir") == "up" { .Upstream } else { .Downstream }),
+        "say" => {
+            let text = value_at(step, "message").encode()
+            let op = w.last()
+            p.deliver(1, if is_set(step, "binary") { .WsBinary { op, data: std.bytes.of_str(text) } } else { .WsText { op, text: move text } })
+        },
+        "drop" => {
+            w.refusals = [status_of(x) for x in items_under(step, "refusals")]
+            let op = w.last()
+            p.deliver(1, if is_set(step, "abort") { .WsClosed { op, code: 1006, reason: "" } } else {
+                .WsClosed { op, code: count_under(step, "code") ?? 0, reason: text_under(step, "reason") }
+            })
+        },
+        "sleep" => p.advance(to_ns(number_at(step, "secs") + 0.02)),
+        _ => {},
+    }
+}
+
+fn setup_of(w: FakeServer) -> pipecat.Setup { pipecat.Setup { enable_metrics: w.metrics, enable_usage_metrics: w.metrics } }
+
+fn server_of(c: std.json.Value) -> FakeServer {
+    FakeServer { auto_ready: flag_or(c, "auto_ready", true), metrics: is_set(c, "metrics"), refusals: [status_of(x) for x in items_under(c, "refusals")] }
+}
+
+/// Upstream finds out that a connection is gone, once it gave up on having one, by sending on it. Here a closed
+/// connection is known to be closed, and what would go out on it is dropped.
+fn is_send_error(frame: std.json.Value) -> bool { text_under(frame, "error").starts_with("Send error: ") }
+
+/// Compare what a step did with what upstream did. An empty string when it is the same.
+fn compare_step<P: pipecat.Processor>(label: str, want: std.json.Value, mut w: FakeServer, mut p: pipecat.Pipeline<pipecat.Node<P>>) -> str {
+    let got = [("down", list([describe(f) for f in p.take_down()])), ("up", list([describe(f) for f in p.take_up()])), ("sent", list(std.mem.take(mut w.sent)))]
+    for (key, value) in got {
+        let expected = list([x.clone() for x in items_under(want, key) if text_under(x, "frame") != "LLMSearchResponseFrame" && !is_send_error(x)])
+        if !pipecat.context.values_equal(value, expected) { return "$label\n $key got  ${value.encode()}\n $key want ${expected.encode()}\n" }
+    }
+    let connections = count_under(want, "connections") ?? 0
+    if w.ops.len() != connections { return "$label\n ${w.ops.len()} connections, want $connections\n" }
+    ""
+}
+
+fn describe_search(s: SearchResponse) -> std.json.Value {
+    let o: Vec<(str, std.json.Value)> = [("frame", .Str("LLMSearchResponseFrame")), ("search_result", text_value(s.search_result))]
+    add_text(mut o, "rendered_content", s.rendered_content)
+    o.push(("origins", list([object([
+        ("site_uri", if origin.site_uri is .Some(u) { text_value(u) } else { .Null }),
+        ("site_title", if origin.site_title is .Some(t) { text_value(t) } else { .Null }),
+        ("results", list([object([("text", text_value(r.text)), ("confidence", list([std.json.Value.from_f64(x) for x in r.confidence]))]) for r in origin.results])),
+    ]) for origin in s.origins])))
+    object(move o)
+}
+
+fn finish_call(mut s: GeminiLive<Scripted>, step: std.json.Value) {
+    let has_properties = step.get_view("is_final").is_some() || step.get_view("run_llm").is_some()
+    s.resolve_call(text_under(step, "id"), value_at(step, "result"), if has_properties {
+        .Some(pipecat.FunctionCallResultProperties { run_llm: value_at(step, "run_llm").as_bool(), is_final: flag_or(step, "is_final", true) })
+    } else { .None })
+}
+
+/// Run one recorded script and compare every step. Returns the first difference, or an empty string.
+fn replay(c: std.json.Value) -> str {
+    let w = server_of(c)
+    let service = service_of(c) catch { e => return e.message }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.set_time(0, 1_798_000_000_000)
+    p.setup(setup_of(w))
+    w.serve(mut p)
+    let at: u64 = 0
+    for r in items_under(c, "record") {
+        let step = value_at(r, "step")
+        if text_under(step, "op") == "finish" { finish_call(mut p.stage.inner, step) } else { take_step(step, mut w, mut p) }
+        p.advance(0)
+        w.serve(mut p)
+        let label = "${text_under(c, "name")}, step $at ${step.encode()}"
+        at += 1
+        let difference = compare_step(label, r, mut w, mut p)
+        if !difference.is_empty() { return difference }
+        let searches = list([describe_search(s) for s in p.stage.inner.take_search_responses()])
+        let want = list([x.clone() for x in items_under(r, "down") if text_under(x, "frame") == "LLMSearchResponseFrame"])
+        if !pipecat.context.values_equal(searches, want) { return "$label\n search got  ${searches.encode()}\n search want ${want.encode()}\n" }
+    }
+    // Python's `warnings` module reports deprecations, and the oracle records the log.
+    let warnings = std.text.join([w.clone() for w in p.stage.inner.take_warnings() if !w.contains(" is deprecated since ")], "\n  ")
+    let expected = std.text.join([x.as_str() ?? "" for x in items_under(c, "warnings")], "\n  ")
+    if warnings != expected { return "${text_under(c, "name")}\n warnings got  $warnings\n warnings want $expected\n" }
+    ""
+}
+
+fn check(difference: str) needs { std.test.Asserts } { std.test.assert_eq_str("difference", difference, "") }
+
+/// Replay every case. Fails with the first difference.
+fn check_replays(cases: Vec<std.json.Value>) needs { std.test.Asserts } {
+    let differences = [d.clone() for d in [replay(c) for c in cases] if !d.is_empty()]
+    for d in differences { check(d) }
+}
+
+test "conversations go as they do with upstream" {
+    provide { std.sys.Host } { check_replays(items_of(cases_in("scripts")?)) }
+}
+
+test "random conversations go as they do with upstream" {
+    provide { std.sys.Host } { check_replays(items_of(cases_in("fuzz")?)) }
+}
+
+/// Run one recorded speech-to-text script. Returns the first difference, or an empty string.
+fn replay_stt(c: std.json.Value) -> str {
+    let w = server_of(c)
+    w.whole_setups = true
+    let options = pipecat.stt.SttOptions { sample_rate: count_under(value_at(c, "options"), "sample_rate") }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(GeminiStt.new(Endpoint.api_key("key"), "stt", options, settings_of(value_at(c, "settings")).to_json())))
+    p.set_time(0, 1_798_000_000_000)
+    p.setup(setup_of(w))
+    w.serve(mut p)
+    let at: u64 = 0
+    for r in items_under(c, "record") {
+        let step = value_at(r, "step")
+        take_step(step, mut w, mut p)
+        p.advance(0)
+        w.serve(mut p)
+        let difference = compare_step("${text_under(c, "name")}, step $at ${step.encode()}", r, mut w, mut p)
+        at += 1
+        if !difference.is_empty() { return difference }
+    }
+    let warnings = std.text.join(p.stage.inner.take_warnings(), "\n  ")
+    let expected = std.text.join([x.as_str() ?? "" for x in items_under(c, "warnings")], "\n  ")
+    if warnings != expected { return "${text_under(c, "name")}\n warnings got  $warnings\n warnings want $expected\n" }
+    ""
+}
+
+test "speech to text goes as it does with upstream" {
+    provide { std.sys.Host } {
+        let differences = [d.clone() for d in [replay_stt(c) for c in items_of(cases_in("stt")?)] if !d.is_empty()]
+        for d in differences { check(d) }
+    }
+}

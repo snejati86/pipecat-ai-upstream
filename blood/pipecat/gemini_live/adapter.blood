@@ -1,0 +1,365 @@
+/// Contexts and tools as the Gemini Live API takes them. Ports `adapters/llm/services/gemini_live_adapter.py` and what
+/// it uses of `gemini_adapter.py`.
+namespace pipecat.gemini_live
+
+/// Converts contexts to turns of the API's JSON. Ports `GeminiLiveLLMAdapter`.
+pub struct GeminiLiveAdapter {
+    /// Built-in tools, stored files, and warnings for the log.
+    pub base: pipecat.context.AdapterState = pipecat.context.AdapterState.new(),
+    /// Schema changes already warned about, as `note` and tool.
+    priv warned: Vec<(str, str)> = [],
+}
+
+pub fn GeminiLiveAdapter.new() -> GeminiLiveAdapter { GeminiLiveAdapter {} }
+
+/// What a context says to the model.
+pub struct Conversation {
+    /// The context's initial system message, else the service's own instruction.
+    pub system: Option<str> = .None,
+    /// `Content` objects: `{"parts", "role"}`.
+    pub turns: Vec<std.json.Value> = [],
+}
+
+impl pipecat.context.LLMAdapter for GeminiLiveAdapter {
+    fn state(a: GeminiLiveAdapter) -> view pipecat.context.AdapterState { a.base }
+    fn specific_id(a: GeminiLiveAdapter) -> str { "gemini-live" }
+    fn to_provider_tools(a: GeminiLiveAdapter, tools: pipecat.context.ToolsSchema) -> Vec<std.json.Value> {
+        let out: Vec<std.json.Value> = []
+        if !tools.standard.is_empty() {
+            let functions: Vec<std.json.Value> = []
+            for t in tools.standard {
+                let (d, _) = declaration(t)
+                functions.push(move d)
+            }
+            out.push(object([("function_declarations", list(functions))]))
+        }
+        out.append_move(tools.custom_for(.Gemini))
+        out
+    }
+    fn supports_file_url(a: GeminiLiveAdapter, url: str, mime_type: str) -> bool {
+        if !url.starts_with("https://") { return false }
+        let host = (std.url.parse(url) catch { std.Malformed {..} => return false }).host
+        let name = std.text.ascii_lower_str(host)
+        name == "googleapis.com" || name.ends_with(".googleapis.com")
+    }
+    fn prefers_raw_file_bytes(a: GeminiLiveAdapter) -> bool { true }
+}
+
+fn text_value(s: str) -> std.json.Value { .Str(s.clone()) }
+fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value { pipecat.context.object_value(move fields) }
+fn list(items: Vec<std.json.Value>) -> std.json.Value { pipecat.context.list_value(items) }
+fn empty_object() -> std.json.Value { object([]) }
+
+/// The value under `key` unless it is absent or null.
+fn given(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    .Some(x)
+}
+
+/// The items of the list under `key`.
+fn items_under(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(x) = v.get_view(key) else { return [] }
+    if x is .List { items } { items.view_of().to_vec() } else { [] }
+}
+
+// Tool schemas
+
+/// A tool's declaration, and what had to change in its schema. Ports half of `gemini_function_declarations`.
+fn declaration(tool: pipecat.ToolSchema) -> (std.json.Value, Vec<str>) {
+    let notes: Vec<str> = []
+    let plain = pipecat.context.tool_to_json(tool)
+    let schema = adapted(plain.get("parameters") ?? .Null, mut notes)
+    (pipecat.context.with_field(plain, "parameters", schema), move notes)
+}
+
+/// `schema` without what Gemini refuses. Ports `_adapt_gemini_schema`.
+fn adapted(schema: std.json.Value, mut notes: Vec<str>) -> std.json.Value {
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let value = values[i]
+        if key == "additionalProperties" || key.starts_with("x-") {
+            note(mut notes, "dropped unsupported key '$key'")
+        } else if key == "properties" && value is .Object { keys: names, values: schemas } {
+            // The names are the app's own, whatever they look like.
+            let kept: Vec<(str, std.json.Value)> = []
+            for j in 0..names.len() { kept.push((names[j].clone(), adapted(schemas[j], mut notes))) }
+            out.push((key.clone(), object(move kept)))
+        } else if key == "type" && value is .List { items } {
+            note(mut notes, "converted a union 'type' to 'anyOf'")
+            out.push(("anyOf", list([object([("type", t.clone())]) for t in items.view_of()])))
+        } else if key == "enum" && value is .List { items } && items.view_of().any({ x => x.as_str_view().is_none() }) {
+            note(mut notes, "dropped a non-string 'enum', losing its constraint")
+        } else if value is .List { items } {
+            let kept: Vec<std.json.Value> = []
+            for x in items.view_of() { kept.push(adapted(x, mut notes)) }
+            out.push((key.clone(), list(kept)))
+        } else {
+            out.push((key.clone(), adapted(value, mut notes)))
+        }
+    }
+    object(move out)
+}
+
+fn note(mut notes: Vec<str>, move text: str) { if !notes.contains(text) { notes.push(move text) } }
+
+/// Warn about schemas that had to change, once for each tool and change. Ports the other half of
+/// `gemini_function_declarations`.
+fn GeminiLiveAdapter.warn_adapted(mut a: GeminiLiveAdapter, tools: Vec<pipecat.ToolSchema>) {
+    let changes: Vec<(str, Vec<str>)> = []
+    for t in tools {
+        for n in declaration(t).1 {
+            if a.warned.contains((n.clone(), t.name.clone())) { continue }
+            a.warned.push((n.clone(), t.name.clone()))
+            let known = false
+            for c in mut changes {
+                if c.0 == n {
+                    c.1.push(t.name.clone())
+                    known = true
+                }
+            }
+            if !known { changes.push((n.clone(), [t.name.clone()])) }
+        }
+    }
+    if changes.is_empty() { return }
+    changes.sort_by { x, y => x.0.cmp(y.0) }
+    let lines: Vec<str> = []
+    for (n, names) in changes {
+        let listed = std.text.join(names[0..std.num.min(names.len(), 3)].to_vec(), ", ")
+        lines.push("  $n: $listed${if names.len() > 3 { " and ${names.len() - 3} more" } else { "" }}")
+    }
+    a.base.warnings.push("Adapted tool schemas Gemini doesn't accept as-is:\n${std.text.join(lines, "\n")}")
+}
+
+/// The tools a session carries: the context's, else the service's own, with the built-in ones. `.None` without any.
+pub fn GeminiLiveAdapter.session_tools(mut a: GeminiLiveAdapter, context: pipecat.context.ToolsSchema, own: pipecat.context.ToolsSchema) -> Option<Vec<std.json.Value>> {
+    a.warn_adapted(if context.is_empty() { own.standard } else { context.standard })
+    pipecat.context.realtime_session_tools(a, context, own)
+}
+
+/// A result as the API's `response` object. Ports `to_function_response_dict`.
+pub fn function_response(result: str) -> std.json.Value {
+    let decoded = std.json.Value.parse(result) catch { std.json.Bad {..} => .Str(result.clone()) }
+    if decoded.is_object() { decoded } else { object([("value", move decoded)]) }
+}
+
+// Messages
+
+/// Tool calls and their results told as text, as the API takes no function parts in history.
+/// Ports `_convert_tool_calls_to_text`.
+fn tool_calls_as_text(messages: Vec<std.json.Value>) -> Vec<std.json.Value> fails { pipecat.context.ConversionError } {
+    let names = Map.new<str, str>()
+    let out: Vec<std.json.Value> = []
+    for m in messages {
+        if pipecat.context.is_specific(m) {
+            out.push(m.clone())
+            continue
+        }
+        let calls = items_under(m, "tool_calls")
+        if !calls.is_empty() {
+            let told: Vec<str> = []
+            for call in calls {
+                let .Some(function) = call.get_view("function") else { fail missing("function") }
+                let name = required(function, "name")?
+                names.insert(required(call, "id")?, name.clone())
+                let .Some(arguments) = function.get_view("arguments") else { fail missing("arguments") }
+                told.push("[Called function $name with args ${pipecat.context.python_str(arguments)}]")
+            }
+            out.push(pipecat.context.text_message("assistant", std.text.join(told, " ")))
+        } else if pipecat.context.field_is(m, "role", "tool") {
+            let id = if pipecat.context.str_field(m, "tool_call_id") is .Some(i) { i.to_owned() } else { "" }
+            let name = names.get_cloned(id) ?? "tool_call_result"
+            let .Some(content) = m.get_view("content") else { fail missing("content") }
+            out.push(pipecat.context.text_message("user", "[Function $name returned ${pipecat.context.python_str(content)}]"))
+        } else {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// Python's text for a missing key.
+fn missing(key: str) -> pipecat.context.ConversionError { pipecat.context.ConversionError { cause: "'$key'" } }
+
+/// The string under `key`, or upstream's `KeyError` text.
+fn required(v: std.json.Value, key: str) -> str fails { pipecat.context.ConversionError } {
+    let .Some(s) = pipecat.context.str_field(v, key) else { fail missing(key) }
+    s.to_owned()
+}
+
+fn text_part(text: str) -> std.json.Value { object([("text", text_value(text))]) }
+
+fn content(role: str, parts: Vec<std.json.Value>) -> std.json.Value { object([("parts", list(parts)), ("role", text_value(role))]) }
+
+/// Binary data as the API's JSON has it. Python's SDK writes the URL-safe alphabet, padded.
+fn base64_of(data: Vec<u8>) -> str { std.enc.base64_str(data.view_of(), .Url) }
+
+fn blob(data: Vec<u8>, mime_type: str) -> std.json.Value {
+    object([("data", .Str(base64_of(data))), ("mime_type", text_value(mime_type))])
+}
+
+fn inline_part(data: Vec<u8>, mime_type: str) -> std.json.Value { object([("inlineData", blob(data, mime_type))]) }
+
+fn uri_part(uri: str, mime_type: Option<str>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("file_uri", text_value(uri))]
+    if mime_type is .Some(m) { fields.push(("mime_type", text_value(m))) }
+    object([("fileData", object(move fields))])
+}
+
+fn decoded(data: str) -> Vec<u8> fails { pipecat.context.ConversionError } {
+    let .Some(bytes) = pipecat.context.base64_decode_loose(data) else { fail pipecat.context.ConversionError { cause: "Incorrect padding" } }
+    bytes
+}
+
+/// One part of a message, or `.None` for a kind the API has no use for.
+fn GeminiLiveAdapter.part(a: GeminiLiveAdapter, item: std.json.Value) -> Option<std.json.Value> fails { pipecat.context.ConversionError } {
+    match required(item, "type")? {
+        "text" => .Some(text_part(required(item, "text")?)),
+        "image_url" => {
+            let .Some(image) = item.get_view("image_url") else { fail missing("image_url") }
+            let url = required(image, "url")?
+            if !url.starts_with("data:") {
+                let .Some(mime) = guess_mime_type(url) else {
+                    fail pipecat.context.ConversionError { cause: "Failed to determine mime type for file: $url" }
+                }
+                return .Some(uri_part(url, .Some(mime)))
+            }
+            let comma = std.text.find(url, ",") catch { NotFound => fail pipecat.context.ConversionError { cause: "list index out of range" } }
+            let head = url["data:".len()..comma]
+            let end = std.text.find(head, ";") catch { NotFound => head.len() }
+            .Some(inline_part(decoded(url[comma + 1..url.len()])?, head[0..end]))
+        },
+        "input_audio" => {
+            let .Some(audio) = item.get_view("input_audio") else { fail missing("input_audio") }
+            .Some(inline_part(decoded(required(audio, "data")?)?, "audio/wav"))
+        },
+        "file_base64" => {
+            let .Some(file) = item.get_view("file") else { fail missing("file") }
+            .Some(inline_part(pipecat.context.decoded_file_bytes(a, file)?, required(file, "mime_type")?))
+        },
+        "file_url" => {
+            let .Some(file) = item.get_view("file") else { fail missing("file") }
+            let url = required(file, "url")?
+            let mime = required(file, "mime_type")?
+            if pipecat.context.inlined_file_bytes(a, url, mime)? is .Some(data) { .Some(inline_part(data, mime)) } else { .Some(uri_part(url, .Some(mime))) }
+        },
+        "file_data" => {
+            let .Some(file) = item.get_view("file_data") else { fail missing("file_data") }
+            let mime: Option<str> = if pipecat.context.str_field(file, "mime_type") is .Some(m) { .Some(m.to_owned()) } else { .None }
+            .Some(uri_part(if pipecat.context.str_field(file, "file_uri") is .Some(u) { u.to_owned() } else { "" }, mime))
+        },
+        _ => .None,
+    }
+}
+
+/// A standard message as a turn. Ports `_from_standard_message`.
+fn GeminiLiveAdapter.turn(a: GeminiLiveAdapter, message: std.json.Value) -> std.json.Value fails { pipecat.context.ConversionError } {
+    let role = match required(message, "role")? {
+        "system" | "developer" => "user",
+        "assistant" => "model",
+        other => other.clone(),
+    }
+    let parts: Vec<std.json.Value> = []
+    if message.get_view("content") is .Some(body) {
+        match body {
+            .Str(text) => parts.push(text_part(text)),
+            .List { items } => {
+                for item in items.view_of() { if a.part(item)? is .Some(p) { parts.push(p) } }
+            },
+            _ => {},
+        }
+    }
+    content(role, parts)
+}
+
+fn collapsed(s: str) -> str { std.text.join(std.text.split_whitespace(s), " ") }
+
+/// Whether a thought signature's bookmark names `part`. Ports `_thought_signature_bookmark_matches_part`.
+fn is_bookmarked(bookmark: std.json.Value, part: std.json.Value) -> bool {
+    if pipecat.context.str_field(bookmark, "function_call") is .Some(id) && !id.is_empty() {
+        return if given(part, "functionCall") is .Some(call) { pipecat.context.field_is(call, "id", id) } else { false }
+    }
+    if pipecat.context.str_field(bookmark, "text") is .Some(marked) && !marked.is_empty() {
+        let text = if pipecat.context.str_field(part, "text") is .Some(t) { collapsed(t) } else { "" }
+        let mark = collapsed(marked)
+        return !text.is_empty() && (mark.starts_with(text) || text.starts_with(mark))
+    }
+    let .Some(data) = given(bookmark, "inline_data") else { return false }
+    let .Some(own) = given(part, "inlineData") else { return false }
+    // Upstream compares lengths too: the bookmark may be another encoding of the same audio.
+    let .Some(theirs) = pipecat.context.str_field(data, "data") else { return false }
+    let .Some(ours) = pipecat.context.str_field(own, "data") else { return false }
+    let (a, b) = (pipecat.context.base64_decode_loose(theirs), pipecat.context.base64_decode_loose(ours))
+    a is .Some(x) && b is .Some(y) && x.len() == y.len()
+}
+
+/// Put the signatures of earlier thoughts back on the turns they belong to.
+/// Ports `_apply_thought_signatures_to_messages`.
+fn apply_signatures(signatures: Vec<std.json.Value>, mut turns: Vec<std.json.Value>) {
+    let from: u64 = 0
+    for s in signatures {
+        let .Some(signature) = pipecat.context.str_field(s, "signature") else { continue }
+        let .Some(bookmark) = given(s, "bookmark") else { continue }
+        for i in from..turns.len() {
+            if !pipecat.context.field_is(turns[i], "role", "model") { continue }
+            let parts = items_under(turns[i], "parts")
+            let last = parts.pop() catch { std.NotFound {..} => continue }
+            if !is_bookmarked(bookmark, last) { continue }
+            parts.push(pipecat.context.with_field(last, "thoughtSignature", .Str(signature.to_owned())))
+            turns[i] = pipecat.context.with_field(turns[i], "parts", list(parts))
+            from = i + 1
+            break
+        }
+    }
+}
+
+/// Whether a turn is one non-empty text.
+fn is_plain(turn: std.json.Value) -> bool {
+    let parts = items_under(turn, "parts")
+    parts.len() == 1 && pipecat.context.str_field(parts[0], "text") is .Some(t) && !t.is_empty()
+}
+
+/// What `context` says to the model, given the service's own instruction. A conversation with nothing for the model
+/// to answer gets the instruction as a turn. Ports `get_llm_invocation_params`, whose tools are `session_tools`.
+pub fn GeminiLiveAdapter.conversation(mut a: GeminiLiveAdapter, context: pipecat.LLMContext, own: Option<str>) -> Conversation fails { pipecat.context.ConversionError } {
+    let (messages, dropped) = pipecat.context.messages_for(context, "gemini-live")
+    if dropped > 0 {
+        a.base.warnings.push("Attempted to use incompatible LLMSpecificMessages with LLM 'gemini-live'.")
+    }
+    let messages = tool_calls_as_text(messages)?
+    let found = a.base.extract_initial_system(mut messages, own)
+    let turns: Vec<std.json.Value> = []
+    let signatures: Vec<std.json.Value> = []
+    for m in messages {
+        if !pipecat.context.is_specific(m) {
+            turns.push(a.turn(m)?)
+            continue
+        }
+        let inner = m.get("message") ?? .Null
+        if pipecat.context.field_is(inner, "type", "thought_signature") { signatures.push(move inner) } else { turns.push(move inner) }
+    }
+    apply_signatures(signatures, mut turns)
+    let found_text = if found is .Some(f) { f.clone() } else { "" }
+    let instruction = if found_text.is_empty() { if own is .Some(o) { o.clone() } else { "" } } else { found_text }
+    if !instruction.is_empty() && !turns.any({ t => is_plain(t) }) { turns.push(content("user", [text_part(instruction)])) }
+    turns.retain { t => !items_under(t, "parts").is_empty() }
+    Conversation { system: a.base.resolve_system_instruction(found, own, true), turns: move turns }
+}
+
+/// The turns as a log should show them, without binary data. Ports `get_messages_for_logging`.
+pub fn turns_for_logging(turns: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for t in turns {
+        let parts: Vec<std.json.Value> = []
+        for part in items_under(t, "parts") {
+            let p = part.clone()
+            if given(p, "inlineData") is .Some(d) { p = pipecat.context.with_field(p, "inlineData", pipecat.context.with_field(d, "data", .Str("..."))) }
+            if p.get_view("thoughtSignature").is_some() { p = pipecat.context.with_field(p, "thoughtSignature", .Str("...")) }
+            parts.push(p)
+        }
+        out.push(pipecat.context.with_field(t, "parts", list(parts)))
+    }
+    out
+}
