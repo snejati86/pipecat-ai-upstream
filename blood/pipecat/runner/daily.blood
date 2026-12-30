@@ -1,0 +1,330 @@
+/// Rooms, meeting tokens and SIP clients of Daily, over its REST interface. Ports `runner/daily.py` and
+/// `transports/daily/utils.py`. The transport itself needs Daily's library and is not ported.
+namespace pipecat.runner
+
+priv const DAILY_API: str = "https://api.daily.co/v1"
+
+/// What a field of a Daily request may hold.
+@derive(Copy) priv enum FieldKind { Number, Integer, Flag, Text, Object, Recording }
+
+/// The fields of a room, with the defaults upstream always sends.
+priv const ROOM_FIELDS: [(str, FieldKind, bool); 15] = [
+    ("exp", .Number, false), ("enable_chat", .Flag, true), ("enable_prejoin_ui", .Flag, true), ("enable_emoji_reactions", .Flag, true),
+    ("eject_at_room_exp", .Flag, true), ("enable_dialout", .Flag, false), ("enable_recording", .Recording, false),
+    ("enable_transcription_storage", .Flag, false), ("geo", .Text, false), ("max_participants", .Integer, false), ("recordings_bucket", .Object, false),
+    ("transcription_bucket", .Object, false), ("sip", .Object, false), ("sip_uri", .Object, false), ("start_video_off", .Flag, true),
+]
+
+priv const TOKEN_FIELDS: [(str, FieldKind, bool); 15] = [
+    ("room_name", .Text, false), ("eject_at_token_exp", .Flag, false), ("eject_after_elapsed", .Integer, false), ("nbf", .Integer, false), ("exp", .Integer, false),
+    ("is_owner", .Flag, false), ("user_name", .Text, false), ("user_id", .Text, false), ("enable_screenshare", .Flag, false), ("start_video_off", .Flag, false),
+    ("start_audio_off", .Flag, false), ("enable_recording", .Recording, false), ("enable_prejoin_ui", .Flag, false), ("start_cloud_recording", .Flag, false),
+    ("permissions", .Object, false),
+]
+
+priv const BUCKET_FIELDS: [(str, FieldKind, bool); 4] = [
+    ("bucket_name", .Text, false), ("bucket_region", .Text, false), ("assume_role_arn", .Text, false), ("allow_api_access", .Flag, true),
+]
+
+priv fn number_value(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) catch { _ => .Null } }
+
+/// A value as a field takes it, or `.None` for one it refuses. Numbers and flags may be written as text, as pydantic allows.
+priv fn accept_field(kind: FieldKind, v: std.json.Value) -> Option<std.json.Value> {
+    match kind {
+        .Number => if v is .Number(_) { .Some(v.clone()) } else if v is .Str(s) && (try std.num.parse_f64(s.trim())).is_ok() { .Some(number_value(s.trim())) } else { .None },
+        .Integer => match v {
+            .Number(_) => if v.as_f64() is .Some(f) && f == f.to_i64().to_f64() { .Some(number_value("${f.to_i64()}")) } else { .None },
+            .Str(s) => if python_int(s) is .Some(n) { .Some(number_value("$n")) } else { .None },
+            _ => .None,
+        },
+        .Flag => match v {
+            .Bool(_) => .Some(v.clone()),
+            .Number(n) => if n.text == "1" { .Some(.Bool(true)) } else if n.text == "0" { .Some(.Bool(false)) } else { .None },
+            .Str(s) => match std.text.ascii_lower_str(s) {
+                "1" | "true" | "t" | "yes" | "y" | "on" => .Some(.Bool(true)),
+                "0" | "false" | "f" | "no" | "n" | "off" => .Some(.Bool(false)),
+                _ => .None,
+            },
+            _ => .None,
+        },
+        .Text => if v is .Str(_) { .Some(v.clone()) } else { .None },
+        .Object => if v is .Object { .. } { .Some(v.clone()) } else { .None },
+        .Recording => if v is .Str(s) && (s == "cloud" || s == "cloud-audio-only" || s == "local" || s == "raw-tracks") { .Some(v.clone()) } else { .None },
+    }
+}
+
+priv fn checked_fields(fields: [(str, FieldKind, bool)], given: std.json.Value, what: str) -> Vec<(str, std.json.Value)> fails { RunnerError } {
+    let out: Vec<(str, std.json.Value)> = []
+    for f in fields {
+        let v = given.get_view(f.0)
+        if v is .Some(x) && !(x is .Null && !f.2) {
+            let taken = accept_field(f.1, x) ?? fail RunnerError { message: "$what: ${f.0} cannot be ${pipecat.context.python_str(x)}" }
+            out.push((f.0.clone(), move taken))
+        } else if f.2 { out.push((f.0.clone(), .Bool(false))) }
+    }
+    out
+}
+
+/// Check the properties of a room and add the defaults. Fields that upstream does not know are kept. Ports `DailyRoomProperties`.
+pub fn daily_room_properties(given: std.json.Value) -> std.json.Value fails { RunnerError } {
+    let out = pipecat.context.object_value(checked_fields(ROOM_FIELDS, given, "dailyRoomProperties")?)
+    for name in ["recordings_bucket", "transcription_bucket"] {
+        let .Some(bucket) = out.get_view(name) else { continue }
+        for needed in ["bucket_name", "bucket_region", "assume_role_arn"] {
+            if pipecat.context.str_field(bucket, needed).is_none() { fail RunnerError { message: "dailyRoomProperties: $name needs a $needed" } }
+        }
+        out = pipecat.context.with_field(out, name, pipecat.context.object_value(checked_fields(BUCKET_FIELDS, bucket, name)?))
+    }
+    if out.get_view("sip") is .Some(sip) { out = pipecat.context.with_field(out, "sip", sip_params(sip)?) }
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let known = false
+            for f in ROOM_FIELDS { known = known || f.0 == keys[i] }
+            if !known && !(values[i] is .Null) { out = pipecat.context.with_field(out, keys[i], values[i]) }
+        }
+    }
+    out
+}
+
+/// Ports `DailyRoomSipParams`.
+priv fn sip_params(given: std.json.Value) -> std.json.Value fails { RunnerError } {
+    let fields: [(str, FieldKind, str); 6] = [
+        ("display_name", .Text, "\"sw-sip-dialin\""), ("video", .Flag, "false"), ("sip_mode", .Text, "\"dial-in\""), ("num_endpoints", .Integer, "1"),
+        ("codecs", .Object, ""), ("provider", .Text, ""),
+    ]
+    let out: Vec<(str, std.json.Value)> = []
+    for f in fields {
+        if given.get_view(f.0) is .Some(v) && !(v is .Null && f.2 == "") {
+            out.push((f.0.clone(), accept_field(f.1, v) ?? fail RunnerError { message: "sip: ${f.0} cannot be ${pipecat.context.python_str(v)}" }))
+        } else if f.2 != "" { out.push((f.0.clone(), number_value(f.2))) }
+    }
+    pipecat.context.object_value(move out)
+}
+
+/// Check the properties of a meeting token. Fields that upstream does not know are dropped. Ports `DailyMeetingTokenProperties`.
+pub fn daily_token_properties(given: std.json.Value) -> std.json.Value fails { RunnerError } {
+    pipecat.context.object_value(checked_fields(TOKEN_FIELDS, given, "dailyMeetingTokenProperties")?)
+}
+
+/// Access to Daily's REST interface. Ports `DailyRESTHelper`.
+pub struct DailyRest {
+    pub api_key: str,
+    pub api_url: str = DAILY_API,
+}
+
+/// The access named in the environment: `DAILY_API_KEY`, and `DAILY_API_URL` if it is not the public one.
+pub fn DailyRest.from_env() -> DailyRest needs { std.sys.Env } fails { RunnerError } {
+    let api_key = std.sys.Env.var("DAILY_API_KEY") ?? ""
+    if api_key == "" { fail RunnerError { message: "DAILY_API_KEY environment variable is required. Get your API key from https://dashboard.daily.co/developers" } }
+    DailyRest { api_key, api_url: std.sys.Env.var("DAILY_API_URL") ?? DAILY_API }
+}
+
+priv fn DailyRest.call(d: DailyRest, method: http.Method, path: str, body: Option<std.json.Value>) -> (u16, str) needs { http.Client } fails { RunnerError } {
+    let made = try http.ClientRequest.new(method, "${d.api_url}$path").with_bearer(d.api_key)
+    let request = match move made { .Ok(r) => r, .Err(_) => fail RunnerError { message: "DAILY_API_KEY cannot be sent in a header" } }
+    if body is .Some(b) { request = request.with_json_body(b.encode()) }
+    let answer = http.Client.execute(request) catch { e => fail RunnerError { message: e.describe() } }
+    (answer.status, std.text.from_utf8_lossy(answer.bytes()))
+}
+
+/// The JSON of an answer that is to have some fields that are text.
+priv fn answer_object(text: str, needed: Vec<str>) -> std.json.Value fails { RunnerError } {
+    let v = std.json.decode<std.json.Value>(text) catch { _ => fail RunnerError { message: "Invalid response: not JSON" } }
+    for n in needed { if pipecat.context.str_field(v, n).is_none() { fail RunnerError { message: "Invalid response: no $n" } } }
+    v
+}
+
+/// The name in a room's address. Ports `get_name_from_url`.
+pub fn daily_room_name(room_url: str) -> str {
+    let after = (room_url.find("://") catch { _ => return "" }) + 3
+    let slash = room_url.find_from("/", after) catch { _ => return "" }
+    let end = room_url.len()
+    for i in slash..room_url.len() {
+        if room_url.byte(i) == '?' || room_url.byte(i) == '#' || room_url.byte(i) == ';' {
+            end = i
+            break
+        }
+    }
+    room_url[slash + 1..end].clone()
+}
+
+/// A room of Daily's.
+@derive(Eq, Show) pub struct DailyRoom {
+    pub url: str,
+    pub name: str,
+    /// The address to dial, when the room takes phone calls.
+    pub sip_endpoint: str = "",
+}
+
+priv fn read_room(text: str) -> DailyRoom fails { RunnerError } {
+    let v = answer_object(text, ["id", "name", "privacy", "url", "created_at"])?
+    let endpoint = ""
+    if v.get_view("config") is .Some(c) && c.get_view("sip_uri") is .Some(s) && pipecat.context.str_field(s, "endpoint") is .Some(e) { endpoint = "sip:$e" }
+    DailyRoom { url: (pipecat.context.str_field(v, "url") ?? "").to_owned(), name: (pipecat.context.str_field(v, "name") ?? "").to_owned(), sip_endpoint: endpoint }
+}
+
+/// Make a room. `properties` are from `daily_room_properties`.
+pub fn DailyRest.create_room(d: DailyRest, name: str, properties: std.json.Value) -> DailyRoom needs { http.Client } fails { RunnerError } {
+    let body = pipecat.context.object_value([("name", .Str(name.clone())), ("privacy", .Str("public")), ("properties", properties.clone())])
+    let (status, text) = d.call(.Post, "/rooms", .Some(body))?
+    if status != 200 { fail RunnerError { message: "Unable to create room (status: $status): $text" } }
+    read_room(text)?
+}
+
+pub fn DailyRest.get_room(d: DailyRest, name: str) -> DailyRoom needs { http.Client } fails { RunnerError } {
+    let (status, text) = d.call(.Get, "/rooms/$name", .None)?
+    if status != 200 { fail RunnerError { message: "Room not found: $name" } }
+    read_room(text)?
+}
+
+/// Delete a room. One that is gone already will do.
+pub fn DailyRest.delete_room(d: DailyRest, name: str) needs { http.Client } fails { RunnerError } {
+    let (status, text) = d.call(.Delete, "/rooms/$name", .None)?
+    if status != 200 && status != 404 { fail RunnerError { message: "Failed to delete room [$name] (status: $status): $text" } }
+}
+
+/// Make a meeting token for a room. `properties` win over the times and the ownership given here. Ports `get_token`.
+pub fn DailyRest.meeting_token(d: DailyRest, room_url: str, expiry_secs: u64, owner: bool, properties: Option<std.json.Value>) -> str needs { http.Client, std.sys.Clock } fails { RunnerError } {
+    if room_url == "" { fail RunnerError { message: "No Daily room specified. You must specify a Daily room in order a token to be generated." } }
+    let p = pipecat.context.with_field(properties ?? pipecat.context.object_value([]), "room_name", .Str(daily_room_name(room_url)))
+    if p.get_view("exp").is_none() { p = pipecat.context.with_field(p, "exp", number_value("${unix_secs() + expiry_secs}")) }
+    if p.get_view("is_owner").is_none() { p = pipecat.context.with_field(p, "is_owner", .Bool(owner)) }
+    let (status, text) = d.call(.Post, "/meeting-tokens", .Some(pipecat.context.object_value([("properties", move p)])))?
+    if status != 200 { fail RunnerError { message: "Failed to create meeting token (status: $status): $text" } }
+    let v = answer_object(text, ["token"])?
+    (pipecat.context.str_field(v, "token") ?? "").to_owned()
+}
+
+priv fn unix_secs() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 }
+
+/// Credentials of a SIP phone on a Daily domain.
+@derive(Eq, Show) pub struct DailySipClient {
+    pub username: str,
+    pub domain: str,
+    pub sip_uri: str,
+    /// Told only when it is made or rotated.
+    pub password: Option<str> = .None,
+    pub expires_at: Option<str> = .None,
+}
+
+priv fn read_sip_client(v: std.json.Value) -> DailySipClient fails { RunnerError } {
+    for n in ["username", "domain", "sip_uri"] { if pipecat.context.str_field(v, n).is_none() { fail RunnerError { message: "Invalid response: no $n" } } }
+    let text = [if pipecat.context.str_field(v, n) is .Some(s) { Option<str>.Some(s.to_owned()) } else { Option<str>.None } for n in ["username", "domain", "sip_uri", "password", "expires_at"]]
+    DailySipClient { username: text[0].clone() ?? "", domain: text[1].clone() ?? "", sip_uri: text[2].clone() ?? "", password: text[3].clone(), expires_at: text[4].clone() }
+}
+
+/// Make a SIP client. Daily chooses a password when none is given, and deletes the client after `expires_in_secs`.
+pub fn DailyRest.create_sip_client(d: DailyRest, username: str, password: Option<str>, expires_in_secs: Option<u64>) -> DailySipClient needs { http.Client } fails { RunnerError } {
+    let fields: Vec<(str, std.json.Value)> = [("username", .Str(username.clone()))]
+    if password is .Some(p) { fields.push(("password", .Str(p.clone()))) }
+    if expires_in_secs is .Some(n) { fields.push(("expires_in_seconds", number_value("$n"))) }
+    let (status, text) = d.call(.Post, "/sip-clients", .Some(pipecat.context.object_value(move fields)))?
+    if status != 200 { fail RunnerError { message: "Unable to create SIP client (status: $status): $text" } }
+    read_sip_client(answer_object(text, [])?)?
+}
+
+/// Some of the domain's SIP clients, and how many there are in all.
+pub fn DailyRest.list_sip_clients(d: DailyRest, limit: Option<u64>, offset: Option<u64>) -> (Vec<DailySipClient>, u64) needs { http.Client } fails { RunnerError } {
+    let query: Vec<str> = []
+    if limit is .Some(n) { query.push("limit=$n") }
+    if offset is .Some(n) { query.push("offset=$n") }
+    let (status, text) = d.call(.Get, if query.is_empty() { "/sip-clients" } else { "/sip-clients?${std.text.join(query, "&")}" }, .None)?
+    if status != 200 { fail RunnerError { message: "Unable to list SIP clients (status: $status): $text" } }
+    let v = answer_object(text, [])?
+    let out: Vec<DailySipClient> = []
+    let .Some(list) = v.get_view("sip_clients") else { fail RunnerError { message: "Invalid response: no sip_clients" } }
+    for i in 0..list.len() { if list.at_view(i) is .Some(c) { out.push(read_sip_client(c)?) } }
+    (move out, if v.get_view("total") is .Some(t) { t.as_u64() ?? 0 } else { 0 })
+}
+
+pub fn DailyRest.get_sip_client(d: DailyRest, username: str) -> DailySipClient needs { http.Client } fails { RunnerError } {
+    let (status, text) = d.call(.Get, "/sip-clients/$username", .None)?
+    if status != 200 { fail RunnerError { message: "Unable to get SIP client [$username] (status: $status): $text" } }
+    read_sip_client(answer_object(text, [])?)?
+}
+
+/// Delete a SIP client. One that is gone already will do.
+pub fn DailyRest.delete_sip_client(d: DailyRest, username: str) needs { http.Client } fails { RunnerError } {
+    let (status, text) = d.call(.Delete, "/sip-clients/$username", .None)?
+    if status != 200 && status != 404 { fail RunnerError { message: "Failed to delete SIP client [$username] (status: $status): $text" } }
+}
+
+pub fn DailyRest.rotate_sip_password(d: DailyRest, username: str, password: Option<str>) -> DailySipClient needs { http.Client } fails { RunnerError } {
+    let fields: Vec<(str, std.json.Value)> = []
+    if password is .Some(p) { fields.push(("password", .Str(p.clone()))) }
+    let (status, text) = d.call(.Post, "/sip-clients/$username/rotate", .Some(pipecat.context.object_value(move fields)))?
+    if status != 200 { fail RunnerError { message: "Unable to rotate SIP client password [$username] (status: $status): $text" } }
+    read_sip_client(answer_object(text, [])?)?
+}
+
+/// How to make a room. Times are in hours.
+pub struct DailyRoomOptions {
+    pub room_exp_hours: f64 = 2.0,
+    pub token_exp_hours: f64 = 2.0,
+    /// Take phone calls, and show this for the caller.
+    pub sip_caller_phone: Option<str> = .None,
+    pub sip_enable_video: bool = false,
+    pub sip_num_endpoints: u64 = 1,
+    pub enable_dialout: bool = false,
+    pub sip_codecs: Option<std.json.Value> = .None,
+    pub sip_provider: Option<str> = .None,
+    pub room_geo: Option<str> = .None,
+    /// From `daily_room_properties`. They replace all of the above but the token's time.
+    pub room_properties: Option<std.json.Value> = .None,
+    /// From `daily_token_properties`.
+    pub token_properties: Option<std.json.Value> = .None,
+}
+
+/// A room to join, and the token to join it with.
+@derive(Eq, Show) pub struct DailyRoomConfig { pub room_url: str, pub token: str, pub sip_endpoint: Option<str> = .None }
+
+/// Use the room in `DAILY_ROOM_URL`, or make one. A room for phone calls is always new. Ports `configure`.
+pub fn configure_daily(options: DailyRoomOptions, mut notes: Vec<Note>) -> DailyRoomConfig needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Random } fails { RunnerError } {
+    let rest = DailyRest.from_env()?
+    let o = options
+    if o.room_properties.is_some() && (o.room_exp_hours != 2.0 || o.token_exp_hours != 2.0 || o.sip_caller_phone.is_some() || o.sip_enable_video || o.sip_num_endpoints != 1
+        || o.enable_dialout || o.sip_codecs.is_some() || o.sip_provider.is_some() || o.room_geo.is_some()) {
+        notes.push(Note.warning("Both room_properties and individual parameters (room_exp_duration, token_exp_duration, sip_*) were provided. The room_properties will be used and individual parameters will be ignored."))
+    }
+    let sip = o.sip_caller_phone.is_some() || (o.room_properties is .Some(p) && p.get_view("sip").is_some())
+    let token_secs = (o.token_exp_hours * 3600.0).to_u64()
+    let existing = std.sys.Env.var("DAILY_ROOM_URL") ?? ""
+    if existing != "" && !sip {
+        notes.push(Note.info("Using existing Daily room: $existing"))
+        let token = rest.meeting_token(existing, token_secs, true, o.token_properties)?
+        return DailyRoomConfig { room_url: existing, token }
+    }
+    let name = "${if sip || o.enable_dialout { "pipecat-telephony" } else { "pipecat" }}-${random_hex(4)?}"
+    notes.push(Note.info("Creating new Daily room: $name"))
+    let properties = o.room_properties ?? default_room(o)?
+    let made = try {
+        let room = rest.create_room(name, properties)?
+        notes.push(Note.info("Created Daily room: ${room.url}"))
+        let token = rest.meeting_token(room.url, token_secs, true, o.token_properties)?
+        (room, token)
+    }
+    let (room, token) = match move made {
+        .Ok(both) => both,
+        .Err(e) => {
+            notes.push(Note.error("Error creating Daily room: ${e.message}"))
+            fail e
+        },
+    }
+    DailyRoomConfig { room_url: room.url.clone(), token, sip_endpoint: if sip { .Some(room.sip_endpoint.clone()) } else { .None } }
+}
+
+priv fn default_room(o: DailyRoomOptions) -> std.json.Value needs { std.sys.Clock } fails { RunnerError } {
+    let fields: Vec<(str, std.json.Value)> = [("exp", number_value("${unix_secs() + (o.room_exp_hours * 3600.0).to_u64()}")), ("eject_at_room_exp", .Bool(true))]
+    if o.room_geo is .Some(g) && g != "" { fields.push(("geo", .Str(g.clone()))) }
+    if o.enable_dialout { fields.push(("enable_dialout", .Bool(true))) }
+    if o.sip_caller_phone is .Some(phone) && phone != "" {
+        let sip: Vec<(str, std.json.Value)> = [
+            ("display_name", .Str(phone.clone())), ("video", .Bool(o.sip_enable_video)), ("sip_mode", .Str("dial-in")), ("num_endpoints", number_value("${o.sip_num_endpoints}")),
+        ]
+        if o.sip_codecs is .Some(c) { sip.push(("codecs", c.clone())) }
+        if o.sip_provider is .Some(p) { sip.push(("provider", .Str(p.clone()))) }
+        fields.push(("sip", pipecat.context.object_value(move sip)))
+        fields.push(("start_video_off", .Bool(!o.sip_enable_video)))
+    }
+    daily_room_properties(pipecat.context.object_value(move fields))?
+}

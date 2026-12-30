@@ -1,0 +1,220 @@
+/// HTTP requests and answers, without the sockets.
+namespace pipecat.runner
+
+/// Largest file a client may upload.
+pub const MAX_UPLOAD_BYTES: u64 = 52_428_800
+
+/// A request with all of its body.
+pub struct WebRequest {
+    pub method: str = "GET",
+    /// Percent signs are resolved.
+    pub path: str = "/",
+    /// Without the question mark.
+    pub query: str = "",
+    pub headers: Vec<pipecat.Header> = [],
+    pub body: Vec<u8> = [],
+}
+
+pub fn WebRequest.header(r: WebRequest, name: str) -> Option<str> { pipecat.live.header_value(r.headers, name) }
+
+/// The first value of a parameter in the query.
+pub fn WebRequest.param(r: WebRequest, name: str) -> Option<str> {
+    let v = std.url.query_param(r.query, name) catch { _ => return .None }
+    .Some(v)
+}
+
+/// The body as JSON.
+pub fn WebRequest.json(r: WebRequest) -> Option<std.json.Value> {
+    let text = std.text.from_utf8(r.body) catch { _ => return .None }
+    let v = std.json.decode<std.json.Value>(text) catch { _ => return .None }
+    .Some(v)
+}
+
+/// An answer.
+@derive(Eq, Show) pub struct WebReply { pub status: u16 = 200, pub headers: Vec<(str, str)> = [], pub body: Vec<u8> = [] }
+
+pub fn WebReply.json(status: u16, v: std.json.Value) -> WebReply {
+    WebReply { status, headers: [("content-type", "application/json")], body: std.bytes.of_str(v.encode()) }
+}
+
+/// A refusal, in the form of FastAPI's `HTTPException`.
+pub fn WebReply.refusal(status: u16, detail: str) -> WebReply { WebReply.json(status, pipecat.context.object_value([("detail", .Str(detail.clone()))])) }
+
+pub fn WebReply.redirect(to: str) -> WebReply { WebReply { status: 307, headers: [("location", to.clone())] } }
+
+pub fn WebReply.header(r: WebReply, name: str) -> Option<str> {
+    for h in r.headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// The bytes to send. The connection ends with them.
+pub fn WebReply.encode(r: WebReply, with_body: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${r.status} ${http.reason(r.status)}\r\n")
+    for h in r.headers { out.push_str("${h.0}: ${one_line(h.1)}\r\n") }
+    out.push_str("content-length: ${r.body.len()}\r\nconnection: close\r\n\r\n")
+    if with_body { out.push_bytes(r.body) }
+    out
+}
+
+/// A header's value cannot hold a line end, or it could add headers.
+priv fn one_line(s: str) -> str { s.replace("\r", " ").replace("\n", " ") }
+
+/// Read a query or path with its percent signs resolved. Ones that make no sense stay.
+priv fn percent_decoded(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() {
+            if (try std.enc.percent_decode_bytes(raw[i..i + 3])) is .Ok(b) && b.len() == 1 {
+                out.push(b[0])
+                i += 3
+                continue
+            }
+        }
+        out.push(raw[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether a request that has this head and names this many bytes of body is wanted at all.
+@derive(Eq, Show) pub enum HeadCheck { More, Refused { status: u16 }, Whole { end: u64, length: u64, chunked: bool, upgrade: bool } }
+
+priv const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 128, max_body: 0xffff_ffff_ffff }
+
+/// Look for a complete request head at the start of `rx`.
+pub fn check_head(rx: [u8], mut scanned: u64) -> HeadCheck {
+    match http.next_head(rx, mut scanned, HEAD_LIMITS) {
+        .More => .More,
+        .Refused { status, .. } => .Refused { status },
+        .Whole { head, end } => {
+            let upgrade = head.is_upgrade() && head.upgrade_protocol(rx) is .Some(p) && std.text.eq_ignore_ascii_case(p, "websocket")
+            .Whole { end, length: head.content_length, chunked: head.chunked, upgrade }
+        },
+    }
+}
+
+/// A request whose head ends at `end` in `rx`.
+pub fn read_request(rx: [u8], end: u64, move body: Vec<u8>) -> Option<WebRequest> {
+    let text = std.text.from_utf8_lossy(rx[0..end])
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 { return .None }
+    let target = first[1].clone()
+    // An absolute address, as proxies send, or `*`.
+    if (try target.find("://")) is .Ok(i) && !target.starts_with("/") {
+        let slash = target.find_from("/", i + 3) ?? target.len()
+        target = if slash == target.len() { "/" } else { target[slash..].clone() }
+    }
+    let cut = target.find("?") ?? target.len()
+    let out = WebRequest { method: first[0].clone(), path: percent_decoded(target[0..cut]), query: if cut < target.len() { target[cut + 1..].clone() } else { "" }, body: move body }
+    for i in 1..lines.len() {
+        if lines[i] == "" { continue }
+        let colon = lines[i].find(":") catch { _ => return .None }
+        out.headers.push(pipecat.Header { name: lines[i][0..colon].clone(), value: lines[i][colon + 1..].clone().trim().clone() })
+    }
+    .Some(move out)
+}
+
+/// A file in a form.
+@derive(Eq, Show) pub struct FormFile { pub filename: str, pub content_type: Option<str>, pub contents: Vec<u8> }
+
+/// The value of a parameter in a header such as `form-data; name="file"; filename="a.txt"`.
+priv fn header_param(value: str, name: str) -> Option<str> {
+    let raw = std.bytes.of_str(value)
+    let i = std.bytes.find_byte(raw, 0, raw.len(), ';')
+    while i < raw.len() {
+        i += 1
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+        let start = i
+        while i < raw.len() && raw[i] != '=' && raw[i] != ';' { i += 1 }
+        let key = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[start..i]).trim())
+        if i == raw.len() || raw[i] == ';' { continue }
+        i += 1
+        let got: Vec<u8> = []
+        if i < raw.len() && raw[i] == '"' {
+            i += 1
+            while i < raw.len() && raw[i] != '"' {
+                // Browsers escape a quote as %22 and send backslashes as they are, except before a quote.
+                if raw[i] == '\\' && i + 1 < raw.len() && raw[i + 1] == '"' { i += 1 }
+                got.push(raw[i])
+                i += 1
+            }
+            while i < raw.len() && raw[i] != ';' { i += 1 }
+        } else {
+            while i < raw.len() && raw[i] != ';' {
+                got.push(raw[i])
+                i += 1
+            }
+        }
+        if key == name { return .Some(std.text.from_utf8_lossy(got).trim().clone()) }
+    }
+    .None
+}
+
+/// The file called `field` in a `multipart/form-data` body.
+pub fn form_file(content_type: str, body: Vec<u8>, field: str) -> Option<FormFile> {
+    if !std.text.ascii_lower_str(content_type).starts_with("multipart/form-data") { return .None }
+    let boundary = header_param(content_type, "boundary") ?? ""
+    if boundary == "" { return .None }
+    let mark = std.bytes.of_str("--$boundary")
+    let at = std.bytes.find(body, 0, body.len(), mark)
+    while at < body.len() {
+        at += mark.len()
+        if at + 2 > body.len() || (body[at] == '-' && body[at + 1] == '-') { return .None }
+        at = std.bytes.find(body, at, body.len(), b"\r\n") + 2
+        let head_end = std.bytes.find(body, std.num.min(at, body.len()), body.len(), b"\r\n\r\n")
+        if head_end >= body.len() { return .None }
+        let head = std.text.from_utf8_lossy(body[std.num.min(at, head_end)..head_end])
+        let from = head_end + 4
+        let line_and_mark = std.bytes.of_str("\r\n--$boundary")
+        let to = std.bytes.find(body, from, body.len(), line_and_mark)
+        if to >= body.len() { return .None }
+        let (disposition, kind) = ("", Option<str>.None)
+        for line in head.split("\r\n") {
+            let colon = line.find(":") catch { _ => continue }
+            let value = line[colon + 1..].clone().trim().clone()
+            if std.text.eq_ignore_ascii_case(line[0..colon], "content-disposition") { disposition = value }
+            else if std.text.eq_ignore_ascii_case(line[0..colon], "content-type") { kind = .Some(value) }
+        }
+        if header_param(disposition, "name") == .Some(field.clone()) && header_param(disposition, "filename") is .Some(filename) {
+            return .Some(FormFile { filename, content_type: kind, contents: body[from..to].to_vec() })
+        }
+        at = to + 2
+    }
+    .None
+}
+
+priv const CORS_METHODS: str = "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY"
+
+/// The answer to a browser that asks whether it may send a request, or `.None` for any other request. Ports Starlette's
+/// `CORSMiddleware` as the runner sets it up.
+pub fn cors_preflight(r: WebRequest, allowed: Vec<str>) -> Option<WebReply> {
+    let .Some(origin) = r.header("origin") else { return .None }
+    let .Some(method) = r.header("access-control-request-method") else { return .None }
+    if r.method != "OPTIONS" { return .None }
+    let headers: Vec<(str, str)> = [
+        ("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network"),
+        ("access-control-allow-methods", CORS_METHODS), ("access-control-max-age", "600"), ("access-control-allow-credentials", "true"),
+        ("content-type", "text/plain; charset=utf-8"),
+    ]
+    let failures: Vec<str> = []
+    if allowed.is_empty() || allowed.contains(origin) { headers.push(("access-control-allow-origin", origin)) } else { failures.push("origin") }
+    if !CORS_METHODS.split(", ").contains(method) { failures.push("method") }
+    if r.header("access-control-request-headers") is .Some(wanted) { headers.push(("access-control-allow-headers", wanted)) }
+    if r.header("access-control-request-private-network").is_some() { failures.push("private-network") }
+    let text = if failures.is_empty() { "OK" } else { "Disallowed CORS ${std.text.join(failures, ", ")}" }
+    .Some(WebReply { status: if failures.is_empty() { 200 } else { 400 }, headers: move headers, body: std.bytes.of_str(text) })
+}
+
+/// Let the page that sent `r` read the answer. As with Starlette, a page does not get to read that the server broke.
+pub fn add_cors(r: WebRequest, allowed: Vec<str>, mut reply: WebReply) {
+    if reply.status == 500 && (reply.header("content-type") ?? "").starts_with("text/plain") { return }
+    if r.header("origin") is .Some(origin) {
+        reply.headers.push(("access-control-allow-credentials", "true"))
+        if allowed.is_empty() || allowed.contains(origin) { reply.headers.push(("access-control-allow-origin", origin)) }
+    }
+    reply.headers.push(("vary", "Origin"))
+}

@@ -1,0 +1,505 @@
+/// What the runner answers. Ports the routes of `runner/run.py`.
+namespace pipecat.runner
+
+priv const ROOM_HOURS: f64 = 4.0
+priv const TOKEN_SECS: u64 = 300
+priv const SIP_CLIENT_HOURS: u64 = 2
+
+/// The runner, once its options are settled.
+pub struct Runner {
+    pub settings: RunnerSettings,
+    /// The transports the bot brings.
+    pub brought: Vec<Transport> = [],
+    pub uploads: Option<pipecat.extensions.LocalFileStorage> = .None,
+    /// Signs the tokens for WebSockets.
+    pub secret: str = "",
+    pub env: std.sys.EnvMap,
+    /// How many requests and sessions to hold at a time, up to 64. Others wait in the listener's queue. Each has a thread.
+    pub max_sessions: u64 = 64,
+}
+
+/// A session that is going on.
+priv struct ActiveSession { id: str, uploads: Vec<str> = [] }
+
+/// What the runner remembers between requests.
+pub struct RunnerState {
+    priv active: Vec<ActiveSession> = [],
+    /// Tokens that were used and have not expired, with when they do.
+    priv used_tokens: Vec<(str, u64)> = [],
+}
+
+/// What to do about a request.
+pub enum Answer {
+    Reply { reply: WebReply },
+    /// Answer, and then hold a session.
+    Begin { reply: WebReply, session: Session, account: Option<SipAccount> },
+}
+
+/// What to do about a request for a WebSocket.
+pub enum Admission { Refused { reply: WebReply }, Welcome { phone: bool, generic: bool } }
+
+pub fn Runner.is_enabled(r: Runner, t: Transport) -> bool {
+    // Nobody brings a WebRTC stack yet, and no route does its signalling.
+    t.is_telephony() || t == .Websocket || (t != .WebRtc && t != .Vonage && r.brought.contains(t))
+}
+
+/// The names of the transports a client can ask for. Ports `GET /status`.
+pub fn Runner.transports(r: Runner) -> Vec<str> {
+    if r.settings.transport is .Some(only) { return if r.is_enabled(only) { [only.name()] } else { [] } }
+    let all: Vec<Transport> = [.WebRtc, .Daily, .LiveKit, .Twilio, .Telnyx, .Plivo, .Exotel, .AmazonConnect, .Websocket, .Moq, .Sip]
+    [t.name() for t in all if r.is_enabled(t)]
+}
+
+/// A signed token for one WebSocket within `ttl` seconds.
+pub fn Runner.new_ws_token(r: Runner, ttl: u64) -> str needs { std.sys.Clock, std.sys.Random } fails { RunnerError } {
+    let payload = base64url(std.bytes.of_str("{\"exp\": ${unix_secs() + ttl}, \"jti\": \"${random_hex(8)?}\"}"))
+    "$payload.${std.enc.hex_str(hmac_sha256(r.secret, payload))}"
+}
+
+priv fn decoded_base64url(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(s), .UrlNoPad)? }
+
+/// Whether `token` is good. It is used up then.
+pub fn Runner.use_ws_token(r: Runner, state: std.sync.Mutex<RunnerState>, token: str) -> bool needs { std.sys.Clock } {
+    let raw = std.bytes.of_str(token)
+    let dot = raw.len()
+    for i in 0..raw.len() { if raw[i] == '.' { dot = i } }
+    if dot == raw.len() { return false }
+    let payload = std.text.from_utf8_lossy(raw[0..dot])
+    let expected = std.enc.hex_str(hmac_sha256(r.secret, payload))
+    if !std.crypto.ct_eq(std.bytes.of_str(expected), raw[dot + 1..]) { return false }
+    let text = decoded_base64url(payload) catch { _ => return false }
+    let claims = std.json.decode<std.json.Value>(std.text.from_utf8_lossy(text)) catch { _ => return false }
+    let exp = if claims.get_view("exp") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+    let now = unix_secs()
+    if now > exp { return false }
+    state.with { mut s =>
+        s.used_tokens.retain { u => u.1 >= now }
+        let fresh = !(s.used_tokens.any { u => u.0 == token })
+        if fresh { s.used_tokens.push((token.clone(), exp)) }
+        fresh
+    }
+}
+
+/// The token in a WebSocket's request, apart from its path. Ports `_extract_ws_token`.
+priv fn ws_token(q: WebRequest) -> Option<str> {
+    let auth = q.header("authorization") ?? ""
+    if auth.len() >= 7 && std.text.ascii_lower_str(auth[0..7].clone()) == "bearer " { return .Some(auth[7..].clone().trim().clone()) }
+    q.param("token")
+}
+
+/// Decide about a WebSocket. `connect_key` is what Amazon Connect has to show.
+pub fn Runner.admit(r: Runner, state: std.sync.Mutex<RunnerState>, q: WebRequest, connect_key: str, mut notes: Vec<Note>) -> Admission needs { std.sys.Clock } {
+    // As uvicorn refuses a WebSocket that the application closes before accepting it.
+    let refused: Admission = .Refused { reply: WebReply { status: 403, headers: [("content-type", "text/plain; charset=utf-8")] } }
+    let parts = q.path.split("/")
+    let phone = parts.len() >= 2 && parts[1] == "ws"
+    if parts.len() < 2 || parts.len() > 3 || !(phone || parts[1] == "ws-client") || (parts.len() == 3 && parts[2] == "") { return refused }
+    if phone && (r.settings.transport == .Some(.AmazonConnect) || (r.settings.transport.is_none() && q.header("a2a-extensions").is_some())) {
+        let bearer = q.header("authorization") ?? ""
+        if connect_key == "" || !std.crypto.ct_eq(std.bytes.of_str(bearer), std.bytes.of_str("Bearer $connect_key")) {
+            notes.push(Note.warning(if connect_key != "" { "Amazon Connect connection rejected: invalid bearer token" } else { "Amazon Connect connection rejected: AMAZON_CONNECT_A2A_API_KEY is not set" }))
+            return refused
+        }
+        return .Welcome { phone: true, generic: false }
+    }
+    if r.settings.ws_auth {
+        let token: Option<str> = if parts.len() == 3 { .Some(parts[2].clone()) } else { ws_token(q) }
+        if !(token is .Some(t) && t != "" && r.use_ws_token(state, t)) {
+            notes.push(Note.warning("WebSocket connection rejected: invalid or missing token"))
+            return refused
+        }
+    }
+    let origin = q.header("origin") ?? ""
+    if !pipecat.extensions.is_origin_allowed(origin, r.settings.allowed_origins) {
+        notes.push(Note.warning("WebSocket connection rejected: origin '$origin' not allowed"))
+        return refused
+    }
+    .Welcome { phone, generic: phone }
+}
+
+/// The methods a path takes.
+priv fn Runner.methods(r: Runner, path: str) -> Vec<str> {
+    if path == "/status" { return ["GET", "HEAD"] }
+    if path == "/start" { return ["POST"] }
+    if path == "/" { return if r.answers_calls() { ["POST"] } else { [] } }
+    if path == "/files" { return ["POST"] }
+    if path.starts_with("/files/") { return ["GET", "HEAD"] }
+    if path == "/daily" && r.serves(.Daily) { return ["GET", "HEAD"] }
+    if path == "/daily-dialin-webhook" && r.serves(.Daily) && r.settings.dialin { return ["POST"] }
+    if path == "/daily-sip-trunk-webhook" && r.serves(.Sip) { return ["POST"] }
+    // The rest of a session's paths go with WebRTC.
+    if session_path(path) is .Some(p) && p.1 == "files" { return ["POST"] }
+    []
+}
+
+/// Upstream sets a transport's own routes up whatever `-t` says.
+priv fn Runner.serves(r: Runner, t: Transport) -> bool { r.is_enabled(t) }
+
+/// Whether `POST /` tells a phone company where to connect.
+priv fn Runner.answers_calls(r: Runner) -> bool { r.settings.transport is .Some(t) && (t is .Twilio | .Telnyx | .Plivo | .Exotel) }
+
+/// The id and the rest of `/sessions/{id}/...`.
+priv fn session_path(path: str) -> Option<(str, str)> {
+    if !path.starts_with("/sessions/") { return .None }
+    let rest = path[10..].clone()
+    let slash = rest.find("/") catch { _ => return .None }
+    if slash == 0 { return .None }
+    let id = rest[0..slash].clone()
+    let tail = rest[slash + 1..].clone()
+    .Some((id, tail))
+}
+
+/// Something broke that upstream does not catch either.
+priv fn broken() -> WebReply { WebReply { status: 500, headers: [("content-type", "text/plain; charset=utf-8")], body: std.bytes.of_str("Internal Server Error") } }
+
+/// Answer a request that is not for a WebSocket.
+pub fn Runner.answer(r: Runner, state: std.sync.Mutex<RunnerState>, q: WebRequest, mut notes: Vec<Note>) -> Answer
+    needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, http.Client } {
+    if cors_preflight(q, r.settings.allowed_origins) is .Some(reply) { return .Reply { reply } }
+    let methods = r.methods(q.path)
+    if methods.is_empty() { return .Reply { reply: WebReply.refusal(404, "Not Found") } }
+    if !methods.contains(q.method) {
+        let reply = WebReply.refusal(405, "Method Not Allowed")
+        reply.headers.push(("allow", std.text.join(methods, ", ")))
+        return .Reply { reply }
+    }
+    let done = match q.path {
+        "/status" => {
+            let names: Vec<std.json.Value> = [.Str(t.clone()) for t in r.transports()]
+            return .Reply { reply: WebReply.json(200, pipecat.context.object_value([("status", .Str("ready")), ("transports", pipecat.context.list_value(names))])) }
+        },
+        "/" => return .Reply { reply: r.call_answer(q) },
+        "/files" => return .Reply { reply: r.upload(state, q, .None, mut notes) },
+        "/start" => try r.start(state, q, mut notes),
+        "/daily" => try r.daily_room(mut notes),
+        "/daily-dialin-webhook" => try r.daily_dialin(q, mut notes),
+        "/daily-sip-trunk-webhook" => try r.sip_call(q, mut notes),
+        _ => {
+            if session_path(q.path) is .Some(found) { return .Reply { reply: r.upload(state, q, .Some(found.0.clone()), mut notes) } }
+            return .Reply { reply: r.download(q.path[7..].clone(), mut notes) }
+        },
+    }
+    match move done {
+        .Ok(a) => a,
+        .Err(e) => {
+            notes.push(Note.error(e.message))
+            .Reply { reply: broken() }
+        },
+    }
+}
+
+/// Tell a phone company to connect to `/ws`. Ports `POST /`.
+priv fn Runner.call_answer(r: Runner, q: WebRequest) -> WebReply {
+    // Without --proxy upstream says `None`, which no provider can reach.
+    let host = r.settings.proxy ?? q.header("host") ?? "${r.settings.host}:${r.settings.port}"
+    let at = "wss://$host/ws"
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Response>\n"
+    let xml = match r.settings.transport {
+        .Some(.Twilio) => "$head  <Connect>\n    <Stream url=\"$at\"></Stream>\n  </Connect>\n</Response>",
+        .Some(.Telnyx) => "$head  <Connect>\n    <Stream url=\"$at\" bidirectionalMode=\"rtp\"></Stream>\n  </Connect>\n</Response>",
+        .Some(.Plivo) => "$head  <Stream bidirectional=\"true\" keepCallAlive=\"true\" contentType=\"audio/x-mulaw;rate=8000\">$at</Stream>\n</Response>",
+        _ => return WebReply.json(200, pipecat.context.object_value([
+            ("error", .Str("Exotel doesn't use POST webhooks")), ("websocket_url", .Str(at)),
+            ("note", .Str("Configure the WebSocket URL above in your Exotel App Bazaar Voicebot Applet")),
+        ])),
+    }
+    WebReply { status: 200, headers: [("content-type", "application/xml")], body: std.bytes.of_str(xml) }
+}
+
+/// A session with what the runner knows of all of them.
+pub fn Runner.new_session(r: Runner, id: str, move body: std.json.Value, move meeting: Meeting) -> Session {
+    Session { id: id.clone(), body: move body, options: r.settings.options.clone(), uploads: r.uploads.clone(), meeting: move meeting, env: r.env.clone() }
+}
+
+/// Where a client may upload files for a session.
+priv fn Runner.upload_field(r: Runner, session_id: str) -> Vec<(str, std.json.Value)> {
+    if r.uploads.is_none() { [] } else if session_id == "" { [("fileUploadUrl", .Str("/files"))] } else { [("fileUploadUrl", .Str("/sessions/$session_id/files"))] }
+}
+
+/// The session is there for the client from now until `Runner.forget`.
+priv fn remember(state: std.sync.Mutex<RunnerState>, id: str) { state.with { mut s => s.active.push(ActiveSession { id: id.clone() }) } }
+
+/// A session is over: delete what was uploaded for it.
+pub fn Runner.forget(r: Runner, state: std.sync.Mutex<RunnerState>, id: str) needs { std.sys.Fs } {
+    let gone: Vec<str> = state.with { mut s =>
+        let files: Vec<str> = []
+        for a in s.active { if a.id == id { files = a.uploads.clone() } }
+        s.active.retain { a => a.id != id }
+        files
+    }
+    if r.uploads is .Some(storage) { for url in gone { storage.delete(url) } }
+}
+
+priv fn is_active(state: std.sync.Mutex<RunnerState>, id: str) -> bool { state.with { mut s => s.active.any { a => a.id == id } } }
+
+priv fn field_or(v: std.json.Value, key: str, or: std.json.Value) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { or.clone() } }
+priv fn is_given(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(x) && pipecat.context.python_truth(x) }
+priv fn no_fields() -> std.json.Value { std.json.object().finish() }
+priv fn text_field(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+
+priv fn refused_start(text: str) -> Answer { .Reply { reply: WebReply.refusal(400, text) } }
+
+/// Ports `POST /start`.
+priv fn Runner.start(r: Runner, state: std.sync.Mutex<RunnerState>, q: WebRequest, mut notes: Vec<Note>) -> Answer
+    needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, http.Client } fails { RunnerError } {
+    let asked = no_fields()
+    if q.json() is .Some(v) { asked = v } else { notes.push(Note.error("Failed to parse request body")) }
+    if !(asked is .Object { .. }) { fail RunnerError { message: "'${pipecat.context.python_type(asked)}' object has no attribute 'get'" } }
+    let name = match asked.get_view("transport") {
+        .Some(x) if !x.is_null() => pipecat.context.python_str(x),
+        _ => if is_given(asked, "createDailyRoom") { "daily" } else if r.settings.transport is .Some(t) { t.name() } else { "webrtc" },
+    }
+    if r.settings.transport is .Some(only) && only.name() != name {
+        return refused_start("Transport '$name' is not allowed. Server is configured for '${only.name()}' only (-t ${only.name()}).")
+    }
+    let .Some(t) = Transport.from_name(name) else { return refused_start("Unknown transport '$name'.") }
+    if t == .Vonage { return refused_start("Unknown transport 'vonage'.") }
+    if !r.is_enabled(t) { return refused_start("Transport '$name' is disabled in this runner environment. Check the startup banner for enabled transports.") }
+    let body = field_or(asked, "body", no_fields())
+    let scheme = if r.settings.host != "localhost" { "wss" } else { "ws" }
+    let place = "$scheme://${r.settings.host}:${r.settings.port}"
+    let id = new_session_id()?
+    let fields: Vec<(str, std.json.Value)> = []
+    let account: Option<SipAccount> = .None
+    let meeting: Meeting = match t {
+        .Daily => {
+            fields.push(("sessionId", .Str(id.clone())))
+            if !is_given(asked, "createDailyRoom") && (std.sys.Env.var("DAILY_ROOM_URL") ?? "") == "" {
+                fields.append_move(r.upload_field(id))
+                remember(state, id)
+                return .Begin { reply: WebReply.json(200, pipecat.context.object_value(fields)), session: r.new_session(id, body, .Nowhere), account: .None }
+            }
+            let options = DailyRoomOptions { room_exp_hours: ROOM_HOURS }
+            if asked.get_view("dailyRoomProperties") is .Some(p) && pipecat.context.python_truth(p) {
+                let given = p.to_owned()
+                if given.get_view("exp").is_none() { given = pipecat.context.with_field(given, "exp", number_value("${unix_secs() + 14_400}")) }
+                if given.get_view("eject_at_room_exp").is_none() { given = pipecat.context.with_field(given, "eject_at_room_exp", .Bool(true)) }
+                match try daily_room_properties(given) {
+                    .Ok(v) => { options.room_properties = .Some(v) },
+                    .Err(e) => notes.push(Note.error("Failed to parse dailyRoomProperties: ${e.message}")),
+                }
+            }
+            if asked.get_view("dailyMeetingTokenProperties") is .Some(p) && pipecat.context.python_truth(p) {
+                match try daily_token_properties(p.to_owned()) {
+                    .Ok(v) => { options.token_properties = .Some(v) },
+                    .Err(e) => notes.push(Note.error("Failed to parse dailyMeetingTokenProperties: ${e.message}")),
+                }
+            }
+            let room = configure_daily(options, mut notes)?
+            fields.push(("dailyRoom", .Str(room.room_url.clone())))
+            fields.push(("dailyToken", .Str(room.token.clone())))
+            .Daily { room_url: room.room_url, token: room.token }
+        },
+        .LiveKit => {
+            let project = LiveKitProject.from_env()?
+            let room = filled_var("LIVEKIT_ROOM_NAME") ?? "pipecat-${random_hex(4)?}"
+            let (agent, user) = project.session_tokens(room, id, unix_secs())
+            fields = [("url", .Str(project.url.clone())), ("token", .Str(user)), ("sessionId", .Str(id.clone()))]
+            .LiveKit { url: project.url, room, token: agent }
+        },
+        .Sip => {
+            let found = try configure_sip(body, SIP_CLIENT_HOURS, mut notes)
+            let a = match move found { .Ok(a) => a, .Err(e) => return refused_start("SIP account: ${e.message}") }
+            let ready = try SipSession.of(a, mut notes)
+            let settled = match move ready {
+                .Ok(s) => s,
+                .Err(e) => {
+                    cleanup_sip(a, mut notes)
+                    return .Reply { reply: WebReply.refusal(500, e.message) }
+                },
+            }
+            // Its files stay: a phone has no way to upload any.
+            return .Begin {
+                reply: WebReply.json(200, pipecat.context.object_value([("sessionId", .Str(id.clone()))])), session: r.new_session(id, body, .Sip { account: settled }),
+                account: if a.provisioned { .Some(a) } else { .None },
+            }
+        },
+        .Moq => {
+            let .Some(m) = r.settings.moq.clone() else { fail RunnerError { message: "no MoQ settings" } }
+            let asked_for: Option<str> = if is_given(asked, "namespace") { text_field(asked, "namespace") } else { .None }
+            let space = asked_for ?? m.namespace_name ?? new_moq_namespace()?
+            m.namespace_name = .Some(space.clone())
+            let hash: Option<str> = .None
+            if m.tls_cert is .Some(path) { hash = pem_cert_hash(std.sys.Fs.read_text(path) catch { _ => "" }) }
+            fields = [("sessionId", .Str(id.clone())), ("moq", moq_client_config(m, space, hash))]
+            .Moq { settings: m }
+        },
+        .Websocket => {
+            fields = [("wsUrl", .Str("$place/ws-client")), ("sessionId", .Str(id.clone())), ("token", if r.settings.ws_auth { .Str(r.new_ws_token(TOKEN_SECS)?) } else { .Null })]
+            fields.append_move(r.upload_field(""))
+            return .Reply { reply: WebReply.json(200, pipecat.context.object_value(fields)) }
+        },
+        _ => {
+            fields = [("wsUrl", .Str("$place/ws"))]
+            if r.settings.ws_auth { fields.push(("token", .Str(r.new_ws_token(TOKEN_SECS)?))) }
+            return .Reply { reply: WebReply.json(200, pipecat.context.object_value(fields)) }
+        },
+    }
+    fields.append_move(r.upload_field(id))
+    remember(state, id)
+    .Begin { reply: WebReply.json(200, pipecat.context.object_value(fields)), session: r.new_session(id, body, move meeting), account }
+}
+
+/// Make a room, and send the browser there. Ports `GET /daily`.
+priv fn Runner.daily_room(r: Runner, mut notes: Vec<Note>) -> Answer needs { std.sys.Clock, std.sys.Random, std.sys.Env, http.Client } fails { RunnerError } {
+    let room = configure_daily(DailyRoomOptions { room_exp_hours: ROOM_HOURS }, mut notes)?
+    .Begin { reply: WebReply.redirect(room.room_url), session: r.new_session(new_session_id()?, no_fields(), .Daily { room_url: room.room_url, token: room.token }), account: .None }
+}
+
+/// Somebody dialled a number of Daily's. Ports `POST /daily-dialin-webhook`.
+priv fn Runner.daily_dialin(r: Runner, q: WebRequest, mut notes: Vec<Note>) -> Answer needs { std.sys.Clock, std.sys.Random, std.sys.Env, http.Client } fails { RunnerError } {
+    let .Some(data) = q.json() else {
+        notes.push(Note.error("Failed to parse webhook data"))
+        return .Reply { reply: WebReply.refusal(400, "Invalid JSON payload") }
+    }
+    if !(data is .Object { .. }) { fail RunnerError { message: "'${pipecat.context.python_type(data)}' object has no attribute 'get'" } }
+    if is_given(data, "test") || is_given(data, "Test") { return .Reply { reply: WebReply.json(200, pipecat.context.object_value([("status", .Str("OK"))])) } }
+    for key in ["From", "To", "callId", "callDomain"] {
+        if data.get_view(key).is_none() { return .Reply { reply: WebReply.refusal(400, "Missing required fields: From, To, callId, callDomain") } }
+    }
+    let caller = field_or(data, "From", .Null)
+    let made = try configure_daily(DailyRoomOptions { room_exp_hours: ROOM_HOURS, sip_caller_phone: if caller.is_null() { .None } else { .Some(pipecat.context.python_str(caller)) } }, mut notes)
+    let room = match move made {
+        .Ok(x) => x,
+        .Err(e) => {
+            notes.push(Note.error("Failed to create Daily room: ${e.message}"))
+            return .Reply { reply: WebReply.refusal(500, "Failed to create Daily room: ${e.message}") }
+        },
+    }
+    let rest = DailyRest.from_env()?
+    for key in ["callId", "callDomain", "To", "From"] {
+        if field_or(data, key, .Null).as_str().is_none() && !(field_or(data, key, .Null).is_null() && (key == "To" || key == "From")) {
+            fail RunnerError { message: "1 validation error for DialinSettings: $key should be a valid string" }
+        }
+    }
+    let settings = pipecat.context.object_value([
+        ("call_id", field_or(data, "callId", .Null)), ("call_domain", field_or(data, "callDomain", .Null)), ("To", field_or(data, "To", .Null)),
+        ("From", field_or(data, "From", .Null)), ("sip_headers", field_or(data, "sipHeaders", .Null)),
+    ])
+    let body = pipecat.context.object_value([("dialin_settings", settings), ("daily_api_key", .Str(rest.api_key)), ("daily_api_url", .Str(rest.api_url))])
+    let id = new_session_id()?
+    let reply = WebReply.json(200, pipecat.context.object_value([("dailyRoom", .Str(room.room_url.clone())), ("dailyToken", .Str(room.token.clone())), ("sessionId", .Str(id.clone()))]))
+    .Begin { reply, session: r.new_session(id, body, .Daily { room_url: room.room_url, token: room.token }), account: .None }
+}
+
+priv fn shown_field(v: std.json.Value, key: str) -> str { pipecat.context.python_str(field_or(v, key, .Null)) }
+
+/// A call waits at Daily's registrar for the bot to register. Ports `POST /daily-sip-trunk-webhook`.
+priv fn Runner.sip_call(r: Runner, q: WebRequest, mut notes: Vec<Note>) -> Answer needs { std.sys.Random, std.sys.Env, http.Client } fails { RunnerError } {
+    let data = q.json() ?? {
+        notes.push(Note.error("Failed to parse SIP-trunk notification"))
+        .Null
+    }
+    if !(data is .Object { .. }) { return .Reply { reply: WebReply.refusal(400, "Invalid JSON payload") } }
+    if text_field(data, "event") == .Some("sip_trunk.test") { return .Reply { reply: WebReply.json(200, pipecat.context.object_value([("status", .Str("OK"))])) } }
+    let client = field_or(data, "sip_client", .Null)
+    let call = field_or(data, "call", .Null)
+    if !(is_given(client, "username") && is_given(client, "password") && is_given(client, "domain") && is_given(call, "sipCallIdHeader")) {
+        return .Reply { reply: WebReply.refusal(400, "Missing required fields: sip_client.username, sip_client.password, sip_client.domain, call.sipCallIdHeader") }
+    }
+    let id = pipecat.context.python_str(field_or(call, "sipCallIdHeader", .Null))
+    let duplicate = if is_given(call, "duplicate") { " (duplicate)" } else { "" }
+    let signed = if q.header("x-siptrunk-signature").is_some() { "signed" } else { "unsigned" }
+    notes.push(Note.info("SIP-trunk call $id from ${shown_field(call, "From")} to ${shown_field(call, "To")}$duplicate: $signed notification, registrar hint ${pipecat.context.python_str(field_or(client, "preferred_registrar_ip", .Null))}"))
+    let account = configure_sip(data, SIP_CLIENT_HOURS, mut notes)?
+    let ready = try SipSession.of(account, mut notes)
+    let settled = match move ready { .Ok(s) => s, .Err(e) => return .Reply { reply: WebReply.refusal(500, e.message) } }
+    .Begin { reply: WebReply.json(200, pipecat.context.object_value([("status", .Str("OK")), ("sessionId", .Str(id.clone()))])), session: r.new_session(id, data, .Sip { account: settled }), account: .None }
+}
+
+/// Ports `POST /files` and `POST /sessions/{id}/files`.
+priv fn Runner.upload(r: Runner, state: std.sync.Mutex<RunnerState>, q: WebRequest, session_id: Option<str>, mut notes: Vec<Note>) -> WebReply needs { std.sys.Fs, std.sys.Random } {
+    let .Some(file) = form_file(q.header("content-type") ?? "", q.body, "file") else {
+        let missing = pipecat.context.object_value([
+            ("type", .Str("missing")), ("loc", pipecat.context.list_value([.Str("body"), .Str("file")])), ("msg", .Str("Field required")), ("input", .Null),
+        ])
+        return WebReply.json(422, pipecat.context.object_value([("detail", pipecat.context.list_value([missing]))]))
+    }
+    if session_id is .Some(id) && !is_active(state, id) { return WebReply.refusal(404, "Invalid or not-yet-ready session_id") }
+    let .Some(storage) = r.uploads else {
+        return WebReply.refusal(503, "File upload is disabled: start the runner with -u/--uploads-folder to set the uploads directory.")
+    }
+    if file.contents.len() > MAX_UPLOAD_BYTES { return WebReply.refusal(413, "File exceeds $MAX_UPLOAD_BYTES byte limit") }
+    let url = storage.save(file.contents) catch { _ => {
+        notes.push(Note.error("Failed to save upload"))
+        return WebReply.refusal(500, "Failed to save file")
+    } }
+    if session_id is .Some(id) { state.with { mut s => for a in mut s.active { if a.id == id { a.uploads.push(url.clone()) } } } }
+    let name = last_part(file.filename)
+    let format = media_type(name) ?? file.content_type ?? "application/octet-stream"
+    WebReply.json(200, pipecat.context.object_value([
+        ("name", .Str(name)), ("source", pipecat.context.object_value([("type", .Str("url")), ("url", .Str(url))])), ("format", .Str(format)),
+    ]))
+}
+
+/// The last part of a path, as Python's `Path(..).name`.
+priv fn last_part(path: str) -> str {
+    let name = ""
+    for p in path.split("/") { if p != "" && p != "." { name = p.clone() } }
+    if name == ".." { "" } else { name }
+}
+
+/// The type of a file by its name.
+priv fn media_type(name: str) -> Option<str> {
+    let ext = std.path.extension_in(.Posix, name) catch { _ => return .None }
+    std.mime.from_extension(std.text.ascii_lower_str(ext).replace(".", ""))
+}
+
+/// Ports `GET /files/{path}`.
+priv fn Runner.download(r: Runner, path: str, mut notes: Vec<Note>) -> WebReply needs { std.sys.Fs } {
+    let .Some(folder) = r.settings.downloads_folder else {
+        notes.push(Note.warning("Attempting to download $path, but downloads folder not setup."))
+        return WebReply.refusal(404, "Not Found")
+    }
+    let base = resolved(folder)
+    let file = resolved(if path.starts_with("/") { path.clone() } else { "$base/$path" })
+    let inside = if base == "/" { file.starts_with("/") } else if base == "." { !file.starts_with("/") && !file.starts_with("..") } else { file == base || file.starts_with("$base/") }
+    if !inside { return WebReply.refusal(403, "Access denied") }
+    // Not a folder either.
+    let contents = std.sys.Fs.read(file) catch { _ => return WebReply.refusal(404, "Not Found") }
+    let name = last_part(file)
+    let ascii = std.bytes.of_str(name).all { c => c >= ' ' && c < 0x7f && c != '"' && c != '\\' && c != '%' }
+    let kind = media_type(name) ?? "text/plain"
+    let shown = if ascii { "attachment; filename=\"$name\"" } else {
+        let quoted = ""
+        std.url.encode_component(mut quoted, name)
+        "attachment; filename*=utf-8''$quoted"
+    }
+    WebReply { status: 200, headers: [("content-type", if kind.starts_with("text/") { "$kind; charset=utf-8" } else { kind }), ("content-disposition", shown)], body: contents }
+}
+
+/// A path without `.`, `..` or symbolic links. Parts that do not exist stay. Ports `Path.resolve`, but a relative path
+/// stays relative.
+priv fn resolved(path: str) -> str needs { std.sys.Fs } {
+    let todo = path.split("/")
+    todo.reverse()
+    let out: Vec<str> = []
+    let absolute = path.starts_with("/")
+    let links: u64 = 0
+    while !todo.is_empty() {
+        let part = todo.pop() catch { _ => break }
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if !out.is_empty() && out[out.len() - 1] != ".." { out.truncate(out.len() - 1) } else if !absolute { out.push(part) }
+            continue
+        }
+        out.push(part)
+        let link = std.sys.Fs.read_link(joined(out, absolute)) catch { _ => continue }
+        if links >= 40 { continue }
+        links += 1
+        out.truncate(out.len() - 1)
+        if link.starts_with("/") {
+            out.clear()
+            absolute = true
+        }
+        let more = link.split("/")
+        more.reverse()
+        todo.append_move(more)
+    }
+    joined(out, absolute)
+}
+
+priv fn joined(parts: Vec<str>, absolute: bool) -> str {
+    let text = std.text.join(parts, "/")
+    if absolute { "/$text" } else if text == "" { "." } else { text }
+}
