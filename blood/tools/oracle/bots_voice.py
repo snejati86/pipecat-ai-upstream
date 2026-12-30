@@ -4,7 +4,7 @@ A line of the caller's or the bot's is a buzz like a voice's, with syllables, pl
 line it is. Fake providers and the fake caller recognize lines by that tone, after whatever codecs and resamplers the
 audio has been through. So what was said is read from the sound, not from a side channel.
 """
-import array, math, zlib
+import array, functools, math, zlib
 
 LOW, STEP, SLOTS = 1000, 50, 40
 # What a caller can say, by slot.
@@ -39,17 +39,32 @@ def slot_of(text):
     return zlib.crc32(text.strip().encode()) % SLOTS
 
 
-def speak(slot, ms, rate, pitch=140):
-    """`ms` of speech in 16-bit mono."""
-    out = array.array("h")
+@functools.cache
+def second_of(slot, rate, pitch):
+    """A second of speech. All its frequencies are whole, so that the next one is the same."""
     tone = 2 * math.pi * (LOW + STEP * slot) / rate
     base = 2 * math.pi * pitch / rate
-    n = rate * ms // 1000
-    for i in range(n):
+    out = array.array("h")
+    for i in range(rate):
         syllable = 0.45 + 0.55 * abs(math.sin(math.pi * 4 * i / rate))
-        edge = min(1.0, i / (rate * 0.01), (n - i) / (rate * 0.01))
         voice = sum(math.sin(base * k * i) / k for k in range(1, 6))
-        out.append(int(edge * syllable * (6000 * voice + 9000 * math.sin(tone * i))))
+        out.append(int(syllable * (6000 * voice + 9000 * math.sin(tone * i))))
+    return out
+
+
+@functools.lru_cache(64)
+def speak(slot, ms, rate, pitch=140):
+    """`ms` of speech in 16-bit mono, faded in and out. Making it takes time that a conversation has not got, so what was made is kept."""
+    n = rate * ms // 1000
+    second = second_of(slot, rate, pitch)
+    out = second * (n // rate) + second[: n % rate]
+    for i in range(min(n, rate // 100 + 1)):
+        edge = i / (rate * 0.01)
+        if edge < 1:
+            out[i] = int(out[i] * edge)
+        # The last sample is one step from silence.
+        if edge < 1 and i:
+            out[n - i] = int(out[n - i] * edge)
     return out.tobytes()
 
 

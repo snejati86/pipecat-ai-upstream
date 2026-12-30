@@ -56,8 +56,6 @@ Recorded behaviour, in `testdata/live/`:
 
 ## Differences
 
-- When a connection cannot be accepted, as with no file descriptors left, the listener is not watched for 200 ms. asyncio
-  waits a second.
 - Audio is on by default in both directions, and there is no switch for input. Upstream's `audio_in_enabled` and
   `audio_out_enabled` default to off.
 - A client's `InputTransportMessageFrame` enters the top of the pipeline only. Upstream also pushes a sibling
@@ -72,6 +70,8 @@ Recorded behaviour, in `testdata/live/`:
 - A malformed `Sec-WebSocket-Extensions` or `Sec-WebSocket-Protocol` header is ignored, not refused.
 - IPv6 has never been run: the machines used had no IPv6.
 - `localhost` listens on 127.0.0.1 only; upstream also listens on ::1.
+- Without a file descriptor left for one more client, a server looks again after a second, as asyncio does, and serves those it
+  has meanwhile. After another fault in accepting it looks again after 200 ms; asyncio does at once.
 - `session_timeout_secs` applies to every client. Upstream starts its monitor for the first client only.
 - A client that stops reading is dropped by the keepalive ping or at `NetConfig.max_queued` unsent bytes;
   upstream times out a single write after 10 s. A server that stops reading is dropped as upstream does: when

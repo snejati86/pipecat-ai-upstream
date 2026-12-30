@@ -48,8 +48,28 @@ processor pushed in order, and the context at the end. The 48 scenarios:
 | realtime | an interruption while the model still writes; one of the goodbye |
 
 All agree. `bots_compare.py` leaves out what depends on the moment and differs between two runs of one bot too: ids, times,
-where an interruption cut a story off, ElevenLabs' keepalives, and the order of frames across processors. A scenario that differs is tried up to
-four times, because an overloaded machine makes both bots late in real time; a retry is reported on standard error.
+where an interruption cut a story off, ElevenLabs' keepalives, and the order of frames across processors. The
+conversations go on in real time, so that a machine with too much to do plays others. `bots_run.py` measures how long it kept
+the bot, the providers and the callers waiting. Only a scenario that differs when that was 300 ms and more is played again, at
+most twice; `bots_check.py` tells of each on standard error, with the differences, and of their number at the end, also when
+none was needed. One that differs on a machine that kept up fails at once. Of 96 first runs under a load of 20 one was late
+and differed.
+
+`instant_tests.blood` has the first bot in virtual time, with providers of its own: the caller speaks at any instant of a
+greeting or of the goodbye, the line drops, or a provider is lost, at 50 to 70 instants each. The bot must hear and answer
+what comes next, and end, with no processor left at work.
+
+`tools/oracle/bots_soak.py <bot>` is for long runs: good and hostile callers, and strangers, at once, against providers that
+spoil a share of what they say, fail, stall and disconnect. After each round it lets the bot rest and looks at its memory,
+descriptors, threads and processor time. Not part of the tests. 42 minutes each,
+debug builds, with 1% of the messages spoilt:
+
+| | Calls | Memory at rest after rounds 1 to 6, MB | Descriptors at rest | Processor at rest |
+|---|---|---|---|---|
+| cascade | 603 | 12.9, 13.5, 14.1, 14.4, 13.9, 13.9 | 6, as before the first call | none |
+| realtime | 620 | 11.2, 12.4, 11.6, 11.2, 12.1, 11.3 | 6, likewise | none |
+
+After 3000 short calls to the first, eight at a time, memory was where it was after 300.
 
 ## Differences that remain
 
@@ -76,6 +96,8 @@ four times, because an overloaded machine makes both bots late in real time; a r
 - A call that ended while its services were connecting left their connections open for good. `Switchboard.clear` drops them.
 - A huge count of sushi rolls from the model stopped the program, and with it all calls.
 - Functions ran without the arguments they need. They fail now, with the text of upstream's exception.
+- With more clients than file descriptors the bots kept a processor busy until some left. They look again every second now, as
+  asyncio does; `pipecat.sip` likewise.
 - A `caller_name` that is no text was ignored, and messages over 1 MiB ended the call. Uvicorn's limit is 16 MiB.
 
 ## Measured

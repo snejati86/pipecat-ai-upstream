@@ -83,6 +83,9 @@ class Caller:
     def now(self):
         return asyncio.get_running_loop().time()
 
+    def connection(self, *args):
+        return MiniWs(*args)
+
     async def open(self):
         for attempt in range(400):
             try:
@@ -93,7 +96,7 @@ class Caller:
         self.writer.write(f"GET {self.path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n".encode())
         (_, status, _), _ = await read_head(self.reader)
         assert status == "101", status
-        self.ws = MiniWs(self.reader, self.writer, True)
+        self.ws = self.connection(self.reader, self.writer, True)
         if self.kind == "twilio":
             await self.ws.send(json.dumps({"event": "connected", "protocol": "Call", "version": "1.0.0"}))
             given = {"from_number": "+15550001", "to_number": "+15550002", **({"caller_name": self.name} if self.name else {})}

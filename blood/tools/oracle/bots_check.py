@@ -4,10 +4,13 @@ usage: python3 tools/oracle/bots_check.py <bot> [<scenario> ...]
        python3 tools/oracle/bots_check.py <bot> [<scenario> ...] -- <command that starts the bot> [args]
        python3 tools/oracle/bots_check.py --record <bot> [<scenario> ...] -- <command that starts upstream's bot> [args]
 
-Without a command it builds and runs bots.<bot>.main. Two scenarios run at a time, however many
-of these scripts do. One that goes differently is given three more tries, which stderr tells. A recording is made when two runs in a row were
-the same. Without any named, all of the bot's do. Prints the differences and exits with 1 if there
-are any.
+Without a command it builds and runs bots.<bot>.main. Two scenarios run at a time, however many of these scripts do.
+Without any named, all of the bot's do. Prints the differences and exits with 1 if there are any.
+
+The conversations go on in real time, so a machine that keeps the callers, the providers or the bot waiting plays another one
+than was recorded. Only a run that went differently while that was measured (`late_ms` of bots_run.py above LATE) is done again,
+at most TRIES times in all. Standard error tells of each, with the differences, and at the end how many there were. A run that goes
+differently on a machine that kept up fails at once. A recording is made when two runs in a row were the same.
 """
 import asyncio, fcntl, json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -27,25 +30,26 @@ SCENARIOS = {
 }
 # An app's messages take much space, and are much the same in every scenario.
 TELL_MESSAGES = {"talk", "barge", "lose-elevenlabs", "typed", "odd-app-messages"}
-# The conversations go on in real time, so that a machine with too much to do gets them wrong: pauses in the bot's words
-# become ends of its answers for the caller, and the bot hears the caller late.
 SLOTS = 2
-ATTEMPTS = 4
+TRIES = 3
+LATE = 300  # Milliseconds in a fifth of a second and more: the callers' voices have gaps by then.
 PAUSE = 10  # Seconds after the first try, and as many more after each other.
 
 
 async def main(record, bot, scenarios, command):
+    again = []
     want = {} if record else json.loads((DATA / f"{bot}.json").read_text())
 
     async def one(scenario):
         """What the bot did when it did as expected, or what it did last. A recording is expected to be reproducible."""
         expected, result = want.get(scenario), None
-        for attempt in range(ATTEMPTS * 2 if record else ATTEMPTS):
+        for attempt in range(8 if record else TRIES):
             slot = await free_slot()
             try:
-                result = digest(await run(bot, scenario, command))
+                played = await run(bot, scenario, command)
             finally:
                 slot.close()
+            late, result = max(played["late_ms"].values()), digest(played)
             result.pop("strict", None)
             if scenario not in TELL_MESSAGES:
                 result["messages"] = []
@@ -53,9 +57,13 @@ async def main(record, bot, scenarios, command):
                 return result
             if record:
                 expected = result
-            elif attempt + 1 < ATTEMPTS:
-                print(f"{bot} {scenario} went differently, trying again: {', '.join(differences(expected, result))}", file=sys.stderr)
-                await asyncio.sleep(PAUSE * (attempt + 1))
+                continue
+            if late < LATE or attempt + 1 == TRIES:
+                break
+            again.append(scenario)
+            what = "\n".join(f"  {name}: {l}" for name, lines in differences(expected, result).items() for l in lines)
+            print(f"{bot} {scenario} went differently while the machine was {late} ms late, trying again:\n{what}", file=sys.stderr)
+            await asyncio.sleep(PAUSE * (attempt + 1))
         if record:
             sys.exit(f"{bot} {scenario} went differently each time")
         return result
@@ -68,6 +76,7 @@ async def main(record, bot, scenarios, command):
         lines = [f"{json.dumps(s)}: {json.dumps(r, ensure_ascii=False)}" for s, r in sorted({**known, **runs}.items())]
         path.write_text("{\n" + ",\n".join(lines) + "\n}\n")
         return 0
+    print(f"{bot}: {len(again)} of {len(runs) + len(again)} runs were done again: {', '.join(again) or 'none'}", file=sys.stderr)
     failed = 0
     for scenario, got in runs.items():
         for name, lines in differences(want[scenario], got).items():

@@ -18,13 +18,15 @@ What the user says is recognized from the sound (`bots_voice`), the model's answ
 
     GET  /log       what came in, oldest first
     POST /control   {"drop": service} cuts its connections, {"fail": service, "status": n, "times": n, "after": n} makes
-                    requests or handshakes fail, {"stall": service, "secs": s} delays an answer, and
-                    {"pace": s} sets the time a model takes for each word
+                    requests or handshakes fail, {"stall": service, "secs": s} delays an answer,
+                    {"pace": s} sets the time a model takes for each word, {"spoil": share} makes nonsense of that share of
+                    what the providers send, and {"forget": true} empties the log
 """
-import asyncio, base64, json, re, sys, time
+import asyncio, base64, json, random, re, sys, time
 from urllib.parse import parse_qsl, urlsplit
 
 from bots_voice import LINES, loud, recognize_line, slot_of, speak
+from bots_spoil import spoil, spoil_bytes
 from live_peer import TEXT, Closed, MiniWs, accept_key, read_head
 
 LOG = []
@@ -34,6 +36,7 @@ STALLS = {}
 HITS = {}
 CONNECTIONS = 0
 PACE = [0.004]
+SPOIL = [0.0]
 
 STORY = (
     "Once upon a time there was a lighthouse on a very small island. "
@@ -517,13 +520,16 @@ async def realtime(ws, conn, query):
             await tell("response.output_item.added", **place, item=item)
             await add(item, done=False)
             await tell("response.content_part.added", **part, part={"type": "audio", "transcript": ""})
+            due = time.monotonic()
             for sentence in re.findall(r"[^.?!]+[.?!]\s*", text):
                 for p in pieces(sentence):
                     await tell("response.output_audio_transcript.delta", **part, delta=p)
                 audio = speak(slot_of(sentence), speech_ms(sentence), rate, 180)
                 for i in range(0, len(audio), 9600):
                     await tell("response.output_audio.delta", **part, delta=base64.b64encode(audio[i : i + 9600]).decode())
-                    await asyncio.sleep(0.02)
+                    # By the clock, so that a story is told before it is interrupted on a slow machine too.
+                    due += 0.02
+                    await asyncio.sleep(max(0, due - time.monotonic()))
             item = {**item, "status": "completed", "content": [{"type": "output_audio", "transcript": text}]}
             items[iid] = item
             await tell("response.output_audio.done", **part)
@@ -624,6 +630,16 @@ async def realtime(ws, conn, query):
 
 # ---- the server ----
 
+
+class SpoiltWs(MiniWs):
+    """A connection of a provider that sends nonsense when told to."""
+
+    def frame(self, op, data, fin=True):
+        if SPOIL[0] and op == TEXT and random.random() < SPOIL[0]:
+            op, data = spoil(random, op, data)
+        return super().frame(op, data, fin)
+
+
 SOCKET_ROUTES = {"/deepgram/v1/listen": ("deepgram", deepgram), "/openai/v1/realtime": ("realtime", realtime), "/cartesia/tts/websocket": ("cartesia", cartesia)}
 KEPT_HEADERS = ("authorization", "x-api-key", "xi-api-key", "cartesia-version", "anthropic-version", "anthropic-beta", "content-type", "accept", "openai-beta")
 
@@ -639,6 +655,8 @@ async def serve_client(reader, writer):
     started = [False]
 
     async def chunked(data):
+        if data and SPOIL[0] and random.random() < SPOIL[0]:
+            data = spoil_bytes(random, data)
         if not started[0]:
             started[0] = True
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -663,7 +681,7 @@ async def serve_client(reader, writer):
                 if status:
                     return reply(status, b'{"error":"refused"}')
                 writer.write(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(headers['sec-websocket-key'])}\r\n\r\n".encode())
-                ws = MiniWs(reader, writer, False)
+                ws = SpoiltWs(reader, writer, False)
                 SOCKETS.setdefault(service, {})[conn] = writer
                 try:
                     await handler(ws, conn, dict(query))
@@ -687,6 +705,11 @@ async def serve_client(reader, writer):
                     STALLS[c["stall"]] = c["secs"]
                 if "pace" in c:
                     PACE[0] = c["pace"]
+                if "spoil" in c:
+                    SPOIL[0] = c["spoil"]
+                if "forget" in c:
+                    LOG.clear()
+                    HITS.clear()
                 reply(200, b"{}")
             elif url.path == "/openai/v1/chat/completions":
                 note("openai", conn, "request", path=url.path, headers=kept, body=json.loads(body))

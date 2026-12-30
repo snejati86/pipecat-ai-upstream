@@ -1,0 +1,269 @@
+/// The cascade bot in virtual time, with providers made up here: what a caller can do at any instant of a conversation
+/// must leave a bot that still hears, answers and ends.
+namespace pipecat.bots
+
+priv const TICK: u64 = 20_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+/// Something the world has to say to the bot, once its time has come.
+priv struct Due { at: u64, node: u64, event: pipecat.IoEvent }
+
+/// What the caller and the providers know.
+priv struct World {
+    due: Vec<Due> = [],
+    phone: (u64, u64),
+    deepgram: (u64, u64),
+    cartesia: (u64, u64),
+    model: (u64, u64),
+    /// Milliseconds of speech Deepgram has heard since it last said what they were.
+    heard_ms: u64 = 0,
+    /// How many utterances it has told of.
+    told: u64 = 0,
+    interim: bool = false,
+    /// Requests to the model.
+    asked: u64 = 0,
+    /// Media messages to the caller, and when the last came.
+    media: u64 = 0,
+    media_at: u64 = 0,
+    /// Connections that are no more.
+    gone: Vec<(u64, u64)> = [],
+    /// Something was lost, and which.
+    lost: Option<(u64, u64)> = .None,
+    /// The voice's contexts, and how many words each has had.
+    voiced: Vec<(str, u64)> = [],
+}
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(x) { x.to_owned() } else { .Null } }
+
+priv const SAID: [str; 2] = ["First words.", "Second words."]
+
+priv fn World.say(mut w: World, at: u64, node: u64, move event: pipecat.IoEvent) { w.due.push(Due { at, node, event: move event }) }
+
+/// Forget what an operation was still going to bring.
+priv fn World.drop_op(mut w: World, node: u64, op: u64) { w.due.retain { d => d.node != node || d.event.op() != op } }
+
+priv fn transcript(text: str, is_final: bool, finalize: bool) -> str {
+    "{\"type\":\"Results\",\"channel_index\":[0,1],\"duration\":0.5,\"start\":0.0,\"is_final\":$is_final,\"speech_final\":$is_final,\"channel\":{\"alternatives\":[{\"transcript\":\"$text\",\"confidence\":0.9,\"words\":[]}]},\"metadata\":{\"request_id\":\"r\",\"model_info\":{\"name\":\"m\",\"version\":\"1\",\"arch\":\"a\"},\"model_uuid\":\"0\"},\"from_finalize\":$finalize}"
+}
+
+priv fn model_line(content: str, ending: str) -> Vec<u8> {
+    std.bytes.of_str("data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$content\"},\"finish_reason\":$ending}]}\n\n")
+}
+
+/// Do what the bot asks for.
+priv fn World.take(mut w: World, move io: pipecat.IoRequest, now: u64) {
+    let pipecat.IoRequest { node, command } = move io
+    match command {
+        .WsConnect { op, url, .. } => {
+            if url.starts_with("accepted://") { w.phone = (node, op) } else if url.contains("deepgram") {
+                w.deepgram = (node, op)
+                w.heard_ms = 0
+            } else { w.cartesia = (node, op) }
+            w.say(now + TICK, node, .WsOpen { op })
+        },
+        .WsSendBinary { op, data } => if (node, op) == w.deepgram {
+            let loud = false
+            for i in 0..data.len() / 2 { loud = loud || pipecat.audio.sample_at(data, i).to_i64() > 2000 }
+            if loud { w.heard_ms += data.len() / 32 }
+            if w.heard_ms >= 400 && !w.interim {
+                w.interim = true
+                w.say(now + 2 * TICK, node, .WsText { op, text: transcript("Some", false, false) })
+            }
+        },
+        .WsSendText { op, text } => {
+            if (node, op) == w.phone {
+                if text.contains("\"media\"") {
+                    w.media += 1
+                    w.media_at = now
+                }
+            } else if (node, op) == w.deepgram {
+                if text.contains("Finalize") {
+                    let words = if w.heard_ms > 100 && w.told < 2 { SAID[w.told].clone() } else { "" }
+                    if words != "" { w.told += 1 }
+                    w.heard_ms = 0
+                    w.interim = false
+                    w.say(now + 3 * TICK, node, .WsText { op, text: transcript(words, true, true) })
+                }
+            } else {
+                let m = std.json.Value.parse(text) catch { _ => return }
+                let id = field(m, "context_id").as_str() ?? return
+                let head = "\"context_id\":\"$id\",\"status_code\":206,\"done\":false"
+                if field(m, "cancel").as_bool() == .Some(true) {
+                    w.due.retain { d => !(d.event is .WsText { text: t, .. } && t.contains(id)) }
+                    return
+                }
+                let said = field(m, "transcript").as_str() ?? ""
+                if said.trim() != "" {
+                    // 200 ms of sound for each word, which come five times as fast.
+                    let words = said.trim().split(" ")
+                    let rate = field(field(m, "output_format"), "sample_rate").as_u64() ?? 8000
+                    let sound = std.enc.base64_str(Vec.filled(rate / 5 * 2, 40u8).view_of(), .Standard)
+                    for i in 0..words.len() { w.say(now + (3 + 2 * i) * TICK, node, .WsText { op, text: "{\"type\":\"chunk\",$head,\"data\":\"$sound\",\"step_time\":1.0}" }) }
+                    let before: u64 = 0
+                    for v in w.voiced { if v.0 == id { before += v.1 } }
+                    w.voiced.push((id.clone(), words.len()))
+                    let quoted = std.text.join(["\"$x\"" for x in words], ",")
+                    let starts = std.text.join(["${(before + i) / 5}.${(before + i) % 5 * 2}" for i in 0..words.len()], ",")
+                    w.say(now + 3 * TICK, node, .WsText { op, text: "{\"type\":\"timestamps\",$head,\"word_timestamps\":{\"words\":[$quoted],\"start\":[$starts],\"end\":[$starts]}}" })
+                }
+                if field(m, "continue").as_bool() == .Some(false) {
+                    w.say(now + 40 * TICK, node, .WsText { op, text: "{\"type\":\"done\",\"context_id\":\"$id\",\"status_code\":200,\"done\":true}" })
+                }
+            }
+        },
+        .Http { op, .. } => {
+            w.asked += 1
+            w.model = (node, op)
+            w.say(now + 5 * TICK, node, .HttpHead { op, status: 200, headers: [pipecat.Header { name: "content-type", value: "text/event-stream" }] })
+            let at = now + 5 * TICK
+            for part in ["This is answer", " number ${w.asked}. ", "It has a second", " sentence too."] {
+                at += 2 * TICK
+                w.say(at, node, .HttpChunk { op, data: model_line(part, "null") })
+            }
+            w.say(at + TICK, node, .HttpChunk { op, data: model_line("", "\"stop\"") })
+            w.say(at + TICK, node, .HttpChunk { op, data: std.bytes.of_str("data: [DONE]\n\n") })
+            w.say(at + TICK, node, .HttpDone { op })
+        },
+        .Close { op } | .Abort { op } => {
+            w.drop_op(node, op)
+            for c in [w.phone, w.deepgram, w.cartesia, w.model] { if c == (node, op) { w.gone.push(c) } }
+        },
+        _ => {},
+    }
+}
+
+/// 20 ms of the caller, speaking or not, as Twilio sends it.
+priv fn phone_media(speaks: bool) -> str {
+    let sound: Vec<u8> = [if !speaks { 255u8 } else if i / 8 % 2 == 0 { 144u8 } else { 16u8 } for i in 0..160]
+    "{\"event\":\"media\",\"streamSid\":\"S\",\"media\":{\"payload\":\"${std.enc.base64_str(sound.view_of(), .Standard)}\"}}"
+}
+
+/// What goes wrong besides, at some instant.
+@derive(Copy, Eq, Show) priv enum Trouble {
+    Nothing,
+    /// The caller speaks into the goodbye, this long after it began.
+    TalkedOver,
+    LineDrops,
+    EarsLost,
+    VoiceLost,
+    ModelLost,
+}
+
+/// End a connection as when it is lost.
+priv fn World.lose(mut w: World, link: (u64, u64), at: u64) {
+    let (node, op) = link
+    if op == 0 || w.gone.contains((node, op)) { return }
+    w.drop_op(node, op)
+    w.gone.push((node, op))
+    w.lost = .Some(link)
+    w.say(at, node, if (node, op) == w.model { .Failed { op, message: "lost", why: .Dropped } } else { .WsClosed { op, code: 1006, reason: "" } })
+}
+
+/// A conversation in which the caller speaks at `at_ms`, and once more five seconds later. After that the bot says goodbye and
+/// ends the call. What is wrong with it, and what the bot said to the end first.
+priv fn converse(at_ms: u64, trouble: Trouble, trouble_ms: u64) -> (Vec<str>, str, bool) fails { BotError } {
+    let placed = pipecat.transports.Call { provider: .Twilio, data: pipecat.transports.CallData { stream_id: .Some("S"), call_id: .Some("C") } }
+    let call = cascade_bot(pipecat.live.Visitor { client: 1, call: move placed, headers: [] }, BotConfig { twilio_account_sid: "AC", twilio_auth_token: "t" })?
+    let w = World { phone: (0, 0), deepgram: (0, 0), cartesia: (0, 0), model: (0, 0) }
+    let start = 1_000 * SECOND
+    call.runner.set_time(start, 1_700_000_000_000)
+    call.runner.run()
+    let again = at_ms + 5_000
+    let bye = again + 6_000
+    let over = if trouble == .TalkedOver { bye + trouble_ms } else { bye + 1_000_000 }
+    let wrong: Vec<str> = []
+    let t: u64 = 0
+    while t < bye + 30_000 && !(call.runner.has_finished() && !call.runner.is_draining()) {
+        let speaks = t >= at_ms && t < at_ms + 800 || t >= again && t < again + 800 || t >= over && t < over + 800
+        if w.phone.1 != 0 && !w.gone.contains(w.phone) { w.say(call.runner.now(), w.phone.0, .WsText { op: w.phone.1, text: phone_media(speaks) }) }
+        if t == trouble_ms / 20 * 20 {
+            let now = call.runner.now()
+            match trouble {
+                .Nothing | .TalkedOver => {},
+                .LineDrops => w.lose(w.phone, now),
+                .EarsLost => w.lose(w.deepgram, now),
+                .VoiceLost => w.lose(w.cartesia, now),
+                .ModelLost => w.lose(w.model, now),
+            }
+        }
+        if t == bye && trouble != .LineDrops {
+            if w.media_at < start + (again + 800) * 1_000_000 { wrong.push("the second utterance got no spoken answer") }
+            follow(mut call.runner, .Farewell)
+        }
+        // Everything that happens within these 20 ms, in the order of its time.
+        let end = call.runner.now() + TICK
+        let rounds: u64 = 0
+        while true {
+            rounds += 1
+            if rounds > 1_000 {
+                wrong.push("time stands still at $t ms")
+                return (wrong, "", false)
+            }
+            attend_cascade(mut call.runner, mut call.notes)
+            for io in move call.runner.take_io() { w.take(move io, call.runner.now()) }
+            let first: Option<u64> = .None
+            for i in 0..w.due.len() { if w.due[i].at <= end && (first is .None || first is .Some(f) && w.due[i].at < w.due[f].at) { first = .Some(i) } }
+            let .Some(i) = first else { break }
+            let Due { at, node, event } = move (w.due.remove(i) catch { std.NotFound {} => break })
+            if at > call.runner.now() { call.runner.advance(at - call.runner.now()) }
+            call.runner.deliver(node, move event)
+        }
+        if end > call.runner.now() { call.runner.advance(end - call.runner.now()) }
+        t += 20
+    }
+    if !call.runner.has_finished() { wrong.push("the call does not end") }
+    if call.runner.is_draining() { wrong.push("a processor is not done") }
+    if w.lost is .Some(link) && trouble is .EarsLost | .VoiceLost && (link == w.deepgram || link == w.cartesia) { wrong.push("the provider was not connected again") }
+    let context = voice_context(call.runner.stage())
+    let users = std.text.join([field(m, "content").as_str() ?? "" for m in context.messages if pipecat.context.field_is(m, "role", "user")], " ")
+    for words in SAID {
+        let times = users.split(words).len() - 1
+        // Words may be lost with the connection that was to bring them.
+        if times > 1 || times == 0 && trouble is .Nothing | .TalkedOver | .VoiceLost | .ModelLost { wrong.push("\"$words\" is in the context $times times: $users") }
+    }
+    let answers = [field(m, "content").as_str() ?? "" for m in context.messages if pipecat.context.field_is(m, "role", "assistant")]
+    if trouble is .Nothing | .EarsLost | .VoiceLost | .ModelLost && !(!answers.is_empty() && answers[answers.len() - 1] == FAREWELL) { wrong.push("the last words are not the goodbye: ${std.text.join(answers, "|")}") }
+    (wrong, if answers.is_empty() { "" } else { answers[0].clone() }, w.lost.is_some())
+}
+
+/// Greeted by 2.4 seconds, the caller speaks at 1.2 when something else is what goes wrong.
+priv fn faults_of(trouble: Trouble, first: u64, last: u64, step: u64) -> str fails { BotError } {
+    let wrong: Vec<str> = []
+    let hits: u64 = 0
+    let t = first
+    while t < last {
+        let (faults, _, lost) = converse(1_200, trouble, t)?
+        for f in faults { wrong.push("$trouble at $t ms: $f") }
+        if lost { hits += 1 }
+        t += step
+    }
+    if trouble != .TalkedOver && hits < 10 { wrong.push("$trouble: only $hits times was there something to lose") }
+    std.text.join(wrong, "\n")
+}
+
+@tag("slow") @timeout(secs: 600) test "a caller may speak at any instant, and is heard and answered after it" {
+    let wrong: Vec<str> = []
+    let greetings: Vec<str> = []
+    // From before the greeting to after its end.
+    for i in 0..70 {
+        let at = 100 + i * 40
+        let (faults, greeting, _) = converse(at, .Nothing, 0)?
+        for f in faults { wrong.push("at $at ms: $f") }
+        if !greetings.contains(greeting) { greetings.push(greeting) }
+    }
+    std.test.assert_eq_str("faults", std.text.join(wrong, "\n"), "")
+    // It was cut off after each of its words.
+    assert greetings.len() >= 9
+}
+
+@tag("slow") @timeout(secs: 600) test "a bot that is ending ends, whenever the caller speaks into its goodbye" {
+    std.test.assert_eq_str("faults", faults_of(.TalkedOver, 0, 3_000, 60)?, "")
+}
+
+@tag("slow") @timeout(secs: 600) test "a call whose line drops at any instant is over" {
+    std.test.assert_eq_str("faults", faults_of(.LineDrops, 20, 5_000, 100)?, "")
+}
+
+@tag("slow") @timeout(secs: 600) test "a provider that is lost at any instant of a turn is back for the next" {
+    for trouble in [Trouble.EarsLost, .VoiceLost, .ModelLost] { std.test.assert_eq_str("faults", faults_of(trouble, 20, 5_000, 100)?, "") }
+}
