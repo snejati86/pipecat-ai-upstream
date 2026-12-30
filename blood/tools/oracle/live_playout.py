@@ -2,12 +2,13 @@
 """Record when upstream's WebSocket output transport writes each frame.
 
 usage: PYTHONPATH=<upstream checkout> <upstream python> tools/oracle/live_playout.py > testdata/live/playout.json
+       ... tools/oracle/live_playout.py fuzz > testdata/live/playout_fuzz.json
 
 Runs the real transport on an event loop whose clock jumps straight to the next timer, so times are
 exact. A script is a list of [time in ms, frame, arguments]; its record is a list of
 [time in ms, frame class, audio length, sum of audio bytes].
 """
-import asyncio, json, sys, time
+import asyncio, json, random, sys, time
 from unittest.mock import MagicMock
 
 NOW = [0.0]
@@ -70,6 +71,22 @@ SCRIPTS = {
     "no client": [["disconnect"], [0, "tts", 12800, 5], [10, "stopped"], [500, "end"]],
     "no pacing": [["skip_pacing"], [0, "tts", 12800, 5], [10, "stopped"], [500, "end"]],
 }
+
+
+def random_script(r):
+    """Up to eight random steps. Step i is i ms past a multiple of 10, so no two events coincide."""
+    out, at = [["disconnect"]] if r.random() < 0.1 else [["skip_pacing"]] if r.random() < 0.1 else [], 0
+    for i in range(1, r.randint(3, 8)):
+        at += 10 * r.choice([1, 2, 5, 10, 30, 60, 320])
+        mark = "!" if r.random() < 0.25 else ""
+        kind = r.choice(["plain", "tts", "tts", "tts", "speech", "speech", "text", "stopped", "stopped", "timed", "interrupt"])
+        step = [at + i, kind if kind in ("interrupt", "stopped") else kind + mark]
+        if kind in ("plain", "tts", "speech"):
+            step += [2 * r.choice([0, 1, 100, 640, 700, 1280, 3000, 9000]), r.choice([0, 0, 5]) if kind == "speech" else r.randint(1, 9)]
+        elif kind == "timed":
+            step.append(max(0, at + 10 * r.choice([-5, 1, 4, 20, 100])) + 9)
+        out.append(step)
+    return out + [[at + 10 * r.choice([1, 10, 400]) + 8, "end"]]
 
 
 class Recorder(FrameSerializer):
@@ -159,10 +176,16 @@ async def play(script):
 
 def main():
     out = []
-    for name, script in SCRIPTS.items():
+    fuzz = sys.argv[1:] == ["fuzz"]
+    r = random.Random(6)
+    scripts = {f"random {i}": random_script(r) for i in range(200)} if fuzz else SCRIPTS
+    for name, script in scripts.items():
         loop = VirtualLoop()
         out.append({"name": name, "script": script, "log": loop.run_until_complete(play(script))})
         loop.close()
+    if fuzz:
+        print('{"cases": [' + ",\n".join(json.dumps(c) for c in out) + "]}")
+        return
     wavs = [{"pcm": len(b), "rate": r, "channels": c, "wav": pcm_to_wav(b, r, c).hex()}
             for b, r, c in [(bytes(range(10)), 16000, 1), (bytes(range(10)), 24000, 2), (bytes(range(7)), 8000, 1), (b"", 8000, 1)]]
     print(json.dumps({"cases": out, "wavs": wavs}))

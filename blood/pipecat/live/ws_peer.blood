@@ -2,9 +2,9 @@
 /// `websockets.asyncio.server` does for upstream's `transports/websocket/server.py`.
 namespace pipecat.live
 
-/// Longest accepted handshake request, as in `websockets`: a request line and 128 headers of 8 KiB is
-/// far more than any client sends, so this bounds the whole head instead.
-priv const MAX_REQUEST_HEAD: u64 = 65_536
+/// Longest line of a handshake request, its line end included, and the most headers, as in `websockets`.
+priv const MAX_LINE: u64 = 8192
+priv const MAX_HEADERS: u64 = 128
 
 /// A complete WebSocket message.
 @derive(Eq, Show) pub enum WsMessage { Text { text: str }, Binary { data: Vec<u8> } }
@@ -20,8 +20,13 @@ priv const MAX_REQUEST_HEAD: u64 = 65_536
 
 @derive(Copy, Eq, Show) pub enum PeerPhase { Handshaking, Open, Closing, Closed }
 
+/// A handshake request whose line has been read.
+priv struct Opening { method: str, protocol: str, headers: Vec<pipecat.Header> = [] }
+
 pub struct WsPeer {
     priv phase: PeerPhase = .Handshaking,
+    /// The opening request so far.
+    priv request: Option<Opening> = .None,
     priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Bytes for the client.
     pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -61,17 +66,13 @@ pub fn WsPeer.receive(mut p: WsPeer, data: [u8], mut events: Vec<PeerEvent>) {
     if p.phase is .Handshaking && !p.handshake(mut events) { return }
     let at: u64 = 0
     while p.phase is .Open | .Closing {
-        let decoded = http.ws_decode_frame(p.rx.view_of()[at..], p.max_message)
-        match move decoded {
-            .Incomplete => break,
-            .TooLarge { len, max } => p.fail_with(1009, "frame with $len bytes exceeds limit of $max bytes", mut events),
-            .Malformed => {
-                let (code, why) = malformed_reason(p.rx.view_of()[at..])
-                p.fail_with(code, why, mut events)
-            },
-            .Frame { frame, consumed } => {
-                at += consumed
-                p.accept_frame(move frame, mut events)
+        // What a fragmented message has used of the limit is gone for every frame in it, pings included.
+        match move read_frame(p.rx.view_of()[at..], p.max_message - p.part.len()) {
+            .Partial => break,
+            .Bad { code, why } => p.fail_with(code, why, mut events),
+            .Whole { fin, opcode, payload, used } => {
+                at += used
+                p.accept_frame(fin, opcode, move payload, mut events)
             },
         }
     }
@@ -120,39 +121,57 @@ priv fn WsPeer.fail_with(mut p: WsPeer, code: u64, why: str, mut events: Vec<Pee
     events.push(.Closed { code: 1006, reason: why.clone() })
 }
 
-/// Tell bad UTF-8 (1007) from a bad frame (1002): the frame decoder reports both alike.
-priv fn malformed_reason(rx: [u8]) -> (u64, str) {
-    let op = rx[0] & 0x0f
-    if (rx[0] & 0x70) != 0 { return (1002, "reserved bits must be 0") }
-    if op > 0x0a || (op >= 0x03 && op <= 0x07) { return (1002, "invalid opcode") }
-    let len7 = rx[1] & 0x7f
-    if op >= 0x08 && (rx[0] & 0x80) == 0 { return (1002, "fragmented control frame") }
-    if op >= 0x08 && len7 > 125 { return (1002, "control frame too long") }
-    if op == 0x08 {
-        if len7 < 2 { return (1002, "close frame too short") }
-        let code = (rx[6] ^ rx[2]).to_u16() << 8 | (rx[7] ^ rx[3]).to_u16()
-        if !http.WsClose.is_valid_send_code(code) { return (1002, "invalid close code") }
-        return (1007, "invalid UTF-8")
+/// What the front of the received bytes holds.
+priv enum Read { Partial, Whole { fin: bool, opcode: u8, payload: Vec<u8>, used: u64 }, Bad { code: u64, why: str } }
+
+/// Read one frame. `websockets`' `Frame.parse`, making its checks in the same order and as early:
+/// a client that masks nothing is told so before its payload arrives.
+priv fn read_frame(rx: [u8], max: u64) -> Read {
+    if rx.len() < 2 { return .Partial }
+    let (fin, opcode, len7) = ((rx[0] & 0x80) != 0, rx[0] & 0x0f, rx[1] & 0x7f)
+    if opcode > 0x0a || (opcode >= 0x03 && opcode <= 0x07) { return .Bad { code: 1002, why: "invalid opcode" } }
+    if (rx[1] & 0x80) == 0 { return .Bad { code: 1002, why: "incorrect masking" } }
+    let at: u64 = if len7 == 126 { 4 } else if len7 == 127 { 10 } else { 2 }
+    if rx.len() < at { return .Partial }
+    let size = if len7 == 126 {
+        rx[2].to_u64() << 8 | rx[3].to_u64()
+    } else if len7 == 127 {
+        std.bytes.load_u64_be(rx, 2)
+    } else {
+        len7.to_u64()
     }
-    // The decoder insists on the shortest length encoding, as RFC 6455 section 5.2 does.
-    if len7 == 126 && rx[2] == 0 && rx[3] < 126 { return (1002, "invalid length encoding") }
-    if len7 == 127 && std.bytes.load_u64_be(rx, 2) <= 0xffff { return (1002, "invalid length encoding") }
-    if len7 == 127 && rx[2] >= 0x80 { return (1002, "invalid length encoding") }
-    (1007, "invalid UTF-8")
+    if size > max { return .Bad { code: 1009, why: "frame with $size bytes exceeds limit of $max bytes" } }
+    if rx.len() < at + 4 || rx.len() - at - 4 < size { return .Partial }
+    if (rx[0] & 0x70) != 0 { return .Bad { code: 1002, why: "reserved bits must be 0" } }
+    if opcode >= 0x08 && size > 125 { return .Bad { code: 1002, why: "control frame too long" } }
+    if opcode >= 0x08 && !fin { return .Bad { code: 1002, why: "fragmented control frame" } }
+    let body = at + 4
+    let payload: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { payload.push(rx[body + i] ^ rx[at + i % 4]) }
+    .Whole { fin, opcode, payload, used: body + size }
 }
 
-priv fn WsPeer.accept_frame(mut p: WsPeer, move f: http.WsFrame, mut events: Vec<PeerEvent>) {
-    let http.WsFrame { fin, opcode, payload, masked } = move f
-    if !masked {
-        p.fail_with(1002, "incorrect masking", mut events)
-        return
-    }
+/// Why a close frame with this payload is unacceptable, if it is.
+priv fn close_fault(payload: Vec<u8>) -> Option<(u64, str)> {
+    if payload.is_empty() { return .None }
+    if payload.len() < 2 { return .Some((1002, "close frame too short")) }
+    if !std.bytes.is_valid_utf8(payload.view_of()[2..]) { return .Some((1007, "invalid UTF-8")) }
+    let code = payload[0].to_u16() << 8 | payload[1].to_u16()
+    if !http.WsClose.is_valid_send_code(code) { return .Some((1002, "invalid status code")) }
+    .None
+}
+
+priv fn WsPeer.accept_frame(mut p: WsPeer, fin: bool, opcode: u8, move payload: Vec<u8>, mut events: Vec<PeerEvent>) {
     if opcode == http.WS_OPCODE_PING {
         // A pong may still answer a ping while closing.
         http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_PONG, payload, .None)
     } else if opcode == http.WS_OPCODE_PONG {
         events.push(.Pong)
     } else if opcode == http.WS_OPCODE_CLOSE {
+        if close_fault(payload) is .Some((code, why)) {
+            p.fail_with(code, why, mut events)
+            return
+        }
         if p.part_op.is_some() {
             p.fail_with(1002, "incomplete fragmented message", mut events)
             return
@@ -175,11 +194,6 @@ priv fn WsPeer.accept_data(mut p: WsPeer, fin: bool, opcode: u8, move payload: V
     }
     if !first && p.part_op.is_none() {
         p.fail_with(1002, "unexpected continuation frame", mut events)
-        return
-    }
-    let total = p.part.len() + payload.len()
-    if total > p.max_message {
-        p.fail_with(1009, "message with $total bytes exceeds limit of ${p.max_message} bytes", mut events)
         return
     }
     let op = p.part_op ?? opcode
@@ -212,72 +226,195 @@ priv fn WsPeer.deliver(mut p: WsPeer, op: u8, move data: Vec<u8>, mut events: Ve
     events.push(.Message(.Text(move text)))
 }
 
-/// Answer the opening request once it is complete. True when the connection is open.
+/// Read the opening request line by line, as `websockets`' `Request.parse` does, and answer it. True
+/// when the connection is open.
 priv fn WsPeer.handshake(mut p: WsPeer, mut events: Vec<PeerEvent>) -> bool {
-    let end = std.bytes.find(p.rx, 0, p.rx.len(), b"\r\n\r\n")
-    if end == p.rx.len() {
-        if end > MAX_REQUEST_HEAD { p.refuse(431, "Request Header Fields Too Large", "", "request head too long") }
-        return false
-    }
-    let rx = p.rx.view_of()[0..end + 4].to_vec()
-    p.rx.consume(end + 4)
-    let limits = http.ConnLimits { max_head: MAX_REQUEST_HEAD, max_headers: 128 }
-    let head = http.parse_head(rx, rx.len(), limits) catch {
-        http.Rejected { .. } => {
-            p.refuse(400, "Bad Request", "", "did not receive a valid HTTP request")
+    loop {
+        let have = p.rx.len()
+        let at = std.bytes.find(p.rx, 0, have, b"\n")
+        let used = std.num.min(at + 1, have)
+        if used > MAX_LINE {
+            let why = "read $used bytes, expected no more than $MAX_LINE bytes"
+            if p.request is .None { p.refuse(414, "URI Too Long", "", why) } else { p.refuse(431, "Request Header Fields Too Large", "", why) }
             return false
-        },
+        }
+        if at == have { return false }
+        let line = p.rx.view_of()[0..at].to_vec()
+        p.rx.consume(used)
+        if at == 0 || line[at - 1] != '\r' { return p.walk_away() }
+        line.truncate(at - 1)
+        if p.request is .None {
+            p.request = read_request_line(line)
+            if p.request is .None { return p.walk_away() }
+        } else if line.is_empty() {
+            if std.mem.replace(mut p.request, .None) is .Some(r) { return p.answer(r, mut events) }
+        } else {
+            let .Some(h) = read_header(line) else { return p.walk_away() }
+            let count: u64 = 0
+            if std.mem.replace(mut p.request, .None) is .Some(r) {
+                r.headers.push(move h)
+                count = r.headers.len()
+                p.request = .Some(move r)
+            }
+            if count > MAX_HEADERS {
+                p.refuse(431, "Request Header Fields Too Large", "", "expected no more than $MAX_HEADERS headers")
+                return false
+            }
+        }
     }
-    if !(head.method is .Get) {
-        p.refuse(405, "Method Not Allowed", "Allow: GET\r\n", "unsupported HTTP method: ${http.method_name(head.method)}")
+}
+
+/// End a connection that does not speak HTTP without a word.
+priv fn WsPeer.walk_away(mut p: WsPeer) -> bool {
+    p.phase = .Closed
+    false
+}
+
+/// `websockets` reads headers as latin-1, so any byte is a character.
+priv fn latin1(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push(std.text.from_scalar(b.to_u32())) }
+    out
+}
+
+priv fn read_request_line(line: Vec<u8>) -> Option<Opening> {
+    let first = std.bytes.find(line, 0, line.len(), b" ")
+    if first == line.len() { return .None }
+    let second = std.bytes.find(line, first + 1, line.len(), b" ")
+    if second == line.len() { return .None }
+    for b in line.view_of()[0..second] {
+        if b >= 0x80 { return .None }
+    }
+    let protocol = latin1(line.view_of()[second + 1..])
+    if protocol != "HTTP/1.1" && protocol != "HTTP/1.0" { return .None }
+    .Some(Opening { method: latin1(line.view_of()[0..first]), protocol })
+}
+
+priv fn read_header(line: Vec<u8>) -> Option<pipecat.Header> {
+    let colon = std.bytes.find(line, 0, line.len(), b":")
+    if colon == line.len() { return .None }
+    let name = latin1(line.view_of()[0..colon])
+    if !is_token(name) { return .None }
+    for b in line.view_of()[colon + 1..] {
+        if b < 0x20 && b != '\t' || b == 0x7f { return .None }
+    }
+    .Some(pipecat.Header { name, value: trim_blanks(latin1(line.view_of()[colon + 1..])) })
+}
+
+/// Without spaces and tabs at either end.
+priv fn trim_blanks(s: str) -> str {
+    let (from, to): (u64, u64) = (0, s.len())
+    while from < to && (s.byte(from) == ' ' || s.byte(from) == '\t') { from += 1 }
+    while to > from && (s.byte(to - 1) == ' ' || s.byte(to - 1) == '\t') { to -= 1 }
+    s[from..to].clone()
+}
+
+priv fn is_token(s: str) -> bool { (try http.validate_header_name(s)).is_ok() }
+
+/// Accept or refuse a complete request. True when the connection is open.
+priv fn WsPeer.answer(mut p: WsPeer, r: Opening, mut events: Vec<PeerEvent>) -> bool {
+    if header_value(r.headers, "Transfer-Encoding").is_some() { return p.walk_away() }
+    for v in all_values(r.headers, "Content-Length") {
+        if v != "0" { return p.walk_away() }
+    }
+    if r.method != "GET" {
+        p.refuse(405, "Method Not Allowed", "Allow: GET\r\n", "unsupported HTTP method: ${r.method}")
         return false
     }
-    if head.minor != 1 {
-        p.refuse(505, "HTTP Version Not Supported", "", "unsupported HTTP version: HTTP/1.${head.minor}")
+    if r.protocol != "HTTP/1.1" {
+        p.refuse(505, "HTTP Version Not Supported", "", "unsupported HTTP version: ${r.protocol}")
         return false
     }
-    if !lists_token(field(rx, head, "Connection") ?? "", "upgrade") {
-        p.refuse_upgrade("Connection", field(rx, head, "Connection"))
+    let options = p.listed(r, "Connection") ?? return false
+    let wanted = false
+    for o in options { wanted = wanted || std.text.eq_ignore_ascii_case(o, "upgrade") }
+    if !wanted {
+        p.refuse_upgrade("Connection", options)
         return false
     }
-    if std.text.ascii_lower_str(field(rx, head, "Upgrade") ?? "") != "websocket" {
-        p.refuse_upgrade("Upgrade", field(rx, head, "Upgrade"))
+    let upgrades = p.listed(r, "Upgrade") ?? return false
+    if upgrades.len() != 1 || std.text.ascii_lower_str(upgrades[0]) != "websocket" {
+        p.refuse_upgrade("Upgrade", upgrades)
         return false
     }
-    let .Some(key) = field(rx, head, "Sec-WebSocket-Key") else {
-        p.refuse(400, "Bad Request", "", "missing Sec-WebSocket-Key header")
-        return false
-    }
-    if http.websocket_accept_key(key) == "" {
+    let key = p.single(r, "Sec-WebSocket-Key") ?? return false
+    let accept = accept_key(key)
+    if accept == "" {
         p.refuse(400, "Bad Request", "", "invalid Sec-WebSocket-Key header: $key")
         return false
     }
-    let .Some(version) = field(rx, head, "Sec-WebSocket-Version") else {
-        p.refuse(400, "Bad Request", "", "missing Sec-WebSocket-Version header")
-        return false
-    }
+    let version = p.single(r, "Sec-WebSocket-Version") ?? return false
     if version != "13" {
         p.refuse(400, "Bad Request", "", "invalid Sec-WebSocket-Version header: $version")
         return false
     }
-    let origin = field(rx, head, "Origin")
+    let origins = all_values(r.headers, "Origin")
+    if origins.len() > 1 {
+        p.refuse(400, "Bad Request", "", "invalid Origin header: multiple values")
+        return false
+    }
     // `websockets` compares origins exactly.
-    if !p.allowed_origins.is_empty() && !p.allowed_origins.contains(origin ?? "") {
-        let why = if origin is .Some(o) { "invalid Origin header: $o" } else { "missing Origin header" }
+    if !p.allowed_origins.is_empty() && (origins.is_empty() || !p.allowed_origins.contains(origins[0])) {
+        let why = if origins.is_empty() { "missing Origin header" } else if origins[0] == "" { "empty Origin header" } else { "invalid Origin header: ${origins[0]}" }
         p.refuse(403, "Forbidden", "", why)
         return false
     }
     p.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
-    p.tx.push_str(http.websocket_accept_key(key))
+    p.tx.push_str(accept)
     p.tx.push_str("\r\n\r\n")
     p.phase = .Open
     events.push(.Opened)
     true
 }
 
-priv fn field(rx: Vec<u8>, head: http.RequestHead, name: str) -> Option<str> {
-    let span = http.header(rx, head, name) catch { std.NotFound {} => return .None }
-    .Some(std.text.from_utf8_lossy(rx.view_of()[span.off..span.off + span.len]))
+/// The `Sec-WebSocket-Accept` for a key of 16 bytes in base64, or "" for any other. Python's decoder,
+/// unlike `http.websocket_accept_key`, forgives set bits after the last byte.
+priv fn accept_key(key: str) -> str {
+    if key.len() != 24 || !key.ends_with("==") { return "" }
+    for i in 0..22 {
+        let b = key.byte(i)
+        if !(b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '+' || b == '/') { return "" }
+    }
+    std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+}
+
+priv fn all_values(headers: Vec<pipecat.Header>, name: str) -> Vec<str> {
+    [h.value.clone() for h in headers if std.text.eq_ignore_ascii_case(h.name, name)]
+}
+
+/// The one value of a header that must be there exactly once. Refuses the request otherwise.
+priv fn WsPeer.single(mut p: WsPeer, r: Opening, name: str) -> Option<str> {
+    let values = all_values(r.headers, name)
+    let why = if values.is_empty() { "missing $name header" } else if values.len() > 1 { "invalid $name header: multiple values" } else { "empty $name header" }
+    if values.len() == 1 && values[0] != "" { return .Some(values[0].clone()) }
+    p.refuse(400, "Bad Request", "", why)
+    .None
+}
+
+/// The items of a comma-separated header, over all its occurrences. Refuses a request that has
+/// something else there.
+priv fn WsPeer.listed(mut p: WsPeer, r: Opening, name: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for v in all_values(r.headers, name) {
+        let before = out.len()
+        for part in v.split(",") {
+            let item = trim_blanks(part)
+            if item == "" { continue }
+            let halves: Vec<str> = if name == "Upgrade" { item.split("/") } else { [item.clone()] }
+            let good = halves.len() <= 2
+            for h in halves { good = good && is_token(h) }
+            if !good {
+                p.refuse(400, "Bad Request", "", "invalid $name header: $v")
+                return .None
+            }
+            out.push(move item)
+        }
+        if out.len() == before {
+            p.refuse(400, "Bad Request", "", "invalid $name header: $v")
+            return .None
+        }
+    }
+    .Some(move out)
 }
 
 /// Whether the comma-separated `list` names `token`, ignoring case.
@@ -288,8 +425,8 @@ priv fn lists_token(list: str, token: str) -> bool {
     false
 }
 
-priv fn WsPeer.refuse_upgrade(mut p: WsPeer, name: str, value: Option<str>) {
-    let why = if value is .Some(v) { "invalid $name header: $v" } else { "missing $name header" }
+priv fn WsPeer.refuse_upgrade(mut p: WsPeer, name: str, items: Vec<str>) {
+    let why = if items.is_empty() { "missing $name header" } else { "invalid $name header: ${std.text.join(items, ", ")}" }
     let hint = "\n\nYou cannot access a WebSocket server directly with a browser. You need a WebSocket client"
     p.refuse(426, "Upgrade Required", "Upgrade: websocket\r\n", "$why.$hint")
 }

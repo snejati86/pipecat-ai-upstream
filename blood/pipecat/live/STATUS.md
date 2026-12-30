@@ -17,8 +17,10 @@ Recorded behaviour, in `testdata/live/`:
 | File | Recorded from | By |
 |---|---|---|
 | `ws_server.json` | `websockets` server | `tools/oracle/live_ws_server.py` |
+| `ws_fuzz.json` | the same, given odd handshakes, hostile frames and 250 random frame sequences | `tools/oracle/live_ws_fuzz.py` |
 | `http_client.json` | `aiohttp` client | `tools/oracle/live_http_client.py` |
 | `playout.json` | upstream's WebSocket output transport | `tools/oracle/live_playout.py` |
+| `playout_fuzz.json` | the same, given 200 random scripts | `tools/oracle/live_playout.py fuzz` |
 
 `ca.pem`, `server.pem` and `server.key` are a throwaway authority and certificate for `localhost`, valid until 2046.
 
@@ -34,11 +36,24 @@ Recorded behaviour, in `testdata/live/`:
 | Trying IPv4 and IPv6 addresses in parallel | Addresses are tried in turn, each with a share of the timeout |
 | Output resampling, filters, mixers, volume, video and DTMF tones | They belong to a media transport port; audio at another rate is refused with an `ErrorFrame` |
 | Several audio destinations | Same |
+| `BaseInputTransport`'s input filter, pause on `StopFrame`, `audio_in_stream_on_start` and audio timeout | They belong to a media transport port; `Session` passes a client's audio straight to the pipeline |
 | FastAPI and client WebSocket transports | Only the server transport was in scope |
 | Deprecated `WebsocketServer*` aliases | Deprecated upstream |
 
 ## Differences
 
+- Audio is on by default in both directions, and there is no switch for input. Upstream's `audio_in_enabled` and
+  `audio_out_enabled` default to off.
+- A client's `InputTransportMessageFrame` enters the top of the pipeline only. Upstream also pushes a sibling
+  upstream from the input transport, where nothing but the pipeline's edge is left.
+- An ended session waits for its clients and for connections already closing, not for ones a processor left open.
+- `NetConfig.ws_max_message` is 16 MiB for every connection; upstream sets it service by service.
+- The HTTP client ignores bytes after a complete body and accepts a `Content-Length` given twice with one value,
+  which aiohttp refuses; it wants CRLF line ends in a response head, which aiohttp does not.
+- A malformed chunk right behind a response head fails the request after `HttpHead`; aiohttp may fail before.
+- A refused handshake has upstream's status, but a parser's own complaint about a bad value is not repeated.
+- A malformed `Sec-WebSocket-Extensions` or `Sec-WebSocket-Protocol` header is ignored, not refused.
+- IPv6 has never been run: the machines used had no IPv6.
 - `localhost` listens on 127.0.0.1 only; upstream also listens on ::1.
 - `session_timeout_secs` applies to every client. Upstream starts its monitor for the first client only.
 - A client that stops reading is dropped by the keepalive ping or at `NetConfig.max_queued` unsent bytes;

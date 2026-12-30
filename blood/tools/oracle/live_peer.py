@@ -117,6 +117,7 @@ async def read_head(reader):
 
 aborted = 0
 connections = 0
+visits = {}
 
 
 async def http_conn(reader, writer, other_port):
@@ -159,6 +160,24 @@ async def http_conn(reader, writer, other_port):
                 reply(200, json.dumps({"method": method, "headers": shown, "body": body.decode()}, sort_keys=True).encode())
             elif path.startswith("/redirect/"):
                 reply(int(path[10:]), b"moved", "Location: /echo\r\n")
+            elif path.startswith("/raw/"):
+                writer.write(bytes.fromhex(path[5:]))
+                break
+            elif path.startswith("/hop/"):
+                n = int(path[5:])
+                reply(302, b"moved", f"Location: /hop/{n - 1}\r\n") if n else reply(200, b"landed")
+            elif path.startswith("/flaky/"):
+                # The first request for each path is swallowed, one way or another.
+                visits[path] = visits.get(path, 0) + 1
+                if visits[path] > 1:
+                    reply(200, str(visits[path]).encode())
+                elif "reset" in path:
+                    writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    writer.transport.abort()
+                    break
+                else:
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-" if "head" in path else b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart" if "body" in path else b"")
+                    break
             elif path == "/redirect-away":
                 reply(302, b"moved", f"Location: http://127.0.0.1:{other_port}/echo\r\n")
             elif path == "/redirect-loop":
@@ -393,6 +412,17 @@ async def client(port, scenario):
         await third.hear(1)
         await third.ws.close()
         print(json.dumps({"first": c.seen, "second": second.closed, "third": third.seen}))
+        return
+    elif scenario == "half-close":
+        # Ends its side right after a message, a ping and a frame that is refused, and waits for the answers.
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        ws = MiniWs(reader, writer, True)
+        writer.write(f"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(b'k' * 16).decode()}\r\n\r\n".encode())
+        await read_head(reader)
+        writer.write(ws.frame(TEXT, b"last") + ws.frame(PING, b"p") + b"\x81\x01a")
+        writer.write_eof()
+        answer = await reader.read()
+        print(json.dumps({"seen": answer[:3].hex(), "closed": struct.unpack("!H", answer[5:7])[0] if len(answer) > 6 else None}))
         return
     elif scenario == "times":
         loop = asyncio.get_running_loop()

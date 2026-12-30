@@ -19,6 +19,7 @@ priv const WAKE_TOKEN: u64 = 0
     pub http_idle_timeout_ns: u64 = 300_000_000_000,
     /// How long an unused HTTP connection is kept for the next request to the same origin.
     pub http_keepalive_ns: u64 = 15_000_000_000,
+    /// A response that redirects for this many times in a row fails the request.
     pub max_redirects: u64 = 10,
     /// The whole WebSocket opening, from DNS to the `101` response.
     pub ws_open_timeout_ns: u64 = 10_000_000_000,
@@ -26,7 +27,8 @@ priv const WAKE_TOKEN: u64 = 0
     pub ws_ping_timeout_ns: u64 = 20_000_000_000,
     /// How long to wait for the peer's answer to our close frame.
     pub ws_close_timeout_ns: u64 = 10_000_000_000,
-    /// Longest message accepted from a WebSocket server.
+    /// Longest message accepted from a WebSocket server. `websockets` allows 1 MiB by default, but
+    /// upstream's services with long messages ask for this much or lift the limit.
     pub ws_max_message: u64 = 16_777_216,
     /// Longest message accepted from a WebSocket client.
     pub peer_max_message: u64 = 1_048_576,
@@ -65,9 +67,8 @@ pub struct Lookup { pub token: u64, pub host: str }
 priv struct Exchange {
     request: pipecat.HttpRequest = pipecat.HttpRequest {},
     redirects: u64 = 0,
-    /// Sent on a connection that had already served a request.
-    reused: bool = false,
-    answered: bool = false,
+    /// Already repeated on a new connection after the first went away without an answer.
+    retried: bool = false,
     head_done: bool = false,
     body: Body = .Empty,
     decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
@@ -151,6 +152,16 @@ pub fn Net.busy(n: Net) -> u64 {
     let count: u64 = 0
     for l in n.links.view_linear() {
         if l.stage != .Parked && l.kind != .Listener { count += 1 }
+    }
+    count
+}
+
+/// Connections that are saying goodbye, and clients that have not been told to. A processor's own
+/// connection counts only once it has been closed.
+pub fn Net.departing(n: Net) -> u64 {
+    let count: u64 = 0
+    for l in n.links.view_linear() {
+        if l.kind is .Peer || l.stage is .Draining { count += 1 }
     }
     count
 }
@@ -264,7 +275,11 @@ priv fn Net.drive(mut n: Net, i: u64)
     let step = try n.advance(i)
     match step {
         .Err(e) => n.lose(i, e.message),
-        .Ok(.Remove) => n.remove(i),
+        .Ok(.Remove) => {
+            // The peer may have ended only its own side, and still be listening for our answer.
+            n.links[i].wire.flush() ?? {}
+            n.remove(i)
+        },
         .Ok(.Redial) => n.start(i),
         .Ok(.Park) => {
             let now = std.sys.Clock.now()
@@ -273,20 +288,29 @@ priv fn Net.drive(mut n: Net, i: u64)
             n.links[i].deadline = .Some(now + n.config.http_keepalive_ns)
             n.settle(i)
         },
-        .Ok(.Keep) => if read is .Err(e) { n.lose(i, e.message) } else { n.settle(i) },
+        .Ok(.Keep) => if read is .Err(e) {
+            if n.links[i].stage is .Live && n.links[i].kind is .Http && n.should_repeat(i) { n.start(i) } else { n.lose(i, e.message) }
+        } else {
+            n.settle(i)
+        },
     }
 }
 
 /// Send what is queued and go back to waiting.
 priv fn Net.settle(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    if n.links[i].wire.queued() > n.config.max_queued {
+    // A request body was all in memory already, so holding it is no worse.
+    if n.links[i].kind != .Http && n.links[i].wire.queued() > n.config.max_queued {
         n.lose(i, "the peer is not reading: ${n.links[i].wire.queued()} bytes unsent")
         return
     }
     let sent = try n.links[i].wire.flush()
     if sent is .Err(e) {
-        n.lose(i, e.message)
-        return
+        if !(n.links[i].kind is .Http && n.links[i].stage is .Live) {
+            n.lose(i, e.message)
+            return
+        }
+        // The server may have answered before it hung up. Reading tells, and ends the request if not.
+        n.links[i].wire.drop_output()
     }
     if n.links[i].stage is .Draining && !n.links[i].wire.wants_write() && !n.links[i].wire.ended && n.said_goodbye(i) {
         if n.links[i].wire.eof || !n.links[i].wire.half_close() {
@@ -470,26 +494,47 @@ priv fn Net.start(mut n: Net, i: u64)
     n.links[i].addrs.clear()
     n.links[i].next_addr = 0
     n.links[i].last_error = ""
-    if is_http && !n.links[i].exchange.reused && n.adopt_idle(i) { return }
-    n.links[i].exchange.reused = false
-    n.lookups.push(Lookup { token: n.links[i].token, host: n.links[i].url.host.clone() })
+    let lookup = Lookup { token: n.links[i].token, host: n.links[i].url.host.clone() }
+    // This may drop dead idle links, and so move link `i`.
+    if is_http && !n.links[i].exchange.retried && n.adopt_idle(i) { return }
+    n.lookups.push(move lookup)
 }
 
-/// Take over an idle connection to the same origin, if there is one.
+/// Whether to send request `i` again, now that its connection is gone. As aiohttp does, once, if no
+/// whole response head has come and repeating is harmless. Notes that it has been repeated.
+priv fn Net.should_repeat(mut n: Net, i: u64) -> bool {
+    if n.links[i].exchange.retried || n.links[i].exchange.head_done { return false }
+    n.links[i].exchange.retried = is_idempotent(n.links[i].exchange.request.method)
+    n.links[i].exchange.retried
+}
+
+/// Take over an idle connection to the same origin, if there is one the server has not ended.
 priv fn Net.adopt_idle(mut n: Net, i: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let origin = http.origin(n.links[i].url)
-    for j in 0..n.links.len_linear() {
-        if n.links[j].stage is .Parked && http.origin(n.links[j].url) == origin {
-            n.unwatch(j)
-            let wire = std.mem.replace(mut n.links[j].wire, Wire {})
-            std.mem.replace(mut n.links[i].wire, move wire).close()
-            n.links[i].exchange.reused = true
-            let token = n.links[i].token
-            n.remove(j)
-            if n.by_token(token) is .Some(at) { n.connected(at) }
+    let token = n.links[i].token
+    while true {
+        let found: Option<u64> = .None
+        for j in 0..n.links.len_linear() {
+            if n.links[j].stage is .Parked && http.origin(n.links[j].url) == origin { found = .Some(j) }
+        }
+        let .Some(j) = found else { return false }
+        n.unwatch(j)
+        let wire = std.mem.replace(mut n.links[j].wire, Wire {})
+        n.remove(j)
+        // The end may have arrived since the poller last looked.
+        let news = try wire.fill()
+        let fresh = news is .Ok(_) && !wire.eof && wire.plain.is_empty()
+        let .Some(at) = n.by_token(token) else {
+            wire.close()
+            return false
+        }
+        if fresh {
+            std.mem.replace(mut n.links[at].wire, move wire).close()
+            n.connected(at)
             return true
         }
+        wire.close()
     }
     false
 }
@@ -666,20 +711,20 @@ priv fn Net.advance_http(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock } 
     }
     let (node, op) = (n.links[i].node, n.links[i].op)
     if n.links[i].wire.plain.len() > 0 {
-        n.links[i].exchange.answered = true
         n.links[i].deadline = .Some(std.sys.Clock.now() + n.config.http_idle_timeout_ns)
     }
     while !n.links[i].exchange.head_done {
+        // Blank lines before a response are left over from the one before.
+        while n.links[i].wire.plain.view_of().starts_with(b"\r\n") { n.links[i].wire.plain.consume(2) }
         let have = n.links[i].wire.plain.len()
         let end = std.bytes.find(n.links[i].wire.plain, 0, have, b"\r\n\r\n")
         if end == have {
             if have > MAX_HEAD { fail net_error("response head too long") }
             if !n.links[i].wire.eof { return .Keep }
-            let retry = n.links[i].exchange.reused && !n.links[i].exchange.answered
-            // As aiohttp does, repeat a request a stale connection swallowed only if repeating is harmless.
-            if retry && is_idempotent(n.links[i].exchange.request.method) { return .Redial }
+            if n.should_repeat(i) { return .Redial }
             fail net_error("server disconnected")
         }
+        tidy_head(mut n.links[i].wire.plain)
         let head_only = n.links[i].exchange.request.method == "HEAD"
         let head = http.parse_reply_head(n.links[i].wire.plain, head_only) catch { _ => fail net_error("malformed HTTP response") }
         n.links[i].wire.plain.consume(head.body_start)
@@ -719,6 +764,18 @@ priv fn Net.advance_http(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock } 
     if keep { .Park } else { .Remove }
 }
 
+/// `http.parse_reply_head` insists on the space after the status that some servers leave out along
+/// with the reason; aiohttp does not. Put it in.
+priv fn tidy_head(mut plain: std.bytes.Bytes) {
+    // `HTTP/1.1 200` is 12 bytes.
+    if plain.len() < 13 || plain.view_of()[12] != '\r' { return }
+    let whole = std.bytes.Bytes.with_capacity(plain.len() + 1)
+    whole.push_bytes(plain.view_of()[0..12])
+    whole.push_byte(' ')
+    whole.push_bytes(plain.view_of()[12..])
+    plain = move whole
+}
+
 priv fn is_idempotent(method: str) -> bool {
     method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE" || method == "PUT" || method == "DELETE"
 }
@@ -727,7 +784,7 @@ priv fn is_idempotent(method: str) -> bool {
 priv fn Net.read_head(mut n: Net, i: u64, head: http.ReplyHead) -> bool fails { NetError } {
     let headers = split_headers(head.headers)
     if http.is_redirect(head.status) && header_value(headers, "Location") is .Some(to) {
-        if n.links[i].exchange.redirects >= n.config.max_redirects { fail net_error("too many redirects") }
+        if n.links[i].exchange.redirects + 1 >= n.config.max_redirects { fail net_error("too many redirects") }
         let next = http.resolve_location(n.links[i].url, to) catch { _ => fail net_error("invalid redirect to $to") }
         n.redirect(i, head.status, move next)
         return true
@@ -763,8 +820,8 @@ priv fn Net.redirect(mut n: Net, i: u64, status: u16, move to: http.Url) {
         r.method = "GET"
         r.body = []
     }
-    let redirects = n.links[i].exchange.redirects + 1
-    n.links[i].exchange = Exchange { request: move r, redirects }
+    let (redirects, retried) = (n.links[i].exchange.redirects + 1, n.links[i].exchange.retried)
+    n.links[i].exchange = Exchange { request: move r, redirects, retried }
     n.links[i].url = move to
 }
 
