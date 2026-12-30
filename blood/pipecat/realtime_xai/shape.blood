@@ -1,0 +1,189 @@
+/// The shape of messages, as data. It stands for upstream's `pydantic` models of a provider's protocol: which events are
+/// well-formed, and what a session's configuration means when an application writes it as JSON.
+namespace pipecat.realtime_xai
+
+pub enum Shape {
+    /// Whatever there is.
+    Any,
+    Text,
+    Whole,
+    Number,
+    Flag,
+    /// An object, whatever is in it.
+    Dict,
+    /// An object with text in every field.
+    TextDict,
+    /// One of these words.
+    Word { of: Vec<str> },
+    /// One of these numbers.
+    Choice { of: Vec<u64> },
+    Each { of: Vec<Shape> },
+    Either { of: Vec<Shape> },
+    /// Fields the record does not know are kept when it is `open`.
+    Record { fields: Vec<Field>, open: bool = false },
+    /// A record chosen by the object's `type`, or the first when it has none. When `loose`, an object that is none of them
+    /// passes as it is.
+    Tagged { of: Vec<(str, Shape)>, loose: bool },
+}
+
+pub struct Field {
+    pub name: str,
+    pub shape: Shape,
+    /// The name in messages, if it is another than in upstream's Python. Both can be read.
+    pub alias: Option<str> = .None,
+    pub needed: bool = false,
+    /// Whether null is a value of the field.
+    pub nullable: bool = true,
+    pub default: Option<std.json.Value> = .None,
+}
+
+/// A field that has to be there.
+pub fn need(name: str, move shape: Shape) -> Field { Field { name: name.clone(), shape: move shape, needed: true, nullable: false } }
+
+/// A field that may be absent or null, which mean the same.
+pub fn may(name: str, move shape: Shape) -> Field { Field { name: name.clone(), shape: move shape } }
+
+/// A field with a default. Null is a value of its own, which turns the default off.
+pub fn filled(name: str, move shape: Shape, move default: std.json.Value) -> Field { Field { name: name.clone(), shape: move shape, default: .Some(move default) } }
+
+/// A field whose value says what the object is.
+priv fn tag(value: str) -> Field { Field { name: "type", shape: .Word { of: [value.clone()] }, nullable: false, default: .Some(.Str(value.clone())) } }
+
+pub fn Field.known_as(move f: Field, alias: str) -> Field {
+    f.alias = .Some(alias.clone())
+    f
+}
+
+priv fn Field.wire_name(f: Field) -> str { f.alias.clone() ?? f.name }
+
+/// The field's value in `v`, under either name.
+priv fn Field.value_in(f: Field, v: std.json.Value) -> Option<std.json.Value> {
+    if f.alias is .Some(alias) && v.get_view(alias) is .Some(x) { return .Some(x.to_owned()) }
+    if v.get_view(f.name) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+const FLAG_WORDS: [str; 12] = ["0", "off", "f", "false", "n", "no", "1", "on", "t", "true", "y", "yes"]
+
+priv fn is_flag(v: std.json.Value) -> bool {
+    match v {
+        .Bool(_) => true,
+        .Str(s) => FLAG_WORDS.any({ w => w == std.text.lower(s) }),
+        _ => v.is_number() && v.as_f64() is .Some(x) && (x == 0.0 || x == 1.0),
+    }
+}
+
+/// The record of a `Tagged` shape that is meant for `v`.
+priv fn tagged(of: Vec<(str, Shape)>, v: std.json.Value) -> Option<Shape> {
+    let .Some(kind) = v.get_view("type") else { return .Some(of[0].1.clone()) }
+    for (name, shape) in of { if kind.as_str_view() is .Some(k) && k == name { return .Some(shape.clone()) } }
+    .None
+}
+
+/// Whether upstream's model would take `v`. Like it, this takes numbers in strings.
+pub fn Shape.fits(s: Shape, v: std.json.Value) -> bool {
+    match s {
+        .Any => true,
+        .Text => v.as_str_view() is .Some(_),
+        .Whole => !v.is_null() && pipecat.openai_realtime.is_whole_or_null(v),
+        .Number => !v.is_null() && pipecat.openai_realtime.is_number_or_null(v),
+        .Flag => is_flag(v),
+        .Dict => v.is_object(),
+        .TextDict => if v is .Object { values, .. } { values.view_of().all({ x => x.as_str_view() is .Some(_) }) } else { false },
+        .Word { of } => v.as_str_view() is .Some(w) && of.any({ x => x == w }),
+        .Choice { of } => v.is_number() && v.as_f64() is .Some(x) && of.any({ n => n.to_f64() == x }),
+        .Each { of } => if v is .List { items } { items.view_of().all({ x => of[0].fits(x) }) } else { false },
+        .Either { of } => of.any({ x => x.fits(v) }),
+        .Record { fields, .. } => {
+            if !v.is_object() { return false }
+            for f in fields {
+                let .Some(x) = f.value_in(v) else {
+                    if f.needed { return false }
+                    continue
+                }
+                if x.is_null() {
+                    if !f.nullable { return false }
+                } else if !f.shape.fits(x) { return false }
+            }
+            true
+        },
+        .Tagged { of, loose } => {
+            if !v.is_object() { return false }
+            if loose { return true }
+            tagged(of, v) is .Some(inner) && inner.fits(v)
+        },
+    }
+}
+
+/// `v` as upstream's model has it: defaults filled in, and fields it does not know left out. Null stays only where it is
+/// not the default. What does not fit is left as it is, for the provider to refuse.
+pub fn Shape.read(s: Shape, v: std.json.Value) -> std.json.Value {
+    match s {
+        .Each { of } => if v is .List { items } { pipecat.context.list_value([of[0].read(x) for x in items.view_of()]) } else { v.clone() },
+        .Record { fields, open } => {
+            if !v.is_object() { return v.clone() }
+            let out: Vec<(str, std.json.Value)> = []
+            for f in fields {
+                match f.value_in(v) {
+                    .Some(x) => if !x.is_null() { out.push((f.wire_name(), f.shape.read(x))) } else if f.default.is_some() { out.push((f.wire_name(), .Null)) },
+                    .None => if f.default is .Some(d) { out.push((f.wire_name(), d.clone())) },
+                }
+            }
+            if open && v is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if !values[i].is_null() && !s.has_field(keys[i]) { out.push((keys[i].clone(), values[i].clone())) }
+                }
+            }
+            pipecat.context.object_value(move out)
+        },
+        .Tagged { of, loose } => {
+            if loose && (v.get_view("type").is_none() || !(tagged(of, v) is .Some(inner) && inner.fits(v))) { return v.clone() }
+            if tagged(of, v) is .Some(inner) { inner.read(v) } else { v.clone() }
+        },
+        .Either { of } => {
+            for x in of { if x.fits(v) { return x.read(v) } }
+            v.clone()
+        },
+        .Whole | .Number => number_of(v),
+        .Flag => if v is .Bool(_) || !is_flag(v) { v.clone() } else { .Bool(is_on(v)) },
+        _ => v.clone(),
+    }
+}
+
+priv fn is_on(v: std.json.Value) -> bool {
+    if v.as_str_view() is .Some(w) { return FLAG_WORDS[6..].any({ x => x == std.text.lower(w) }) }
+    v.as_f64() == .Some(1.0)
+}
+
+/// `v` as a number, if it is one in a string or a boolean.
+priv fn number_of(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Bool(on) => std.json.Value.from_u64(if on { 1 } else { 0 }),
+        .Str(s) => match try std.num.parse_f64(pipecat.context.python_strip(s)) {
+            .Ok(x) => if x == x.round() && x.abs() < 1e15 { std.json.Value.from_i64(x.to_i64()) } else { std.json.Value.from_f64(x) },
+            .Err(_) => v.clone(),
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `v` as it goes out: without the nulls of records. Ports `model_dump(exclude_none=True)`.
+pub fn Shape.write(s: Shape, v: std.json.Value) -> std.json.Value {
+    match s {
+        .Record { fields, .. } => {
+            let .Object { keys, values } = v else { return v.clone() }
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                if values[i].is_null() { continue }
+                let field = fields.find_index({ f => f.wire_name() == keys[i] })
+                out.push((keys[i].clone(), if field is .Some(at) { fields[at].shape.write(values[i]) } else { values[i].clone() }))
+            }
+            pipecat.context.object_value(move out)
+        },
+        .Each { of } => if v is .List { items } { pipecat.context.list_value([of[0].write(x) for x in items.view_of()]) } else { v.clone() },
+        .Tagged { of, .. } => if v.get_view("type").is_some() && tagged(of, v) is .Some(inner) && inner.fits(v) { inner.write(v) } else { v.clone() },
+        _ => v.clone(),
+    }
+}
+
+/// Whether a record has a field of this name.
+pub fn Shape.has_field(s: Shape, name: str) -> bool { if s is .Record { fields, .. } { fields.any({ f => f.name == name }) } else { false } }

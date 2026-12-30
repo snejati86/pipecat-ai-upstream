@@ -1,6 +1,6 @@
 """Drives an upstream realtime LLM service against a fake server on a virtual clock.
 
-Used by `openai_realtime.py` and `openai_live.py`. The service sits between two processors that record what it pushes,
+Used by `openai_realtime.py`, `openai_live.py` and `realtime_xai.py`. The service sits between two processors that record what it pushes,
 and `websocket_connect` of its module is a fake connection that records what it sends. A step is one of:
 
     ["server", event]           an event from the provider; "#3" stands for the third id the client made,
@@ -217,6 +217,8 @@ class World:
             return [name, f.error]
         if isinstance(f, F.MetricsFrame):
             return [name] + [self.describe_metric(d) for d in f.data]
+        if isinstance(f, F.InputDTMFFrame):
+            return [name, f.button.value]
         if isinstance(f, F.FunctionCallInProgressFrame):
             return [name, f.function_name, f.tool_call_id, f.arguments, f.cancel_on_interruption]
         if isinstance(f, F.FunctionCallResultFrame):
@@ -322,7 +324,7 @@ class World:
 
     def build_frame(self, name, x):
         if name == "InputAudioRawFrame":
-            return F.InputAudioRawFrame(audio=bytes(x["bytes"]), sample_rate=24000, num_channels=1)
+            return F.InputAudioRawFrame(audio=bytes(x["bytes"]), sample_rate=x.get("sample_rate", 24000), num_channels=1)
         if name == "InputImageRawFrame":
             return F.InputImageRawFrame(image=bytes(12), size=(2, 2), format="RGB")
         if name == "SpeechControlParamsFrame":
