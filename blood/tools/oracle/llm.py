@@ -126,8 +126,10 @@ def describe(frame):
         add("text", "skip_tts")
     elif name in ("LLMFullResponseStartFrame", "LLMFullResponseEndFrame"):
         add("skip_tts")
-    elif name == "TextFrame":
+    elif name in ("TextFrame", "LLMThoughtTextFrame"):
         add("text")
+    elif name == "LLMMessagesAppendFrame":
+        out["messages"] = [{"llm": m.llm, "message": m.message} for m in frame.messages]
     elif name == "ErrorFrame":
         add("error")
         out["category"] = frame.category.name

@@ -18,6 +18,9 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
   frame, so it does not wait while a response streams. An id the service does not know passes on.
 - A dialect outside this namespace builds on `SseParser.new()`, and a service that is no `LLMService` on `Output.new`,
   `Calls.new` and `SpeculationGate.new`.
+- The providers compatible with OpenAI, and OpenAI's Responses API, are in `pipecat.llm_providers`. `Dialect` has defaulted
+  methods for what they need: `end_response`, `keeps_call`, `check_settings`, `failure_prefix`, and `send` with `abandon`
+  for a request that does not go over HTTP.
 - `inference_request` and `inference_text` are the two halves of upstream's `run_inference`.
 
 ## Different by design
@@ -53,6 +56,5 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 | Downloading `file_url` attachments and checking hosts | Needs I/O while building a request; the context area lists what to fetch. An image URL passes through, and data URLs work |
 | Removing a rejected attachment from the shared context | A context travels by value. The error's category (`Application`) tells the owner to do it |
 | Event handlers such as `on_function_calls_started` and `on_completion_timeout` | The frames and errors carry the same facts |
-| `WebsocketLLMService` | For providers over WebSockets, none of which is in this area |
-| Subclasses for individual compatible providers | `OpenAIDialect` has the switches they set |
+| `WebsocketLLMService` | `pipecat.llm_providers.ResponsesService` is the one that is ported, over `Dialect.send` and `pipecat.stt.WsLink` |
 | Deprecated constructor parameters and flags, log lines, tracing | |

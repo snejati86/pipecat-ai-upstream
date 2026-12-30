@@ -1,0 +1,178 @@
+/// What the recorded cases do not reach: constructing the services, updates while they run, and the connection's
+/// lifecycle. Ports parts of upstream's test_azure_llm.py, test_modal_llm.py, test_sarvam_llm.py,
+/// test_openai_compatible_api_key.py, test_perplexity_agent_llm.py and test_openai_responses_logging.py.
+namespace pipecat.llm_providers
+
+priv fn given(model: str) -> pipecat.llm.LLMSettings {
+    pipecat.llm.LLMSettings.from_json(pipecat.context.object_value([("model", str_at(model))]))
+}
+
+priv fn keyed() -> ProviderOptions { ProviderOptions { api_key: "k" } }
+
+/// Why a service cannot be made, or an empty string.
+priv fn refusal(provider: ChatProvider, options: ProviderOptions, settings: pipecat.llm.LLMSettings) -> str {
+    let _ = connect(provider, options, settings) catch { e => return e.message }
+    ""
+}
+
+priv fn base_url(provider: ChatProvider, model: str) -> str fails { ConfigError } { connect(provider, keyed(), given(model))?.0.base.base_url.clone() }
+
+test "a provider needs a key, unless it runs locally" {
+    for p in CHAT_PROVIDERS {
+        let message = refusal(p, ProviderOptions { endpoint: "https://r.test" }, given(if p == .Sarvam { "gemma4" } else { "m" }))
+        match p {
+            .Nvidia | .Ollama => assert message.is_empty(),
+            .Azure => assert message == "Either `api_key` or `token_provider` is required.",
+            _ => assert message == "${p.class_name()} requires an api_key.",
+        }
+    }
+}
+
+test "Azure and Modal need to be told the model" {
+    let none = pipecat.llm.LLMSettings.from_json(.Null)
+    for settings in [none.clone(), given("")] {
+        assert refusal(.Azure, keyed(), settings).contains("requires an explicit deployment name")
+        assert refusal(.Modal, keyed(), settings).starts_with("ModalLLMService requires a model")
+    }
+    let (_, settings) = connect(.Azure, ProviderOptions { api_key: "k", endpoint: "https://r.test" }, given("mine"))?
+    assert settings.model() == "mine"
+}
+
+test "Modal's key is the first one given" {
+    assert modal_api_key("k", "t", "i", "s") == "k"
+    assert modal_api_key("", "t", "i", "s") == "t"
+    assert modal_api_key("", "", "i", "s") == "i.s"
+    assert modal_api_key("", "", "i", "") == "" && modal_api_key("", "", "", "s") == ""
+}
+
+test "Modal's address follows the region in the model's hostname" {
+    for (model, place) in [
+        ("me--app.us-east.modal.direct", "us-east"), ("a.b.eu-west.modal.direct", "eu-west"), ("me--app.modal.direct", "us-west"), ("other", "us-west"),
+    ] {
+        assert base_url(.Modal, model)? == "https://inference.$place.modal.direct/v1"
+    }
+    let options = keyed()
+    options.base_url = .Some("https://own.test")
+    assert connect(.Modal, options, given("a.b.eu-west.modal.direct"))?.0.base.base_url == "https://own.test"
+}
+
+test "Sarvam serves only its own models, one of them elsewhere" {
+    let message = refusal(.Sarvam, keyed(), given("gpt-4"))
+    assert message.starts_with("Unsupported Sarvam LLM model 'gpt-4'. Allowed values: deepseekv4.1-flash, ")
+    for m in SARVAM_MODELS {
+        assert base_url(.Sarvam, m)? == if m == "sarvam-105b-conversations" { "https://api.sarvam.ai/v1" } else { "https://api.sarvam.ai/v2" }
+    }
+    assert ChatProvider.Sarvam.default_model() == "sarvam-105b"
+}
+
+test "a session id is a random version 4 UUID" {
+    provide { std.sys.Host } {
+        let ids = std.Set.new()
+        for _ in 0..50 {
+            let id = session_id()?
+            assert id.len() == 36 && id.byte(8) == '-' && id.byte(13) == '-' && id.byte(18) == '-' && id.byte(23) == '-'
+            assert id.byte(14) == '4' && "89ab".contains(id[19..20])
+            for b in std.bytes.of_str(id.replace("-", "")) { assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+            assert ids.insert(move id)
+        }
+    }
+}
+
+/// Error messages among `frames`.
+priv fn errors_in(frames: Vec<pipecat.Frame>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in frames {
+        if f.kind is .Error(e) { out.push(e.error.clone()) }
+    }
+    out
+}
+
+priv fn update(text: str) -> pipecat.FrameKind fails { std.json.Bad } {
+    let v = std.json.Value.parse(text)?
+    pipecat.llm.frame_of(pipecat.context.object_value([("frame", str_at("settings")), ("delta", move v)]))
+}
+
+test "Perplexity's agent needs a model or a preset, also after an update" {
+    let none = pipecat.llm.LLMSettings.from_json(pipecat.context.object_value([("model", .Null)]))
+    let _ = perplexity_agent_service(keyed(), none, pipecat.llm.NoTools {}, pipecat.llm.ServiceOptions {}) catch { e => {
+        assert e.message == MODEL_OR_PRESET_REQUIRED
+        return
+    } }
+    assert false
+}
+
+test "an update that leaves Perplexity's agent nothing to run is reported" {
+    let service = perplexity_agent_service(keyed(), given("m"), pipecat.llm.NoTools {}, pipecat.llm.ServiceOptions {})?
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.send_kind(update("{\"preset\": \"low\", \"model\": null}")?)
+    assert errors_in(p.take_up()).is_empty()
+    p.send_kind(update("{\"preset\": null}")?)
+    let errors = errors_in(p.take_up())
+    assert errors.len() == 1 && errors[0].contains(MODEL_OR_PRESET_REQUIRED)
+}
+
+test "a log shows no encrypted reasoning" {
+    let reasoning = std.json.Value.parse("{\"type\": \"reasoning\", \"id\": \"r\", \"encrypted_content\": \"secret\"}")?
+    let plain = std.json.Value.parse("{\"type\": \"reasoning\", \"id\": \"r\"}")?
+    let user = pipecat.context.text_message("user", "Hi")
+    let context = pipecat.LLMContext { messages: [
+        user.clone(), pipecat.context.specific_message(RESPONSES_MESSAGE_ID, reasoning), pipecat.context.specific_message(RESPONSES_MESSAGE_ID, plain),
+    ] }
+    let shown = ResponsesAdapter {}.messages_for_logging(context)
+    assert shown.len() == 3 && pipecat.context.values_equal(shown[0], user)
+    assert pipecat.context.str_field(shown[1], "encrypted_content") == .Some("...")
+    assert pipecat.context.values_equal(shown[2], plain)
+    assert context.messages[1].encode().contains("secret")
+}
+
+/// A WebSocket service in a pipeline that has started, and the `op` of its connection.
+priv fn socket_pipeline() -> (pipecat.Pipeline<pipecat.Node<ResponsesService<pipecat.llm.NoTools>>>, u64) {
+    let service = responses_service(keyed(), given("gpt-4.1"), SocketOptions {}, pipecat.llm.NoTools {}, pipecat.llm.ServiceOptions {})
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    let setup = pipecat.Setup {}
+    p.setup(setup)
+    p.send_kind(.Start(setup.start_frame()))
+    let op: u64 = 0
+    for r in p.take_io() {
+        if r.command is .WsConnect { op: o, .. } { op = o }
+    }
+    (move p, op)
+}
+
+test "StartFrame waits for the connection" {
+    let (p, op) = socket_pipeline()
+    assert op != 0 && p.take_down().is_empty() && !p.stage.inner.is_connected()
+    p.deliver(1, .WsOpen { op })
+    let out = p.take_down()
+    assert out[0].kind is .Start(_) && p.stage.inner.is_connected()
+}
+
+test "the end closes the connection" {
+    for last in ["end", "cancel"] {
+        let (p, op) = socket_pipeline()
+        p.deliver(1, .WsOpen { op })
+        p.send_kind(pipecat.llm.frame_of(pipecat.context.object_value([("frame", str_at(last))])))
+        let closed = false
+        for r in p.take_io() {
+            if r.command is .Close(o) && o == op { closed = true }
+        }
+        assert closed && !p.stage.inner.is_connected()
+    }
+}
+
+test "messages that are no events never trap" {
+    let (p, op) = socket_pipeline()
+    p.deliver(1, .WsOpen { op })
+    p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Hi")] } }))
+    let _ = p.take_down()
+    for text in [
+        "", "x", "null", "[]", "1", "{}", "{\"type\": 1}", "{\"stream_id\": \"lane-0\"}", "{\"stream_id\": \"lane-0\", \"type\": \"response.output_item.done\"}",
+        "{\"stream_id\": \"lane-0\", \"type\": \"response.output_item.added\", \"item\": []}", "{\"stream_id\": \"lane-99999999999999999999\", \"type\": \"error\"}",
+        "{\"stream_id\": \"lane-0\", \"type\": \"response.output_text.delta\", \"delta\": 5}",
+    ] { p.deliver(1, .WsText { op, text: text.clone() }) }
+    p.deliver(1, .WsText { op, text: "{\"stream_id\": \"lane-0\", \"type\": \"response.completed\", \"response\": null}" })
+    p.advance(0)
+    let _ = p.take_down()
+    assert p.stage.inner.inner.is_usable()
+}

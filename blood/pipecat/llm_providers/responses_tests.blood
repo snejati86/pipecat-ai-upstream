@@ -1,0 +1,165 @@
+/// Compares the Responses API services with upstream's, as recorded by `tools/oracle/llm_responses.py`.
+namespace pipecat.llm_providers
+
+priv fn context_from(v: std.json.Value) -> pipecat.LLMContext {
+    let context = pipecat.llm.context_of(v)
+    let custom = items_of(v, "custom_tools")
+    if !custom.is_empty() { context.custom_tools = [pipecat.CustomTools { adapter: .OpenAI, tools: move custom }] }
+    context
+}
+
+test "Responses requests match upstream's" {
+    provide { std.sys.Host } {
+        let all = load("responses_requests")?
+        let wrong: Vec<str> = []
+        for c in items_of(all, "cases") {
+            let label = "${text_of(c, "service")} ${text_of(c, "context")} ${at(c, "settings").encode()} ${at(c, "inference").encode()}"
+            let settings = pipecat.llm.LLMSettings.from_json(at(c, "settings"))
+            let service = if text_of(c, "service") == "Agent" {
+                perplexity_agent_service(options_of(c), settings, pipecat.llm.NoTools {}, pipecat.llm.ServiceOptions {}) catch { e => {
+                    wrong.push("$label: ${e.message}")
+                    continue
+                } }
+            } else {
+                responses_http_service(options_of(c), settings, pipecat.llm.NoTools {}, pipecat.llm.ServiceOptions {})
+            }
+            let context = context_from(at(at(all, "contexts"), text_of(c, "context")))
+            let want = at(c, "request")
+            let inference = at(c, "inference")
+            let got = try {
+                if inference.is_null() { service.dialect.stream_request(context, context.tools, service.settings())? } else {
+                    service.inference_request(context, pipecat.llm.InferenceOptions {
+                        max_tokens: at(inference, "max_tokens").as_u64(), system_instruction: at(inference, "system_instruction").as_str(),
+                        response_schema: at(inference, "response_schema"),
+                    })?
+                }
+            } catch {
+                pipecat.llm.ConversionError { cause, .. } => {
+                    if !want.is_null() || !text_of(c, "error").ends_with(cause) { wrong.push("$label: $cause, want ${text_of(c, "error")}") }
+                    continue
+                },
+            }
+            wrong.append_move(differences(label, got, want))
+        }
+        std.test.assert_eq_str("differences", std.text.join(wrong, "\n\n"), "")
+    }
+}
+
+test "Responses streams over HTTP match upstream's step by step" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let all = load("responses_streams")?
+        let .List { items } = all else { return }
+        for c in items.view_of() {
+            let is_agent = text_of(c, "service") == "Agent"
+            let dialect = responses_dialect(options_of(c), "https://x.test", is_agent, false)
+            let settings = starting_settings(if is_agent { PERPLEXITY_AGENT_DEFAULT_MODEL } else { RESPONSES_DEFAULT_MODEL }, pipecat.llm.LLMSettings.from_json(at(c, "settings")))
+            let difference = pipecat.llm.replay_with(c, move dialect, move settings)
+            if !difference.is_empty() { wrong.push(move difference) }
+        }
+        std.test.assert_eq_str("differences", std.text.join(wrong, "\n\n"), "")
+    }
+}
+
+/// Answers every call.
+@derive(Copy) priv struct Done {}
+
+impl pipecat.llm.ToolHandler for Done {
+    fn call(mut h: Done, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> pipecat.llm.ToolOutcome { .Result(str_at("done")) }
+    fn client_result(mut h: Done, call: pipecat.FunctionCall, result: std.json.Value) -> pipecat.llm.ToolOutcome { .Result(result.clone()) }
+    fn cancelled(mut h: Done, call: pipecat.FunctionCall) {}
+}
+
+/// Run one recorded script over the WebSocket. Returns the first difference, or an empty string.
+priv fn replay_socket(c: std.json.Value) -> str {
+    let options = at(c, "options")
+    let socket = SocketOptions { link: pipecat.stt.WsLinkOptions { jitter: .Some(0.0) } }
+    if options.get_view("ws_url").is_some() { socket.url = text_of(options, "ws_url") }
+    let service = responses_service(options_of(c), pipecat.llm.LLMSettings.from_json(at(c, "settings")), move socket, Done {}, pipecat.llm.ServiceOptions {
+        name: "llm", retry_on_timeout: at(options, "retry_on_timeout").as_bool() ?? false, retry_timeout_secs: at(options, "retry_timeout_secs").as_f64() ?? 5.0,
+    })
+    for name in ["get_weather", "get_time"] { service.inner.register_function(name, pipecat.llm.FunctionOptions {}) catch { e => return e.message } }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.set_time(0, 1_798_000_000_000)
+    let sockets: Vec<u64> = []
+    let open: Vec<u64> = []
+    let number: u64 = 0
+    for r in items_of(c, "record") {
+        let step = at(r, "step")
+        let op: u64 = if count_of(step, "socket") is .Some(n) && n < sockets.len() { sockets[n] } else { 0 }
+        match text_of(step, "op") {
+            "setup" => {
+                let setup = pipecat.Setup { enable_metrics: true, enable_usage_metrics: true }
+                p.setup(setup)
+                p.send_kind(.Start(setup.start_frame()))
+            },
+            "send" => p.send_kind(pipecat.llm.frame_of(step)),
+            "open" => {
+                open.push(op)
+                p.deliver(1, .WsOpen { op })
+            },
+            "refuse" => {
+                let headers: Vec<pipecat.Header> = []
+                if at(step, "headers") is .Object { keys, values } {
+                    for i in 0..keys.len() { headers.push(pipecat.Header { name: keys[i].clone(), value: values[i].as_str() ?? "" }) }
+                }
+                p.deliver(1, .WsRefused { op, status: count_of(step, "status") ?? 0, headers: move headers })
+            },
+            "unreachable" => p.deliver(1, .Failed { op, message: "refused" }),
+            "receive" => for e in items_of(step, "events") { p.deliver(1, .WsText { op, text: e.encode() }) },
+            "closed" => {
+                open.retain { o => o != op }
+                p.deliver(1, .WsClosed { op, code: count_of(step, "code") ?? 0, reason: text_of(step, "reason") })
+            },
+            "sleep" => p.advance(pipecat.stt.nanos((at(step, "secs").as_f64() ?? 0.0) + 0.02)),
+            _ => {},
+        }
+        p.advance(0)
+        let label = "${text_of(c, "name")}, step $number ${step.encode()}"
+        number += 1
+        let sent: Vec<std.json.Value> = []
+        for io in move p.take_io() {
+            match move io.command {
+                .WsConnect { op: own, url, headers, .. } => {
+                    let address = at(c, "address")
+                    let want_url = if address is .List { items } { items[0].as_str() ?? "" } else { "" }
+                    if url != want_url { return "$label: connects to $url" }
+                    if pipecat.stt.header_value(headers, "Authorization") != .Some("Bearer sk-test") { return "$label: wrong key" }
+                    sockets.push(own)
+                },
+                .WsSendText { op: own, text } => {
+                    let at_index = sockets.find_index({ o => o == own }) ?? 99
+                    sent.push(pipecat.context.list_value([
+                        std.json.Value.from_u64(at_index), std.json.Value.parse(text) catch { std.json.Bad {..} => .Null },
+                    ]))
+                },
+                .Close { op: own } => open.retain { o => o != own },
+                _ => {},
+            }
+        }
+        for (what, got, key) in [
+            ("down", pipecat.context.list_value([pipecat.llm.describe(f) for f in p.take_down()]), "down"),
+            ("up", pipecat.context.list_value([pipecat.llm.describe(f) for f in p.take_up()]), "up"),
+            ("sent", pipecat.context.list_value(sent), "sent"),
+            ("open", pipecat.context.list_value([std.json.Value.from_u64(sockets.find_index({ s => s == o }) ?? 99) for o in open]), "open"),
+            ("connects", std.json.Value.from_u64(sockets.len()), "connects"),
+            ("usable", std.json.Value.Bool(p.stage.inner.inner.is_usable()), "usable"),
+        ] {
+            if !pipecat.context.values_equal(got, at(r, key)) { return "$label\n $what got  ${got.encode()}\n $what want ${at(r, key).encode()}" }
+        }
+    }
+    ""
+}
+
+test "Responses over a WebSocket match upstream's step by step" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let all = load("responses_socket")?
+        let .List { items } = all else { return }
+        for c in items.view_of() {
+            let difference = replay_socket(c)
+            if !difference.is_empty() { wrong.push(move difference) }
+        }
+        std.test.assert_eq_str("differences", std.text.join(wrong, "\n\n"), "")
+    }
+}
