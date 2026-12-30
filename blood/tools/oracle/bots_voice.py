@@ -21,6 +21,16 @@ LINES = [
     "A large pepperoni, please.",
     "Yes, that is right.",
     "Hello?",
+    "Read me the small print.",
+    "What is the weather on Mars?",
+    "Do something odd.",
+    "Compare two cities.",
+    "Look it up while you talk.",
+    "Say nothing.",
+    "Sushi for me, please.",
+    "Far too many rolls.",
+    "No, change it.",
+    "How long does it take?",
 ]
 
 

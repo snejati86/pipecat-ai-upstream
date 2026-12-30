@@ -37,7 +37,50 @@ for service in ("deepgram", "cartesia", "elevenlabs", "realtime"):
     SCENARIOS[f"lose-{service}"] = [[HEAR, {"control": {"drop": service}}, {"sleep": 1.5}, say("Thank you."), HEAR, {"hangup": "close"}]]
 SCENARIOS["lose-cartesia-speaking"] = [[HEAR, say("Tell me a long story."), {"hear_ms": 1000}, {"control": {"drop": "cartesia"}}, {"sleep": 6}, say("Thank you."), HEAR, {"hangup": "close"}]]
 SCENARIOS["refuse-deepgram"] = [[{"sleep": 0}, HEAR, {"hangup": "close"}]]
-BEFORE = {"refuse-deepgram": {"fail": "deepgram", "status": 401, "times": 99}}
+
+TELL_ME = say("What did I just ask you?")
+CLOSE = {"hangup": "close"}
+
+
+def stall(service, secs):
+    return {"control": {"stall": service, "secs": secs}}
+
+
+def message(kind, data=None, **more):
+    return {"send": {"label": "rtvi-ai", "type": kind, "id": kind, **({} if data is None else {"data": data}), **more}}
+
+
+SCENARIOS |= {
+    # Text that is hard to cut and to pronounce, and an answer without any.
+    "small-print": [[HEAR, say("Read me the small print."), HEAR, say("Say nothing."), {"sleep": 1.5}, TELL_ME, HEAR, CLOSE]],
+    # A call without an argument, one of a function that does not exist, two at once, and one after some words.
+    "misuse": [[HEAR, say("What is the weather on Mars?"), HEAR, say("Do something odd."), {"sleep": 4}, TELL_ME, HEAR, CLOSE]],
+    "calls": [[HEAR, say("Compare two cities."), HEAR, say("Look it up while you talk."), HEAR, TELL_ME, HEAR, CLOSE]],
+    # The caller speaks again while a provider takes its time with an answer.
+    **{f"slow-{s}": [[HEAR, stall(s, 4), say("Tell me a long story."), {"sleep": 1.6}, say("Thank you."), HEAR, {"sleep": 2}, TELL_ME, HEAR, CLOSE]] for s in ("openai", "anthropic", "cartesia", "elevenlabs", "realtime")},
+    # The caller speaks while the model is still writing the answer.
+    "slow-words": [[HEAR, {"control": {"pace": 0.15}}, say("Tell me a long story."), {"hear_ms": 500}, say("Thank you."), {"control": {"pace": 0.004}}, HEAR, TELL_ME, HEAR, CLOSE]],
+    "slow-deepgram": [[HEAR, stall("deepgram", 2.5), say("What is the weather in Lisbon?"), HEAR, TELL_ME, HEAR, CLOSE]],
+    "barge-goodbye": [[HEAR, say("Goodbye."), {"hear_ms": 400}, say("Wait, stop."), {"until_closed": 12}]],
+    "lose-words": [[HEAR, stall("deepgram", 2), say("Hello?"), {"control": {"drop": "deepgram"}}, {"sleep": 7}, say("Thank you."), HEAR, CLOSE]],
+    "lose-elevenlabs-speaking": [[HEAR, say("Tell me a long story."), {"hear_ms": 1000}, {"control": {"drop": "elevenlabs"}}, {"sleep": 6}, say("Thank you."), HEAR, CLOSE]],
+    "barge-greeting": [[{"hear_ms": 700}, say("Thank you."), HEAR, TELL_ME, HEAR, CLOSE]],
+    "odd-messages": [[HEAR, {"raw": "not json"}, {"raw": "[]"}, {"raw": "{}"}, {"raw": json.dumps({"event": "mark", "mark": {"name": "x" * 3_000_000}})}, {"raw": '{"event": "mark", "mark": {"name": "x"}}'}, {"raw": '{"event": "media", "media": {"payload": "%%%"}}'},
+                      {"raw": '{"event": "dtmf", "dtmf": {"digit": "5"}}'}, {"raw": '{"event": "dtmf", "dtmf": {"digit": "Z"}}'}, {"sleep": 0.5}, say("Thank you."), HEAR, CLOSE]],
+    "odd-app-messages": [[HEAR, {"raw": "not json"}, {"raw": [255, 255, 255]}, {"raw": []}, {"raw": [34, 3, 10, 1, 123]}, message("no-such-type"), message("client-message", {"t": "custom", "d": {"n": 1}}),
+                          message("client-ready"), {"send": {"type": "x"}}, {"sleep": 0.5}, say("Thank you."), HEAR, CLOSE]],
+    "typed": [[HEAR, message("send-text", {"content": "Thank you."}), HEAR, message("send-text", {"content": "Wait, stop.", "options": {"run_immediately": False, "audio_response": False}}), {"sleep": 1}, TELL_ME, HEAR, message("disconnect-bot"), {"until_closed": 5}]],
+    "refuse-openai": [[{"sleep": 2}, say("Hello?"), {"sleep": 2}, CLOSE]],
+    "refuse-cartesia": [[{"until_closed": 10}]],
+    "refuse-elevenlabs": [[{"until_closed": 10}]],
+    "refuse-twilio": [[HEAR, say("Goodbye."), {"until_closed": 10}]],
+    "sushi": [[HEAR, say("Sushi for me, please."), HEAR, say("How long does it take?"), HEAR, say("Far too many rolls."), HEAR, say("No, change it."), HEAR, say("I would like a pizza."), HEAR, CLOSE]],
+    "barge-order": [[{"hear_ms": 700}, say("I would like a pizza."), HEAR, say("A large pepperoni, please."), {"hear_ms": 700}, say("Yes, that is right."), {"until_closed": 15}]],
+}
+BEFORE = {
+    "refuse-deepgram": {"fail": "deepgram", "status": 401, "times": 99}, "refuse-openai": {"fail": "openai", "status": 401, "times": 99}, "refuse-cartesia": {"fail": "cartesia", "status": 401, "times": 99},
+    "refuse-elevenlabs": {"fail": "elevenlabs", "status": 403, "times": 99}, "refuse-twilio": {"fail": "twilio", "status": 404, "times": 99},
+}
 
 
 def environment(port):

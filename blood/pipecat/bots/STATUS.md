@@ -27,7 +27,7 @@ To build one of your own, start from `cascade.blood`. `voice_stage` puts the par
   what happened in `testdata/bots`; `integration_tests.blood` compiles the bots here, runs them through the same, and compares.
 
 Compared are the providers' requests with their bodies and order, the speech heard, the messages to an app, the frames each
-processor pushed in order, and the context at the end. The 25 scenarios:
+processor pushed in order, and the context at the end. The 48 scenarios:
 
 | | |
 |---|---|
@@ -36,10 +36,15 @@ processor pushed in order, and the context at the end. The 25 scenarios:
 | cascade, rtvi | a passing provider error; a provider that disconnects and is connected again; a caller whose line drops |
 | cascade | Cartesia lost in the middle of a sentence; Deepgram refusing the key; hanging up |
 | realtime | OpenAI disconnecting for good, which neither bot survives: upstream's service does not connect again |
-| flow | hanging up in the middle |
+| flow | hanging up in the middle; sushi, with a price beyond 64 bits, a question and a change of mind; interruptions |
+| cascade, rtvi, realtime | two functions at once and one after some words; the caller speaking while a provider is slow to answer |
+| cascade, realtime | a function without an argument it needs, and one that does not exist; an interruption of the greeting |
+| cascade | text that is hard to cut into sentences, and none at all; a transcript lost with its connection; malformed messages and one of 3 MB; OpenAI refusing the key; Twilio refusing to hang up |
+| rtvi | ElevenLabs lost in the middle of a sentence; an app that types, sends malformed messages and disconnects the bot |
+| realtime | an interruption while the model still writes; one of the goodbye |
 
 All agree. `bots_compare.py` leaves out what depends on the moment and differs between two runs of one bot too: ids, times,
-where an interruption cut a story off, and the order of frames across processors. A scenario that differs is tried up to
+where an interruption cut a story off, ElevenLabs' keepalives, and the order of frames across processors. A scenario that differs is tried up to
 four times, because an overloaded machine makes both bots late in real time; a retry is reported on standard error.
 
 ## Differences that remain
@@ -50,6 +55,11 @@ four times, because an overloaded machine makes both bots late in real time; a r
   function handler pushes both itself; a `ToolHandler` can't push frames.
 - Across processors, frames of the same moment can come in another order: `BotStartedSpeakingFrame` against the
   first word, an error against the end of the response. Upstream's processors are tasks; ours take turns.
+- When the caller interrupts a model that is still writing, upstream's voice gets the unfinished sentence and in the same
+  moment the order to drop it: the end of the response overtakes the interruption between its LLM and TTS tasks. Here the
+  interruption comes first, and the sentence is not sent. Nobody hears a difference. `bots_run.py cascade slow-words` shows it.
+- A client that makes no sense is closed with 1011. Upstream's web server drops the connection.
+- Upstream's kitchen multiplies whatever the model gives as a count, also text. Ours fails the call if it is no number.
 
 ## Found and fixed here
 
@@ -59,6 +69,10 @@ four times, because an overloaded machine makes both bots late in real time; a r
   without.
 - Nothing ran more than one call at a time, or a `PipelineWorker` or `FlowRunner` on real sockets. `Switchboard` does.
 - `AnthropicDialect` could not be made outside its namespace.
+- A call that ended while its services were connecting left their connections open for good. `Switchboard.clear` drops them.
+- A huge count of sushi rolls from the model stopped the program, and with it all calls.
+- Functions ran without the arguments they need. They fail now, with the text of upstream's exception.
+- A `caller_name` that is no text was ignored, and messages over 1 MiB ended the call. Uvicorn's limit is 16 MiB.
 
 ## Measured
 

@@ -11,7 +11,8 @@ Runs a kernel `Pipeline` against real sockets and the real clock. Every other na
   connection over to `Runtime.adopt`. `Runtime.finish` runs a call to its end. With `direct` its clients are apps, which say
   nothing first.
 - `Switchboard` runs any number of calls at once from one `Reception`: each a `LiveCall` around a `PipelineWorker` or
-  `FlowRunner` (`Driven`). `pipecat.bots` shows how.
+  `FlowRunner` (`Driven`). `pipecat.bots` shows how. `Switchboard.clear` forgets ended calls and drops the
+  connections they left open.
 - `Runtime` also serves `pipecat.transports.WebsocketTransport`, the full port of upstream's WebSocket transports. Its
   requests name two addresses of ours: `WsConnect` to `listen://host:port` opens a server that reports each client to the
   node that asked, and `accepted://client` takes over a client that is connected already.

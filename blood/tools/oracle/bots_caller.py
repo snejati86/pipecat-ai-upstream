@@ -8,6 +8,8 @@ it heard and how fast. Steps:
     {"hear_ms": n}         wait until the bot has spoken for n ms of its current turn
     {"control": {..}}      tell the fake providers to misbehave
     {"sleep": s}           wait
+    {"send": message}      send an RTVI message
+    {"raw": message}       send a WebSocket message as it is: text, or bytes given as a list of numbers
     {"hangup": how}        "stop" as Twilio ends a stream, "close" the socket, or "drop" the connection
     {"until_closed": s}    wait for the bot to hang up
 """
@@ -188,7 +190,10 @@ class Caller:
         elif "control" in s:
             await post(self.providers, s["control"])
         elif "send" in s:
+            self.spoke_at = self.now()  # It may be a message that wants an answer.
             await self.send_message(s["send"])
+        elif "raw" in s:
+            await self.ws.send(s["raw"] if isinstance(s["raw"], str) else bytes(s["raw"]))
         elif "sleep" in s:
             await asyncio.sleep(s["sleep"])
         elif "until_closed" in s:

@@ -42,6 +42,24 @@ def numbered(lines):
     return [MADE_UP.sub(lambda m: f"<id{seen.setdefault(m.group(), len(seen) + 1)}>", STORY.sub("<some>", l)) for l in lines]
 
 
+def brief(lines):
+    """Requests to a model without what the one before had too: the tools, and the first messages."""
+    out, before = [], {}
+    for l in lines:
+        if '"kind": "request"' in l and '"messages": ' in l:
+            e = json.loads(l)
+            body, now = e["body"], {k: list(v) if isinstance(v, list) else v for k, v in e["body"].items()}
+            if before and body.get("tools") == before.get("tools"):
+                body["tools"] = "as before"
+            same = 0
+            while before and same < min(len(before["messages"]), len(now["messages"])) and before["messages"][same] == now["messages"][same]:
+                same += 1
+            body["messages"] = [f"{same} as before"] * (same > 0) + now["messages"][same:]
+            before, l = now, dump(e)
+        out.append(l)
+    return out
+
+
 def asked(run):
     """What each service was sent, one list for each conversation with it."""
     links = {}
@@ -55,6 +73,8 @@ def asked(run):
             key = (e["service"], e["conn"])
         if e["kind"] == "audio":
             continue  # How much depends on the moment the call ended.
+        if e["service"] == "elevenlabs" and e["kind"] == "message" and body.get("text") == "":
+            continue  # Sent every ten seconds, whatever is going on.
         if e["service"] == "realtime" and body and body["type"] == "session.update" and len(links[key]) == 1:
             # Whether the context is there by the time the session is depends on who is quicker. If it isn't, another update follows.
             body["session"].pop("tools", None)
@@ -64,7 +84,7 @@ def asked(run):
         links.setdefault(key, []).append(dump(e))
     out = {}
     for (service, _), lines in links.items():
-        out.setdefault(service, []).append(numbered(lines))
+        out.setdefault(service, []).append(brief(numbered(lines)))
     return {service: sorted(groups) for service, groups in out.items()}
 
 

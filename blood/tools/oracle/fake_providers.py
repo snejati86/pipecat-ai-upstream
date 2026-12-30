@@ -18,7 +18,8 @@ What the user says is recognized from the sound (`bots_voice`), the model's answ
 
     GET  /log       what came in, oldest first
     POST /control   {"drop": service} cuts its connections, {"fail": service, "status": n, "times": n, "after": n} makes
-                    requests or handshakes fail, {"stall": service, "secs": s} delays answers
+                    requests or handshakes fail, {"stall": service, "secs": s} delays an answer, and
+                    {"pace": s} sets the time a model takes for each word
 """
 import asyncio, base64, json, re, sys, time
 from urllib.parse import parse_qsl, urlsplit
@@ -32,6 +33,7 @@ FAILURES = {}
 STALLS = {}
 HITS = {}
 CONNECTIONS = 0
+PACE = [0.004]
 
 STORY = (
     "Once upon a time there was a lighthouse on a very small island. "
@@ -40,6 +42,10 @@ STORY = (
     "The sea answered with shells, with driftwood, and once with a green glass bottle. "
     "Inside the bottle was a map of a place that nobody had ever drawn before."
 )
+
+
+# Text that is hard to cut into sentences and to tell words of.
+SMALL_PRINT = 'Dr. Smith charges $4.50 for a "caf\u00e9 cr\u00e8me", i.e. 3.5% more. Is that *really* fair?! \u00dcber 1,000 guests said: yes \U0001f600! \u4f60\u597d\u3002 Bye'
 
 
 def note(service, conn, kind, **more):
@@ -54,7 +60,7 @@ def plain(content):
 
 
 def think(messages):
-    """What the model says: `("say", text)` or `("call", name, arguments)`. `messages` are `(role, text)`; a function's
+    """What the model says: `("say", text)`, `("call", name, arguments)`, or `("mix", text, [(name, arguments), ..])`. `messages` are `(role, text)`; a function's
     result has the role `tool` and the text `name result`."""
     role, last = messages[-1] if messages else ("developer", "")
     everything = " ".join(t for _, t in messages)
@@ -66,12 +72,16 @@ def think(messages):
                 return "say", f"It is {r['temperature']} degrees in {r['location']}, and the sky is {r['conditions']}."
             except (ValueError, KeyError, TypeError):
                 return "say", "I could not find out about the weather."
+        if name == "get_delivery_estimate":
+            return "say", "It takes about half an hour."
         return "say", "All right."
     if "introduce yourself" in last:
         known = re.search(r"caller's name is (\w+)", everything)
         return "say", f"Hello{' ' + known[1] if known else ''}, this is the Blue Harbor line. How can I help you today?"
     if "Greet the caller" in last:
         return "say", "Hi there! Would you like pizza or sushi today?"
+    if "roll count" in last:
+        return "say", "How many rolls, and of what kind?"
     if "pizza's size" in last:
         return "say", "What size and kind of pizza would you like?"
     if "Say the order back" in last:
@@ -91,11 +101,26 @@ def think(messages):
         "A large pepperoni, please.": ("call", "select_pizza_order", {"size": "large", "pizza_type": "pepperoni"}),
         "Yes, that is right.": ("call", "complete_order", {}),
         "Hello?": ("say", "Yes, I am here."),
+        "Read me the small print.": ("say", SMALL_PRINT),
+        "What is the weather on Mars?": ("call", "get_current_weather", {"location": "Mars"}),
+        "Do something odd.": ("call", "open_the_pod_bay_doors", {"why": "caf\u00e9 \U0001f600"}),
+        "Compare two cities.": ("mix", "", [("get_current_weather", {"location": "Lisbon", "format": "celsius"}), ("get_current_weather", {"location": "Reno", "format": "fahrenheit"})]),
+        "Look it up while you talk.": ("mix", "One moment, I will look.", [("get_current_weather", {"location": "Oslo", "format": "celsius"})]),
+        "Say nothing.": ("say", ""),
+        "Sushi for me, please.": ("call", "choose_sushi", {}),
+        "Far too many rolls.": ("call", "select_sushi_order", {"count": 4611686018427387904, "roll_type": "dragon"}),
+        "No, change it.": ("call", "revise_order", {}),
+        "How long does it take?": ("call", "get_delivery_estimate", {}),
     }
     if said and said[0] == "What did I just ask you?":
         asked = [t for r, t in messages[:-1] if r == "user"]
         return "say", f"Before that you said: {asked[-1]}" if asked else "You had not asked me anything."
     return answers[said[0]] if said else ("say", "I did not catch that.")
+
+
+def calls_of(what):
+    """The functions of an answer that is not only text."""
+    return what[2] if what[0] == "mix" else [what[1:]]
 
 
 def pieces(text):
@@ -224,13 +249,16 @@ async def chat(conn, headers, body, reply, chunked):
         await event(delta({"role": "assistant", "content": "", "refusal": None}))
         for p in pieces(what[1]):
             await event(delta({"content": p}))
-            await asyncio.sleep(0.004)
+            await asyncio.sleep(PACE[0])
         await event(delta({}, "stop"))
     else:
-        call = f"call_{what[1]}_{len(messages)}"
-        await event(delta({"role": "assistant", "content": None, "tool_calls": [{"index": 0, "id": call, "type": "function", "function": {"name": what[1], "arguments": ""}}], "refusal": None}))
-        for p in re.findall(r".{1,7}", json.dumps(what[2])):
-            await event(delta({"tool_calls": [{"index": 0, "function": {"arguments": p}}]}))
+        for p in pieces(what[1]) if what[0] == "mix" else []:
+            await event(delta({"content": p}))
+        for i, (name, arguments) in enumerate(calls_of(what)):
+            call = f"call_{name}_{len(messages)}{i or ''}"
+            await event(delta({"role": "assistant", "content": None, "tool_calls": [{"index": i, "id": call, "type": "function", "function": {"name": name, "arguments": ""}}], "refusal": None}))
+            for p in re.findall(r".{1,7}", json.dumps(arguments)):
+                await event(delta({"tool_calls": [{"index": i, "function": {"arguments": p}}]}))
         await event(delta({}, "tool_calls"))
     if (body.get("stream_options") or {}).get("include_usage"):
         used = len(pieces(" ".join(t for _, t in messages)))
@@ -274,12 +302,21 @@ async def messages_api(conn, headers, body, reply, chunked):
         await event("ping")
         for p in pieces(what[1]):
             await event("content_block_delta", index=0, delta={"type": "text_delta", "text": p})
-            await asyncio.sleep(0.004)
+            await asyncio.sleep(PACE[0])
+        await event("content_block_stop", index=0)
     else:
-        await event("content_block_start", index=0, content_block={"type": "tool_use", "id": f"toolu_{what[1]}_{len(messages)}", "name": what[1], "input": {}})
-        for p in re.findall(r".{1,7}", json.dumps(what[2])) if what[2] else [""]:
-            await event("content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": p})
-    await event("content_block_stop", index=0)
+        index = 0
+        if what[0] == "mix" and what[1]:
+            await event("content_block_start", index=0, content_block={"type": "text", "text": ""})
+            for p in pieces(what[1]):
+                await event("content_block_delta", index=0, delta={"type": "text_delta", "text": p})
+            await event("content_block_stop", index=0)
+            index = 1
+        for i, (name, arguments) in enumerate(calls_of(what), index):
+            await event("content_block_start", index=i, content_block={"type": "tool_use", "id": f"toolu_{name}_{len(messages)}{i - index or ''}", "name": name, "input": {}})
+            for p in re.findall(r".{1,7}", json.dumps(arguments)) if arguments else [""]:
+                await event("content_block_delta", index=i, delta={"type": "input_json_delta", "partial_json": p})
+            await event("content_block_stop", index=i)
     await event("message_delta", delta={"stop_reason": "end_turn" if what[0] == "say" else "tool_use", "stop_sequence": None}, usage={"output_tokens": len(pieces(what[1]))})
     await event("message_stop")
     await chunked(None)
@@ -455,19 +492,22 @@ async def realtime(ws, conn, query):
         await asyncio.sleep(0.05)
         what = think(history())
         iid = fresh("item")
-        if what[0] == "call":
-            item = {"id": iid, "object": "realtime.item", "type": "function_call", "status": "in_progress", "name": what[1], "call_id": fresh("call"), "arguments": ""}
-            place = {"response_id": rid, "output_index": 0}
-            await tell("response.output_item.added", **place, item=item)
-            await add(item, done=False)
-            arguments = json.dumps(what[2])
-            held.append(b"")  # The end of such a response comes at once.
-            await tell("response.function_call_arguments.delta", **place, item_id=iid, call_id=item["call_id"], delta=arguments)
-            await tell("response.function_call_arguments.done", **place, item_id=iid, call_id=item["call_id"], name=what[1], arguments=arguments)
-            item = {**item, "status": "completed", "arguments": arguments}
-            items[iid] = item
-            await tell("conversation.item.done", previous_item_id=None, item=item)
-            await tell("response.output_item.done", **place, item=item)
+        if what[0] != "say":
+            for index, (name, arguments) in enumerate(calls_of(what)):
+                if index:
+                    iid = fresh("item")
+                item = {"id": iid, "object": "realtime.item", "type": "function_call", "status": "in_progress", "name": name, "call_id": fresh("call"), "arguments": ""}
+                place = {"response_id": rid, "output_index": index}
+                await tell("response.output_item.added", **place, item=item)
+                await add(item, done=False)
+                arguments = json.dumps(arguments)
+                held.append(b"")  # The end of such a response comes at once.
+                await tell("response.function_call_arguments.delta", **place, item_id=iid, call_id=item["call_id"], delta=arguments)
+                await tell("response.function_call_arguments.done", **place, item_id=iid, call_id=item["call_id"], name=name, arguments=arguments)
+                item = {**item, "status": "completed", "arguments": arguments}
+                items[iid] = item
+                await tell("conversation.item.done", previous_item_id=None, item=item)
+                await tell("response.output_item.done", **place, item=item)
         else:
             text = what[1]
             item = {"id": iid, "object": "realtime.item", "type": "message", "status": "in_progress", "role": "assistant", "content": []}
@@ -498,6 +538,7 @@ async def realtime(ws, conn, query):
         if now["task"]:
             now["task"].cancel()
             rid, now["task"], now["response"] = now["response"], None, None
+            await asyncio.sleep(0.05)  # So that it doesn't depend on the bot's haste what it learns first.
             await tell("response.done", response={"object": "realtime.response", "id": rid, "status": "cancelled", "status_details": {"type": "cancelled", "reason": "turn_detected"}, "output": [], "output_modalities": ["audio"], "usage": usage("")})
 
     async def hear(pcm):
@@ -644,6 +685,8 @@ async def serve_client(reader, writer):
                     FAILURES[c["fail"]] = c
                 if "stall" in c:
                     STALLS[c["stall"]] = c["secs"]
+                if "pace" in c:
+                    PACE[0] = c["pace"]
                 reply(200, b"{}")
             elif url.path == "/openai/v1/chat/completions":
                 note("openai", conn, "request", path=url.path, headers=kept, body=json.loads(body))

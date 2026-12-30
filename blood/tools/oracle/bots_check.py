@@ -17,13 +17,16 @@ from bots_run import run
 
 DATA = Path(__file__).resolve().parents[2] / "testdata" / "bots"
 SCENARIOS = {
-    "cascade": ["talk", "barge", "two", "small-problem", "big-problem", "lose-deepgram", "lose-cartesia", "lose-cartesia-speaking", "refuse-deepgram", "hangup", "drop"],
-    "rtvi": ["talk", "barge", "two", "small-problem", "big-problem", "lose-elevenlabs", "drop"],
-    "realtime": ["talk", "barge", "two", "big-problem", "lose-realtime"],
-    "flow": ["order", "hangup"],
+    "cascade": ["talk", "barge", "two", "small-problem", "big-problem", "lose-deepgram", "lose-cartesia", "lose-cartesia-speaking", "refuse-deepgram", "hangup", "drop",
+                "small-print", "misuse", "calls", "slow-openai", "slow-cartesia", "lose-words", "barge-greeting", "odd-messages", "refuse-openai", "refuse-twilio"],
+    "rtvi": ["talk", "barge", "two", "small-problem", "big-problem", "lose-elevenlabs", "drop",
+             "calls", "slow-elevenlabs", "lose-elevenlabs-speaking", "typed", "odd-app-messages"],
+    "realtime": ["talk", "barge", "two", "big-problem", "lose-realtime",
+                 "misuse", "calls", "slow-realtime", "slow-words", "barge-greeting", "barge-goodbye"],
+    "flow": ["order", "hangup", "sushi", "barge-order"],
 }
 # An app's messages take much space, and are much the same in every scenario.
-TELL_MESSAGES = {"talk", "barge", "lose-elevenlabs"}
+TELL_MESSAGES = {"talk", "barge", "lose-elevenlabs", "typed", "odd-app-messages"}
 # The conversations go on in real time, so that a machine with too much to do gets them wrong: pauses in the bot's words
 # become ends of its answers for the caller, and the bot hears the caller late.
 SLOTS = 2
