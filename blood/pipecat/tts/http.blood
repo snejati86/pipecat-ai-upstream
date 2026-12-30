@@ -12,36 +12,59 @@ pub struct TtsRequest { pub text: str, pub context_id: str }
 pub trait TtsHttpDialect {
     fn label(d: Self) -> str
     fn behavior(d: Self) -> TtsBehavior
-    /// The request for a text with the current settings, or what is wrong with them.
+    /// The request for a text with the current settings, or what is wrong with them. An empty reason leaves the
+    /// text unspoken without a word.
     fn request(mut d: Self, r: TtsRequest, core: TtsCore) -> Result<pipecat.HttpRequest, str>
-    /// The request is about to be sent.
+    /// A request is about to be sent, now that `request` or `follow_up` has made it.
     fn on_request(mut d: Self, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+    /// A text is about to be asked for, and `request` comes next. For a provider whose usage counts even if the request fails.
+    fn before_request(mut d: Self, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
     /// What to report for a status other than 200, with the response's text.
     fn describe_status(d: Self, status: u64, body: str) -> str
-    /// Whether `describe_status` waits for the response's text. Without that a refusal ends the request at once.
-    fn reads_refusals(d: Self) -> bool { true }
     /// The response's status is 200. By default this reports the text's characters.
     fn on_accepted(mut d: Self, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) { core.report_usage(r.text, mut ctx) }
     /// Part of the response, cut anywhere.
     fn on_chunk(mut d: Self, move data: Vec<u8>, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx)
-    /// What is wrong with the response so far. The rest of it is not read then.
-    fn broken(d: Self) -> Option<str> { .None }
     /// The response is complete.
     fn on_end(mut d: Self, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+    /// Why the response is of no more use, if `on_chunk` or `on_end` just found that. The request then ends as one
+    /// that failed, with this as the failure's message, where upstream raises while it reads. The rest is not read.
+    fn take_failure(mut d: Self) -> Option<str> { .None }
     /// The request is over, whether it worked or not. By default this ends the wait for the first audio.
     fn on_closed(mut d: Self, mut core: TtsCore, mut ctx: pipecat.Ctx) { core.stop_ttfb(mut ctx) }
+    /// The status is not 200. By default this queues `describe_status` in the context.
+    fn on_refused(mut d: Self, status: u64, body: str, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        core.append_error(r.context_id, d.describe_status(status, body), .Unknown, mut ctx)
+    }
+    /// Whether what a refusal says beyond its status is wanted. If not, `on_refused` comes with the status, and no body.
+    fn reads_refusals(d: Self) -> bool { true }
+    /// The request failed without a response, in the middle of one, or as an SDK fails. By default this queues
+    /// `describe_failure` in the context, or reports it at once if `reports_failures_at_once`.
+    fn on_failed(mut d: Self, failure: pipecat.llm.HttpFailure, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let why = d.describe_failure(failure)
+        if d.reports_failures_at_once() { core.error(why, .Unknown, false, mut ctx) } else { core.append_error(r.context_id, why, .Unknown, mut ctx) }
+    }
+    /// The text's next request, once one is over, for a provider that takes long texts in pieces. Each has
+    /// `on_accepted` and may fail, but only the last has `on_end` and `on_closed`.
+    fn follow_up(mut d: Self, r: TtsRequest, core: TtsCore) -> Option<pipecat.HttpRequest> { .None }
+    /// A request to make when the pipeline starts, before anything is spoken.
+    fn opening(mut d: Self, core: TtsCore) -> Option<pipecat.HttpRequest> { .None }
+    /// The answer to `opening`: the status and the body, or no status and why there is none.
+    fn on_opened(mut d: Self, status: Option<u64>, body: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
     /// Seconds a request may take in all.
     fn timeout(d: Self) -> f64 { 300.0 }
     /// Make requests as the OpenAI SDK does: with its retries, timeouts and error texts.
     fn uses_openai_client(d: Self) -> bool { false }
-    /// How that client behaves, where the provider's own differs from the OpenAI SDK.
-    fn policy(d: Self) -> pipecat.llm.ClientPolicy { pipecat.llm.ClientPolicy {} }
+    /// Make requests as a provider's SDK does. By default this is the OpenAI SDK's way, if the dialect uses it.
+    fn client(d: Self) -> Option<pipecat.llm.ClientPolicy> { if d.uses_openai_client() { .Some(pipecat.llm.ClientPolicy {}) } else { .None } }
     /// What to report for a request that failed without a response, or as the OpenAI SDK fails.
     fn describe_failure(d: Self, failure: pipecat.llm.HttpFailure) -> str { "Unknown error occurred: ${failure.message}" }
     /// Report a request that broke off at once, ahead of what is waiting to be spoken, as upstream's `push_error`
     /// does. By default the error waits its turn in the request's context. A refusal always waits.
     fn reports_failures_at_once(d: Self) -> bool { false }
     fn language(d: Self, code: str) -> Option<str> { .Some(code.clone()) }
+    /// An update of the settings, before it is applied: a chance to give nested ones names of their own.
+    fn read_delta(d: Self, move delta: std.json.Value) -> std.json.Value { delta }
     fn adapter(d: Self, settings: pipecat.stt.SttSettings) -> ExpressionAdapter { ExpressionAdapter.plain() }
     fn speakers(d: Self, settings: pipecat.stt.SttSettings) -> Vec<str> { [] }
     fn supports_pronunciations(d: Self, settings: pipecat.stt.SttSettings) -> bool { true }
@@ -65,12 +88,21 @@ priv struct HttpCall {
     give_up_at: u64,
 }
 
+/// The dialect's opening request in flight.
+priv struct OpeningCall { op: u64, status: Option<u64> = .None, body: Vec<u8> = [], give_up_at: u64 }
+
+/// How a request ended.
+priv enum HttpOutcome { Complete, Refused { status: u64, body: str }, Broken { failure: pipecat.llm.HttpFailure } }
+
 pub struct HttpBackend<D> {
     pub dialect: D,
     priv call: Option<HttpCall> = .None,
     /// Set instead of `call.op` for a dialect that uses the OpenAI client.
     priv exchange: Option<pipecat.llm.Exchange> = .None,
     priv accepted: bool = false,
+    priv opening: Option<OpeningCall> = .None,
+    /// The pipeline started, so the opening request has been made.
+    priv opened: bool = false,
 }
 
 /// A service speaking `dialect`. Provider constructors call this with their default settings.
@@ -78,32 +110,79 @@ pub fn tts_http<D: TtsHttpDialect>(move dialect: D, move options: TtsOptions, mo
     TtsService.new(HttpBackend<D> { dialect: move dialect }, move options, move settings)
 }
 
-priv fn HttpBackend.finish<D: TtsHttpDialect>(mut b: HttpBackend<D>, move failure: Option<str>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+priv fn unreadable(why: str) -> pipecat.llm.HttpFailure { pipecat.llm.HttpFailure { message: why.clone(), detail: why.clone() } }
+
+/// Start a request for a text.
+priv fn HttpBackend.ask<D: TtsHttpDialect>(mut b: HttpBackend<D>, move request: pipecat.HttpRequest, move r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+    b.accepted = false
+    b.dialect.on_request(mut core, mut ctx)
+    let op: u64 = 0
+    if b.dialect.client() is .Some(policy) {
+        b.exchange = .Some(pipecat.llm.start_exchange(move request, .None, false, policy, mut ctx))
+    } else {
+        op = ctx.next_id()
+        ctx.start_io(.Http { op, request: move request })
+    }
+    b.call = .Some(HttpCall { r: move r, op, give_up_at: ctx.now() + pipecat.stt.nanos(b.dialect.timeout()) })
+}
+
+priv fn HttpBackend.finish<D: TtsHttpDialect>(mut b: HttpBackend<D>, move outcome: HttpOutcome, mut core: TtsCore, mut ctx: pipecat.Ctx) {
     let .Some(call) = b.call.take() else { return }
     b.exchange = .None
-    if failure is .Some(why) { core.append_error(call.r.context_id, why, .Unknown, mut ctx) } else { b.dialect.on_end(call.r, mut core, mut ctx) }
+    let complete = outcome is .Complete
+    match move outcome {
+        .Complete => {}
+        .Refused { status, body } => b.dialect.on_refused(status, body, call.r, mut core, mut ctx),
+        .Broken { failure } => b.dialect.on_failed(failure, call.r, mut core, mut ctx),
+    }
+    if b.dialect.follow_up(call.r, core) is .Some(next) {
+        b.ask(move next, move call.r, mut core, mut ctx)
+        return
+    }
+    if complete {
+        b.dialect.on_end(call.r, mut core, mut ctx)
+        if b.dialect.take_failure() is .Some(why) { b.dialect.on_failed(unreadable(why), call.r, mut core, mut ctx) }
+    }
     b.dialect.on_closed(mut core, mut ctx)
 }
 
-/// The request broke off.
-priv fn HttpBackend.fail<D: TtsHttpDialect>(mut b: HttpBackend<D>, why: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
-    if !b.dialect.reports_failures_at_once() { return b.finish(.Some(why.clone()), mut core, mut ctx) }
-    if b.call.take().is_none() { return }
-    b.exchange = .None
-    core.error(why, .Unknown, false, mut ctx)
-    b.dialect.on_closed(mut core, mut ctx)
+/// Take an event of the opening request. Gives the event back if it is another's.
+priv fn HttpBackend.open_io<D: TtsHttpDialect>(mut b: HttpBackend<D>, move event: pipecat.IoEvent, op: u64, mut core: TtsCore, mut ctx: pipecat.Ctx) -> Option<pipecat.IoEvent> {
+    let .Some(o) = b.opening.take() else { return .Some(move event) }
+    if o.op != op {
+        b.opening = .Some(move o)
+        return .Some(move event)
+    }
+    match move event {
+        .HttpHead { status, .. } => {
+            o.status = .Some(status)
+            b.opening = .Some(move o)
+        }
+        .HttpChunk { data, .. } => {
+            o.body.append_move(move data)
+            b.opening = .Some(move o)
+        }
+        .HttpDone { .. } => b.dialect.on_opened(o.status, std.text.from_utf8_lossy(o.body), mut core, mut ctx),
+        .Failed { message, .. } => b.dialect.on_opened(.None, message, mut core, mut ctx),
+        _ => b.opening = .Some(move o),
+    }
+    .None
 }
 
 priv fn HttpBackend.receive<D: TtsHttpDialect>(mut b: HttpBackend<D>, move data: Vec<u8>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
     let .Some(call) = b.call.take() else { return }
     if !std.mem.replace(mut b.accepted, true) { b.dialect.on_accepted(call.r, mut core, mut ctx) }
-    if !data.is_empty() { b.dialect.on_chunk(move data, call.r, mut core, mut ctx) }
+    let failure: Option<str> = .None
+    if !data.is_empty() {
+        b.dialect.on_chunk(move data, call.r, mut core, mut ctx)
+        failure = b.dialect.take_failure()
+    }
     let op = call.op
     b.call = .Some(move call)
-    if b.dialect.broken() is .Some(why) {
-        if b.exchange.take() is .Some(x) { x.close(mut ctx) } else { ctx.start_io(.Close(op)) }
-        b.fail(why, mut core, mut ctx)
-    }
+    let .Some(why) = failure else { return }
+    if op != 0 { ctx.start_io(.Close(op)) }
+    if b.exchange.take() is .Some(x) { x.close(mut ctx) }
+    b.finish(.Broken(unreadable(why)), mut core, mut ctx)
 }
 
 /// Act on what the OpenAI client made of an event.
@@ -113,9 +192,9 @@ priv fn HttpBackend.progress<D: TtsHttpDialect>(mut b: HttpBackend<D>, move p: p
         .Data(chunk) => b.receive(move chunk, mut core, mut ctx),
         .Finished => {
             b.receive([], mut core, mut ctx)
-            b.finish(.None, mut core, mut ctx)
+            b.finish(.Complete, mut core, mut ctx)
         }
-        .Failed(failure) => b.fail(b.dialect.describe_failure(failure), mut core, mut ctx),
+        .Failed(failure) => b.finish(.Broken(move failure), mut core, mut ctx),
     }
 }
 
@@ -125,29 +204,33 @@ impl<D: TtsHttpDialect> TtsBackend for HttpBackend<D> {
     fn speak(mut b: HttpBackend<D>, text: str, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
         let r = TtsRequest { text: text.clone(), context_id: context_id.clone() }
         core.new_request(mut ctx)
+        b.dialect.before_request(r, mut core, mut ctx)
         match move b.dialect.request(r, core) {
-            .Err(why) => core.append_error(context_id, why, .Unknown, mut ctx),
-            .Ok(request) => {
-                b.accepted = false
-                b.dialect.on_request(mut core, mut ctx)
-                let op: u64 = 0
-                if b.dialect.uses_openai_client() {
-                    b.exchange = .Some(pipecat.llm.start_exchange(move request, .None, false, b.dialect.policy(), mut ctx))
-                } else {
-                    op = ctx.next_id()
-                    ctx.start_io(.Http { op, request: move request })
-                }
-                b.call = .Some(HttpCall { r: move r, op, give_up_at: ctx.now() + pipecat.stt.nanos(b.dialect.timeout()) })
-            }
+            .Err(why) => if why != "" { core.append_error(context_id, why, .Unknown, mut ctx) },
+            .Ok(request) => b.ask(move request, move r, mut core, mut ctx),
         }
     }
+    fn connect(mut b: HttpBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        if b.opened { return }
+        b.opened = true
+        let .Some(request) = b.dialect.opening(core) else { return }
+        let op = ctx.next_id()
+        ctx.start_io(.Http { op, request: move request })
+        b.opening = .Some(OpeningCall { op, give_up_at: ctx.now() + pipecat.stt.nanos(b.dialect.timeout()) })
+    }
+    fn is_settled(b: HttpBackend<D>) -> bool { b.opening.is_none() }
+    fn prepare(mut b: HttpBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) -> bool { b.is_settled() }
     fn is_busy(b: HttpBackend<D>) -> bool { b.call.is_some() }
     fn abandon(mut b: HttpBackend<D>, mut ctx: pipecat.Ctx) {
         if b.call.take() is .Some(call) && call.op != 0 { ctx.start_io(.Close(call.op)) }
         if b.exchange.take() is .Some(x) { x.close(mut ctx) }
     }
-    fn disconnect(mut b: HttpBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) { b.abandon(mut ctx) }
+    fn disconnect(mut b: HttpBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.abandon(mut ctx)
+        if b.opening.take() is .Some(o) { ctx.start_io(.Close(o.op)) }
+    }
     fn language(b: HttpBackend<D>, code: str) -> Option<str> { b.dialect.language(code) }
+    fn read_delta(b: HttpBackend<D>, move delta: std.json.Value) -> std.json.Value { b.dialect.read_delta(move delta) }
     fn adapter(b: HttpBackend<D>, settings: pipecat.stt.SttSettings) -> ExpressionAdapter { b.dialect.adapter(settings) }
     fn speakers(b: HttpBackend<D>, settings: pipecat.stt.SttSettings) -> Vec<str> { b.dialect.speakers(settings) }
     fn supports_pronunciations(b: HttpBackend<D>, settings: pipecat.stt.SttSettings) -> bool { b.dialect.supports_pronunciations(settings) }
@@ -163,6 +246,7 @@ impl<D: TtsHttpDialect> TtsBackend for HttpBackend<D> {
             .HttpHead { op, .. } | .HttpChunk { op, .. } | .HttpDone { op, .. } | .Failed { op, .. } => op,
             _ => return,
         }
+        let .Some(event) = b.open_io(move event, op, mut core, mut ctx) else { return }
         if b.exchange.take() is .Some(x) {
             let current = x.op == op
             let p: pipecat.llm.Progress = if current { x.on_event(move event, mut ctx) } else { .Nothing }
@@ -182,11 +266,12 @@ impl<D: TtsHttpDialect> TtsBackend for HttpBackend<D> {
                 if status != 200 { call.refused = .Some(status) }
                 let good = status == 200
                 b.call = .Some(move call)
-                if !good && !b.dialect.reads_refusals() {
+                if good {
+                    b.receive([], mut core, mut ctx)
+                } else if !b.dialect.reads_refusals() {
                     ctx.start_io(.Close(op))
-                    return b.finish(.Some(b.dialect.describe_status(status, "")), mut core, mut ctx)
+                    b.finish(.Refused { status, body: "" }, mut core, mut ctx)
                 }
-                if good { b.receive([], mut core, mut ctx) }
             }
             .HttpChunk { data, .. } => {
                 if call.refused.is_some() {
@@ -198,18 +283,23 @@ impl<D: TtsHttpDialect> TtsBackend for HttpBackend<D> {
                 }
             }
             .HttpDone { .. } => {
-                let failure: Option<str> = if call.refused is .Some(status) { .Some(b.dialect.describe_status(status, std.text.from_utf8_lossy(call.body))) } else { .None }
+                let outcome: HttpOutcome = if call.refused is .Some(status) { .Refused { status, body: std.text.from_utf8_lossy(call.body) } } else { .Complete }
                 b.call = .Some(move call)
-                b.finish(move failure, mut core, mut ctx)
+                b.finish(move outcome, mut core, mut ctx)
             }
             .Failed { message, .. } => {
                 b.call = .Some(move call)
-                b.fail(b.dialect.describe_failure(pipecat.llm.HttpFailure { message: move message }), mut core, mut ctx)
+                b.finish(.Broken(pipecat.llm.HttpFailure { message: move message }), mut core, mut ctx)
             }
             _ => b.call = .Some(move call),
         }
     }
     fn on_timer(mut b: HttpBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        if b.opening is .Some(o) && o.give_up_at <= ctx.now() {
+            ctx.start_io(.Close(o.op))
+            b.opening = .None
+            b.dialect.on_opened(.None, "", mut core, mut ctx)
+        }
         if b.exchange.take() is .Some(x) {
             let p: pipecat.llm.Progress = if x.deadline() is .Some(at) && at <= ctx.now() { x.on_timer(mut ctx) } else { .Nothing }
             let streaming = x.is_streaming()
@@ -222,9 +312,10 @@ impl<D: TtsHttpDialect> TtsBackend for HttpBackend<D> {
         if call.give_up_at > ctx.now() { return }
         ctx.start_io(.Close(call.op))
         // What Python's `TimeoutError` says for itself is nothing.
-        b.fail(b.dialect.describe_failure(pipecat.llm.HttpFailure {}), mut core, mut ctx)
+        b.finish(.Broken(pipecat.llm.HttpFailure {}), mut core, mut ctx)
     }
     fn deadline(b: HttpBackend<D>) -> Option<u64> {
+        if b.opening is .Some(o) { return .Some(o.give_up_at) }
         if b.exchange is .Some(x) { return x.deadline() }
         if b.call is .Some(call) { .Some(call.give_up_at) } else { .None }
     }
@@ -240,7 +331,8 @@ pub struct PcmStream {
     priv odd: Vec<u8> = [],
 }
 
-pub fn PcmStream.new(wav_header: bool = false) -> PcmStream { PcmStream { wav_header } }
+/// `rate` is that of audio whose rate is known; `wav` looks for a header, and takes the rate from it if none is.
+pub fn PcmStream.new(rate: Option<u64> = .None, wav: bool = false) -> PcmStream { PcmStream { sample_rate: rate, wav_header: wav } }
 
 /// The whole samples there are so far. Empty when a chunk completes none.
 pub fn PcmStream.push(mut s: PcmStream, data: Vec<u8>) -> Vec<u8> {

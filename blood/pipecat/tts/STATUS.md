@@ -13,7 +13,7 @@ WebSocket, `HttpBackend<D>` for one with a request per text. A provider is only 
 | ElevenLabs | `elevenlabs_tts`, `elevenlabs_http_tts` |
 | OpenAI | `openai_tts`, `openai_realtime_tts` |
 
-More providers are in `pipecat.tts_streaming`.
+More providers are in `pipecat.tts_streaming` and `pipecat.tts_more`.
 
 All take `TtsOptions` after their own options: sentences or tokens, transforms, timeouts, silence and the rest. `settings`
 is a JSON object with the names of upstream's `Settings`, and `TTSUpdateSettings` changes it with the same names.
@@ -121,7 +121,7 @@ What upstream's providers do, and what does it here:
 | A wait the server asked for before the next connection | `link.pause_reconnect` |
 | An HTTP error reported without reading its body | `reads_refusals` |
 | `start_ttfb_metrics` in `run_tts`, for every request | `on_request` |
-| An exception while an HTTP response is read | `broken` |
+| An exception while an HTTP response is read | `take_failure` |
 | `push_error` in `run_tts`, instead of yielding an `ErrorFrame` | `reports_failures_at_once` |
 | `_disconnect` does more than `_disconnect_websocket` | `on_close`, with `on_lost` for a connection that ended on its own |
 
@@ -134,11 +134,23 @@ to `tools/oracle/tts.py` and its constructor to `differences` in `testkit_tests.
 frame pushed after each step, and `oracle_tests.blood` compares all of it. The recordings hold the base class with mock
 providers, each provider here, what each adapter offers, random delivery markup, and random series of input for the base class.
 
+## Hooks for odd providers
+
+| Hook | For |
+| --- | --- |
+| `TtsHttpDialect.before_request` | Usage that counts even if the request fails |
+| `on_refused`, `on_failed` | Errors that are not simply queued in the context |
+| `follow_up` | Long texts asked for in pieces |
+| `opening`, `on_opened` | A request when the pipeline starts, which holds back `StartFrame` |
+| `client` | The retries and errors of a provider's SDK |
+| `TtsWsDialect.goodbye`, `goodbye_failed` | A last message before a close, and the loss of a connection before it could be sent |
+| `read_delta` | Nested settings of an update, such as Fish's `prosody`, before it is applied |
+
 ## Not ported
 
 | Part | Reason |
 | --- | --- |
-| Adapters of other providers | They come with their providers. |
+| Adapters of other providers | They come with their providers, in `pipecat.tts_streaming` and `pipecat.tts_more`. |
 | Event handlers (`on_tts_request`, `on_connected` and the like) | The kernel has no event handlers. |
 | Tracing | In `pipecat.tracing`, which observes this service from outside. |
 | Logging, with its warnings about languages, pronunciations and markup that cannot be used | The core does no I/O. |
