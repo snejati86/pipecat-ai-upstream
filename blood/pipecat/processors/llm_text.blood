@@ -1,0 +1,175 @@
+/// Ports `processors/aggregators/llm_text_processor.py`.
+namespace pipecat.processors
+
+/// A completed piece of text. `text_type` is upstream's `TextType`, such as `"sentence"`, or a type of
+/// the application's own. `full_match` is a `PatternMatch`'s text with its delimiters, else empty.
+@derive(Eq, Show) pub struct Aggregation { pub text: str = "", pub text_type: str = "", pub full_match: str = "" }
+
+/// What `LLMTextProcessor` asks of upstream's `BaseTextAggregator`.
+pub trait TextAggregator {
+    /// Add text and return the pieces it completes, in order.
+    fn aggregate(mut a: Self, text: str) -> Vec<Aggregation>
+    /// End the text, returning what is left of it.
+    fn flush(mut a: Self) -> Option<Aggregation>
+    /// Discard the buffered text because the bot was interrupted.
+    fn handle_interruption(mut a: Self)
+    /// Discard the buffered text and return to the initial state.
+    fn reset(mut a: Self)
+}
+
+/// Why a `TextTransform` could not rewrite a text.
+@derive(Eq, Show) pub struct TransformError { pub message: str }
+
+/// Ports `TextTransform`: rewrites text of a given type.
+pub trait TextTransform {
+    /// `language` is `.None` when unknown or chosen by the provider.
+    fn transform(mut t: Self, text: str, text_type: str, language: Option<str>) -> str fails { TransformError }
+}
+
+/// The `TextTransform` of a processor that has none registered.
+@derive(Copy, Eq) pub struct NoTransform {}
+
+impl TextTransform for NoTransform {
+    fn transform(mut t: NoTransform, text: str, text_type: str, language: Option<str>) -> str fails { TransformError } { text.clone() }
+}
+
+priv struct Registered<T> { text_type: str, transform: T }
+
+/// Ports `LLMTextProcessor`: turns `LLMTextFrame`s into the `AggregatedTextFrame`s its aggregator cuts,
+/// rewritten by the registered transforms.
+///
+/// What it holds goes out before the end of the response, of the bot's speech, or of the pipeline; an
+/// interruption discards it. A transform that leaves only whitespace, or fails, drops its text.
+///
+/// Transforms are of one type `T`. To register different ones, make `T` an enum.
+pub struct LLMTextProcessor<A, T> {
+    pub label: str,
+    priv aggregator: A,
+    priv transforms: Vec<Registered<T>>,
+    priv language: Option<str>,
+    priv skip_tts: Option<bool>,
+}
+
+/// `language` is that of the model's text, for the transforms; `.None` if unknown.
+pub fn LLMTextProcessor.new<A: TextAggregator, T: TextTransform>(
+    move aggregator: A, language: Option<str>,
+) -> LLMTextProcessor<A, T> {
+    LLMTextProcessor<A, T> {
+        label: "LLMTextProcessor", aggregator: move aggregator, transforms: [], language: known_language(language), skip_tts: .None,
+    }
+}
+
+/// Transform text of `text_type`, or of every type for `"*"`. Transforms run in the order added.
+pub fn LLMTextProcessor.add_text_transformer<A: TextAggregator, T: TextTransform>(
+    mut p: LLMTextProcessor<A, T>, move transform: T, text_type: str,
+) {
+    p.transforms.push(Registered<T> { text_type: text_type.clone(), transform: move transform })
+}
+
+/// Remove every transform equal to `transform` that was added for `text_type`.
+pub fn LLMTextProcessor.remove_text_transformer<A: TextAggregator, T: TextTransform + std.Eq + std.Storable>(
+    mut p: LLMTextProcessor<A, T>, transform: T, text_type: str,
+) {
+    let kept: Vec<Registered<T>> = []
+    for r in move std.mem.take(mut p.transforms) {
+        if !(r.text_type == text_type && r.transform == transform) { kept.push(move r) }
+    }
+    p.transforms = move kept
+}
+
+/// Discard the text held and return the aggregator to its initial state.
+pub fn LLMTextProcessor.reset<A: TextAggregator, T: TextTransform>(mut p: LLMTextProcessor<A, T>) { p.aggregator.reset() }
+
+/// Run the transforms for `text_type`. `.None` drops the text; a failure is also reported upstream.
+priv fn LLMTextProcessor.rewrite<A: TextAggregator, T: TextTransform>(
+    mut p: LLMTextProcessor<A, T>, text: str, text_type: str, mut ctx: pipecat.Ctx,
+) -> Option<str> {
+    let now = text.clone()
+    for i in 0..p.transforms.len() {
+        let wanted = p.transforms[i].text_type == "*" || p.transforms[i].text_type == text_type
+        if !wanted { continue }
+        match try p.transforms[i].transform.transform(now, text_type, p.language) {
+            .Ok(made) => { now = made.clone() }
+            .Err(e) => {
+                ctx.push_error("Error transforming LLM text [$now]: ${e.message}", .Application)
+                return .None
+            }
+        }
+    }
+    if now != text && is_blank(now) { return .None }
+    .Some(now)
+}
+
+priv fn LLMTextProcessor.emit<A: TextAggregator, T: TextTransform>(
+    mut p: LLMTextProcessor<A, T>, piece: Aggregation, skip_tts: Option<bool>, mut ctx: pipecat.Ctx,
+) {
+    let .Some(text) = p.rewrite(piece.text, piece.text_type, mut ctx) else { return }
+    let raw = raw_text(piece, text)
+    ctx.down(.AggregatedText(pipecat.AggregatedTextFrame {
+        text: text, skip_tts, text_type: piece.text_type.clone(), raw_text: .Some(raw),
+    }))
+}
+
+priv fn LLMTextProcessor.end_text<A: TextAggregator, T: TextTransform>(
+    mut p: LLMTextProcessor<A, T>, skip_tts: Option<bool>, mut ctx: pipecat.Ctx,
+) {
+    if p.aggregator.flush() is .Some(rest) { p.emit(rest, skip_tts, mut ctx) }
+}
+
+/// What the context records: a pattern match keeps its delimiters around the rewritten text.
+priv fn raw_text(piece: Aggregation, text: str) -> str {
+    if piece.full_match.is_empty() { return text.clone() }
+    if text == piece.text { return piece.full_match.clone() }
+    let start = piece.full_match.find(piece.text) catch { NotFound => { return text.clone() } }
+    let end = start + piece.text.len()
+    "${piece.full_match[0..start]}$text${piece.full_match[end..piece.full_match.len()]}"
+}
+
+/// A language as `apply_text_transform` passes it on: `.None` for an automatic choice, and upstream's
+/// spelling of a code it knows (`"es_ar"` is `"es-AR"`).
+priv fn known_language(language: Option<str>) -> Option<str> {
+    let .Some(code) = language else { return .None }
+    if is_blank(code) || std.text.lower(py_strip(code)) == "auto" { return .None }
+    let wanted = std.text.lower(code.replace("_", "-"))
+    for known in LANGUAGES.split(" ") {
+        if std.text.lower(known) == wanted { return .Some(known.clone()) }
+    }
+    .Some(code.clone())
+}
+
+impl<A: TextAggregator, T: TextTransform> pipecat.Processor for LLMTextProcessor<A, T> {
+    fn name(p: LLMTextProcessor<A, T>) -> str { p.label.clone() }
+    fn process(mut p: LLMTextProcessor<A, T>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Interruption(_) => p.aggregator.handle_interruption(),
+            .LLMText(f) => {
+                p.add_text(f.text, f.skip_tts, mut ctx)
+                return
+            }
+            .VisionText(f) => {
+                p.add_text(f.text, f.skip_tts, mut ctx)
+                return
+            }
+            .LLMFullResponseEnd(f) => p.end_text(f.skip_tts, mut ctx),
+            .TTSStopped(_) => {
+                // A speech-to-speech service stops its speech before it ends the response. The text
+                // still held was spoken, so it goes out ahead of the stop.
+                let skip = p.skip_tts
+                p.end_text(skip, mut ctx)
+            }
+            .End(_) => p.end_text(.None, mut ctx),
+            _ => {}
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: LLMTextProcessor<A, T>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: LLMTextProcessor<A, T>, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: LLMTextProcessor<A, T>) -> Option<u64> { .None }
+}
+
+priv fn LLMTextProcessor.add_text<A: TextAggregator, T: TextTransform>(
+    mut p: LLMTextProcessor<A, T>, text: str, skip_tts: Option<bool>, mut ctx: pipecat.Ctx,
+) {
+    p.skip_tts = skip_tts
+    for piece in move p.aggregator.aggregate(text) { p.emit(piece, skip_tts, mut ctx) }
+}
