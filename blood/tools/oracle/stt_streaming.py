@@ -13,6 +13,7 @@ A case is a list of steps. For each, `io` lists what the service sent and connec
 """
 
 import asyncio
+import base64
 import contextlib
 import json
 import re
@@ -351,6 +352,8 @@ async def play(case: dict, build) -> dict:
             for kind, *args in case["steps"]:
                 if kind == "message":
                     await fakes.send(args[0])
+                elif kind == "binary":
+                    await fakes.socket.send(base64.b64decode(args[0]))
                 elif kind == "close":
                     await fakes.socket.close(args[0], args[1])
                 elif kind == "drop":

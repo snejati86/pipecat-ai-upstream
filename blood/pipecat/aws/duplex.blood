@@ -1,0 +1,184 @@
+/// Bidirectional streams: one HTTP/2 request whose body and response are both event streams. Bedrock's
+/// `InvokeModelWithBidirectionalStream` (Nova Sonic) and SageMaker's `InvokeEndpointWithBidirectionalStream` use them.
+///
+/// `DuplexStream` signs and frames what goes out and reads what comes in. The live driver carries it: a `WsConnect` to
+/// an `h2://` address (see `pipecat.live.H2_SCHEME`).
+namespace pipecat.aws
+
+/// What a stream's owner hears.
+pub enum DuplexEvent {
+    /// The service accepted the stream. Events can be sent before.
+    Opened,
+    Message { message: EventMessage },
+    /// The service refused the stream, or no connection was made. Nothing follows.
+    Refused { failure: AwsFailure },
+    /// An open stream broke, or reported an error. Nothing follows.
+    Broken { failure: AwsFailure },
+    /// The service has no more to say. Nothing follows.
+    Ended,
+}
+
+/// An error of an AWS service, or of the connection to it.
+pub struct AwsFailure {
+    /// What the exception of AWS's SDK says.
+    pub message: str = "",
+    /// The error's name, such as `ThrottlingException`, or "".
+    pub id: str = "",
+    /// The HTTP status. For an error of a SageMaker model, the status that the model's container gave.
+    pub status: Option<u64> = .None,
+    /// The SDK has a class of its own for this error.
+    pub modeled: bool = false,
+    /// No answer came at all.
+    pub unreachable: bool = false,
+}
+
+/// A service's operation, as the SDK names it in errors, and the errors it knows.
+pub struct Operation { pub namespace_name: str, pub name: str, pub errors: Vec<str> }
+
+pub struct DuplexStream {
+    /// Tells the stream's I/O events apart. 0 once it is over.
+    pub op: u64 = 0,
+    priv operation: Operation,
+    priv signer: EventSigner,
+    priv decoder: EventDecoder = EventDecoder.new(),
+}
+
+/// Sign `request` and start the stream it opens.
+pub fn DuplexStream.start(move operation: Operation, move signer: Signer, move request: pipecat.HttpRequest, mut ctx: pipecat.Ctx) -> DuplexStream {
+    let events = EventSigner.open(move signer, mut request, ctx.wall_time_ms())
+    let op = ctx.next_id()
+    ctx.start_io(.WsConnect { op, url: request.url.replace("https://", "h2://"), headers: request.headers.clone(), protocol: .None })
+    DuplexStream { op, operation: move operation, signer: move events }
+}
+
+pub fn DuplexStream.is_over(s: DuplexStream) -> bool { s.op == 0 }
+
+/// Send an event, unless the stream is over.
+pub fn DuplexStream.send(mut s: DuplexStream, event: EventMessage, mut ctx: pipecat.Ctx) {
+    if s.op == 0 { return }
+    let data = s.signer.wrap(event, ctx.wall_time_ms())
+    ctx.start_io(.WsSendBinary { op: s.op, data: move data })
+}
+
+/// Send the message that ends the input, and expect no more.
+pub fn DuplexStream.close(mut s: DuplexStream, mut ctx: pipecat.Ctx) {
+    if s.op == 0 { return }
+    let data = s.signer.finish(ctx.wall_time_ms())
+    ctx.start_io(.WsSendBinary { op: s.op, data: move data })
+    ctx.start_io(.Close(s.op))
+    s.op = 0
+}
+
+/// Read an I/O event for `op`.
+pub fn DuplexStream.on_io(mut s: DuplexStream, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Vec<DuplexEvent> {
+    if s.op == 0 || event.op() != s.op { return [] }
+    match event {
+        .WsOpen { .. } => [.Opened],
+        .WsBinary { data, .. } => {
+            s.decoder.feed(data)
+            s.read(mut ctx)
+        },
+        .WsRefused { status, headers, body, .. } => {
+            s.op = 0
+            [.Refused(refusal(s.operation, status, headers, body))]
+        },
+        .WsClosed { code, reason, .. } => {
+            s.op = 0
+            let failure: AwsFailure = if code == 1000 { AwsFailure { message: "Failed to read from stream." } } else { AwsFailure { message: reason.clone(), unreachable: true } }
+            if code == 1000 && s.decoder.waiting() == 0 { [.Ended] } else { [.Broken(move failure)] }
+        },
+        .Failed { message, .. } => {
+            s.op = 0
+            [.Refused(AwsFailure { message: message.clone(), unreachable: true })]
+        },
+        _ => [],
+    }
+}
+
+priv fn DuplexStream.read(mut s: DuplexStream, mut ctx: pipecat.Ctx) -> Vec<DuplexEvent> {
+    let out: Vec<DuplexEvent> = []
+    while true {
+        let next = s.decoder.next() catch { e => {
+            s.abandon(mut ctx)
+            out.push(.Broken(AwsFailure { message: e.message.clone() }))
+            return out
+        } }
+        let .Some(m) = next else { return out }
+        match m.text(":message-type") {
+            "event" => out.push(.Message(move m)),
+            kind => {
+                s.abandon(mut ctx)
+                out.push(.Broken(stream_failure(m, kind)))
+                return out
+            },
+        }
+    }
+    out
+}
+
+priv fn DuplexStream.abandon(mut s: DuplexStream, mut ctx: pipecat.Ctx) {
+    ctx.start_io(.Close(s.op))
+    s.op = 0
+}
+
+/// The error that a message of a stream reports instead of an event.
+fn stream_failure(m: EventMessage, kind: str) -> AwsFailure {
+    match kind {
+        "exception" => {
+            let body = body_json(m.payload)
+            AwsFailure { message: error_text(body), id: capitalized(m.text(":exception-type")), status: original_status(body), modeled: true }
+        },
+        "error" => {
+            let id = m.text(":error-code")
+            AwsFailure { message: "Received unmodeled event error: $id - ${m.text(":error-message")}", id: move id }
+        },
+        _ => AwsFailure { message: "Unknown event structure" },
+    }
+}
+
+/// An event stream names its errors as members, in lower camel case.
+priv fn capitalized(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = std.text.ascii_upper_str(s[0..1].clone())
+    out.push(s[1..])
+    out
+}
+
+/// The error in the answer to a request.
+fn refusal(operation: Operation, status: u64, headers: Vec<pipecat.Header>, body: Vec<u8>) -> AwsFailure {
+    let parsed = body_json(body)
+    let id = error_id(headers, parsed)
+    if operation.errors.contains(id) {
+        return AwsFailure { message: error_text(parsed), status: .Some(original_status(parsed) ?? status), id: move id, modeled: true }
+    }
+    let message = "Unknown error for operation ${operation.namespace_name}#${operation.name} - status: $status"
+    if !id.is_empty() { message.push(" - id: ${operation.namespace_name}#$id") }
+    AwsFailure { message: move message, status: .Some(status), id: move id }
+}
+
+/// The name of an error: from the header that carries it, or else from the body. It can have a namespace before it and
+/// an address after it.
+fn error_id(headers: Vec<pipecat.Header>, body: std.json.Value) -> str {
+    let raw = ""
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "x-amzn-errortype") { raw = h.value.clone() }
+    }
+    if raw.is_empty() { raw = field_text(body, "__type") }
+    if raw.is_empty() { raw = field_text(body, "code") }
+    let name = raw.split(":")[0].clone()
+    name[(name.rfind("#") ?? return name) + 1..].clone()
+}
+
+fn error_text(body: std.json.Value) -> str {
+    let message = field_text(body, "message")
+    if message.is_empty() { field_text(body, "Message") } else { message }
+}
+
+priv fn original_status(body: std.json.Value) -> Option<u64> { field(body, "OriginalStatusCode").as_u64() }
+
+fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+fn field_text(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+
+/// A JSON body, or null.
+fn body_json(data: Vec<u8>) -> std.json.Value { std.json.Value.parse(std.text.from_utf8_lossy(data)) catch { std.json.Bad {..} => .Null } }

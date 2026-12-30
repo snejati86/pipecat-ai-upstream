@@ -963,4 +963,5 @@ async def main():
             print(file, len(recorded), len(text))
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
