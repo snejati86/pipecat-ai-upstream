@@ -1,0 +1,264 @@
+/// Gradium's streaming speech to text. Ports `GradiumSTTService`.
+///
+/// Gradium sends text in pieces as it hears it. A `flush` asks for all of the audio so far, and the
+/// pieces before its answer make up the transcript. With turn detection on, Gradium's voice activity
+/// predictions also start and end the user's turns.
+namespace pipecat.stt_more
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const GRADIUM_TTFS_P99: f64 = 0.62
+
+/// Seconds after a flush in which text still counts as part of it.
+priv const GRADIUM_AGGREGATION_DELAY: f64 = 0.1
+
+/// Milliseconds of audio per message.
+priv const GRADIUM_CHUNK_MS: u64 = 80
+
+/// Gradium's languages, and its word for detecting one.
+priv const GRADIUM_LANGUAGES: str = " de en es fr pt any "
+
+/// Settings the service uses itself, between spaces.
+priv const GRADIUM_LOCAL_SETTINGS: str = " eot_horizon_s eot_threshold post_flush_cooldown_frames "
+
+pub struct GradiumOptions {
+    pub api_key: str = "",
+    pub url: str = "wss://api.gradium.ai/api/speech/asr",
+    /// `pcm`, or another format of Gradium's, such as `ulaw_8000`.
+    pub encoding: str = "pcm",
+    /// Whether Gradium, rather than the pipeline, decides when the user's turns start and end.
+    pub enable_turn_detection: bool = false,
+    /// The least important of the server's log messages to send.
+    pub log_level: Option<str> = .None,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+/// Where a turn Gradium detects has got to.
+@derive(Copy, Eq) priv enum GradiumTurn {
+    /// Waiting for the first silence, so that a turn cannot start on noise from before it.
+    Idle,
+    Armed,
+    Open,
+    /// The turn ended, and its flush is out.
+    Ending,
+}
+
+pub struct GradiumDialect {
+    pub options: GradiumOptions,
+    priv audio: Chunker = Chunker {},
+    /// The text since the last transcript.
+    priv pieces: Vec<str> = [],
+    priv flushes: u64 = 0,
+    /// When the pieces become a transcript.
+    priv due: Option<u64> = .None,
+    priv turn: GradiumTurn = .Idle,
+    /// Predictions still to ignore after a flush.
+    priv cooldown: u64 = 0,
+}
+
+/// The rates Gradium takes PCM at: the lowest that loses nothing, else the highest.
+priv fn gradium_pcm_rate(rate: u64) -> u64 { if rate <= 8000 { 8000 } else if rate <= 16000 { 16000 } else { 24000 } }
+
+/// Ports `language_to_gradium_language`.
+pub fn gradium_language(code: str) -> str { base_language(code, GRADIUM_LANGUAGES) }
+
+/// A Gradium service.
+pub fn gradium_stt(
+    move options: GradiumOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<GradiumDialect> {
+    let turns = options.enable_turn_detection
+    let settings = pipecat.stt.SttSettings.new([
+        ("model", .Str("default")), ("language", .Str("en")), ("delay_in_frames", number(12)),
+        ("eot_horizon_s", if turns { std.json.Value.from_f64(3.0) } else { .Null }),
+        ("eot_threshold", if turns { std.json.Value.from_f64(0.5) } else { .Null }),
+        ("post_flush_cooldown_frames", if turns { number(8) } else { .Null }),
+    ])
+    let _ = settings.apply(options.settings)
+    // Without VAD there is no end of speech to measure from.
+    if turns { stt.ttfs_p99 = .Some(0.0) }
+    link.greets = true
+    let service = pipecat.stt.SttStream.new(GradiumDialect { options: move options }, move stt, move settings, move link, GRADIUM_TTFS_P99)
+    if turns { service.session.core.turn_strategies = .Some(.External { enable_interruptions: true }) }
+    service
+}
+
+/// The message that opens a session with the current settings.
+priv fn GradiumDialect.setup_message(d: GradiumDialect, core: pipecat.stt.SttCore) -> std.json.Value {
+    let format = if d.options.encoding == "pcm" { "pcm_${gradium_pcm_rate(core.sample_rate)}" } else { d.options.encoding.clone() }
+    let message: Vec<(str, std.json.Value)> = [
+        ("type", .Str("setup")), ("model_name", core.settings.value("model")), ("input_format", .Str(move format)),
+    ]
+    let config: Vec<(str, std.json.Value)> = []
+    if core.settings.text("language") is .Some(code) && code != "" { config.push(("language", .Str(gradium_language(code)))) }
+    let delay = core.settings.value("delay_in_frames")
+    if pipecat.stt.is_truthy(delay) { config.push(("delay_in_frames", move delay)) }
+    if !config.is_empty() { message.push(("json_config", object(move config))) }
+    if d.options.log_level is .Some(level) { message.push(("log_level", .Str(level.clone()))) }
+    object(move message)
+}
+
+/// Ask for the text of all audio so far. False when there is no connection to ask on.
+priv fn GradiumDialect.flush(mut d: GradiumDialect, s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> bool {
+    if !s.link.is_open() { return false }
+    d.flushes += 1
+    send_json(s, [("type", .Str("flush")), ("flush_id", .Str("${d.flushes}"))], mut ctx)
+}
+
+/// Make a transcript of the text so far.
+priv fn GradiumDialect.finalize(mut d: GradiumDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if d.pieces.is_empty() { return }
+    let text = std.text.join(std.mem.take(mut d.pieces), " ")
+    push_final(mut s.core, text, s.core.settings.text("language"), .Null, false, mut ctx)
+}
+
+/// Forget what the closed connection was doing.
+priv fn GradiumDialect.reset(mut d: GradiumDialect) {
+    d.due = .None
+    d.pieces = []
+    d.flushes = 0
+    d.turn = .Idle
+    d.cooldown = 0
+}
+
+/// How likely it is that the user stays silent, by the prediction nearest the horizon in the settings.
+priv fn inactivity_at(predictions: Vec<std.json.Value>, horizon: f64) -> Option<f64> {
+    let best: Option<(f64, Option<f64>)> = .None
+    for p in predictions {
+        let at = member(p, "horizon_s").as_f64()
+        let distance = if at is .Some(h) { std.f64.abs(h - horizon) } else { std.f64.INFINITY }
+        if best is .Some(b) && b.0 <= distance { continue }
+        best = .Some((distance, member(p, "inactivity_prob").as_f64()))
+    }
+    if best is .Some(b) { b.1 } else { .None }
+}
+
+/// Follow Gradium's voice activity predictions. Ports `_handle_step`.
+priv fn GradiumDialect.step(mut d: GradiumDialect, data: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let predictions = pipecat.stt.json_items(member(data, "vad"))
+    if predictions.is_empty() { return }
+    if d.cooldown > 0 {
+        d.cooldown -= 1
+        return
+    }
+    let .Some(horizon) = s.core.settings.number("eot_horizon_s") else { return }
+    let .Some(threshold) = s.core.settings.number("eot_threshold") else { return }
+    let .Some(inactivity) = inactivity_at(predictions, horizon) else { return }
+    let silent = inactivity >= threshold
+    match d.turn {
+        .Idle => if silent { d.turn = .Armed },
+        .Armed => if !silent {
+            d.turn = .Open
+            propose_start(mut ctx)
+        },
+        .Open => if silent {
+            d.turn = .Ending
+            propose_stop(mut ctx)
+            s.core.request_finalize()
+            if !d.flush(s, mut ctx) {
+                // Nothing will answer, so what was heard is all there is.
+                d.turn = .Idle
+                d.finalize(mut s, mut ctx)
+            }
+        },
+        .Ending => {}
+    }
+}
+
+impl pipecat.stt.SttDialect for GradiumDialect {
+    fn label(d: GradiumDialect) -> str { "GradiumSTTService" }
+
+    fn send_rate(d: GradiumDialect, sample_rate: u64) -> u64 {
+        if d.options.encoding == "pcm" { gradium_pcm_rate(sample_rate) } else { sample_rate }
+    }
+
+    fn connect(mut d: GradiumDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        d.audio.size = GRADIUM_CHUNK_MS * core.send_rate * 2 / 1000
+        pipecat.stt.WsEndpoint {
+            url: d.options.url.clone(), headers: [header("x-api-key", d.options.api_key), header("x-api-source", "pipecat")],
+        }
+    }
+
+    fn describe(d: GradiumDialect, error: pipecat.stt.ConnectError) -> str { "Unable to connect to Gradium: ${error.message}" }
+
+    fn on_greeting(mut d: GradiumDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let _ = s.link.send_text(d.setup_message(s.core).encode(), mut ctx)
+    }
+
+    fn greeting(mut d: GradiumDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> pipecat.stt.Greeting {
+        let why = if parse_object(text) is .Some(data) {
+            match member_text(data, "type") ?? "" {
+                "ready" => return .Accepted,
+                "log" => return .Wait,
+                "error" => "received error ${py_str(member(data, "message"))}",
+                other => "unexpected first message type $other",
+            }
+        } else {
+            "the first message is not a JSON object"
+        }
+        .Refused { message: "Unable to connect to Gradium: $why" }
+    }
+
+    fn send_audio(mut d: GradiumDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let chunks = cut_audio(mut d.audio, pcm)
+        for chunk in chunks {
+            let _ = send_json(s, [("type", .Str("audio")), ("audio", .Str(base64(chunk)))], mut ctx)
+        }
+    }
+
+    fn on_message(mut d: GradiumDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        let .Some(data) = parse_object(text) else { return .None }
+        match member_text(data, "type") ?? "" {
+            "step" => if d.options.enable_turn_detection { d.step(data, mut s, mut ctx) },
+            "text" => {
+                d.pieces.push(member_text(data, "text") ?? "")
+                s.core.push_interim(std.text.join(d.pieces, " "), s.core.settings.text("language"), .Null, mut ctx)
+            }
+            "flushed" => {
+                if d.options.enable_turn_detection {
+                    d.cooldown = std.f64.max(s.core.settings.number("post_flush_cooldown_frames") ?? 0.0, 0.0).to_u64()
+                }
+                if py_str(member(data, "flush_id")) == "${d.flushes}" { s.core.confirm_finalize() }
+                // Text that belongs to the flush can still come after it.
+                d.due = .Some(ctx.now() + pipecat.stt.nanos(GRADIUM_AGGREGATION_DELAY))
+            }
+            "error" => s.core.error("Error: ${py_repr(data)}", .Unknown, false, mut ctx),
+            _ => {}
+        }
+        .None
+    }
+
+    /// Nothing more comes for the text so far, so it is the transcript. A turn goes on over the new
+    /// connection, which predicts its end.
+    fn on_drop(mut d: GradiumDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.finalize(mut s, mut ctx)
+        let open = d.turn == .Open
+        d.reset()
+        if open { d.turn = .Open }
+    }
+
+    fn on_close(mut d: GradiumDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) { d.reset() }
+
+    fn on_speech_stopped(mut d: GradiumDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if !d.options.enable_turn_detection && d.flush(s, mut ctx) { s.core.request_finalize() }
+    }
+
+    fn on_settings(mut d: GradiumDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        // A session that is being set up was asked for with the old settings.
+        if !s.link.is_open() && !s.link.is_greeting() { return }
+        for c in changes {
+            if !std.text.contains(GRADIUM_LOCAL_SETTINGS, " ${c.name} ") {
+                s.core.reconnect_at_once()
+                return
+            }
+        }
+    }
+
+    fn deadline(d: GradiumDialect, s: pipecat.stt.SttSession) -> Option<u64> { d.due }
+
+    fn on_timer(mut d: GradiumDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.due = .None
+        d.finalize(mut s, mut ctx)
+        if d.turn == .Ending { d.turn = .Armed }
+    }
+}

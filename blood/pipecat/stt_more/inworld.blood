@@ -1,0 +1,146 @@
+/// Inworld's streaming speech to text. Ports `InworldSTTService`.
+namespace pipecat.stt_more
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const INWORLD_TTFS_P99: f64 = 1.0
+
+priv const INWORLD_LANGUAGES: str = " ar yue zh cs da nl en fil fi fr de el hi hu id it ja ko mk ms fa pl pt ro ru es sv th tr vi "
+
+pub struct InworldOptions {
+    /// The key as Inworld gives it out, which is already in Base64.
+    pub api_key: str = "",
+    pub url: str = "wss://api.inworld.ai/stt/v1/transcribe:streamBidirectional",
+    /// Settings that differ from the defaults, by upstream's names. Others go into the session's
+    /// configuration as they are.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct InworldDialect {
+    pub options: InworldOptions,
+    /// Names the next request.
+    priv nonce: u64 = 0,
+    /// Whether the server has heard something it has not finished.
+    priv turn_open: bool = false,
+}
+
+/// Ports `language_to_inworld_stt_language`.
+pub fn inworld_language(code: str) -> str { base_language(code, INWORLD_LANGUAGES) }
+
+/// An Inworld service.
+pub fn inworld_stt(
+    move options: InworldOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<InworldDialect> {
+    let settings = pipecat.stt.SttSettings.new([
+        ("model", .Str("inworld/inworld-stt-1.5")), ("language", .Str("en")), ("prompts", .Null), ("end_of_turn_confidence_threshold", .Null),
+        ("vad_threshold", .Null), ("min_end_of_turn_silence_when_confident", .Null), ("max_turn_silence", .Null), ("diarize", .Null),
+        ("speaker_format", .Null),
+    ])
+    let _ = settings.apply(options.settings)
+    link.farewell = ["{\"closeStream\":{}}"]
+    pipecat.stt.SttStream.new(InworldDialect { options: move options }, move stt, move settings, move link, INWORLD_TTFS_P99)
+}
+
+/// The session's configuration for the current settings. Ports `_transcribe_config`.
+pub fn InworldDialect.config(d: InworldDialect, core: pipecat.stt.SttCore) -> std.json.Value {
+    let s = core.settings
+    let config: Vec<(str, std.json.Value)> = [
+        ("modelId", s.value("model")), ("audioEncoding", .Str("LINEAR16")), ("sampleRateHertz", number(core.send_rate)), ("numberOfChannels", number(1)),
+    ]
+    for (from, to) in [("language", "language"), ("prompts", "prompts")] {
+        if pipecat.stt.is_truthy(s.value(from)) { config.push((to.clone(), s.value(from))) }
+    }
+    let threshold = s.value("end_of_turn_confidence_threshold")
+    if !threshold.is_null() { config.push(("endOfTurnConfidenceThreshold", move threshold)) }
+    if s.flag("diarize") {
+        config.push(("includeWordTimestamps", .Bool(true)))
+        config.push(("enableSpeakerDiarization", .Bool(true)))
+    }
+    let turn: Vec<(str, std.json.Value)> = []
+    for (from, to) in [
+        ("vad_threshold", "vadThreshold"), ("min_end_of_turn_silence_when_confident", "minEndOfTurnSilenceWhenConfident"),
+        ("max_turn_silence", "maxTurnSilence"),
+    ] {
+        if !s.value(from).is_null() { turn.push((to.clone(), s.value(from))) }
+    }
+    if !turn.is_empty() { config.push(("inworldSttV1Config", object(move turn))) }
+    let extra = s.extra_names()
+    let out = [(c.0.clone(), c.1.clone()) for c in config if !extra.contains(c.0)]
+    for name in extra { out.push((name.clone(), s.value(name))) }
+    object(move out)
+}
+
+/// The category of an error by its gRPC code, which is an integer.
+priv fn grpc_category(code: std.json.Value) -> pipecat.ErrorCategory {
+    let .Number(n) = code else { return .Unknown }
+    match n.text {
+        "3" | "5" => .InvalidRequest,
+        "7" => .Authorization,
+        "13" => .Server,
+        "14" => .Connectivity,
+        "16" => .Authentication,
+        _ => .Unknown,
+    }
+}
+
+impl pipecat.stt.SttDialect for InworldDialect {
+    fn label(d: InworldDialect) -> str { "InworldSTTService" }
+    fn language(d: InworldDialect, code: str) -> str { inworld_language(code) }
+    fn new_connection(mut d: InworldDialect, nonce: u64) { d.nonce = nonce }
+
+    fn connect(mut d: InworldDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        pipecat.stt.WsEndpoint {
+            url: d.options.url.clone(),
+            headers: [
+                header("Authorization", "Basic ${d.options.api_key}"), header("X-User-Agent", USER_AGENT), header("X-Request-Id", uuid_from(d.nonce)),
+            ],
+        }
+    }
+
+    fn describe(d: InworldDialect, error: pipecat.stt.ConnectError) -> str { "Unable to connect to Inworld STT: ${error.message}" }
+
+    fn on_open(mut d: InworldDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.turn_open = false
+        let _ = send_json(s, [("transcribeConfig", d.config(s.core)), ("audioProtocol", .Str("BINARY"))], mut ctx)
+    }
+
+    fn on_message(mut d: InworldDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        let .Some(data) = parse_object(text) else { return .None }
+        if data.get_view("error") is .Some(error) {
+            let e = error.to_owned()
+            s.core.error("Inworld STT error ${py_str(member(e, "code"))}: ${py_member(e, "message", py_repr(e))}", grpc_category(member(e, "code")), false, mut ctx)
+            return .None
+        }
+        let heard = member(member(data, "result"), "transcription")
+        if heard.is_null() { return .None }
+        let said = member_text(heard, "transcript") ?? ""
+        let language = pipecat.stt.frame_language(s.core.settings.text("language"))
+        if !member_true(heard, "isFinal") {
+            if said != "" {
+                d.turn_open = true
+                s.core.push_interim(move said, move language, move data, mut ctx)
+            }
+            return .None
+        }
+        d.turn_open = false
+        s.core.confirm_finalize()
+        if said == "" {
+            s.core.push_finalized(mut ctx)
+            return .None
+        }
+        let words: Option<Vec<pipecat.stt.Word>> = if s.core.settings.flag("diarize") { .Some(words_at(heard, "wordTimestamps", ["word"])) } else { .None }
+        push_words(mut s.core, said, words, language, data, false, mut ctx)
+        .None
+    }
+
+    /// Without an open turn the server has nothing to answer.
+    fn on_speech_stopped(mut d: InworldDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if !d.turn_open || !s.link.is_open() { return }
+        s.core.request_finalize()
+        let _ = s.link.send_text("{\"endTurn\":{}}", mut ctx)
+    }
+
+    fn on_settings(mut d: InworldDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if changed_beyond(changes, "speaker_format") { s.core.request_reconnect() }
+    }
+}

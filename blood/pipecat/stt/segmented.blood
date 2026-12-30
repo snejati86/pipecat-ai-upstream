@@ -44,6 +44,13 @@ pub trait SegmentDialect {
     fn request(mut d: Self, audio: Vec<u8>, nonce: u64, core: SttCore) -> pipecat.HttpRequest
     /// Read a successful response. `language` is the language setting when the request was made.
     fn parse(mut d: Self, body: str, language: Option<str>, core: SttCore) -> SegmentOutcome
+    /// The longest segment one request takes, in seconds. A longer one is sent in pieces.
+    fn longest(d: Self) -> Option<f64> { .None }
+    /// Put together what the pieces of a segment said, or `.None` if that was nothing. `heard` has at
+    /// least one, and `language` is the setting when the segment was sent.
+    fn join(d: Self, heard: Vec<Heard>, language: Option<str>, core: SttCore) -> Option<Heard> { .Some(heard[0].clone()) }
+    /// Why a settings delta cannot be applied, with the error's category, or `.None` when it can.
+    fn check_settings(d: Self, delta: std.json.Value, core: SttCore) -> Option<(str, pipecat.ErrorCategory)> { .None }
     /// The error to report for a failed request.
     fn describe(d: Self, failure: SegmentFailure) -> (str, pipecat.ErrorCategory) {
         let category: pipecat.ErrorCategory = if failure.status is .Some(s) { classify_http_status(s) } else { .Connectivity }
@@ -54,7 +61,9 @@ pub trait SegmentDialect {
     fn retry_wait(d: Self, failure: SegmentFailure, attempt: u64, draw: f64) -> Option<f64> { .None }
     /// Whether a response with this status has a transcript.
     fn succeeded(d: Self, status: u64) -> bool { status >= 200 && status < 300 }
-    /// Whether the processing time is reported when nothing was said, or the response was no use.
+    /// Whether the time a request took is reported when it had no usable response.
+    fn times_failures(d: Self) -> bool { false }
+    /// Whether it is reported when nothing was said.
     fn times_empty(d: Self) -> bool { true }
     /// Seconds a request may take.
     fn timeout(d: Self) -> f64 { 300.0 }
@@ -73,8 +82,8 @@ pub trait SegmentDialect {
     fn on_assistant_turn(mut d: Self, text: str, core: SttCore) {}
 }
 
-/// A segment waiting for its request, with its number.
-priv struct Segment { audio: Vec<u8>, number: u64 }
+/// A segment waiting for its requests, with its number.
+priv struct Segment { pieces: Vec<Vec<u8>>, number: u64 }
 
 /// The request under way.
 priv struct Pending {
@@ -83,6 +92,10 @@ priv struct Pending {
     attempt: u64,
     request: pipecat.HttpRequest,
     language: Option<str>,
+    /// The segment's pieces, how many were sent, and what they said.
+    pieces: Vec<Vec<u8>>,
+    sent: u64,
+    heard: Vec<Heard>,
     /// When the request times out, or when to send it again.
     due: u64,
     waiting: bool,
@@ -148,8 +161,18 @@ priv fn SegmentedStt.end_segment<D: SegmentDialect>(mut p: SegmentedStt<D>, mut 
     p.core.emit_usage(mut ctx)
     let rate = p.dialect.segment_rate(p.core.sample_rate)
     let resampled = resample_clip(pcm, p.core.sample_rate, rate)
-    let audio = if p.dialect.wants_wav() { pipecat.audio.pcm_to_wav(resampled, rate, 1) } else { resampled }
-    p.queue.push_back(Segment { audio: move audio, number: p.latest })
+    let most = if p.dialect.longest() is .Some(secs) { std.num.max((rate.to_f64() * secs).to_u64() * 2, 2) } else { resampled.len() }
+    let pieces: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < resampled.len() {
+        let to = std.num.min(from + most, resampled.len())
+        let piece: Vec<u8> = []
+        push_bytes(mut piece, resampled[from..to])
+        pieces.push(if p.dialect.wants_wav() { pipecat.audio.pcm_to_wav(piece, rate, 1) } else { piece })
+        from = to
+    }
+    if pieces.is_empty() { return }
+    p.queue.push_back(Segment { pieces: move pieces, number: p.latest })
     p.next_request(mut ctx)
 }
 
@@ -177,14 +200,18 @@ priv fn SegmentedStt.next_request<D: SegmentDialect>(mut p: SegmentedStt<D>, mut
         }
         return
     }
-    let nonce = std.rand.splitmix_mix(ctx.now() ^ p.last_op) ^ ctx.wall_time_ms()
-    let request = p.dialect.request(segment.audio, nonce, p.core)
+    let request = p.dialect.request(segment.pieces[0], p.nonce(ctx), p.core)
     p.core.start_processing(ctx)
     p.pending = .Some(Pending {
         op: 0, number: segment.number, attempt: 0, request: move request, language: p.core.settings.text("language"),
-        due: 0, waiting: false,
+        pieces: move segment.pieces, sent: 1, heard: [], due: 0, waiting: false,
     })
     p.send(mut ctx)
+}
+
+/// A number that differs per request.
+priv fn SegmentedStt.nonce<D: SegmentDialect>(p: SegmentedStt<D>, ctx: pipecat.Ctx) -> u64 {
+    std.rand.splitmix_mix(ctx.now() ^ p.last_op) ^ ctx.wall_time_ms()
 }
 
 /// Send the pending request, for the first time or again.
@@ -213,6 +240,7 @@ priv fn SegmentedStt.failed<D: SegmentDialect>(mut p: SegmentedStt<D>, failure: 
         return
     }
     p.pending = .None
+    if p.dialect.times_failures() { p.core.stop_processing(mut ctx) }
     let (message, category) = p.dialect.describe(failure)
     p.core.error(message, category, false, mut ctx)
     p.next_request(mut ctx)
@@ -229,13 +257,34 @@ priv fn SegmentedStt.finish<D: SegmentDialect>(mut p: SegmentedStt<D>, mut ctx: 
     }
     let number = r.number
     let language = r.language.clone()
+    let outcome = p.dialect.parse(body, language, p.core)
+    if outcome is .Transcript(piece) && r.sent < r.pieces.len() {
+        let next = r.clone()
+        next.heard.push(piece.clone())
+        next.request = p.dialect.request(next.pieces[next.sent], p.nonce(ctx), p.core)
+        next.sent += 1
+        next.attempt = 0
+        p.pending = .Some(move next)
+        p.send(mut ctx)
+        return
+    }
+    let pieces = r.heard.clone()
     p.pending = .None
-    if p.dialect.times_empty() { p.core.stop_processing(mut ctx) }
-    match p.dialect.parse(body, language, p.core) {
+    let timed = match outcome {
+        .Transcript { .. } => true,
+        .Empty => p.dialect.times_empty(),
+        .Failed { .. } => p.dialect.times_failures(),
+    }
+    if timed { p.core.stop_processing(mut ctx) }
+    match move outcome {
         .Empty => {}
         .Failed(message) => p.core.error(message, .Unknown, false, mut ctx),
-        .Transcript(heard) => {
-            p.core.stop_processing(mut ctx)
+        .Transcript(last) => {
+            pieces.push(move last)
+            let .Some(heard) = p.dialect.join(pieces, language, p.core) else {
+                p.next_request(mut ctx)
+                return
+            }
             let runs = p.core.diarized_runs(heard.text, heard.words)
             // Once the user speaks again, this covers only the words before they resumed.
             p.core.push_runs(runs, heard.language, heard.result, number == p.latest, mut ctx)
@@ -278,6 +327,10 @@ impl<D: SegmentDialect> pipecat.Processor for SegmentedStt<D> {
                 return
             }
             .STTUpdateSettings(f) => if p.core.delta_of(f) is .Some(delta) {
+                if p.dialect.check_settings(delta, p.core) is .Some((why, category)) {
+                    p.core.error(why, category, false, mut ctx)
+                    return
+                }
                 let language: Option<str> = if given_language(delta) is .Some(code) { .Some(p.dialect.language(code)) } else { .None }
                 let _ = p.core.update(delta, language)
                 return

@@ -17,6 +17,11 @@ to finish when closing (`on_closing`, `SttSession.finish_closing`), see I/O even
 `on_frame`, `revise`), take the audio that comes without a connection (`keeps_audio`), and give up a connection from any
 hook (`SttSession.drop_connection`). `hooks_tests.blood` shows each. `pipecat.stt_streaming` has the providers that use them.
 
+`OpenAIRealtimeSTTService` and other providers are in `pipecat.stt_more`. For them a dialect may ask the server for a
+session before the connection counts (`greets`, `greeting`), connect only when there is audio (`on_demand`), wait for the
+server's last words at the end (`on_stop`), refuse settings (`check_settings`) and split long segments (`longest`).
+`greeting_tests.blood` shows each. A new connection's number comes with `new_connection`.
+
 ## Not ported
 
 | Part | Reason |
@@ -24,9 +29,7 @@ hook (`SttSession.drop_connection`). `hooks_tests.blood` shows each. `pipecat.st
 | Event handlers (`on_connected` and the like) | The kernel has no event handlers. |
 | Tracing | There is no tracing here yet. |
 | Logging, with its warnings about unknown keys and codes | The core does no I/O. |
-| `OpenAIRealtimeSTTService` | It is another protocol, for a later provider wave. |
 | SageMaker transports | They need the AWS bidirectional HTTP/2 stream, which `IoCommand` does not have. |
-| Other providers | Several are in `pipecat.stt_streaming`. The rest are for a later wave. |
 | Deprecated API (`LiveOptions`, `InputParams`, `set_model`, `send_with_retry`) | Upstream is removing it. |
 
 ## Differences
@@ -44,8 +47,3 @@ hook (`SttSession.drop_connection`). `hooks_tests.blood` shows each. `pipecat.st
 - An OpenAI timeout is 600 seconds in all. The SDK's shorter limit on connecting is the driver's.
 - `Retry-After-Ms` and `Retry-After` are read as plain numbers. A date is ignored, where OpenAI's
   SDK waits until it.
-
-## To merge
-
-`audio.blood` has private copies of the resampler, the WAV writer and the segment buffer, because the
-audio area was not in this branch. Use `pipecat.audio` once it is.

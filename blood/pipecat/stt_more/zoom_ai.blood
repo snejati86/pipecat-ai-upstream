@@ -1,0 +1,317 @@
+/// Zoom AI Services' live speech to text, Scribe. Ports `ZoomAISTTService`.
+///
+/// Scribe finds the end of each turn by itself and sends one transcript per turn, unless
+/// `vad_force_turn_endpoint` leaves that to the pipeline's VAD. There are no interim transcripts.
+namespace pipecat.stt_more
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const ZOOM_AI_TTFS_P99: f64 = 0.53
+
+/// The rate Scribe takes audio at.
+priv const ZOOM_SAMPLE_RATE: u64 = 16000
+
+/// Milliseconds of silence that end a turn.
+priv const ZOOM_SILENCE_MS: u64 = 350
+
+/// The most milliseconds of silence sent at once, however much the settings ask for.
+priv const ZOOM_LONGEST_SILENCE_MS: u64 = 600_000
+
+/// Seconds the server has to finish its last transcript when the pipeline ends.
+priv const ZOOM_CLOSE_TIMEOUT: f64 = 2.0
+
+/// Seconds without input in the middle of a turn after which silence stands in for it, so that a
+/// transport that stops sending audio with the user's last word does not leave the turn open.
+priv const ZOOM_INPUT_GAP: f64 = 1.0
+
+priv const ZOOM_KEEPALIVE: f64 = 10.0
+
+priv const ZOOM_LANGUAGES: str = " ar=ar-SA ar-AE ar-SA de=de-DE de-DE en=en-US en-US es=es-ES es-ES fr=fr-FR fr-FR it=it-IT it-IT ja=ja-JP ja-JP ko=ko-KR ko-KR pt=pt-BR pt-BR pt-PT zh=zh-CN zh-CN bn=bn-IN bn-IN ca=ca-ES ca-ES cs=cs-CZ cs-CZ da=da-DK da-DK el=el-GR el-GR et=et-EE et-EE fa=fa-IR fa-IR fi=fi-FI fi-FI fil=tl-PH fil-PH=tl-PH he=he-IL he-IL hi=hi-IN hi-IN hu=hu-HU hu-HU id=id-ID id-ID ms=ms-MY ms-MY nl=nl-NL nl-NL pl=pl-PL pl-PL ro=ro-RO ro-RO ru=ru-RU ru-RU sv=sv-SE sv-SE ta=ta-IN ta-IN te=te-IN te-IN th=th-TH th-TH tl=tl-PH tr=tr-TR tr-TR uk=uk-UA uk-UA vi=vi-VN vi-VN yue=zh-HK zh-HK "
+
+pub struct ZoomAiOptions {
+    /// An API key, or a JWT.
+    pub api_key: str = "",
+    pub url: str = "wss://api.zoom.us/v2/aiservices/scribe/live",
+    /// Whether the user interrupts the bot when Scribe hears them. Upstream's `should_interrupt`.
+    pub enable_interruptions: bool = true,
+    /// Whether the pipeline's VAD ends the turns.
+    pub vad_force_turn_endpoint: bool = false,
+    /// Settings that differ from the defaults, by upstream's names. Others are merged into the
+    /// session's configuration.
+    pub settings: std.json.Value = .Null,
+}
+
+/// What the open session was asked for, which later settings do not change.
+@derive(Copy) priv struct ZoomRequest {
+    diarization: bool = false,
+    text_polishing: bool = false,
+    language_detection: bool = false,
+    silence_ms: Option<u64> = .None,
+}
+
+pub struct ZoomAiDialect {
+    pub options: ZoomAiOptions,
+    priv nonce: u64 = 0,
+    priv tracking_id: str = "",
+    priv request: ZoomRequest = ZoomRequest {},
+    /// Whether the server took the session's configuration.
+    priv updated: bool = false,
+    priv turn_open: bool = false,
+    priv last_input: u64 = 0,
+    /// Whether silence already stands in for the input that stopped.
+    priv gap_filled: bool = false,
+}
+
+/// Ports `language_to_zoom_ai_language`.
+pub fn zoom_ai_language(code: str) -> str { base_language(code, ZOOM_LANGUAGES) }
+
+/// A Zoom AI service.
+pub fn zoom_ai_stt(
+    move options: ZoomAiOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<ZoomAiDialect> {
+    let settings = pipecat.stt.SttSettings.new([
+        ("model", .Null), ("language", .Str("en-US")), ("silence_duration_ms", number(ZOOM_SILENCE_MS)), ("diarization", .Bool(false)),
+        ("language_detection", .Null), ("vocabulary", .Null), ("text_polishing", .Bool(false)), ("speaker_format", .Null),
+    ])
+    let _ = settings.apply(options.settings)
+    if stt.keepalive_timeout.is_none() { stt.keepalive_timeout = .Some(ZOOM_KEEPALIVE) }
+    let strategies: Option<pipecat.RecommendedTurnStrategies> = .None
+    if !options.vad_force_turn_endpoint {
+        // Without VAD there is no end of speech to measure from.
+        stt.ttfs_p99 = .Some(0.0)
+        strategies = .Some(.External { enable_interruptions: options.enable_interruptions })
+    }
+    let service = pipecat.stt.SttStream.new(ZoomAiDialect { options: move options }, move stt, move settings, move link, ZOOM_AI_TTFS_P99)
+    service.session.core.turn_strategies = strategies
+    service
+}
+
+/// The `session.update` message for the current settings. Ports `_session_update`.
+pub fn ZoomAiDialect.session_update(d: ZoomAiDialect, core: pipecat.stt.SttCore) -> std.json.Value {
+    let s = core.settings
+    let forced = d.options.vad_force_turn_endpoint
+    let language = s.text("language") ?? ""
+    let update: Vec<(str, std.json.Value)> = [
+        ("type", .Str("session.update")), ("language", .Str(if language == "" { "en-US" } else { move language })),
+        ("audio", object([("format", .Str("pcm16"))])),
+    ]
+    let config: Vec<(str, std.json.Value)> = []
+    if pipecat.stt.is_truthy(s.value("model")) { config.push(("model", s.value("model"))) }
+    if pipecat.stt.is_truthy(s.value("language_detection")) {
+        config.push(("language_detection", object([("mode", s.value("language_detection"))])))
+    }
+    if s.flag("diarization") { config.push(("diarization", .Bool(true))) }
+    if pipecat.stt.is_truthy(s.value("vocabulary")) { config.push(("vocabulary", object([("phrases", s.value("vocabulary"))]))) }
+    if !config.is_empty() { update.push(("config", object(move config))) }
+    if !forced && !s.value("silence_duration_ms").is_null() {
+        update.push(("turn_detection", object([("silence_duration_ms", s.value("silence_duration_ms"))])))
+    }
+    if s.flag("text_polishing") { update.push(("outputs", object([("text_polishing", object([("enabled", .Bool(true))]))]))) }
+    let out = merged(object(move update), extra_settings(s))
+    // The service depends on these, whatever the extra settings say.
+    out = with_member(out, "type", .Str("session.update"))
+    out = with_member(out, "audio", with_member(member(out, "audio"), "format", .Str("pcm16")))
+    if forced { out = with_member(out, "turn_detection", object([("type", .Str("none"))])) }
+    let outputs = member(out, "outputs")
+    let polishing = member(outputs, "text_polishing")
+    if polishing.is_object() && member_true(polishing, "enabled") {
+        polishing = with_member(polishing, "include_transcript", .Bool(true))
+        out = with_member(out, "outputs", with_member(outputs, "text_polishing", move polishing))
+    }
+    out
+}
+
+/// What a `session.update` asks for. Ports `_RequestView`.
+priv fn zoom_request(update: std.json.Value) -> ZoomRequest {
+    let config = member(update, "config")
+    ZoomRequest {
+        diarization: member_true(config, "diarization"),
+        text_polishing: member_true(member(member(update, "outputs"), "text_polishing"), "enabled"),
+        language_detection: member_true(config, "language_detection"),
+        silence_ms: member(member(update, "turn_detection"), "silence_duration_ms").as_u64(),
+    }
+}
+
+/// The bytes of a speaker tag at `at`, such as `[speaker_1]`, with the white space after it, or 0.
+priv fn speaker_tag(text: str, at: u64) -> u64 {
+    if text.byte(at) != '[' { return 0 }
+    let close = std.text.find_from(text, "]", at) catch { NotFound => return 0 }
+    let inside = std.text.lower(text[at + 1..close])
+    let digits = ""
+    for prefix in ["speaker", "spk_", "channel"] {
+        if std.text.starts_with(inside, prefix) { digits = inside[prefix.len()..].clone() }
+    }
+    if std.text.starts_with(inside, "speaker") && (std.text.starts_with(digits, " ") || std.text.starts_with(digits, "_")) {
+        digits = digits[1..].clone()
+    }
+    if digits == "" { return 0 }
+    for c in digits.chars() { if !pipecat.text.is_digit(c) { return 0 } }
+    let rest = text[close + 1..].clone()
+    text.len() - pipecat.text.lstrip(rest).len() - at
+}
+
+/// Text without the speaker tags Scribe can put in it. Ports `_clean`.
+priv fn zoom_clean(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let skipped = speaker_tag(text, at)
+        if skipped > 0 {
+            at += skipped
+            continue
+        }
+        let next = std.text.decode_char(text, at)
+        out.push(text[at..at + next.len])
+        at += next.len
+    }
+    pipecat.stt.strip(out)
+}
+
+/// The text polishing made of a transcript, unless it failed. Ports `_polished_text`.
+priv fn zoom_polished(event: std.json.Value) -> Option<str> {
+    let .Some(text) = member_text(member(member(event, "outputs"), "text_polishing"), "text") else { return .None }
+    if std.text.starts_with(pipecat.text.lstrip(text), "[polishing_failed") { .None } else { .Some(zoom_clean(text)) }
+}
+
+priv fn ZoomAiDialect.end_turn(mut d: ZoomAiDialect, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut d.turn_open, false) { propose_stop(mut ctx) }
+}
+
+priv fn ZoomAiDialect.begin_turn(mut d: ZoomAiDialect, mut ctx: pipecat.Ctx) {
+    if !std.mem.replace(mut d.turn_open, true) { propose_start(mut ctx) }
+}
+
+/// Handle `transcription.completed`. Ports `_push_final_transcript` and `_push_committed_transcript`.
+priv fn ZoomAiDialect.completed(mut d: ZoomAiDialect, event: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let forced = d.options.vad_force_turn_endpoint
+    if forced { s.core.confirm_finalize() }
+    let text = zoom_clean(member_text(event, "transcript") ?? "")
+    if d.request.text_polishing && zoom_polished(event) is .Some(polished) { text = polished.clone() }
+    if text != "" {
+        if !forced { d.begin_turn(mut ctx) }
+        let reported = member_text(event, "language") ?? ""
+        let language: Option<str> = if reported != "" {
+            pipecat.stt.frame_language(.Some(reported))
+        } else if d.request.language_detection {
+            .None
+        } else {
+            pipecat.stt.frame_language(s.core.settings.text("language"))
+        }
+        let words: Option<Vec<pipecat.stt.Word>> = .None
+        if d.request.diarization {
+            let spoken: Vec<pipecat.stt.Word> = []
+            for part in pipecat.stt.json_items(member(event, "speaker_segments")) {
+                if !part.is_object() { continue }
+                let speaker = member(part, "speaker")
+                spoken.push(pipecat.stt.Word {
+                    text: zoom_clean(member_text(part, "transcript") ?? ""), speaker: if speaker.is_null() { .None } else { .Some(py_str(speaker)) },
+                })
+            }
+            if pipecat.stt.json_items(member(event, "speaker_segments")).is_empty() {
+                // No segments: the whole turn is by one speaker.
+                let speaker = member(event, "speaker")
+                spoken.push(pipecat.stt.Word { text: text.clone(), speaker: if speaker.is_null() { .None } else { .Some(py_str(speaker)) } })
+            }
+            words = .Some(move spoken)
+        }
+        push_words(mut s.core, text, words, language, event, !forced, mut ctx)
+    } else if forced {
+        s.core.push_finalized(mut ctx)
+    }
+    if forced { return }
+    d.end_turn(mut ctx)
+    s.core.hold_reconnects(false)
+    if s.core.turn_ended() { s.core.request_reconnect() }
+}
+
+impl pipecat.stt.SttDialect for ZoomAiDialect {
+    fn label(d: ZoomAiDialect) -> str { "ZoomAISTTService" }
+    fn language(d: ZoomAiDialect, code: str) -> str { zoom_ai_language(code) }
+    fn send_rate(d: ZoomAiDialect, sample_rate: u64) -> u64 { ZOOM_SAMPLE_RATE }
+    fn new_connection(mut d: ZoomAiDialect, nonce: u64) { d.nonce = nonce }
+
+    fn connect(mut d: ZoomAiDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        d.tracking_id = "zoom_ai_community_pipecat_${uuid_from(d.nonce)}"
+        pipecat.stt.WsEndpoint {
+            url: d.options.url.clone(),
+            headers: [bearer(d.options.api_key), header("User-Agent", USER_AGENT), header("x-zm-trackingid", d.tracking_id)],
+            protocol: .Some("live-asr"),
+        }
+    }
+
+    fn describe(d: ZoomAiDialect, error: pipecat.stt.ConnectError) -> str { "Unable to connect to Zoom Scribe Live: ${error.message}" }
+
+    fn on_open(mut d: ZoomAiDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.updated = false
+        let update = d.session_update(s.core)
+        d.request = zoom_request(update)
+        let _ = s.link.send_text(update.encode(), mut ctx)
+    }
+
+    fn send_audio(mut d: ZoomAiDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.last_input = ctx.now()
+        d.gap_filled = false
+        if !pcm.is_empty() { let _ = s.link.send_binary(move pcm, mut ctx) }
+    }
+
+    fn on_message(mut d: ZoomAiDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        let .Some(event) = parse_object(text) else { return .None }
+        match member_text(event, "type") ?? "" {
+            "input_audio_buffer.speech_started" => if !d.options.vad_force_turn_endpoint {
+                // A new connection would lose the turn.
+                s.core.hold_reconnects(true)
+                d.begin_turn(mut ctx)
+            },
+            "transcription.completed" => d.completed(event, mut s, mut ctx),
+            "session.updated" => { d.updated = true }
+            "error" => {
+                let error = member(event, "error")
+                let why = "Zoom Scribe Live error ${py_str(member(error, "code"))}: ${py_str(member(error, "message"))} (tracking_id=${d.tracking_id})"
+                // Before the server took the configuration, a fatal error is about that.
+                let category: pipecat.ErrorCategory = if member_true(error, "fatal") && !d.updated { .InvalidRequest } else { .Unknown }
+                s.core.error(why, category, false, mut ctx)
+            }
+            "session.closed" => s.finish_closing(),
+            _ => {}
+        }
+        .None
+    }
+
+    fn on_speech_stopped(mut d: ZoomAiDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if !d.options.vad_force_turn_endpoint || !s.link.is_open() { return }
+        s.core.request_finalize()
+        let _ = send_json(s, [("type", .Str("input_audio_buffer.commit"))], mut ctx)
+    }
+
+    fn on_stop(mut d: ZoomAiDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<f64> {
+        let _ = send_json(s, [("type", .Str("session.close"))], mut ctx)
+        .Some(ZOOM_CLOSE_TIMEOUT)
+    }
+
+    fn on_drop(mut d: ZoomAiDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        s.core.hold_reconnects(false)
+        d.end_turn(mut ctx)
+    }
+
+    fn on_close(mut d: ZoomAiDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        s.core.hold_reconnects(false)
+        d.end_turn(mut ctx)
+    }
+
+    fn on_settings(mut d: ZoomAiDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if changed_beyond(changes, "speaker_format") { s.core.request_reconnect() }
+    }
+
+    fn deadline(d: ZoomAiDialect, s: pipecat.stt.SttSession) -> Option<u64> {
+        if d.options.vad_force_turn_endpoint || !d.turn_open || d.gap_filled || !s.link.is_open() { return .None }
+        .Some(d.last_input + pipecat.stt.nanos(ZOOM_INPUT_GAP))
+    }
+
+    /// The input stopped in the middle of a turn: send the silence that ends it.
+    fn on_timer(mut d: ZoomAiDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.gap_filled = true
+        let asked = d.request.silence_ms ?? 0
+        let bytes = ZOOM_SAMPLE_RATE * ((if asked == 0 { 1000 } else { std.num.min(asked, ZOOM_LONGEST_SILENCE_MS) }) + 100) / 1000 * 2
+        if s.link.send_binary(Vec.filled(bytes, 0u8), mut ctx) { s.core.record_usage(bytes) }
+    }
+}
