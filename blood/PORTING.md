@@ -72,7 +72,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
 | A transport | `pipecat.transports.WebsocketTransport` (server, accepted client, client, RTVI client) between two ends of a pipeline; implement `pipecat.transports.FrameWriter` for another kind of connection |
 | Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt` |
-| A WebSocket service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals. `pipecat.stt.SttStream` runs a streaming speech-to-text provider, `SegmentedStt` one with a request per utterance, and `pipecat.stt.multipart_body` writes an upload |
+| A WebSocket service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals. `pipecat.stt.SttStream` runs a streaming speech-to-text provider, `SegmentedStt` one with a request per utterance, with the providers in `pipecat.stt_streaming` as examples, and `pipecat.stt.multipart_body` writes an upload |
 | An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect` (`OpenAIDialect`, `pipecat.anthropic.AnthropicDialect`, `pipecat.google.GeminiDialect`); `pipecat.llm.SseParser` for server-sent events. Providers compatible with OpenAI: `pipecat.llm_providers.chat_service` |
 | A speech service | `pipecat.tts.tts_websocket` with a `TtsWsDialect`, `pipecat.tts.tts_http` with a `TtsHttpDialect`; worked examples in its STATUS.md |
 | Reaching Google with an API key, or Vertex AI with a token | `pipecat.google.GoogleClient` |

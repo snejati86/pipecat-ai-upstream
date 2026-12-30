@@ -1,0 +1,286 @@
+/// What the recordings do not reach: resuming a Soniox stream, and the bot's speech tap.
+namespace pipecat.stt_streaming
+
+priv const OFFER: str = "{\"type\":\"reconnect\",\"reconnect_url\":\"wss://soniox/r\",\"reconnect_token\":\"t1\"}"
+
+priv fn offered() -> SonioxReconnectTracker {
+    let t = SonioxReconnectTracker.new()
+    assert t.handle_server_message(parse(OFFER))
+    t
+}
+
+priv fn sent(t: SonioxReconnectTracker, after: u64) -> Vec<str> {
+    [match m.message { .Text(text) => "${m.number} $text", .Binary(data) => "${m.number} ${data.len()} bytes" } for m in t.unacknowledged_after(after)]
+}
+
+test "a stream can be resumed once Soniox offers it" {
+    let t = SonioxReconnectTracker.new()
+    assert !t.can_reconnect(0)
+    assert t.handle_server_message(parse(OFFER))
+    assert t.can_reconnect(0)
+    assert t.reconnect_url() == "wss://soniox/r"
+}
+
+test "a response before any offer means there is none" {
+    for first in ["{\"tokens\":[]}", "{\"tokens\":[],\"seq\":1}"] {
+        let t = SonioxReconnectTracker.new()
+        t.track_sent(.Text("a"), 0)
+        assert !t.handle_server_message(parse(first))
+        t.track_sent(.Text("b"), 0)
+        assert !t.can_reconnect(0)
+        assert sent(t, 0).is_empty()
+    }
+}
+
+test "an ended stream cannot be resumed" {
+    for last in ["{\"tokens\":[],\"error_code\":408,\"error_type\":\"request_timeout\",\"seq\":2}", "{\"tokens\":[],\"finished\":true,\"seq\":2}"] {
+        let t = offered()
+        assert !t.handle_server_message(parse(last))
+        assert !t.can_reconnect(0)
+    }
+}
+
+test "messages are numbered and kept until acknowledged" {
+    let t = offered()
+    t.track_sent(.Binary([1u8]), 0)
+    t.track_sent(.Text("finalize"), 0)
+    assert sent(t, 1) == ["2 finalize"]
+    let ping = parse(t.create_ping(0))
+    t.track_sent(.Binary([1u8, 2u8]), 0)
+    assert t.handle_server_message(pipecat.stt.json_object([("type", .Str("pong")), ("id", member(ping, "id"))]))
+    assert sent(t, 0) == ["3 2 bytes"]
+}
+
+test "a pong answers earlier pings too, and is overdue after the timeout" {
+    let t = offered()
+    let _ = t.create_ping(0)
+    assert !t.is_pong_overdue(5.0, 4900 * MS)
+    assert t.is_pong_overdue(5.0, 5 * SEC)
+    let _ = t.create_ping(SEC)
+    assert t.handle_server_message(parse("{\"type\":\"pong\",\"id\":2}"))
+    assert !t.is_pong_overdue(5.0, 10 * SEC)
+}
+
+test "a resume request carries the newest token and sequence number" {
+    let t = offered()
+    assert t.create_reconnect_request() == "{\"type\":\"reconnect\",\"reconnect_token\":\"t1\",\"last_seq\":0}"
+    let _ = t.handle_server_message(parse("{\"tokens\":[],\"seq\":7}"))
+    assert t.create_reconnect_request() == "{\"type\":\"reconnect\",\"reconnect_token\":\"t1\",\"last_seq\":7}"
+    for name in ["a", "b", "c"] { t.track_sent(.Text(name.clone()), 0) }
+    let _ = t.create_ping(0)
+    let reply = t.handle_reconnect_reply(parse("{\"type\":\"reconnected\",\"reconnect_token\":\"t2\",\"last_request\":2}"))
+    assert reply == .Resumed(2)
+    assert sent(t, 0) == ["3 c"]
+    assert !t.is_pong_overdue(5.0, 10 * SEC)
+    assert t.create_reconnect_request() == "{\"type\":\"reconnect\",\"reconnect_token\":\"t2\",\"last_seq\":7}"
+}
+
+test "a refused resume ends it and a failed one does not" {
+    let refused = offered()
+    let gone = refused.handle_reconnect_reply(parse("{\"tokens\":[],\"error_type\":\"reconnect_failed\",\"error_message\":\"gone\"}"))
+    assert gone == .Refused("reconnect_failed: gone")
+    assert !refused.can_reconnect(0)
+    let failed = offered()
+    let busy = failed.handle_reconnect_reply(parse("{\"tokens\":[],\"error_type\":\"service_unavailable\",\"error_message\":\"busy\"}"))
+    assert busy == .Failed("Soniox reconnect failed (service_unavailable: busy)")
+    assert failed.can_reconnect(0)
+}
+
+test "the window runs from the first drop until the stream has a connection" {
+    let t = offered()
+    t.track_sent(.Text("a"), 0)
+    t.mark_disconnected(0)
+    t.mark_disconnected(15 * SEC)
+    assert t.can_reconnect(20 * SEC)
+    t.track_sent(.Text("b"), 20 * SEC + 100 * MS)
+    assert !t.can_reconnect(20 * SEC + 100 * MS)
+    assert sent(t, 0).is_empty()
+
+    let resumed = offered()
+    resumed.mark_disconnected(0)
+    let _ = resumed.handle_reconnect_reply(parse("{\"type\":\"reconnected\",\"reconnect_token\":\"t2\",\"last_request\":0}"))
+    // The reply alone does not end it: the missing messages have yet to be sent.
+    assert !resumed.can_reconnect(21 * SEC)
+
+    let done = offered()
+    done.mark_disconnected(0)
+    done.mark_reconnected()
+    assert done.can_reconnect(21 * SEC)
+}
+
+// Over connections
+
+/// A stream on connection 1 that Soniox offered to resume.
+priv fn resumable() -> pipecat.Pipeline<pipecat.Node<pipecat.stt.SttStream<SonioxDialect>>> fails { ConfigError } {
+    let service = soniox_stt(SonioxOptions { api_key: "k", settings: parse("{\"enable_reconnect\":true}") }, pipecat.stt.SttOptions {}, pipecat.stt.WsLinkOptions { jitter: .Some(0.0) })?
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.set_time(SEC, 1_700_000_000_000)
+    p.setup(setup_of(16000))
+    p.deliver(1, .WsOpen { op: 1 })
+    p.send_kind(.Start(setup_of(16000).start_frame()))
+    p.deliver(1, .WsText { op: 1, text: OFFER })
+    let _ = p.take_io()
+    p
+}
+
+priv fn drop(op: u64) -> pipecat.IoEvent { .WsClosed { op, code: 1006, reason: "" } }
+
+priv const RESUMED: str = "{\"type\":\"reconnected\",\"reconnect_token\":\"t2\",\"last_request\":1}"
+
+priv const RESUME_AT: str = "connect wss://soniox/r | Authorization: Bearer k"
+
+test "a dropped stream resumes and sends what was missed, then what came meanwhile" {
+    let p = resumable()?
+    p.deliver(1, .WsText { op: 1, text: "{\"tokens\":[],\"seq\":1}" })
+    for n in [160u64, 320u64] { p.send_kind(input_audio(n, 16000)) }
+    assert io_lines(p.take_io()) == ["binary 320", "binary 640"]
+    p.deliver(1, drop(1))
+    p.send_kind(input_audio(480, 16000))
+    assert io_lines(p.take_io()) == [RESUME_AT]
+    p.deliver(1, .WsOpen { op: 2 })
+    assert io_lines(p.take_io()) == ["text {\"type\":\"reconnect\",\"reconnect_token\":\"t1\",\"last_seq\":1}"]
+    p.deliver(1, .WsText { op: 2, text: RESUMED })
+    assert io_lines(p.take_io()) == ["binary 640", "binary 960"]
+    // The transcript goes on where it was, and nobody hears of the drop.
+    p.deliver(1, .WsText { op: 2, text: "{\"tokens\":[{\"text\":\"Hi\",\"is_final\":true},{\"text\":\"<fin>\",\"is_final\":true}],\"seq\":2}" })
+    assert [l.clone() for l in frame_lines(p.take_down()) if std.text.starts_with(l, "final|")] == ["final|Hi||-|True|-"]
+    assert [l.clone() for l in frame_lines(p.take_up()) if std.text.starts_with(l, "error|")].is_empty()
+}
+
+test "a failed attempt to resume is repeated after a second" {
+    let p = resumable()?
+    p.deliver(1, drop(1))
+    assert io_lines(p.take_io()) == [RESUME_AT]
+    p.deliver(1, .Failed { op: 2, message: "unreachable" })
+    assert io_lines(p.take_io()).is_empty()
+    p.advance(SEC)
+    assert io_lines(p.take_io()) == [RESUME_AT]
+    // This one never answers.
+    p.deliver(1, .WsOpen { op: 3 })
+    let _ = p.take_io()
+    p.advance(5 * SEC)
+    assert io_lines(p.take_io()).is_empty()
+    p.advance(SEC)
+    assert io_lines(p.take_io()) == [RESUME_AT]
+}
+
+test "a connection given up while resuming has no say in the next attempt" {
+    let p = resumable()?
+    p.deliver(1, drop(1))
+    p.deliver(1, .WsOpen { op: 2 })
+    let _ = p.take_io()
+    p.deliver(1, .WsText { op: 2, text: "{\"error_type\":\"busy\",\"error_message\":\"later\"}" })
+    // It goes on talking, and then closes. The next attempt is due a second after the failure all the same.
+    p.advance(600 * MS)
+    p.deliver(1, .WsText { op: 2, text: RESUMED })
+    p.deliver(1, .WsText { op: 2, text: "later" })
+    p.deliver(1, drop(2))
+    assert io_lines(p.take_io()).is_empty()
+    p.advance(400 * MS)
+    assert io_lines(p.take_io()) == [RESUME_AT]
+}
+
+test "a reply to a resume that does not say what arrived is a failure" {
+    let t = offered()
+    t.track_sent(.Text("a"), 0)
+    assert t.handle_reconnect_reply(parse("{\"type\":\"reconnected\",\"reconnect_token\":\"t2\"}")) == .Failed("'last_request'")
+    assert t.handle_reconnect_reply(parse("{\"type\":\"reconnected\",\"last_request\":1}")) == .Failed("'reconnect_token'")
+    assert sent(t, 0) == ["1 a"]
+}
+
+test "a refused resume starts a new stream" {
+    let p = resumable()?
+    p.deliver(1, drop(1))
+    p.deliver(1, .WsOpen { op: 2 })
+    let _ = p.take_io()
+    p.deliver(1, .WsText { op: 2, text: "{\"tokens\":[],\"error_code\":400,\"error_type\":\"reconnect_failed\"}" })
+    assert io_lines(p.take_io()) == ["connect wss://stt-rt.soniox.com/transcribe-websocket | Authorization: Bearer k"]
+}
+
+test "a stream not resumed within the window is replaced" {
+    let p = resumable()?
+    p.deliver(1, drop(1))
+    let _ = p.take_io()
+    let op = 2u64
+    for _ in 0..19u64 {
+        p.deliver(1, .Failed { op, message: "unreachable" })
+        p.advance(SEC)
+        op += 1
+        let lines = io_lines(p.take_io())
+        assert lines == [RESUME_AT]
+    }
+    p.advance(2 * SEC)
+    p.deliver(1, .Failed { op, message: "unreachable" })
+    assert io_lines(p.take_io()) == ["connect wss://stt-rt.soniox.com/transcribe-websocket | Authorization: Bearer k"]
+}
+
+test "a stream that finished is not resumed" {
+    let p = resumable()?
+    p.deliver(1, .WsText { op: 1, text: "{\"tokens\":[],\"finished\":true,\"seq\":1}" })
+    p.deliver(1, drop(1))
+    assert io_lines(p.take_io()) == ["connect wss://stt-rt.soniox.com/transcribe-websocket | Authorization: Bearer k"]
+}
+
+test "a server that stops answering pings is left for a new connection" {
+    let p = resumable()?
+    let pings = 0u64
+    let connects = 0u64
+    let closes = 0u64
+    for _ in 0..11u64 {
+        p.advance(SEC)
+        for r in p.take_io() {
+            match r.command {
+                .WsSendText { text, .. } => if std.text.contains(text, "ping") { pings += 1 },
+                .WsConnect { url, .. } => {
+                    assert url == "wss://soniox/r"
+                    connects += 1
+                }
+                .Close { .. } => closes += 1,
+                _ => {}
+            }
+        }
+    }
+    assert (pings, connects) == (1, 1)
+    // Closing it in order would end the stream at Soniox.
+    assert closes == 0
+}
+
+test "messages about resuming go no further" {
+    let p = resumable()?
+    let _ = (p.take_down(), p.take_up())
+    p.deliver(1, .WsText { op: 1, text: "{\"type\":\"pong\",\"id\":1}" })
+    p.deliver(1, .WsText { op: 1, text: "{\"tokens\":[],\"error_type\":\"connection_replaced\",\"error_code\":409,\"error_message\":\"x\"}" })
+    assert frame_lines(p.take_down()).is_empty()
+    assert frame_lines(p.take_up()).is_empty()
+}
+
+// The tap
+
+priv fn word(text: str, kind: str) -> pipecat.Frame { pipecat.Frame.new(.TTSText(pipecat.TTSTextFrame { text: text.clone(), text_type: kind.clone() })) }
+
+priv fn words_up(mut p: pipecat.Pipeline<pipecat.Node<SonioxBotSpeechTap>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in p.take_up() { if f.kind is .TTSText(t) { out.push(t.text.clone()) } }
+    out
+}
+
+test "the tap shows the words of the latest reply" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(SonioxBotSpeechTap {}))
+    p.setup(setup_of(16000))
+    p.send_kind(.Start(setup_of(16000).start_frame()))
+    for w in [word("Hello", "word"), word("  ", "word"), word("[laugh]", "expression_sound")] { p.send(w.clone(), .Downstream) }
+    assert words_up(mut p) == ["Hello"]
+    // It takes nothing away from the output.
+    let passed = 0u64
+    for f in p.take_down() { if f.kind is .TTSText(_) { passed += 1 } }
+    assert passed == 3
+    p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    p.send(word("late", "word"), .Downstream)
+    let kept = word("anyway", "word")
+    kept.meta.interruptible = false
+    p.send(move kept, .Downstream)
+    assert words_up(mut p) == ["anyway"]
+    p.send_kind(.TTSStarted(pipecat.TTSStartedFrame {}))
+    p.send(word("Again", "word"), .Downstream)
+    assert words_up(mut p) == ["Again"]
+}

@@ -1,0 +1,716 @@
+/// Speechmatics' transcription for voice agents. Ports `SpeechmaticsSTTService` and the parts of the
+/// `speechmatics-agent-stt` client it uses.
+///
+/// A session begins once the server answers `StartRecognition`, not with the handshake, and its
+/// failures are retried and reported unlike those of `WebsocketSTTService`. So this is a processor
+/// of its own over `pipecat.stt.SttCore`, not an `SttDialect`.
+namespace pipecat.stt_streaming
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const SPEECHMATICS_TTFS_P99: f64 = 0.74
+
+pub const SPEECHMATICS_URL: str = "wss://eu2.rt.speechmatics.com/v2/agent"
+
+priv const SPEECHMATICS_SDK: str = "python-agent-stt-sdk-v0.3.0"
+
+priv const SPEECHMATICS_MODEL: str = "linden-1"
+
+/// The model that recognizes any language.
+priv const MULTILINGUAL_MODEL: str = "linden-2"
+
+priv const SPEECHMATICS_LANGUAGES: str = " ar ba eu be bg bn yue ca hr cs da nl en eo et fa fi fr gl de el he hi hu it id ga ja ko lv lt ms mt cmn mr mn no pl pt ro ru sk sl es sv sw tl fil=tl ta th tr ug uk ur vi cy "
+
+/// Seconds a handshake may take, then the server's answer to `StartRecognition`, and its goodbye.
+priv const HANDSHAKE_WAIT: f64 = 10.0
+priv const START_WAIT: f64 = 5.0
+priv const GOODBYE_WAIT: f64 = 5.0
+
+/// Attempts to reconnect before giving up.
+pub const SPEECHMATICS_ATTEMPTS: u64 = 3
+
+/// Ports `_language_to_speechmatics_language`.
+pub fn speechmatics_language(code: str) -> str { pipecat.stt.resolve_language(code, SPEECHMATICS_LANGUAGES) }
+
+/// The spelling a variant of English asks for. Ports `_locale_to_speechmatics_locale`.
+priv fn output_locale(code: str) -> Option<str> {
+    match code {
+        "en-GB" | "en-US" | "en-AU" => .Some(code.clone()),
+        _ => .None,
+    }
+}
+
+pub struct SpeechmaticsOptions {
+    pub api_key: str = "",
+    pub base_url: str = SPEECHMATICS_URL,
+    /// What the audio is: `pcm_s16le`, `pcm_f32le` or `mulaw`.
+    pub encoding: str = "pcm_s16le",
+    /// `should_interrupt`, when Speechmatics ends the turns.
+    pub enable_interruptions: bool = true,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+/// A message could not be sent: no session is open.
+@derive(Copy, Eq, Show) pub enum SpeechmaticsError { NotConnected }
+
+/// Where the connection stands. Times are when to give up waiting.
+@derive(Copy) priv enum Phase {
+    Idle,
+    Dialing { until: u64 },
+    /// Waiting for the answer to `StartRecognition`.
+    Starting { until: u64 },
+    Open,
+    /// Before another attempt.
+    Waiting { until: u64 },
+}
+
+/// A session saying goodbye, and the frame that ends the pipeline if that is why.
+priv struct Goodbye { until: u64, last: Option<(pipecat.Frame, pipecat.Direction)> }
+
+priv struct Heard { audio: Vec<u8>, sample_rate: u64, user_id: str }
+
+pub struct SpeechmaticsStt {
+    pub core: pipecat.stt.SttCore,
+    pub options: SpeechmaticsOptions,
+    /// The last `SpeakersResult`, the answer to a `GetSpeakers` message.
+    pub speakers_result: Option<std.json.Value>,
+    /// The session's id, once it has begun.
+    pub session_id: Option<str>,
+    priv phase: Phase,
+    priv op: u64,
+    /// The attempt to reconnect under way, or 0 for a first connect.
+    priv attempt: u64,
+    /// Whether the server ended the session, with an error or without.
+    priv failed: bool,
+    priv gone: bool,
+    priv goodbye: Option<Goodbye>,
+    /// `StartFrame` waits for the first connect.
+    priv starting: bool,
+    priv early: bool,
+    priv stopped: bool,
+    /// Whether a reconnect is under way, keeping audio for later, and whether frames wait for it.
+    priv reconnecting: bool,
+    priv holding: bool,
+    priv kept: Vec<Heard>,
+    /// What this session was sent.
+    priv bytes_sent: u64,
+    priv seq_no: u64,
+}
+
+/// The model of a request. Ports `_resolve_model`.
+priv fn resolve_model(model: Option<str>, operating_point: Option<str>) -> str fails { ConfigError } {
+    if model is .Some(m) && operating_point is .Some(o) && m != o {
+        fail .Bad("`model` (${python_repr(m)}) and `operating_point` (${python_repr(o)}) differ. Pass only `model` (`operating_point` is deprecated).")
+    }
+    let given = model ?? operating_point ?? ""
+    if given == "" { SPEECHMATICS_MODEL } else { given.clone() }
+}
+
+/// A Speechmatics service.
+pub fn speechmatics_stt(
+    move options: SpeechmaticsOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+) -> SpeechmaticsStt fails { ConfigError } {
+    if options.api_key == "" { fail .Bad("Missing Speechmatics API key") }
+    let settings = configured([
+        ("model", .Null), ("language", .Str("en")), ("domain", .Null), ("turn_detection_mode", .Str("external")), ("speaker_format", .Null),
+        ("speaker_active_format", .Null), ("known_speakers", pipecat.stt.json_list([])), ("additional_vocab", pipecat.stt.json_list([])),
+        ("operating_point", .Null), ("enable_partials", .Null), ("emit_sentences", .Null), ("punctuation_overrides", .Null),
+        ("transcript_filtering_config", .Null), ("enable_diarization", .Null), ("speaker_sensitivity", .Null), ("max_speakers", .Null),
+        ("prefer_current_speaker", .Null),
+    ], options.settings)
+    let _ = settings.set("model", .Str(resolve_model(settings.text("model"), settings.text("operating_point"))?))
+    let core = pipecat.stt.SttCore.new("SpeechmaticsSTTService", move stt, move settings, SPEECHMATICS_TTFS_P99)
+    let p = SpeechmaticsStt {
+        core: move core, options: move options, speakers_result: .None, session_id: .None, phase: .Idle, op: 0, attempt: 0, failed: false,
+        gone: false, goodbye: .None, starting: false, early: false, stopped: false, reconnecting: false, holding: false, kept: [],
+        bytes_sent: 0, seq_no: 0,
+    }
+    p.recommend()
+    p
+}
+
+/// Whether Speechmatics ends the turns.
+priv fn SpeechmaticsStt.closes_turns(p: SpeechmaticsStt) -> bool { p.core.settings.text("turn_detection_mode") != .Some("external") }
+
+priv fn SpeechmaticsStt.recommend(mut p: SpeechmaticsStt) {
+    p.core.turn_strategies = if p.closes_turns() {
+        Option.Some(pipecat.RecommendedTurnStrategies.External { enable_interruptions: p.options.enable_interruptions })
+    } else {
+        Option.None
+    }
+}
+
+/// Whether audio and messages can be sent.
+pub fn SpeechmaticsStt.is_connected(p: SpeechmaticsStt) -> bool { p.phase is .Open && !p.failed && !p.gone && p.goodbye.is_none() }
+
+// Requests
+
+/// `v` if it is a list with something in it.
+priv fn filled(v: std.json.Value) -> std.json.Value { if v.is_array() && pipecat.stt.is_truthy(v) { v.clone() } else { std.json.Value.Null } }
+
+/// Ports `_build_diarization_config`.
+priv fn diarization(s: pipecat.stt.SttSettings) -> std.json.Value {
+    if !s.flag("enable_diarization") { return .Null }
+    let config = pruned(pipecat.stt.json_object([
+        ("max_speakers", s.value("max_speakers")), ("speaker_sensitivity", s.value("speaker_sensitivity")),
+        ("prefer_current_speaker", s.value("prefer_current_speaker")), ("speakers", filled(s.value("known_speakers"))),
+    ]))
+    if pipecat.stt.is_truthy(config) { config } else { std.json.Value.Null }
+}
+
+/// The language the session is asked for.
+priv fn SpeechmaticsStt.request_language(p: SpeechmaticsStt) -> str {
+    let code = p.core.settings.text("language") ?? ""
+    if code != "" { return speechmatics_language(code) }
+    if p.core.settings.text("model") == .Some(MULTILINGUAL_MODEL) { "multi" } else { "en" }
+}
+
+/// The first message of a session. Ports `_build_config`.
+pub fn SpeechmaticsStt.start_message(p: SpeechmaticsStt) -> std.json.Value {
+    let s = p.core.settings
+    let config: Vec<(str, std.json.Value)> = []
+    let members = [
+        ("language", std.json.Value.Str(p.request_language())), ("model", s.value("model")),
+        ("output_locale", pipecat.stt.json_str(output_locale(s.text("language") ?? ""))),
+        ("diarization", if s.flag("enable_diarization") { std.json.Value.Str("speaker") } else { std.json.Value.Null }),
+        ("additional_vocab", pruned(filled(s.value("additional_vocab")))), ("punctuation_overrides", s.value("punctuation_overrides")),
+        ("domain", if s.text("domain") == .Some("") { std.json.Value.Null } else { s.value("domain") }),
+        ("transcript_filtering_config", s.value("transcript_filtering_config")), ("enable_partials", s.value("enable_partials")),
+        ("speaker_diarization_config", diarization(s)), ("emit_sentences", s.value("emit_sentences")),
+    ]
+    for (name, value) in members { if !value.is_null() { config.push((name.clone(), value.clone())) } }
+    pipecat.stt.json_object([
+        ("message", .Str("StartRecognition")),
+        ("audio_format", pipecat.stt.json_object([
+            ("type", .Str("raw")), ("encoding", .Str(p.options.encoding.clone())), ("sample_rate", std.json.Value.from_u64(p.core.sample_rate)),
+        ])),
+        ("transcription_config", pipecat.stt.json_object(move config)),
+        ("turn_config", pipecat.stt.json_object([("turn_detection_mode", s.value("turn_detection_mode"))])),
+    ])
+}
+
+/// A part of a query as it was before `urlencode`. An escape that is none stays as it is.
+priv fn unquote_plus(text: str) -> str {
+    let out = ""
+    std.url.decode_component(std.text.replace(text, "+", " "), mut out) catch { std.Malformed { .. } => return text.clone() }
+    out
+}
+
+priv fn set_param(mut params: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..params.len() {
+        if params[i].0 == name {
+            params[i].1 = value.clone()
+            return
+        }
+    }
+    params.push((name.clone(), value.clone()))
+}
+
+/// The address with the `agent` path and the client's names. Of a parameter given twice, the last counts.
+priv fn session_url(base: str) -> str {
+    let at = std.text.find(base, "?") catch { NotFound => base.len() }
+    let root = std.text.find(base[0..at], "://") catch { NotFound => at }
+    let slash = if root < at { std.text.find_from(base[0..at], "/", root + 3) catch { NotFound => at } } else { at }
+    let out = base[0..slash].clone()
+    let agent = false
+    let path = base[slash..at].clone()
+    for part in std.text.split(path, "/") {
+        if part == "" { continue }
+        if part == "agent" { agent = true }
+        out.push("/$part")
+    }
+    if !agent { out.push("/agent") }
+    let params: Vec<(str, str)> = []
+    let given = if at < base.len() { base[at + 1..].clone() } else { "" }
+    for pair in std.text.split(given, "&") {
+        if pair == "" { continue }
+        let mid = std.text.find(pair, "=") catch { NotFound => pair.len() }
+        let value = if mid < pair.len() { pair[mid + 1..].clone() } else { "" }
+        set_param(mut params, unquote_plus(pair[0..mid].clone()), unquote_plus(value))
+    }
+    set_param(mut params, "sm-app", "pipecat/$CLIENT_VERSION")
+    set_param(mut params, "sm-sdk", SPEECHMATICS_SDK)
+    let query = ""
+    for (name, value) in params {
+        add_raw(mut query, std.text.replace(quote(name), "%20", "+"), std.text.replace(quote(value), "%20", "+"))
+    }
+    "$out?$query"
+}
+
+/// An id that differs between sessions.
+priv fn request_id(ctx: pipecat.Ctx, salt: u64) -> str {
+    let rng = std.rand.seeded(std.rand.splitmix_mix(ctx.now() ^ salt) ^ ctx.wall_time_ms())
+    let hi = (rng.next() & 0xffffffffffff0fff) | 0x4000
+    let lo = (rng.next() & 0x3fffffffffffffff) | 0x8000000000000000
+    std.Uuid { hi, lo }.text()
+}
+
+// The connection
+
+/// Report a failure that retrying cannot fix.
+priv fn SpeechmaticsStt.give_up(mut p: SpeechmaticsStt, message: str, mut ctx: pipecat.Ctx) { p.core.error(message, .Unknown, true, mut ctx) }
+
+/// Ports `_open_connection`.
+priv fn SpeechmaticsStt.dial(mut p: SpeechmaticsStt, mut ctx: pipecat.Ctx) {
+    let rate = p.core.sample_rate
+    if rate != 8000 && rate != 16000 {
+        p.phase = .Idle
+        p.give_up("Speechmatics STT does not support a sample rate of $rate Hz (supported: 8000, 16000)", mut ctx)
+        p.connected(mut ctx)
+        return
+    }
+    p.op += 1
+    p.failed = false
+    p.gone = false
+    p.bytes_sent = 0
+    p.seq_no = 0
+    p.session_id = .None
+    p.phase = .Dialing(ctx.now() + pipecat.stt.nanos(HANDSHAKE_WAIT))
+    ctx.start_io(.WsConnect {
+        op: p.op, url: session_url(p.options.base_url), protocol: .None, headers: [
+            pipecat.Header { name: "X-Request-Id", value: request_id(ctx, p.op) },
+            pipecat.Header { name: "Authorization", value: "Bearer ${p.options.api_key}" },
+        ],
+    })
+}
+
+/// Connecting is over, with a session or without: carry on, starting with the audio kept.
+priv fn SpeechmaticsStt.connected(mut p: SpeechmaticsStt, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut p.starting, false) { ctx.release_frames() }
+    if !std.mem.replace(mut p.reconnecting, false) { return }
+    if std.mem.replace(mut p.holding, false) { ctx.release_frames() }
+    for h in move std.mem.take(mut p.kept) { p.hear(h.audio, h.sample_rate, h.user_id, mut ctx) }
+}
+
+/// The server turned the session down.
+priv fn SpeechmaticsStt.rejected(mut p: SpeechmaticsStt, why: str, mut ctx: pipecat.Ctx) {
+    p.phase = .Idle
+    p.give_up("Speechmatics STT rejected the session: $why", mut ctx)
+    p.connected(mut ctx)
+}
+
+/// An attempt to connect failed in a way that may pass.
+priv fn SpeechmaticsStt.attempt_failed(mut p: SpeechmaticsStt, why: str, mut ctx: pipecat.Ctx) {
+    p.phase = .Idle
+    if p.attempt == 0 {
+        p.core.error("Error connecting to STT service: $why", .Unknown, false, mut ctx)
+        p.connected(mut ctx)
+        p.schedule_reconnect(mut ctx)
+    } else if p.attempt < SPEECHMATICS_ATTEMPTS {
+        p.phase = .Waiting(ctx.now() + pipecat.stt.nanos(pipecat.stt.exponential_backoff(p.attempt, 4.0, 10.0, 1.0)))
+        p.attempt += 1
+    } else {
+        p.give_up("Speechmatics STT failed to reconnect after $SPEECHMATICS_ATTEMPTS attempts", mut ctx)
+        p.connected(mut ctx)
+    }
+}
+
+/// Reconnect now, or when the user's turn ends.
+priv fn SpeechmaticsStt.schedule_reconnect(mut p: SpeechmaticsStt, mut ctx: pipecat.Ctx) {
+    if p.reconnecting || p.stopped { return }
+    p.core.request_reconnect()
+    if p.core.reconnect_now() { p.reconnect(false, mut ctx) }
+}
+
+/// Ports `_reconnect` and `_do_reconnect`. `hold` makes the frames behind the current one wait.
+priv fn SpeechmaticsStt.reconnect(mut p: SpeechmaticsStt, hold: bool, mut ctx: pipecat.Ctx) {
+    p.kept = []
+    p.reconnecting = true
+    if hold {
+        p.holding = true
+        ctx.hold_frames()
+    }
+    // One saying goodbye goes on to connect with the settings of that time.
+    if p.goodbye.is_none() { p.hang_up(.None, mut ctx) }
+}
+
+/// End the session, giving the server time to answer, then push `last` or connect again. Ports `_disconnect`.
+priv fn SpeechmaticsStt.hang_up(mut p: SpeechmaticsStt, move last: Option<(pipecat.Frame, pipecat.Direction)>, mut ctx: pipecat.Ctx) {
+    if p.is_connected() {
+        let bye = pipecat.stt.json_object([("message", .Str("EndOfStream")), ("last_seq_no", std.json.Value.from_u64(p.seq_no))])
+        ctx.start_io(.WsSendText { op: p.op, text: bye.encode() })
+        if last.is_some() { ctx.hold_frames() }
+        p.goodbye = .Some(Goodbye { until: ctx.now() + pipecat.stt.nanos(GOODBYE_WAIT), last: move last })
+        return
+    }
+    if !p.gone && !(p.phase is .Idle) && !(p.phase is .Waiting { .. }) { ctx.start_io(.Close(p.op)) }
+    p.after_goodbye(move last, mut ctx)
+}
+
+priv fn SpeechmaticsStt.after_goodbye(mut p: SpeechmaticsStt, move last: Option<(pipecat.Frame, pipecat.Direction)>, mut ctx: pipecat.Ctx) {
+    p.phase = .Idle
+    if move last is .Some((frame, dir)) {
+        p.core.cancel_ttfb()
+        ctx.push(move frame, dir)
+        return
+    }
+    p.attempt = 1
+    p.dial(mut ctx)
+}
+
+/// The goodbye was answered or timed out. `closed` when the server closed the connection.
+priv fn SpeechmaticsStt.parted(mut p: SpeechmaticsStt, closed: bool, mut ctx: pipecat.Ctx) {
+    let .Some(g) = std.mem.replace(mut p.goodbye, .None) else { return }
+    if !closed { ctx.start_io(.Close(p.op)) }
+    let ends = g.last.is_some()
+    p.after_goodbye(g.last.clone(), mut ctx)
+    if ends { ctx.release_frames() }
+}
+
+/// Send a message of the client's to the session, such as `{"message": "GetSpeakers"}`.
+pub fn SpeechmaticsStt.send_message(p: SpeechmaticsStt, message: std.json.Value, mut ctx: pipecat.Ctx) fails { SpeechmaticsError } {
+    if !p.is_connected() { fail .NotConnected }
+    ctx.start_io(.WsSendText { op: p.op, text: message.encode() })
+}
+
+/// Ports `process_audio_frame` and `run_stt`.
+priv fn SpeechmaticsStt.hear(mut p: SpeechmaticsStt, audio: Vec<u8>, sample_rate: u64, user_id: str, mut ctx: pipecat.Ctx) {
+    if p.stopped { return }
+    if p.reconnecting {
+        p.kept.push(Heard { audio: audio.clone(), sample_rate, user_id: user_id.clone() })
+        return
+    }
+    let .Some(pcm) = p.core.take_audio(audio, sample_rate, user_id) else { return }
+    if pcm.is_empty() || !(p.phase is .Open) || p.failed { return }
+    if p.gone {
+        // Found out only now, so this audio is lost, as upstream.
+        p.schedule_reconnect(mut ctx)
+        return
+    }
+    p.bytes_sent += pcm.len()
+    p.seq_no += 1
+    ctx.start_io(.WsSendBinary { op: p.op, data: move pcm })
+}
+
+/// Ask for the transcript of what was said. Without a session, as when connecting, only the request is noted.
+priv fn SpeechmaticsStt.finalize(mut p: SpeechmaticsStt, mut ctx: pipecat.Ctx) {
+    if p.closes_turns() || p.phase is .Idle || p.phase is .Waiting { .. } { return }
+    p.core.request_finalize()
+    if !p.is_connected() { return }
+    let sample: u64 = if p.options.encoding == "pcm_f32le" { 4 } else if p.options.encoding == "mulaw" { 1 } else { 2 }
+    let secs = p.bytes_sent.to_f64() / (p.core.sample_rate * sample).to_f64()
+    let message = pipecat.stt.json_object([("message", .Str("ForceEndOfUtterance")), ("timestamp", std.json.Value.from_f64(secs))])
+    ctx.start_io(.WsSendText { op: p.op, text: message.encode() })
+}
+
+// Messages
+
+/// Fill in a `speaker_active_format` with `fields`, by their names in braces. `{{` and `}}` are braces,
+/// and any other field stays as written.
+fn format_active(format: str, fields: Vec<(str, str)>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < format.len() {
+        let rest = format[at..]
+        let found = false
+        for (field, value) in fields {
+            if !found && std.text.starts_with(rest, field) {
+                out.push(value)
+                at += field.len()
+                found = true
+            }
+        }
+        if found { continue }
+        let next = std.text.find_byte_from(format, at + 1, { b => b == 123 || b == 125 }) ?? format.len()
+        out.push(format[at..next])
+        at = next
+    }
+    out
+}
+
+/// Ports `_handle_segment` and `_handle_partial_segment`.
+priv fn SpeechmaticsStt.on_segment(mut p: SpeechmaticsStt, data: std.json.Value, finished: bool, mut ctx: pipecat.Ctx) {
+    let segment = member(data, "segment")
+    let heard = pipecat.stt.member_text(segment, "transcript") ?? ""
+    if heard == "" { return }
+    let label = pipecat.stt.member_text(segment, "speaker") ?? ""
+    let given = p.core.settings.text("language") ?? ""
+    let language: Option<str> = if given != "" { Option.Some(given) } else { pipecat.stt.frame_language(.Some(p.request_language())) }
+    let speaker: Option<pipecat.Speaker> = if label == "" { Option.None } else { Option.Some(p.core.speaker(label)) }
+    let text = heard.clone()
+    if p.core.settings.text("speaker_active_format") is .Some(format) {
+        let start = member(member(data, "metadata"), "start_time")
+        text = format_active(format, [
+            ("{{", "{"), ("}}", "}"), ("{speaker_id}", if label == "" { "UU" } else { label.clone() }), ("{text}", heard.clone()),
+            ("{ts}", if start.is_null() { "0.0" } else { start.encode() }), ("{lang}", (language ?? "None").clone()),
+        ])
+    } else if speaker is .Some(s) && p.core.settings.text("speaker_format") is .Some(format) && format != "" {
+        text = pipecat.stt.format_speaker(format, s, heard)
+    }
+    if !finished {
+        p.core.push_interim_frame(pipecat.InterimTranscriptionFrame {
+            text: move text, user_id: p.core.user_id.clone(), timestamp: pipecat.stt.iso_time(ctx), language: move language, speaker: move speaker,
+        }, mut ctx)
+        return
+    }
+    p.core.confirm_finalize()
+    p.core.emit_usage(mut ctx)
+    let frame = transcript(p.core, move text, move language, .Null, false, ctx)
+    frame.speaker = move speaker
+    p.core.push_transcript(move frame, mut ctx)
+    if p.closes_turns() { p.core.stop_processing(mut ctx) }
+}
+
+/// Whether an error of this type would come back. Ports `_PERMANENT_SERVER_ERROR_TYPES`.
+priv fn is_permanent_error(kind: str) -> bool {
+    match kind {
+        "invalid_message" | "invalid_model" | "invalid_config" | "invalid_audio_type" | "invalid_output_format" | "not_authorised"
+            | "insufficient_funds" | "not_allowed" | "protocol_error" | "quota_exceeded" => true,
+        _ => false,
+    }
+}
+
+/// The server ended the session. Ports `_handle_error`.
+priv fn SpeechmaticsStt.on_error(mut p: SpeechmaticsStt, data: std.json.Value, mut ctx: pipecat.Ctx) {
+    p.failed = true
+    let parts: Vec<str> = []
+    for name in ["type", "code", "reason"] {
+        let v = member(data, name)
+        if !v.is_null() { parts.push(python_text(v)) }
+    }
+    let message = "Speechmatics STT error: ${if parts.is_empty() { data.encode() } else { std.text.join(parts, " ") }}"
+    if is_permanent_error(pipecat.stt.member_text(data, "type") ?? "") {
+        p.give_up(message, mut ctx)
+        return
+    }
+    p.core.error(message, .Unknown, false, mut ctx)
+    p.schedule_reconnect(mut ctx)
+}
+
+/// A message while the server has yet to begin the session.
+priv fn SpeechmaticsStt.on_answer(mut p: SpeechmaticsStt, data: std.json.Value, mut ctx: pipecat.Ctx) {
+    match pipecat.stt.member_text(data, "message") ?? "" {
+        "RecognitionStarted" => {
+            p.phase = .Open
+            p.session_id = pipecat.stt.member_text(data, "id")
+            p.connected(mut ctx)
+        }
+        "Error" => {
+            ctx.start_io(.Close(p.op))
+            let reason = member(data, "reason")
+            p.rejected(if data.get_view("reason").is_none() { "unknown" } else if pipecat.stt.is_truthy(reason) { python_text(reason) } else { ENDED_EARLY }, mut ctx)
+        }
+        "EndOfTranscript" => {
+            ctx.start_io(.Close(p.op))
+            p.rejected(ENDED_EARLY, mut ctx)
+        }
+        _ => {}
+    }
+}
+
+priv const ENDED_EARLY: str = "Session ended before RecognitionStarted"
+
+priv fn SpeechmaticsStt.on_text(mut p: SpeechmaticsStt, text: str, mut ctx: pipecat.Ctx) {
+    let data = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            // The client gives up on the connection.
+            ctx.start_io(.Close(p.op))
+            p.on_gone(mut ctx)
+            return
+        }
+    }
+    let kind = pipecat.stt.member_text(data, "message") ?? ""
+    if p.goodbye.is_some() {
+        // Transcripts that come this late are ignored, as upstream.
+        if kind == "EndOfTranscript" || kind == "Error" { p.parted(false, mut ctx) }
+        return
+    }
+    if p.phase is .Starting { .. } {
+        p.on_answer(data, mut ctx)
+        return
+    }
+    match kind {
+        "AddSegment" => p.on_segment(data, true, mut ctx),
+        "AddPartialSegment" => p.on_segment(data, false, mut ctx),
+        "AudioAdded" => p.seq_no = member(data, "seq_no").as_u64() ?? 0,
+        "StartOfTurn" => if p.closes_turns() {
+            p.core.start_processing(ctx)
+            propose_start(mut ctx)
+        },
+        "EndOfTurn" => if p.closes_turns() { propose_stop(mut ctx) },
+        "SpeakersResult" => p.speakers_result = .Some(data.clone()),
+        "Error" => p.on_error(data, mut ctx),
+        _ => {}
+    }
+}
+
+/// The connection closed.
+priv fn SpeechmaticsStt.on_gone(mut p: SpeechmaticsStt, mut ctx: pipecat.Ctx) {
+    p.gone = true
+    if p.goodbye.is_some() {
+        p.parted(true, mut ctx)
+    } else if p.phase is .Starting { .. } {
+        p.rejected(ENDED_EARLY, mut ctx)
+    }
+}
+
+// The processor
+
+/// Ports `_update_settings`.
+priv fn SpeechmaticsStt.update(mut p: SpeechmaticsStt, delta: std.json.Value, mut ctx: pipecat.Ctx) {
+    let changes = p.core.update(delta, .None)
+    if changes.is_empty() { return }
+    let model = pipecat.stt.changed(changes, "model")
+    let point = pipecat.stt.changed(changes, "operating_point")
+    if model || point {
+        let s = p.core.settings
+        let resolved = resolve_model(if model { s.text("model") } else { Option.None }, if point { s.text("operating_point") } else { Option.None }) catch {
+            ConfigError.Bad { message } => {
+                p.core.error("Error processing frame: $message", .Unknown, false, mut ctx)
+                return
+            }
+        }
+        let _ = p.core.settings.set("model", .Str(resolved))
+    }
+    p.recommend()
+    let r#local = true
+    for c in changes { if c.name != "speaker_format" && c.name != "speaker_active_format" { r#local = false } }
+    if r#local || p.stopped { return }
+    if p.reconnecting && p.goodbye.is_none() {
+        // Start over with the new settings, or wait for the turn to end.
+        if p.phase is .Dialing { .. } || p.phase is .Starting { .. } { ctx.start_io(.Close(p.op)) }
+        p.phase = .Idle
+        p.reconnecting = false
+        p.kept = []
+    }
+    p.core.request_reconnect()
+    if p.core.reconnect_now() { p.reconnect(true, mut ctx) }
+}
+
+priv fn SpeechmaticsStt.stop(mut p: SpeechmaticsStt, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    p.stopped = true
+    p.starting = false
+    p.reconnecting = false
+    p.holding = false
+    p.kept = []
+    p.core.emit_usage(mut ctx)
+    if std.mem.replace(mut p.goodbye, .None) is .Some(g) {
+        ctx.hold_frames()
+        p.goodbye = .Some(Goodbye { until: g.until, last: .Some((move frame, dir)) })
+        return
+    }
+    p.hang_up(.Some((move frame, dir)), mut ctx)
+}
+
+impl pipecat.Processor for SpeechmaticsStt {
+    fn name(p: SpeechmaticsStt) -> str { p.core.name.clone() }
+
+    /// Connect before the pipeline starts, and let `StartFrame` wait until that has worked or failed.
+    fn setup(mut p: SpeechmaticsStt, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        p.core.start(setup.start_frame())
+        p.early = true
+        p.starting = true
+        ctx.hold_frames()
+        p.dial(mut ctx)
+    }
+
+    fn process(mut p: SpeechmaticsStt, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(f) => {
+                if !p.early { p.core.start(f) }
+                ctx.push(move frame, dir)
+                p.core.push_metadata(mut ctx)
+                if !p.early { p.dial(mut ctx) }
+                return
+            }
+            .InputAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, "", mut ctx)
+                if !p.core.options.audio_passthrough { return }
+            }
+            .UserAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, f.user_id, mut ctx)
+                if !p.core.options.audio_passthrough { return }
+            }
+            .VADUserStartedSpeaking(_) => p.core.speech_started(),
+            .VADUserStoppedSpeaking(f) => {
+                p.core.speech_stopped(f, ctx)
+                ctx.push(move frame, dir)
+                p.finalize(mut ctx)
+                return
+            }
+            .UserStoppedSpeaking(_) => if p.core.turn_ended() && !p.stopped { p.reconnect(false, mut ctx) },
+            .STTUpdateSettings(f) => if p.core.delta_of(f) is .Some(delta) {
+                p.update(delta, mut ctx)
+                return
+            },
+            .STTMute(f) => {
+                p.core.mute(f.mute)
+                return
+            }
+            .Interruption(_) => p.core.interrupted(mut ctx),
+            .ServiceSwitcherRequestMetadata(_) => p.core.push_metadata(mut ctx),
+            .End(_) | .Cancel(_) => {
+                p.stop(move frame, dir, mut ctx)
+                return
+            }
+            _ => {}
+        }
+        ctx.push(move frame, dir)
+    }
+
+    fn on_io(mut p: SpeechmaticsStt, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if p.phase is .Idle || p.phase is .Waiting { .. } { return }
+        let dialing = p.phase is .Dialing { .. }
+        match event {
+            .WsOpen { op, .. } => if op == p.op && dialing {
+                p.phase = .Starting(ctx.now() + pipecat.stt.nanos(START_WAIT))
+                ctx.start_io(.WsSendText { op, text: p.start_message().encode() })
+            },
+            .WsRefused { op, status, .. } => if op == p.op && dialing {
+                let why = "WebSocket connection error: server rejected WebSocket connection: HTTP $status"
+                if status != 401 && status != 403 {
+                    p.attempt_failed(why, mut ctx)
+                    return
+                }
+                p.phase = .Idle
+                p.give_up("Speechmatics STT rejected the credentials: $why", mut ctx)
+                p.connected(mut ctx)
+            },
+            .WsText { op, text } => if op == p.op && !dialing && !p.gone { p.on_text(text, mut ctx) },
+            .WsClosed { op, .. } => if op == p.op {
+                if dialing {
+                    p.attempt_failed("WebSocket connection error: connection closed during opening handshake", mut ctx)
+                } else {
+                    p.on_gone(mut ctx)
+                }
+            },
+            .Failed { op, message, .. } => if op == p.op {
+                if dialing { p.attempt_failed("WebSocket connection error: $message", mut ctx) } else { p.on_gone(mut ctx) }
+            },
+            _ => {}
+        }
+    }
+
+    fn on_timer(mut p: SpeechmaticsStt, mut ctx: pipecat.Ctx) {
+        p.core.on_timer(mut ctx)
+        if p.goodbye is .Some(g) {
+            if g.until <= ctx.now() { p.parted(false, mut ctx) }
+            return
+        }
+        match p.phase {
+            .Dialing(until) => if until <= ctx.now() {
+                ctx.start_io(.Close(p.op))
+                p.attempt_failed("WebSocket connection timeout: timed out during opening handshake", mut ctx)
+            },
+            .Starting(until) => if until <= ctx.now() {
+                ctx.start_io(.Close(p.op))
+                p.attempt_failed("Timed out waiting for RecognitionStarted", mut ctx)
+            },
+            .Waiting(until) => if until <= ctx.now() { p.dial(mut ctx) },
+            _ => {}
+        }
+    }
+
+    fn deadline(p: SpeechmaticsStt) -> Option<u64> {
+        if p.goodbye is .Some(g) { return pipecat.stt.earliest(p.core.ttfb_due, .Some(g.until)) }
+        if p.stopped { return .None }
+        let own: Option<u64> = match p.phase {
+            .Dialing(until) | .Starting(until) | .Waiting(until) => .Some(until),
+            _ => .None,
+        }
+        pipecat.stt.earliest(p.core.ttfb_due, own)
+    }
+
+    /// A cancelled service still waits for the server's goodbye.
+    fn draining(p: SpeechmaticsStt) -> bool { p.goodbye.is_some() }
+}

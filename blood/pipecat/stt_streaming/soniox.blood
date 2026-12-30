@@ -1,0 +1,446 @@
+/// Soniox's real-time transcription. Ports `SonioxSTTService`.
+///
+/// Soniox sends tokens, final and not, and an end token when it finds the end of an utterance or is
+/// told to finalize. With echo cancellation it is also told each word the bot speaks as it is heard:
+/// put a `SonioxBotSpeechTap` after the TTS service for that.
+namespace pipecat.stt_streaming
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const SONIOX_TTFS_P99: f64 = 0.35
+
+/// The first version that takes the agent's text.
+priv const AGENT_TEXT_MIN_VERSION: u64 = 6
+
+priv const SONIOX_LANGUAGES: str = " af ar az be bg bn bs ca cs cy da de el en es et eu fa fi fr gl gu he hi hr hu id is it ja kk kn ko lt lv mk ml mr ms nb=no nl no pa pl pt ro ru sk sl sq sr su sv sw ta te th tl tr uk ur uz vi zh "
+
+/// Ports `language_to_soniox_language`.
+pub fn soniox_language(code: str) -> str { pipecat.stt.resolve_language(code, SONIOX_LANGUAGES) }
+
+pub struct SonioxOptions {
+    pub api_key: str = "",
+    pub url: str = "wss://stt-rt.soniox.com/transcribe-websocket",
+    pub audio_format: str = "pcm_s16le",
+    pub num_channels: u64 = 1,
+    /// Whether the pipeline's VAD ends the turns, rather than Soniox.
+    pub vad_force_turn_endpoint: bool = true,
+    /// `should_interrupt`, when Soniox ends the turns.
+    pub enable_interruptions: bool = true,
+    /// Settings that differ from the defaults, by upstream's names. `context` is text, or an object
+    /// with `general`, `text`, `terms` and `translation_terms`.
+    pub settings: std.json.Value = .Null,
+}
+
+/// A word the bot will say.
+priv struct BotWord { text: str, pts: u64, interruptible: bool, spaced: bool }
+
+pub struct SonioxDialect {
+    pub options: SonioxOptions,
+    /// The final tokens of the open utterance.
+    priv tokens: Vec<std.json.Value> = [],
+    /// Whether a turn was proposed and not yet ended.
+    priv in_turn: bool = false,
+    /// Words not yet due.
+    priv words: std.VecDeque<BotWord>,
+    /// Whether the bot has said something since its speech last ended.
+    priv bot_speaking: bool = false,
+    /// Whether the agent text sent is part of an open segment.
+    priv segment_open: bool = false,
+    /// Carries the stream over dropped connections, with `enable_reconnect`.
+    priv resume: SonioxResume,
+}
+
+/// A Soniox service.
+pub fn soniox_stt(
+    move options: SonioxOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<SonioxDialect> fails { ConfigError } {
+    let defaults: Vec<(str, std.json.Value)> = [
+        ("model", .Str("stt-rt-v6")), ("enable_speaker_diarization", .Bool(false)), ("enable_language_identification", .Bool(false)),
+        ("enable_agent_text_input", .Bool(true)), ("enable_echo_cancellation", .Bool(false)),
+        ("agent_text_lead_ms", std.json.Value.from_u64(700)), ("enable_reconnect", .Bool(false)),
+    ]
+    for name in [
+        "language", "language_hints", "language_hints_strict", "context", "max_endpoint_delay_ms", "endpoint_sensitivity",
+        "endpoint_latency_adjustment_level", "client_reference_id", "speaker_format",
+    ] {
+        defaults.push((name.clone(), .Null))
+    }
+    let settings = configured(move defaults, language_as_hint(options.settings))
+    if settings.number("agent_text_lead_ms") is .Some(lead) && lead < 0.0 {
+        fail .Bad("agent_text_lead_ms cannot be negative, but got ${pipecat.stt.query_text(settings.value("agent_text_lead_ms"))}")
+    }
+    let strategies: Option<pipecat.RecommendedTurnStrategies> = if options.vad_force_turn_endpoint {
+        .None
+    } else {
+        .Some(.External { enable_interruptions: options.enable_interruptions })
+    }
+    let service = pipecat.stt.SttStream.new(
+        SonioxDialect { options: move options, words: std.VecDeque.new<BotWord>(), resume: SonioxResume.new(false, [], 0) }, with_keepalive(move stt, 1.0, 5.0), move settings,
+        move link, SONIOX_TTFS_P99,
+    )
+    service.session.core.turn_strategies = move strategies
+    service
+}
+
+/// Soniox takes no language, only hints, so a known one becomes the hint unless there are others.
+/// Ports `_move_language_to_hints`.
+priv fn language_as_hint(delta: std.json.Value) -> std.json.Value {
+    let .Some(code) = pipecat.stt.member_text(delta, "language") else { return delta.clone() }
+    if delta.get_view("language_hints").is_some() || !pipecat.stt.is_language(code) { return delta.clone() }
+    let out: Vec<(str, std.json.Value)> = []
+    if delta is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != "language" { out.push((keys[i].clone(), values[i].clone())) } }
+    }
+    out.push(("language_hints", pipecat.stt.json_strs([code.clone()])))
+    pipecat.stt.json_object(move out)
+}
+
+/// Whether `model` takes the agent's text. One without a version in its name does.
+priv fn takes_agent_text(model: str) -> bool {
+    if !std.text.starts_with(model, "stt-rt-v") { return true }
+    if std.text.find_byte_from(model, 8, { b => b < 48 || b > 57 }).is_some() { return true }
+    let version = std.num.parse_u64(model[8..]) catch { std.Malformed { .. } | std.Overflow { .. } => return true }
+    version >= AGENT_TEXT_MIN_VERSION
+}
+
+priv fn agent_text_enabled(s: pipecat.stt.SttSettings) -> bool {
+    (s.flag("enable_agent_text_input") || s.flag("enable_echo_cancellation")) && takes_agent_text(s.text("model") ?? "")
+}
+
+/// Whether the bot's words are sent as they are heard, rather than its turns when they are over.
+priv fn follows_bot(s: pipecat.stt.SttSettings) -> bool { s.flag("enable_echo_cancellation") && agent_text_enabled(s) }
+
+/// The first message of a stream.
+pub fn SonioxDialect.config(d: SonioxDialect, core: pipecat.stt.SttCore) -> std.json.Value {
+    let s = core.settings
+    let context = s.value("context")
+    if context.is_object() {
+        let given = context.clone()
+        context = pipecat.stt.json_object([(n.clone(), member(given, n)) for n in ["general", "text", "terms", "translation_terms"]])
+    }
+    let hints: Vec<str> = []
+    for h in s.items("language_hints") {
+        let code = soniox_language(pipecat.stt.query_text(h))
+        if !hints.contains(code) { hints.push(move code) }
+    }
+    let out: Vec<(str, std.json.Value)> = [
+        ("model", s.value("model")), ("audio_format", .Str(d.options.audio_format.clone())),
+        ("num_channels", std.json.Value.from_u64(d.options.num_channels)), ("enable_endpoint_detection", .Bool(true)),
+    ]
+    for name in ["max_endpoint_delay_ms", "endpoint_sensitivity", "endpoint_latency_adjustment_level"] { out.push((name.clone(), s.value(name))) }
+    out.push(("sample_rate", std.json.Value.from_u64(core.sample_rate)))
+    out.push(("language_hints", if s.value("language_hints").is_null() { std.json.Value.Null } else { pipecat.stt.json_strs(hints) }))
+    out.push(("language_hints_strict", s.value("language_hints_strict")))
+    out.push(("context", move context))
+    for name in ["enable_speaker_diarization", "enable_language_identification", "client_reference_id"] { out.push((name.clone(), s.value(name))) }
+    if agent_text_enabled(s) { out.push(("enable_agent_text_input", .Bool(true))) }
+    if s.flag("enable_reconnect") { out.push(("enable_reconnect", .Bool(true))) }
+    pipecat.stt.json_object(move out)
+}
+
+priv fn SonioxDialect.headers(d: SonioxDialect) -> Vec<pipecat.Header> {
+    [pipecat.Header { name: "Authorization", value: "Bearer ${d.options.api_key}" }]
+}
+
+priv fn SonioxDialect.send(mut d: SonioxDialect, message: ClientMessage, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if !s.link.is_open() { return }
+    if d.resume.active { d.resume.send(message, mut s, mut ctx) } else { transmit(message, mut s, mut ctx) }
+}
+
+priv fn SonioxDialect.send_text(mut d: SonioxDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    d.send(.Text(text.clone()), mut s, mut ctx)
+}
+
+// Transcripts
+
+priv fn is_end_token(token: std.json.Value) -> bool {
+    let text = pipecat.stt.member_text(token, "text") ?? ""
+    text == "<end>" || text == "<fin>"
+}
+
+priv fn joined(tokens: Vec<std.json.Value>) -> str {
+    let out = ""
+    for t in tokens { out.push(pipecat.stt.member_text(t, "text") ?? "") }
+    out
+}
+
+/// The language most of the tokens are in, or the first of those tied. Ports `_language_from_tokens`.
+priv fn tokens_language(tokens: Vec<std.json.Value>) -> Option<str> {
+    let counts: Vec<(str, u64)> = []
+    for t in tokens {
+        let .Some(code) = pipecat.stt.frame_language(pipecat.stt.member_text(t, "language")) else { continue }
+        let known = false
+        for i in 0..counts.len() {
+            if counts[i].0 == code {
+                counts[i].1 += 1
+                known = true
+            }
+        }
+        if !known { counts.push((move code, 1)) }
+    }
+    let best: Option<str> = .None
+    let most = 0u64
+    for c in counts {
+        if c.1 > most {
+            most = c.1
+            best = .Some(c.0.clone())
+        }
+    }
+    best
+}
+
+priv fn SonioxDialect.turn_started(mut d: SonioxDialect, mut ctx: pipecat.Ctx) {
+    if d.options.vad_force_turn_endpoint || d.in_turn { return }
+    d.in_turn = true
+    propose_start(mut ctx)
+}
+
+/// Push the utterance's transcript, and end the turn.
+priv fn SonioxDialect.finalize_turn(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if !d.tokens.is_empty() {
+        let tokens = std.mem.take(mut d.tokens)
+        let words: Option<Vec<pipecat.stt.Word>> = if s.core.settings.flag("enable_speaker_diarization") {
+            let found: Vec<pipecat.stt.Word> = []
+            for t in tokens {
+                let speaker = member(t, "speaker")
+                found.push(pipecat.stt.Word {
+                    text: pipecat.stt.member_text(t, "text") ?? "", speaker: if speaker.is_null() { .None } else { .Some(pipecat.stt.query_text(speaker)) },
+                })
+            }
+            .Some(move found)
+        } else {
+            .None
+        }
+        let runs = s.core.diarized_runs(joined(tokens), words)
+        s.core.emit_usage(mut ctx)
+        s.core.push_runs(runs, tokens_language(tokens), pipecat.stt.json_list(tokens), true, mut ctx)
+    }
+    if d.in_turn {
+        d.in_turn = false
+        propose_stop(mut ctx)
+    }
+}
+
+// The bot's speech
+
+priv fn SonioxDialect.send_agent_text(mut d: SonioxDialect, text: str, ends: bool, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if !agent_text_enabled(s.core.settings) { return }
+    let message = pipecat.stt.json_object([("type", .Str("agent_text")), ("text", .Str(text.clone())), ("end_of_segment", .Bool(ends))])
+    d.send_text(message.encode(), mut s, mut ctx)
+}
+
+priv fn SonioxDialect.send_word(mut d: SonioxDialect, w: BotWord, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let text = if d.segment_open && !w.spaced { " ${w.text}" } else { w.text.clone() }
+    d.segment_open = true
+    d.send_agent_text(text, false, mut s, mut ctx)
+}
+
+/// The bot's speech is over. What an interruption cut off was never heard, so it is not sent.
+priv fn SonioxDialect.bot_stopped(mut d: SonioxDialect, interrupted: bool, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if !std.mem.replace(mut d.bot_speaking, false) { return }
+    if interrupted {
+        let kept = std.VecDeque.new<BotWord>()
+        while d.words.pop_front() is .Some(w) { if !w.interruptible { kept.push_back(move w) } }
+        d.words = move kept
+    }
+    if std.mem.replace(mut d.segment_open, false) { d.send_agent_text("", true, mut s, mut ctx) }
+}
+
+priv fn SonioxDialect.forget_bot(mut d: SonioxDialect) {
+    d.words = std.VecDeque.new<BotWord>()
+}
+
+/// When the next word goes out: ahead of being heard by the lead Soniox wants.
+priv fn SonioxDialect.word_due(d: SonioxDialect, s: pipecat.stt.SttSettings) -> Option<u64> {
+    let .Some(first) = d.words.front() else { return .None }
+    let lead = pipecat.stt.nanos(std.f64.max(s.number("agent_text_lead_ms") ?? 0.0, 0.0) / 1000.0)
+    .Some(if first.pts > lead { first.pts - lead } else { 0 })
+}
+
+/// Send the words that are due, in the order they came.
+priv fn SonioxDialect.send_due_words(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    while d.word_due(s.core.settings) is .Some(at) && at <= ctx.now() {
+        let .Some(w) = d.words.pop_front() else { return }
+        d.send_word(w, mut s, mut ctx)
+    }
+}
+
+impl pipecat.stt.SttDialect for SonioxDialect {
+    fn label(d: SonioxDialect) -> str { "SonioxSTTService" }
+
+    fn connect(mut d: SonioxDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        pipecat.stt.WsEndpoint { url: d.options.url.clone(), headers: d.headers() }
+    }
+
+    fn describe(d: SonioxDialect, error: pipecat.stt.ConnectError) -> str { "Unable to connect to Soniox: ${error.message}" }
+
+    fn on_open(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let _ = s.link.send_text(d.config(s.core).encode(), mut ctx)
+        d.resume = SonioxResume.new(s.core.settings.flag("enable_reconnect"), d.headers(), ctx.now())
+        d.tokens = []
+        // Its words are timed against the stream before.
+        d.segment_open = false
+        d.forget_bot()
+    }
+
+    fn on_close(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.resume.close(mut ctx)
+        d.forget_bot()
+    }
+
+    fn on_drop(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.resume.close(mut ctx)
+    }
+
+    fn on_io(mut d: SonioxDialect, move event: pipecat.IoEvent, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<pipecat.IoEvent> {
+        if d.resume.active { d.resume.on_io(move event, mut s, mut ctx) } else { .Some(move event) }
+    }
+
+    fn send_audio(mut d: SonioxDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.send(.Binary(move pcm), mut s, mut ctx)
+    }
+
+    fn keep_alive(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.send_text("{\"type\": \"keepalive\"}", mut s, mut ctx)
+    }
+
+    fn on_speech_started(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) { d.turn_started(mut ctx) }
+
+    fn on_speech_stopped(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if d.options.vad_force_turn_endpoint { d.send_text("{\"type\": \"finalize\"}", mut s, mut ctx) }
+    }
+
+    /// An empty message ends the audio.
+    fn on_end(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) { d.send_text("", mut s, mut ctx) }
+
+    fn on_assistant_turn(mut d: SonioxDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        // With echo cancellation the words were sent as they were heard.
+        if !follows_bot(s.core.settings) && pipecat.stt.strip(text) != "" { d.send_agent_text(text, true, mut s, mut ctx) }
+    }
+
+    /// Follow the bot's speech: its words come from a `SonioxBotSpeechTap`, its end from the transport.
+    fn on_frame(mut d: SonioxDialect, frame: pipecat.Frame, dir: pipecat.Direction, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> bool {
+        match frame.kind {
+            .TTSText(t) => {
+                if dir != .Upstream { return false }
+                if follows_bot(s.core.settings) {
+                    d.bot_speaking = true
+                    let word = BotWord {
+                        text: t.text.clone(), pts: frame.meta.pts ?? 0, interruptible: frame.meta.interruptible, spaced: t.includes_inter_frame_spaces,
+                    }
+                    if word.pts == 0 {
+                        // Without its time, it can only go out now.
+                        d.send_word(word, mut s, mut ctx)
+                    } else {
+                        d.words.push_back(move word)
+                        d.send_due_words(mut s, mut ctx)
+                    }
+                }
+                return true
+            }
+            .Interruption(_) => d.bot_stopped(true, mut s, mut ctx),
+            .BotStoppedSpeaking(_) => d.bot_stopped(false, mut s, mut ctx),
+            _ => {}
+        }
+        false
+    }
+
+    fn revise(mut d: SonioxDialect, delta: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> std.json.Value {
+        language_as_hint(delta)
+    }
+
+    fn on_settings(mut d: SonioxDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if !follows_bot(s.core.settings) {
+            d.bot_speaking = false
+            d.forget_bot()
+        }
+        for c in changes { if c.name != "speaker_format" { s.core.request_reconnect() } }
+    }
+
+    fn deadline(d: SonioxDialect, s: pipecat.stt.SttSession) -> Option<u64> {
+        if !s.link.is_open() { return .None }
+        let word = d.word_due(s.core.settings)
+        let own: Option<u64> = if d.resume.active { .Some(d.resume.deadline()) } else { .None }
+        match (word, own) {
+            (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+            (.Some(a), .None) => .Some(a),
+            (.None, _) => own,
+        }
+    }
+
+    fn on_timer(mut d: SonioxDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.send_due_words(mut s, mut ctx)
+        if d.resume.active { d.resume.on_timer(mut s, mut ctx) }
+    }
+
+    fn on_message(mut d: SonioxDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        // Upstream logs a message that is not JSON, or has no tokens, and moves on.
+        let content = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+        if !member(content, "tokens").is_array() { return .None }
+        let guesses: Vec<std.json.Value> = []
+        for token in pipecat.stt.json_items(member(content, "tokens")) {
+            // Upstream logs one without its members too, and leaves the rest of the message.
+            if token.get_view("text").is_none() { return .None }
+            let end = is_end_token(token)
+            if !end { d.turn_started(mut ctx) }
+            if token.get_view("is_final").is_none() { return .None }
+            if !pipecat.stt.member_flag(token, "is_final") {
+                guesses.push(token.clone())
+            } else if end {
+                d.finalize_turn(mut s, mut ctx)
+            } else {
+                d.tokens.push(token.clone())
+            }
+        }
+        if !d.tokens.is_empty() || !guesses.is_empty() {
+            let all = d.tokens.clone()
+            for g in guesses { all.push(g.clone()) }
+            s.core.push_interim(joined(all), .None, pipecat.stt.json_list(all), mut ctx)
+        }
+        if pipecat.stt.member_flag(content, "error_code") || pipecat.stt.member_flag(content, "error_message") {
+            d.finalize_turn(mut s, mut ctx)
+            let code = member(content, "error_code")
+            let category: pipecat.ErrorCategory = if code.as_u64() is .Some(status) { pipecat.stt.classify_http_status(status) } else { .Unknown }
+            s.core.error(
+                "Error: ${python_text(code)} (_receive_messages) - ${python_text(member(content, "error_message"))}", category, false, mut ctx,
+            )
+        }
+        if pipecat.stt.member_flag(content, "finished") {
+            d.finalize_turn(mut s, mut ctx)
+            return .Some("the stream finished")
+        }
+        .None
+    }
+}
+
+/// Shows a Soniox service the bot's words, for `enable_echo_cancellation`. Place it between the TTS
+/// service and the output transport.
+///
+/// Upstream's service watches the whole pipeline through a `BotSpeechObserver`. A processor here sees
+/// only its own frames, so this one sends the words it passes on back upstream too.
+pub struct SonioxBotSpeechTap {
+    pub label: str = "SonioxBotSpeechTap",
+    /// From an interruption until the next reply starts.
+    priv interrupted: bool = false,
+}
+
+impl pipecat.Processor for SonioxBotSpeechTap {
+    fn name(p: SonioxBotSpeechTap) -> str { p.label.clone() }
+    fn process(mut p: SonioxBotSpeechTap, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if dir == .Downstream {
+            match frame.kind {
+                .Interruption(_) => p.interrupted = true,
+                .TTSStarted(_) => p.interrupted = false,
+                .TTSText(t) => {
+                    let spoken = pipecat.stt.strip(t.text) != "" && t.text_type != "expression_sound" && t.text_type != "expression_pause"
+                    if spoken && !(p.interrupted && frame.meta.interruptible) { ctx.push(frame.clone(), .Upstream) }
+                }
+                _ => {}
+            }
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: SonioxBotSpeechTap, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: SonioxBotSpeechTap, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: SonioxBotSpeechTap) -> Option<u64> { .None }
+}
