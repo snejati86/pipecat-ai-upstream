@@ -1,0 +1,607 @@
+/// Transports over a WebSocket: a server for one client, a client some server has accepted already, and
+/// a client of someone else's server.
+namespace pipecat.transports
+
+/// Which side of which connection this transport is.
+pub enum WebsocketEnd {
+    /// Serve one client at a time here. Ports `SingleClientWebsocketServerTransport`. Port 0 takes a
+    /// free one; `WebsocketEvent.Ready` says which.
+    Server { host: str, port: u16 },
+    /// Talk to `client`, a number from `pipecat.live.ServerEvent`, for as long as the call lasts.
+    /// Ports `FastAPIWebsocketTransport`.
+    Accepted { client: u64 },
+    /// Connect to a server. Ports `WebsocketClientTransport`. Upstream speaks `pipecat.wire.ProtobufCodec`
+    /// unless told otherwise.
+    Client { uri: str },
+    /// Connect to a bot that speaks RTVI. Ports `RTVIClientTransport`, whose serializer is
+    /// `pipecat.wire.RtviClientCodec`.
+    RtviClient { uri: str },
+}
+
+pub struct WebsocketOptions {
+    /// Send every chunk of audio as a WAV file. `.None` does so only for `WebsocketEnd.Client`, and
+    /// `WebsocketEnd.RtviClient` never does.
+    pub add_wav_header: Option<bool> = .None,
+    /// Report `WebsocketEvent.SessionTimeout` this long after the peer came; 0 for never. Not for clients.
+    pub session_timeout_secs: Option<u64> = .None,
+    /// Cut binary messages to this size, holding back what does not fill one. Only for
+    /// `WebsocketEnd.Accepted`.
+    pub fixed_audio_packet_size: Option<u64> = .None,
+    /// Origins a server admits; empty admits all. `pipecat.live.default_allowed_origins` reads the
+    /// environment, as upstream does. Who accepted the client of `WebsocketEnd.Accepted` has checked it.
+    pub allowed_origins: Vec<str> = [],
+    /// Headers a client adds to its request.
+    pub additional_headers: Vec<pipecat.Header> = [],
+    /// Say this to the peer before anything else, as `plan_telephony` may ask.
+    pub greeting: Option<str> = .None,
+}
+
+/// What upstream calls event handlers for, and what it logs.
+@derive(Eq, Show) pub enum WebsocketEvent {
+    /// The server listens. Ports `on_websocket_ready`.
+    Ready { port: u64 },
+    /// Ports `on_client_connected` and `on_connected`.
+    Connected,
+    /// Ports `on_client_disconnected` and `on_disconnected`.
+    Disconnected,
+    /// Ports `on_session_timeout`. The peer stays connected.
+    SessionTimeout,
+    /// Ports `on_bot_ready`; see `WebsocketTransport.bot_capabilities`.
+    BotReady,
+    /// The serializer raised on a frame, which was not sent, or on a message, after which no more are read.
+    SerializerFailed { message: str },
+    /// The answer to a request the serializer made, such as a hang-up.
+    Answered { status: u64, body: Vec<u8> },
+    /// A request of the serializer got no complete answer.
+    RequestFailed { message: str },
+    /// There is no connection: the server cannot listen, or the client cannot connect.
+    Failed { message: str },
+}
+
+/// The connection's number at a node, and that of a server.
+priv const LINK_OP: u64 = 1
+/// Requests of the serializer count from here.
+priv const REQUEST_OP: u64 = 1_000
+/// Names the event that makes a node look at what the other end has left for it. Nothing sends such an
+/// event but `WebsocketTransport` itself.
+priv const NUDGE_OP: u64 = std.u64.MAX
+
+/// `RTVI.Message(type="client-ready", …)` as pydantic writes it.
+priv const CLIENT_READY: str = "{\"label\":\"rtvi-ai\",\"type\":\"client-ready\",\"id\":\"client-ready\",\"data\":{\"version\":\"2.5.0\",\"about\":{\"library\":\"pipecat\",\"library_version\":null,\"platform\":null,\"platform_version\":null,\"platform_details\":null}}}"
+
+/// From the input end to the output end, which owns the connection.
+@derive(Copy, Eq) priv enum Signal {
+    /// The pipeline is being set up, so connect.
+    Connect,
+    /// The pipeline has started.
+    Begin,
+    /// The input end has seen the `EndFrame`, or a `CancelFrame`.
+    Finished { cancelled: bool },
+}
+
+/// From the output end to the input end.
+priv enum Arrival {
+    /// The connection is open, or never will be.
+    Settled { failure: Option<str> },
+    /// A frame the peer sent.
+    Frame { frame: pipecat.Frame },
+    /// A frame about the peer, going both ways or down only.
+    News { kind: pipecat.FrameKind, both: bool },
+}
+
+/// A request of the serializer under way, and what has come of its answer.
+priv struct Asked { op: u64, status: u64 = 0, body: Vec<u8> = [] }
+
+/// The output end's connection, with the serializer that both ends share.
+pub struct WebsocketWriter<C> {
+    pub serializer: C,
+    priv end: WebsocketEnd,
+    priv options: WebsocketOptions,
+    priv format: OutputFormat,
+    priv skip_pacing: bool,
+    priv takes_audio: bool,
+    priv pacer: pipecat.live.Pacer,
+    /// Connecting has been asked for.
+    priv dialled: bool,
+    /// The connection's number, while there is a peer to talk to.
+    priv peer: Option<u64>,
+    /// The connection is over, or about to be.
+    priv closing: bool,
+    /// Messages are read. Those that come before that wait in `early`.
+    priv reading: bool,
+    priv early: Vec<pipecat.serializers.Wire>,
+    /// The input end is done with it.
+    priv input_done: bool,
+    /// What fixed-size packets leave over.
+    priv rest: Vec<u8>,
+    priv timeout_at: Option<u64>,
+    /// A timeout has been scheduled once. Upstream never does it for a second client.
+    priv timed: bool,
+    priv asked: Vec<Asked>,
+    priv next_op: u64,
+    priv signals: Vec<Signal>,
+    priv arrivals: Vec<Arrival>,
+    priv events: Vec<WebsocketEvent>,
+    priv bot_ready: bool,
+    priv bot_capabilities: Option<BotCapabilities>,
+}
+
+priv fn WebsocketWriter.new<C: pipecat.serializers.FrameSerializer>(move end: WebsocketEnd, move options: WebsocketOptions, params: TransportParams, move serializer: C) -> WebsocketWriter<C> {
+    WebsocketWriter<C> {
+        serializer: move serializer, end: move end, options: move options, format: OutputFormat {},
+        skip_pacing: params.audio_out_skip_pacing, takes_audio: params.audio_in_enabled, pacer: pipecat.live.Pacer.new(0),
+        dialled: false, peer: .None, closing: false, reading: false, early: [], input_done: false, rest: [],
+        timeout_at: .None, timed: false, asked: [], next_op: REQUEST_OP, signals: [], arrivals: [], events: [], bot_ready: false, bot_capabilities: .None,
+    }
+}
+
+priv fn WebsocketWriter.is_server<C>(w: WebsocketWriter<C>) -> bool { w.end is .Server { .. } }
+priv fn WebsocketWriter.is_accepted<C>(w: WebsocketWriter<C>) -> bool { w.end is .Accepted { .. } }
+
+priv fn WebsocketWriter.wav<C>(w: WebsocketWriter<C>) -> bool {
+    match w.end {
+        .RtviClient { .. } => false,
+        .Client { .. } => w.options.add_wav_header ?? true,
+        _ => w.options.add_wav_header ?? false,
+    }
+}
+
+priv fn WebsocketWriter.tell_time<C: pipecat.serializers.FrameSerializer>(mut w: WebsocketWriter<C>, ctx: pipecat.Ctx) {
+    w.serializer.set_time(ctx.now(), ctx.wall_time_ms() * 1_000_000)
+}
+
+/// Perform the request the serializer has asked for, if any.
+priv fn WebsocketWriter.ask<C: pipecat.serializers.FrameSerializer>(mut w: WebsocketWriter<C>, mut ctx: pipecat.Ctx) {
+    let .Some(request) = w.serializer.take_request() else { return }
+    w.next_op += 1
+    w.asked.push(Asked { op: w.next_op })
+    ctx.start_io(.Http { op: w.next_op, request: move request })
+}
+
+/// Follow the answers to the serializer's requests.
+priv fn WebsocketWriter.hear_answer<C>(mut w: WebsocketWriter<C>, event: pipecat.IoEvent) {
+    match event {
+        .HttpHead { op, status, .. } => for a in mut w.asked { if a.op == op { a.status = status } },
+        .HttpChunk { op, data } => for a in mut w.asked { if a.op == op { a.body.push_bytes(data) } },
+        .HttpDone { op } => if w.settle(op) is .Some(a) { w.events.push(.Answered { status: a.status, body: a.body.clone() }) },
+        .Failed { op, message, .. } => if w.settle(op).is_some() { w.events.push(.RequestFailed { message: message.clone() }) },
+        _ => {},
+    }
+}
+
+priv fn WebsocketWriter.settle<C>(mut w: WebsocketWriter<C>, op: u64) -> Option<Asked> {
+    for i in 0..w.asked.len() { if w.asked[i].op == op { return .Some(w.asked.remove(i) ?? break) } }
+    .None
+}
+
+/// Send one message, in packets of a fixed size if the peer wants that. Ports `_send_payload`.
+priv fn WebsocketWriter.send_wire<C>(mut w: WebsocketWriter<C>, wire: pipecat.serializers.Wire, mut ctx: pipecat.Ctx) {
+    let .Some(op) = w.peer else { return }
+    match wire {
+        .Text { text } => ctx.start_io(.WsSendText { op, text: text.clone() }),
+        .Binary { data } => {
+            let size = if w.is_accepted() { w.options.fixed_audio_packet_size ?? 0 } else { 0 }
+            if size == 0 {
+                ctx.start_io(.WsSendBinary { op, data: data.clone() })
+                return
+            }
+            w.rest.push_bytes(data)
+            let at: u64 = 0
+            while w.rest.len() - at >= size {
+                ctx.start_io(.WsSendBinary { op, data: w.rest[at..at + size].to_vec() })
+                at += size
+            }
+            w.rest = w.rest[at..].to_vec()
+        },
+    }
+}
+
+/// Encode a frame and send it. False if it was not sent. Ports `_send_frame`: a server encodes a frame
+/// even when no client is there to get it, so that a hang-up at the end is still asked for.
+priv fn WebsocketWriter.send<C: pipecat.serializers.FrameSerializer>(mut w: WebsocketWriter<C>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> bool {
+    if !w.is_server() && w.peer.is_none() { return false }
+    w.tell_time(ctx)
+    let messages = w.serializer.serialize_all(frame)
+    let failure = w.serializer.take_error()
+    w.ask(mut ctx)
+    if failure is .Some(message) {
+        w.events.push(.SerializerFailed { message: message.clone() })
+        return false
+    }
+    for m in messages { w.send_wire(m, mut ctx) }
+    true
+}
+
+/// Read a message. Ports the receive loops.
+priv fn WebsocketWriter.read<C: pipecat.serializers.FrameSerializer>(mut w: WebsocketWriter<C>, wire: pipecat.serializers.Wire, mut ctx: pipecat.Ctx) {
+    if w.end is .RtviClient { .. } && !w.bot_ready { w.look_for_bot(wire) }
+    w.tell_time(ctx)
+    let frames = w.serializer.deserialize_all(wire)
+    let failure = w.serializer.take_error()
+    w.ask(mut ctx)
+    for f in move frames {
+        if f.kind is .InputTransportMessage(_) {
+            let both = !(w.end is .RtviClient { .. })
+            w.arrivals.push(.News { kind: f.kind.clone(), both })
+        } else {
+            w.arrivals.push(.Frame { frame: move f })
+        }
+    }
+    if failure is .Some(message) {
+        // Upstream's loop ends on what a serializer raises. Only a server then lets the client go.
+        w.events.push(.SerializerFailed { message: message.clone() })
+        if w.is_server() {
+            if w.peer is .Some(op) { ctx.start_io(.Close { op }) }
+            w.lose_peer()
+        } else {
+            w.reading = false
+            w.events.push(.Disconnected)
+        }
+    }
+}
+
+/// Whether `message` has the string `value` under `key`.
+priv fn says(message: std.json.Value, key: str, value: str) -> bool { message.get_view(key) is .Some(v) && v.as_str_view() is .Some(t) && t == value }
+
+/// Note the first `bot-ready` message, and what the bot can do.
+priv fn WebsocketWriter.look_for_bot<C>(mut w: WebsocketWriter<C>, wire: pipecat.serializers.Wire) {
+    let text = match wire { .Text { text } => text.clone(), .Binary { data } => std.text.from_utf8(data) catch { _ => return } }
+    let message = std.json.decode<std.json.Value>(text) catch { _ => return }
+    if !says(message, "label", pipecat.serializers.RTVI_MESSAGE_LABEL) || !says(message, "type", "bot-ready") { return }
+    w.bot_ready = true
+    if message.get_view("data") is .Some(data) && data.get_view("capabilities") is .Some(c) { w.bot_capabilities = BotCapabilities.from_json(c) }
+    w.events.push(.BotReady)
+}
+
+/// A server's client has gone, or the peer of a client.
+priv fn WebsocketWriter.lose_peer<C>(mut w: WebsocketWriter<C>) {
+    if w.peer.is_none() { return }
+    w.peer = .None
+    if w.is_server() {
+        w.arrivals.push(.News { kind: .ClientDisconnected(pipecat.ClientDisconnectedFrame {}), both: true })
+        w.timeout_at = .None
+    } else if !w.reading {
+        // Upstream notices only while it reads.
+        return
+    }
+    w.events.push(.Disconnected)
+}
+
+priv fn WebsocketWriter.start_timeout<C>(mut w: WebsocketWriter<C>, now: u64) {
+    if w.timed { return }
+    let secs = w.options.session_timeout_secs ?? 0
+    if secs > 0 {
+        w.timed = true
+        w.timeout_at = .Some(now + secs * 1_000_000_000)
+    }
+}
+
+/// Listen, connect, or take over the accepted client.
+priv fn WebsocketWriter.connect<C>(mut w: WebsocketWriter<C>, mut ctx: pipecat.Ctx) {
+    if w.dialled { return }
+    w.dialled = true
+    let none: Vec<pipecat.Header> = []
+    match w.end {
+        .Server { host, port } => {
+            let headers = [pipecat.Header { name: "Origin", value: o.clone() } for o in w.options.allowed_origins]
+            ctx.start_io(.WsConnect { op: LINK_OP, url: "${pipecat.live.LISTEN_SCHEME}$host:$port", headers, protocol: .None })
+        },
+        .Accepted { client } => {
+            ctx.start_io(.WsConnect { op: LINK_OP, url: "${pipecat.live.ACCEPTED_SCHEME}$client", headers: move none, protocol: .None })
+            // It is connected already, so sending can begin.
+            w.peer = .Some(LINK_OP)
+            w.greet(mut ctx)
+        },
+        .Client { uri } | .RtviClient { uri } => {
+            let headers = w.options.additional_headers.clone()
+            ctx.start_io(.WsConnect { op: LINK_OP, url: uri.clone(), headers, protocol: .None })
+        },
+    }
+}
+
+priv fn WebsocketWriter.greet<C>(mut w: WebsocketWriter<C>, mut ctx: pipecat.Ctx) {
+    if w.options.greeting is .Some(text) { w.send_wire(.Text { text: text.clone() }, mut ctx) }
+}
+
+priv fn WebsocketWriter.obey<C: pipecat.serializers.FrameSerializer>(mut w: WebsocketWriter<C>, signal: Signal, mut ctx: pipecat.Ctx) {
+    match signal {
+        .Connect => if !w.is_server() { w.connect(mut ctx) },
+        .Begin => {
+            w.connect(mut ctx)
+            w.reading = true
+            if w.is_accepted() {
+                w.start_timeout(ctx.now())
+                w.events.push(.Connected)
+                w.arrivals.push(.News { kind: .ClientConnected(pipecat.ClientConnectedFrame {}), both: false })
+            }
+            for wire in move std.mem.take(mut w.early) { if w.reading { w.read(wire, mut ctx) } }
+        },
+        .Finished { cancelled } => {
+            w.input_done = true
+            if w.is_accepted() {
+                w.reading = false
+                w.timeout_at = .None
+            }
+            if cancelled && w.is_server() { w.shut(mut ctx) }
+        },
+    }
+}
+
+/// Close the connection, or the server with its client.
+priv fn WebsocketWriter.shut<C>(mut w: WebsocketWriter<C>, mut ctx: pipecat.Ctx) {
+    if w.closing { return }
+    w.closing = true
+    if w.dialled { ctx.start_io(.Close { op: LINK_OP }) }
+    // A server's handler sees its client go; the others have stopped listening for that.
+    if w.is_server() { w.lose_peer() }
+    w.peer = .None
+    w.reading = false
+    w.timeout_at = .None
+}
+
+/// What happened to the connection.
+priv fn WebsocketWriter.hear<C: pipecat.serializers.FrameSerializer>(mut w: WebsocketWriter<C>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    match move event {
+        .WsOpen { op, headers } => {
+            if w.closing { return }
+            match w.end {
+                .Server { .. } => {
+                    if op == LINK_OP {
+                        let port = pipecat.live.header_value(headers, "Port") ?? ""
+                        w.events.push(.Ready { port: std.text.parse_u64(port) ?? 0 })
+                        return
+                    }
+                    w.peer = .Some(op)
+                    w.greet(mut ctx)
+                    w.start_timeout(ctx.now())
+                    w.events.push(.Connected)
+                    w.arrivals.push(.News { kind: .ClientConnected(pipecat.ClientConnectedFrame {}), both: false })
+                },
+                .Accepted { .. } => {},
+                .Client { .. } | .RtviClient { .. } => {
+                    w.peer = .Some(op)
+                    w.greet(mut ctx)
+                    w.events.push(.Connected)
+                    if w.end is .RtviClient { .. } { w.send_wire(.Text { text: CLIENT_READY.clone() }, mut ctx) }
+                    w.arrivals.push(.Settled { failure: .None })
+                },
+            }
+        },
+        .WsText { op, text } => w.receive(op, .Text { text: move text }, mut ctx),
+        .WsBinary { op, data } => w.receive(op, .Binary { data: move data }, mut ctx),
+        .WsClosed { op, .. } => if w.peer == .Some(op) { w.lose_peer() },
+        .WsRefused { status, .. } => w.fail_to_open("the server refused the WebSocket with HTTP $status", false),
+        .Failed { message, why, .. } => w.fail_to_open(message, why is .TimedOut),
+        _ => {},
+    }
+}
+
+/// Upstream lets a connection attempt that takes too long pass, and raises on any other failure.
+priv fn WebsocketWriter.fail_to_open<C>(mut w: WebsocketWriter<C>, message: str, slow: bool) {
+    w.events.push(.Failed { message: message.clone() })
+    if w.is_accepted() {
+        w.lose_peer()
+        return
+    }
+    w.arrivals.push(.Settled { failure: if slow { .None } else { .Some(message.clone()) } })
+}
+
+priv fn WebsocketWriter.receive<C: pipecat.serializers.FrameSerializer>(mut w: WebsocketWriter<C>, op: u64, move wire: pipecat.serializers.Wire, mut ctx: pipecat.Ctx) {
+    if w.peer != .Some(op) { return }
+    if w.reading { w.read(wire, mut ctx) } else if !w.closing && !w.input_done { w.early.push(move wire) }
+}
+
+impl<C: pipecat.serializers.FrameSerializer> FrameWriter for WebsocketWriter<C> {
+    fn setup(mut w: WebsocketWriter<C>, format: OutputFormat, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        w.format = format
+        let bytes_per_second = format.sample_rate * format.channels * 2
+        w.pacer = pipecat.live.Pacer.new(if bytes_per_second == 0 { 0 } else { format.chunk_size * 1_000_000_000 / bytes_per_second })
+        w.serializer.setup(setup.start_frame())
+    }
+    fn write(mut w: WebsocketWriter<C>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> Written {
+        if !frame.is_a(.OutputAudioRaw) { return if w.send(frame, mut ctx) { .Done } else { .Refused } }
+        if w.peer.is_none() { return .Refused }
+        let audio: Vec<u8> = if frame.audio_of() is .Some(a) { a.to_owned() } else { [] }
+        let (sample_rate, num_channels) = (w.format.sample_rate, w.format.channels)
+        if w.wav() { audio = pipecat.audio.pcm_to_wav(audio, sample_rate, num_channels) }
+        let plain = pipecat.Frame.new(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: move audio, sample_rate, num_channels }))
+        if !w.send(plain, mut ctx) { return .Refused }
+        if w.skip_pacing { .Done } else { .Until { at_ns: w.pacer.write(ctx.now()) } }
+    }
+    fn interrupted(mut w: WebsocketWriter<C>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+        if w.end is .Client { .. } | .RtviClient { .. } { return }
+        w.rest.clear()
+        let _ = w.send(frame, mut ctx)
+        w.pacer.reset()
+    }
+    fn finish(mut w: WebsocketWriter<C>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+        if w.is_server() || w.is_accepted() { let _ = w.send(frame, mut ctx) }
+        // The input end is done already, unless a processor between the two ended the pipeline. Upstream's
+        // worker then cleans the input up as soon as the frame has come through.
+        w.shut(mut ctx)
+    }
+    fn on_io(mut w: WebsocketWriter<C>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<WriteEnd> {
+        for s in move std.mem.take(mut w.signals) { w.obey(s, mut ctx) }
+        let op = pipecat.live.op_of(event)
+        if op > REQUEST_OP && op <= w.next_op { w.hear_answer(event) } else if op != NUDGE_OP { w.hear(move event, mut ctx) }
+        .None
+    }
+    fn draining(w: WebsocketWriter<C>) -> bool { !w.asked.is_empty() }
+}
+
+/// The input end: an `InputTransport` that also takes what the connection brings.
+pub struct WebsocketInput<FI> {
+    pub base: InputTransport<FI>,
+    /// Hold the pipeline back until the connection is open.
+    priv waits: bool,
+    /// Upstream's client pushes audio on as it is when audio input is off.
+    priv lax: bool,
+    priv set_up: bool,
+    /// A `StartFrame` that came without a setup, while the connection opens.
+    priv start: Option<pipecat.Frame>,
+    priv signals: Vec<Signal>,
+    priv arrivals: Vec<Arrival>,
+}
+
+priv fn WebsocketInput.take_in<FI: pipecat.audio.AudioFilter>(mut p: WebsocketInput<FI>, move a: Arrival, mut ctx: pipecat.Ctx) {
+    match move a {
+        .Settled { failure } => {
+            if failure is .Some(message) { ctx.push_permanent_error("WebSocket connection failed: $message", .Unknown) }
+            if !p.waits { return }
+            p.waits = false
+            ctx.release_frames()
+            if std.mem.replace(mut p.start, .None) is .Some(f) { p.begin(move f, .Downstream, mut ctx) }
+        },
+        .News { kind, both } => if both { ctx.broadcast(move kind) } else { ctx.down(move kind) },
+        .Frame { frame } => if frame.is_a(.InputAudioRaw) && (!p.lax || p.base.params.audio_in_enabled) {
+            p.base.push_audio_frame(move frame, mut ctx)
+        } else {
+            ctx.push(move frame, .Downstream)
+        },
+    }
+}
+
+priv fn WebsocketInput.begin<FI: pipecat.audio.AudioFilter>(mut p: WebsocketInput<FI>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    p.base.process(move frame, dir, mut ctx)
+    p.signals.push(.Begin)
+}
+
+impl<FI: pipecat.audio.AudioFilter> pipecat.Processor for WebsocketInput<FI> {
+    fn name(p: WebsocketInput<FI>) -> str { "WebsocketInputTransport" }
+    fn setup(mut p: WebsocketInput<FI>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        p.set_up = true
+        p.base.setup(setup, mut ctx)
+        p.signals.push(.Connect)
+        if p.waits { ctx.hold_frames() }
+    }
+    fn process(mut p: WebsocketInput<FI>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(_) => {
+                if p.waits && !p.set_up {
+                    p.signals.push(.Connect)
+                    p.start = .Some(move frame)
+                    ctx.hold_frames()
+                } else {
+                    p.begin(move frame, dir, mut ctx)
+                }
+            },
+            .End(_) | .Cancel(_) => {
+                let cancelled = frame.kind is .Cancel(_)
+                p.base.process(move frame, dir, mut ctx)
+                p.signals.push(.Finished { cancelled })
+            },
+            _ => p.base.process(move frame, dir, mut ctx),
+        }
+    }
+    fn on_io(mut p: WebsocketInput<FI>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        for a in move std.mem.take(mut p.arrivals) { p.take_in(move a, mut ctx) }
+    }
+    fn on_timer(mut p: WebsocketInput<FI>, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: WebsocketInput<FI>) -> Option<u64> { .None }
+}
+
+/// The nodes of a `WebsocketTransport`: the input end, the application's processors, the output end.
+pub struct WebsocketTransport<B, C, FI, FO, M> {
+    pub nodes: pipecat.Chain<pipecat.Node<WebsocketInput<FI>>, pipecat.Chain<B, pipecat.Node<OutputTransport<WebsocketWriter<C>, FO, M>>>>,
+    priv input_id: u64,
+    priv output_id: u64,
+}
+
+/// A WebSocket with the application's processors between its two ends, so
+/// `Pipeline([transport.input(), …, transport.output()])` as one stage. Processors that belong behind
+/// the output are chained to it.
+///
+/// It performs its I/O as commands like any processor, so a test plays the peer in virtual time and
+/// `pipecat.live.Runtime` does it with sockets.
+pub fn WebsocketTransport.new<B: pipecat.Stage, C: pipecat.serializers.FrameSerializer, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>(
+    move end: WebsocketEnd, move options: WebsocketOptions, params: TransportParams, move serializer: C, move media: Media<FI, FO, M>, move body: B,
+) -> WebsocketTransport<B, C, FI, FO, M> fails { TransportError } {
+    let Media { in_filter, out_filter, mixers } = move media
+    let none: Option<FI> = .None
+    let rest = Media<FI, FO, M> { in_filter: move none, out_filter: move out_filter, mixers: move mixers }
+    let is_client = end is .Client { .. } | .RtviClient { .. }
+    let input = WebsocketInput<FI> {
+        base: InputTransport.new(params, move in_filter)?, waits: is_client, lax: is_client, set_up: false, start: .None, signals: [], arrivals: [],
+    }
+    let output = OutputTransport.new(params, WebsocketWriter.new(move end, move options, params, move serializer), move rest)?
+    WebsocketTransport<B, C, FI, FO, M> {
+        nodes: pipecat.chain(pipecat.Node.new(move input), pipecat.chain(move body, pipecat.Node.new(move output))), input_id: 0, output_id: 0,
+    }
+}
+
+/// What has happened since the last call, oldest first.
+pub fn WebsocketTransport.take_events<B, C, FI, FO, M>(mut t: WebsocketTransport<B, C, FI, FO, M>) -> Vec<WebsocketEvent> {
+    std.mem.take(mut t.nodes.second.second.inner.bench.writer.events)
+}
+
+pub fn WebsocketTransport.serializer<B, C, FI, FO, M>(t: WebsocketTransport<B, C, FI, FO, M>) -> view C from { t } { t.nodes.second.second.inner.bench.writer.serializer }
+
+/// Whether there is a peer to talk to.
+pub fn WebsocketTransport.is_connected<B, C, FI, FO, M>(t: WebsocketTransport<B, C, FI, FO, M>) -> bool { t.nodes.second.second.inner.bench.writer.peer.is_some() }
+
+/// Whether the bot has said it is ready. Ports `RTVIClientTransport.bot_ready`.
+pub fn WebsocketTransport.is_bot_ready<B, C, FI, FO, M>(t: WebsocketTransport<B, C, FI, FO, M>) -> bool { t.nodes.second.second.inner.bench.writer.bot_ready }
+
+/// What the bot said it can do, if it did. Ports `RTVIClientTransport.bot_capabilities`.
+pub fn WebsocketTransport.bot_capabilities<B, C, FI, FO, M>(t: WebsocketTransport<B, C, FI, FO, M>) -> Option<BotCapabilities> { t.nodes.second.second.inner.bench.writer.bot_capabilities }
+
+/// What this transport offers. Ports `BaseTransport.capabilities`.
+pub fn WebsocketTransport.capabilities<B, C: pipecat.serializers.FrameSerializer, FI: pipecat.audio.AudioFilter, FO, M>(t: WebsocketTransport<B, C, FI, FO, M>) -> BotCapabilities {
+    t.nodes.first.inner.base.capabilities().combine(t.nodes.second.second.inner.capabilities())
+}
+
+/// Hand over what the ends have for each other until they have no more.
+priv fn WebsocketTransport.sync<B: pipecat.Stage, C: pipecat.serializers.FrameSerializer, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>(
+    mut t: WebsocketTransport<B, C, FI, FO, M>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges,
+) {
+    while true {
+        let to = if !t.nodes.first.inner.signals.is_empty() {
+            t.nodes.second.second.inner.bench.writer.signals.append_move(std.mem.take(mut t.nodes.first.inner.signals))
+            t.output_id
+        } else if !t.nodes.second.second.inner.bench.writer.arrivals.is_empty() {
+            t.nodes.first.inner.arrivals.append_move(std.mem.take(mut t.nodes.second.second.inner.bench.writer.arrivals))
+            t.input_id
+        } else {
+            return
+        }
+        let _ = t.nodes.deliver(to, .HttpDone { op: NUDGE_OP }, mut ctx, mut edges)
+    }
+}
+
+impl<B: pipecat.Stage, C: pipecat.serializers.FrameSerializer, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer> pipecat.Stage for WebsocketTransport<B, C, FI, FO, M> {
+    fn assign(mut s: WebsocketTransport<B, C, FI, FO, M>, next: u64) -> u64 {
+        let end = s.nodes.assign(next)
+        s.input_id = next
+        s.output_id = end - 1
+        end
+    }
+    fn entry(s: WebsocketTransport<B, C, FI, FO, M>, dir: pipecat.Direction) -> str { s.nodes.entry(dir) }
+    fn feed(mut s: WebsocketTransport<B, C, FI, FO, M>, move frame: pipecat.Frame, dir: pipecat.Direction) { s.nodes.feed(move frame, dir) }
+    fn setup(mut s: WebsocketTransport<B, C, FI, FO, M>, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+        s.nodes.setup(setup, mut ctx, mut edges)
+        s.sync(mut ctx, mut edges)
+    }
+    fn draining(s: WebsocketTransport<B, C, FI, FO, M>) -> bool { s.nodes.draining() }
+    fn step(mut s: WebsocketTransport<B, C, FI, FO, M>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let ran = s.nodes.step(system, mut ctx, mut edges)
+        if ran { s.sync(mut ctx, mut edges) }
+        ran
+    }
+    fn tick(mut s: WebsocketTransport<B, C, FI, FO, M>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let ran = s.nodes.tick(mut ctx, mut edges)
+        let now = ctx.now()
+        if s.nodes.second.second.inner.bench.writer.timeout_at is .Some(at) && at <= now {
+            s.nodes.second.second.inner.bench.writer.timeout_at = .None
+            s.nodes.second.second.inner.bench.writer.events.push(.SessionTimeout)
+            ran = true
+        }
+        s.sync(mut ctx, mut edges)
+        ran
+    }
+    fn deadline(s: WebsocketTransport<B, C, FI, FO, M>) -> Option<u64> { sooner(s.nodes.deadline(), s.nodes.second.second.inner.bench.writer.timeout_at) }
+    fn deliver(mut s: WebsocketTransport<B, C, FI, FO, M>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        let left = s.nodes.deliver(node, move event, mut ctx, mut edges)
+        s.sync(mut ctx, mut edges)
+        left
+    }
+}

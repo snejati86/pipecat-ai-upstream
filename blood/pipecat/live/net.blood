@@ -14,6 +14,15 @@ priv const WRITE_LOW: u64 = 8_192
 /// The poller token of the wake-up channel. Connections count from 1.
 priv const WAKE_TOKEN: u64 = 0
 
+/// A `WsConnect` to this and `host:port` serves one client at a time there. The first `WsOpen` has `op`
+/// itself and a `Port` header; each client's `WsOpen` brings an `op` of its own, which messages use both
+/// ways. A second client is told to try again later. Headers named `Origin` list the origins admitted.
+/// `Close` of `op` ends the server, telling its client that it goes away.
+pub const LISTEN_SCHEME: str = "listen://"
+/// A `WsConnect` to this and the number of a client from `ServerEvent.Connected` makes `op` its
+/// connection. What it has sent and nobody has looked at yet comes as events of `op`.
+pub const ACCEPTED_SCHEME: str = "accepted://"
+
 /// Limits and timeouts. The defaults are those of the libraries upstream uses, `aiohttp` and `websockets`.
 @derive(Copy) pub struct NetConfig {
     /// DNS answer to finished TLS handshake.
@@ -87,6 +96,7 @@ priv struct Link {
     token: u64,
     kind: LinkKind,
     stage: LinkStage = .Resolving,
+    /// The node this belongs to. A `Peer` or `Listener` at 0 is the driver's own.
     node: u64 = 0,
     op: u64 = 0,
     wire: Wire = Wire {},
@@ -194,7 +204,7 @@ priv fn Net.add(mut n: Net, move l: Link) -> u64 {
 priv fn Net.find(n: Net, node: u64, op: u64) -> Option<u64> {
     for i in 0..n.links.len_linear() {
         let l = n.links[i]
-        if l.node == node && l.op == op && (l.kind is .Http | .Ws) && !(l.stage is .Parked | .Draining) { return .Some(i) }
+        if l.node == node && l.op == op && node != 0 && !(l.stage is .Parked | .Draining) { return .Some(i) }
     }
     .None
 }
@@ -378,8 +388,7 @@ priv fn Net.report_loss(mut n: Net, i: u64, message: str, why: pipecat.IoFailure
             n.emit(node, .Failed { op, message: message.clone(), why })
         },
         .Peer => if n.links[i].peer.phase() is .Open | .Closing {
-            let client = n.links[i].token
-            n.events.push_back(.Server(.Disconnected { client, code: 1006, reason: message.clone() }))
+            n.tell_disconnected(i, 1006, message.clone())
         },
         .Listener => {},
     }
@@ -432,6 +441,8 @@ pub fn Net.perform(mut n: Net, move job: pipecat.IoRequest)
             n.start(i)
         },
         .WsConnect { op, url, headers, protocol } => {
+            if url.starts_with(LISTEN_SCHEME) { return n.serve(node, op, url[LISTEN_SCHEME.len()..], headers) }
+            if url.starts_with(ACCEPTED_SCHEME) { return n.assign_client(node, op, url[ACCEPTED_SCHEME.len()..]) }
             let parsed = http.ws_parse_url(url) catch { e => return n.emit(node, .Failed { op, message: "invalid WebSocket URL: $url: $e" }) }
             let extra = [(h.name.clone(), h.value.clone()) for h in headers]
             let c = n.config
@@ -450,7 +461,11 @@ pub fn Net.perform(mut n: Net, move job: pipecat.IoRequest)
         .Close { op } => {
             n.forget(node, op)
             let .Some(i) = n.find(node, op) else { return }
-            if n.links[i].kind is .Ws && n.links[i].stage is .Live && n.links[i].ws.phase() is .Open {
+            if n.links[i].kind is .Listener {
+                n.stop_serving(i)
+            } else if n.links[i].kind is .Peer {
+                n.close_client(n.links[i].token, 1000, "")
+            } else if n.links[i].kind is .Ws && n.links[i].stage is .Live && n.links[i].ws.phase() is .Open {
                 n.links[i].stage = .Draining
                 n.hang_up(i, 1000, "")
             } else {
@@ -474,7 +489,7 @@ priv fn Net.forget(mut n: Net, node: u64, op: u64) {
 }
 
 /// The operation an event is about.
-priv fn op_of(event: pipecat.IoEvent) -> u64 {
+pub fn op_of(event: pipecat.IoEvent) -> u64 {
     match event {
         .HttpHead { op, .. } => op,
         .HttpChunk { op, .. } => op,
@@ -864,6 +879,10 @@ priv fn Net.ws_send(mut n: Net, node: u64, op: u64, move message: pipecat.serial
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     // A connection that is gone has already said so.
     let .Some(i) = n.find(node, op) else { return }
+    if n.links[i].kind is .Peer {
+        let _ = n.send_client(n.links[i].token, message)
+        return
+    }
     if n.links[i].kind != .Ws { return }
     if n.links[i].stage != .Live {
         n.links[i].backlog.push(move message)
@@ -1035,6 +1054,9 @@ pub fn Net.listen(mut n: Net, addr: std.sys.SocketAddr, origins: Vec<str>) -> u1
     port
 }
 
+/// The clients connected now that no processor has.
+pub fn Net.clients(n: Net) -> Vec<u64> { [l.token for l in n.links.view_linear() if l.kind is .Peer && l.node == 0 && l.stage is .Live] }
+
 /// Stop accepting clients. Those connected stay.
 pub fn Net.stop_listening(mut n: Net) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let i = n.links.len_linear()
@@ -1060,8 +1082,9 @@ priv fn Net.accept(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, std.sy
         let .Some(fd) = move next else { return }
         let deadline = std.sys.Clock.now() + n.config.ws_open_timeout_ns
         let peer = WsPeer.new(n.config.peer_max_message, n.listen_origins)
+        let node = n.links[i].node
         let at = n.add(Link {
-            token: 0, kind: .Peer, stage: .Handshaking, wire: Wire { fd: .Some(move fd) },
+            token: 0, kind: .Peer, stage: .Handshaking, node, wire: Wire { fd: .Some(move fd) },
             deadline: .Some(deadline), peer: move peer,
         })
         n.settle(at)
@@ -1080,15 +1103,18 @@ priv fn Net.advance_peer(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, t
                 n.links[i].stage = .Live
                 n.links[i].deadline = .None
                 n.links[i].ping_at = .Some(std.sys.Clock.now() + n.config.ws_ping_interval_ns)
-                n.events.push_back(.Server(.Connected { client }))
+                n.admit(i)
             },
-            .Message { message } => if n.links[i].stage is .Live { n.events.push_back(.Server(.Message { client, message: move message })) },
+            .Message { message } => if n.links[i].stage is .Live {
+                let (node, op) = (n.links[i].node, n.links[i].op)
+                if node == 0 { n.events.push_back(.Server(.Message { client, message: move message })) } else { n.emit(node, heard(op, move message)) }
+            },
             .Pong => if n.links[i].pong_by.is_some() {
                 n.links[i].pong_by = .None
                 n.links[i].ping_at = .Some(std.sys.Clock.now() + n.config.ws_ping_interval_ns)
             },
             .Closed { code, reason } => {
-                if n.links[i].stage is .Live { n.events.push_back(.Server(.Disconnected { client, code, reason: move reason })) }
+                if n.links[i].stage is .Live { n.tell_disconnected(i, code, move reason) }
                 n.end_ws(i)
             },
         }
@@ -1098,6 +1124,109 @@ priv fn Net.advance_peer(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, t
     // A refused handshake ends without an event.
     if n.links[i].stage is .Handshaking && n.links[i].peer.phase() is .Closed { n.end_ws(i) }
     if n.links[i].wire.eof { .Remove } else { .Keep }
+}
+
+/// Ops of clients that a processor's own server has admitted: this plus the client's number.
+priv const CLIENT_OP: u64 = 1_099_511_627_776
+
+/// A client's handshake is done: tell whoever listens. A processor's server takes one client at a time.
+priv fn Net.admit(mut n: Net, i: u64) needs { std.sys.Clock } {
+    let (node, client) = (n.links[i].node, n.links[i].token)
+    if node == 0 {
+        n.events.push_back(.Server(.Connected { client }))
+        return
+    }
+    for j in 0..n.links.len_linear() {
+        if j != i && n.links[j].node == node && n.links[j].kind is .Peer && n.links[j].stage is .Live {
+            n.links[i].peer.close(1013, "Server already has a connected client")
+            n.end_ws(i)
+            return
+        }
+    }
+    let op = CLIENT_OP + client
+    n.links[i].op = op
+    n.emit(node, .WsOpen { op, headers: n.links[i].peer.headers.clone() })
+}
+
+priv fn heard(op: u64, move message: pipecat.serializers.Wire) -> pipecat.IoEvent {
+    match move message { .Text { text } => .WsText { op, text: move text }, .Binary { data } => .WsBinary { op, data: move data } }
+}
+
+priv fn Net.tell_disconnected(mut n: Net, i: u64, code: u64, move reason: str) {
+    let (node, op, client) = (n.links[i].node, n.links[i].op, n.links[i].token)
+    if node == 0 { n.events.push_back(.Server(.Disconnected { client, code, reason: move reason })) } else { n.emit(node, .WsClosed { op, code, reason: move reason }) }
+}
+
+/// Listen for a processor. See `LISTEN_SCHEME`.
+priv fn Net.serve(mut n: Net, node: u64, op: u64, place: str, headers: Vec<pipecat.Header>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let served = try n.listen_at(node, op, place, [h.value.clone() for h in headers if std.text.eq_ignore_ascii_case(h.name, "Origin")])
+    match served {
+        .Ok(port) => n.emit(node, .WsOpen { op, headers: [pipecat.Header { name: "Port", value: "$port" }] }),
+        .Err(e) => n.emit(node, .Failed { op, message: e.message }),
+    }
+}
+
+priv fn Net.listen_at(mut n: Net, node: u64, op: u64, place: str, origins: Vec<str>) -> u16 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { NetError } {
+    let addr = listen_address(place)?
+    let port = n.listen(addr, origins)?
+    let last = n.links.len_linear() - 1
+    n.links[last].node = node
+    n.links[last].op = op
+    port
+}
+
+/// The address `host:port` names, where `localhost` is 127.0.0.1.
+pub fn listen_address(place: str) -> std.sys.SocketAddr fails { NetError } {
+    let at = place.rfind(":") catch { _ => fail net_error("no port in $place") }
+    let host = place[0..at].clone().replace("[", "").replace("]", "")
+    if host == "localhost" { host = "127.0.0.1" }
+    let ip = std.sys.IpAddr.parse(host) catch { _ => fail net_error("${place[0..at]} is not an address to listen on") }
+    let port = std.text.parse_u64(place[at + 1..]) ?? 65_536
+    if port > 65_535 { fail net_error("${place[at + 1..]} is not a port") }
+    std.sys.SocketAddr.from_ip(ip, port.to_u16())
+}
+
+/// End a processor's server. Its client is told that it goes away.
+priv fn Net.stop_serving(mut n: Net, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let node = n.links[i].node
+    n.remove(i)
+    let clients = [l.token for l in n.links.view_linear() if l.node == node && l.kind is .Peer && l.stage is .Live]
+    for client in clients {
+        if n.by_token(client) is .Some(at) { n.forget(node, n.links[at].op) }
+        n.close_client(client, 1001, "")
+    }
+}
+
+/// Give a client to a processor. See `ACCEPTED_SCHEME`.
+priv fn Net.assign_client(mut n: Net, node: u64, op: u64, number: str) {
+    let client = std.text.parse_u64(number) ?? 0
+    let found = false
+    if n.by_token(client) is .Some(i) && n.links[i].kind is .Peer && n.links[i].node == 0 && n.links[i].stage is .Live {
+        found = true
+        n.links[i].node = node
+        n.links[i].op = op
+    }
+    let old = std.mem.replace(mut n.events, std.VecDeque.new<NetEvent>())
+    let moved: Vec<pipecat.IoEvent> = []
+    while old.pop_front() is .Some(e) {
+        match move e {
+            .Server { event: .Message { client: from, message } } if from == client => moved.push(heard(op, move message)),
+            .Server { event: .Disconnected { client: from, code, reason } } if from == client => moved.push(.WsClosed { op, code, reason: move reason }),
+            other => n.events.push_back(move other),
+        }
+    }
+    if !found && moved.is_empty() {
+        n.emit(node, .Failed { op, message: "there is no client $number" })
+        return
+    }
+    n.emit(node, .WsOpen { op })
+    for e in move moved { n.emit(node, move e) }
+}
+
+/// Headers of a client's handshake request, while it is connected.
+pub fn Net.client_headers(n: Net, client: u64) -> Vec<pipecat.Header> {
+    if n.by_token(client) is .Some(i) { n.links[i].peer.headers.clone() } else { [] }
 }
 
 /// Queue a message for a client. False when it is not connected.

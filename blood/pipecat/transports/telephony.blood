@@ -1,0 +1,436 @@
+/// Which telephony provider is on the other end of a new WebSocket, told from the first messages it
+/// sends. Ports `parse_telephony_websocket` and `_create_telephony_transport` of `runner/utils.py`.
+namespace pipecat.transports
+
+@derive(Copy, Eq, Show) pub enum CallProvider { Twilio, Telnyx, Plivo, Exotel, AmazonConnect, Eval, Unknown }
+
+/// Upstream's name for a provider.
+pub fn CallProvider.name(p: CallProvider) -> str {
+    match p {
+        .Twilio => "twilio", .Telnyx => "telnyx", .Plivo => "plivo", .Exotel => "exotel",
+        .AmazonConnect => "amazon_connect", .Eval => "eval", .Unknown => "unknown",
+    }
+}
+
+/// What the provider told about the call. Ports `CallData` and its subclasses. What a provider does not
+/// tell is `.None`.
+pub struct CallData {
+    pub stream_id: Option<str> = .None,
+    pub call_id: Option<str> = .None,
+    /// Twilio leaves the numbers out, unless the TwiML passes them as `from_number` and `to_number`.
+    pub from_number: Option<str> = .None,
+    pub to_number: Option<str> = .None,
+    /// Twilio's custom parameters, or the flags of an eval harness. An object.
+    pub body: std.json.Value = no_fields(),
+    /// Telnyx's encoding of the audio it wants.
+    pub outbound_encoding: Option<str> = .None,
+    /// Exotel's account.
+    pub account_sid: Option<str> = .None,
+    /// Exotel's custom parameters, text or an object.
+    pub custom_parameters: Option<std.json.Value> = .None,
+    pub connect: Option<ConnectCall> = .None,
+}
+
+/// More about an Amazon Connect session. Ports `AmazonConnectCallData`.
+pub struct ConnectCall {
+    pub context_id: Option<str> = .None,
+    pub instance_arn: Option<str> = .None,
+    pub contact_arn: Option<str> = .None,
+    /// Whether the session is a voice call, not a chat.
+    pub is_audio: bool = false,
+    pub interaction_mode: str = "HANDOFF",
+    pub supported_finish_types: Vec<str> = [],
+    /// Earlier turns, a list.
+    pub history: std.json.Value = .Null,
+    pub contact_context: Option<std.json.Value> = .None,
+    /// The `INIT_SESSION` request itself, which the serializer has yet to answer.
+    pub init_message: str = "",
+}
+
+/// Whether the agent works for Connect's own AI agent and never talks to the customer.
+pub fn ConnectCall.is_delegated(c: ConnectCall) -> bool { c.interaction_mode == "DELEGATE" }
+
+pub struct Call { pub provider: CallProvider, pub data: CallData }
+
+/// The first messages of a new WebSocket. Give it one at a time until it says what the call is; the
+/// messages after that belong to the call.
+pub struct CallHandshake {
+    /// The socket was let in as one of a telephony provider in general. Amazon Connect has a token of
+    /// its own to show, so it cannot come in this way.
+    pub generic: bool = false,
+    priv first: Option<std.json.Value> = .None,
+    priv heard: bool = false,
+}
+
+priv fn no_fields() -> std.json.Value { std.json.object().finish() }
+priv fn no_items() -> std.json.Value { .List { items: std.buf.new<std.json.Value>() } }
+
+pub fn CallHandshake.new(generic: bool) -> CallHandshake { CallHandshake { generic } }
+
+/// Take the next text message.
+pub fn CallHandshake.receive(mut h: CallHandshake, text: str) -> Option<Call> fails { TransportError } {
+    // Text that is not JSON counts as an empty message.
+    let message = std.json.decode<std.json.Value>(text) catch { _ => no_fields() }
+    if !message.is_object() { fail TransportError { message: "a telephony handshake message is not an object" } }
+    if h.heard {
+        h.heard = false
+        let first = std.mem.replace(mut h.first, .None) ?? .Null
+        return .Some(call_of(first, message)?)
+    }
+    if eval_flags(message)? is .Some(body) { return .Some(Call { provider: .Eval, data: CallData { body } }) }
+    if provider_of(message)? is .AmazonConnect {
+        if h.generic {
+            fail TransportError { message: "Amazon Connect sessions must connect with the Connect bearer token, which this socket was not admitted with" }
+        }
+        return .Some(connect_call(message, text)?)
+    }
+    h.heard = true
+    h.first = .Some(move message)
+    .None
+}
+
+/// The socket closed early. A single message may still say what the call was.
+pub fn CallHandshake.closed(mut h: CallHandshake) -> Call fails { TransportError } {
+    if !h.heard { fail TransportError { message: "WebSocket closed before receiving telephony handshake messages" } }
+    h.heard = false
+    let first = std.mem.replace(mut h.first, .None) ?? .Null
+    call_of(first, no_fields())?
+}
+
+/// Whether `outer[name]` is an object that has all of `keys`.
+priv fn has_keys(outer: std.json.Value, name: str, keys: Vec<str>) -> bool {
+    let .Some(inner) = outer.get_view(name) else { return false }
+    for k in keys { if inner.get_view(k).is_none() { return false } }
+    inner.is_object()
+}
+
+/// Ports `_detect_transport_type_from_message`.
+priv fn provider_of(message: std.json.Value) -> CallProvider fails { TransportError } {
+    if message.get_view("start") is .Some(start) && !(start is .Str(_) | .List { .. } | .Object { .. }) {
+        fail TransportError { message: "start should be a valid dictionary" }
+    }
+    let starts = says(message, "event", "start")
+    if starts && has_keys(message, "start", ["streamSid", "callSid"]) { return .Twilio }
+    if message.get_view("stream_id").is_some() && has_keys(message, "start", ["call_control_id"]) { return .Telnyx }
+    if has_keys(message, "start", ["streamId", "callId"]) { return .Plivo }
+    if starts && has_keys(message, "start", ["stream_sid", "call_sid", "account_sid"]) { return .Exotel }
+    if pipecat.wire.is_init_session(message) { .AmazonConnect } else { .Unknown }
+}
+
+/// The text under `key`. Null counts as absent; anything else but text is refused, as by pydantic.
+priv fn text_at(object: std.json.Value, key: str) -> Option<str> fails { TransportError } {
+    match object.get_view(key) {
+        .None | .Some(.Null) => .None,
+        .Some(.Str(text)) => .Some(text.clone()),
+        .Some(_) => fail TransportError { message: "$key should be a valid string" },
+    }
+}
+
+/// The object under `key`, or an empty one.
+priv fn object_at(object: std.json.Value, key: str) -> std.json.Value fails { TransportError } {
+    let .Some(value) = object.get_view(key) else { return no_fields() }
+    if !value.is_object() { fail TransportError { message: "$key should be a valid dictionary" } }
+    value.to_owned()
+}
+
+/// Read the message that tells the provider, the first if both do.
+priv fn call_of(first: std.json.Value, second: std.json.Value) -> Call fails { TransportError } {
+    let provider = provider_of(first)?
+    let message = if provider is .Unknown { second.clone() } else { first.clone() }
+    if provider is .Unknown { provider = provider_of(second)? }
+    let start = if provider is .Unknown | .AmazonConnect { std.json.Value.Null } else { object_at(message, "start")? }
+    let data = match provider {
+        .Twilio => {
+            let body = object_at(start, "customParameters")?
+            let (from_number, to_number) = (text_at(body, "from_number")?, text_at(body, "to_number")?)
+            CallData { stream_id: text_at(start, "streamSid")?, call_id: text_at(start, "callSid")?, from_number, to_number, body }
+        },
+        .Telnyx => {
+            let format = object_at(start, "media_format")?
+            CallData {
+                stream_id: text_at(message, "stream_id")?, call_id: text_at(start, "call_control_id")?, outbound_encoding: text_at(format, "encoding")?,
+                from_number: text_or_empty(start, "from")?, to_number: text_or_empty(start, "to")?,
+            }
+        },
+        .Plivo => CallData { stream_id: text_at(start, "streamId")?, call_id: text_at(start, "callId")? },
+        .Exotel => {
+            let custom: Option<std.json.Value> = .Some(.Str(""))
+            if start.get_view("custom_parameters") is .Some(v) {
+                custom = match v {
+                    .Null => .None,
+                    .Str(_) | .Object { .. } => .Some(v.to_owned()),
+                    _ => fail TransportError { message: "custom_parameters should be a valid string or dictionary" },
+                }
+            }
+            CallData {
+                stream_id: text_at(start, "stream_sid")?, call_id: text_at(start, "call_sid")?, account_sid: text_at(start, "account_sid")?,
+                from_number: text_or_empty(start, "from")?, to_number: text_or_empty(start, "to")?, custom_parameters: move custom,
+            }
+        },
+        // Connect opens with its request. Upstream names it but learns nothing if it comes second.
+        _ => CallData {},
+    }
+    Call { provider, data: move data }
+}
+
+priv fn text_or_empty(object: std.json.Value, key: str) -> Option<str> fails { TransportError } {
+    if object.get_view(key).is_none() { return .Some("") }
+    text_at(object, key)?
+}
+
+/// Read an `INIT_SESSION` request.
+priv fn connect_call(message: std.json.Value, text: str) -> Call fails { TransportError } {
+    let inner = object_at(object_at(message, "params")?, "message")?
+    let init: std.json.Value = .Null
+    if inner.get_view("parts") is .Some(parts) && parts.at_view(0) is .Some(part) && part.get_view("data") is .Some(data) {
+        init = object_at(data, "initSession")?
+    }
+    let context_id = text_at(inner, "contextId")?
+    let contact_arn = text_at(init, "contactArn")?
+    let finish: Vec<str> = []
+    if init.get_view("supportedFinishTypes") is .Some(list) {
+        let .List { items } = list else { fail TransportError { message: "supported_finish_types should be a valid list" } }
+        for i in 0..items.len() { finish.push(items[i].as_str() ?? fail TransportError { message: "supported_finish_types should hold valid strings" }) }
+    }
+    let history = no_items()
+    if init.get_view("history") is .Some(turns) {
+        let .List { items } = turns else { fail TransportError { message: "history should be a valid list" } }
+        for i in 0..items.len() { if !items[i].is_object() { fail TransportError { message: "history should hold valid dictionaries" } } }
+        history = turns.to_owned()
+    }
+    let context: Option<std.json.Value> = .None
+    if init.get_view("contactContext") is .Some(c) && !(c is .Null) { context = .Some(object_at(init, "contactContext")?) }
+    let mode = "HANDOFF"
+    if init.get_view("interactionMode").is_some() { mode = text_at(init, "interactionMode")? ?? fail TransportError { message: "interaction_mode should be a valid string" } }
+    let is_audio = is_set(init.get_view("audioInputConfiguration")) || is_set(init.get_view("audioOutputConfiguration"))
+    let connect = ConnectCall {
+        context_id: context_id.clone(), instance_arn: text_at(init, "instanceArn")?, contact_arn: contact_arn.clone(), is_audio,
+        interaction_mode: mode, supported_finish_types: move finish, history: move history, contact_context: move context, init_message: text.clone(),
+    }
+    Call { provider: .AmazonConnect, data: CallData { stream_id: move context_id, call_id: move contact_arn, connect: .Some(move connect) } }
+}
+
+/// Python's truth value.
+priv fn is_set(value: Option<view std.json.Value>) -> bool {
+    let .Some(v) = value else { return false }
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Str(text) => !text.is_empty(),
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+        _ => v.as_f64() != .Some(0.0),
+    }
+}
+
+/// The flags of an eval harness's opening message, if this is one. Ports `parse_eval_connect`.
+priv fn eval_flags(message: std.json.Value) -> Option<std.json.Value> fails { TransportError } {
+    if !says(message, "label", pipecat.serializers.RTVI_MESSAGE_LABEL) || !says(message, "type", "client-message") { return .None }
+    let .Some(data) = message.get_view("data") else { return .None }
+    if !says(data, "t", "eval-connect") { return .None }
+    let given: std.json.Value = .Null
+    if data.get_view("d") is .Some(d) && d.is_object() { given = d.to_owned() }
+    let out = std.json.object()
+    for name in ["skip_tts", "capture_bot_audio", "capture_bot_images"] {
+        let flag = false
+        if given.get_view(name) is .Some(v) { flag = lax_bool(v) ?? fail TransportError { message: "$name should be a valid boolean" } }
+        out.push(name.clone(), .Bool(flag))
+    }
+    .Some(out.finish())
+}
+
+/// The accounts hang-ups are made with. A call is refused if its provider's is missing, as upstream.
+pub struct TelephonyAccounts {
+    pub twilio_account_sid: str = "",
+    pub twilio_auth_token: str = "",
+    /// An API key takes the token's place.
+    pub twilio_api_key: Option<str> = .None,
+    pub twilio_api_secret: Option<str> = .None,
+    pub twilio_region: Option<str> = .None,
+    pub twilio_edge: Option<str> = .None,
+    pub telnyx_api_key: str = "",
+    pub plivo_auth_id: str = "",
+    pub plivo_auth_token: str = "",
+}
+
+/// The accounts in the environment variables upstream's runner reads. `lookup` gives a variable's value.
+pub fn TelephonyAccounts.from_env(lookup: str -> Option<str>) -> TelephonyAccounts {
+    let given = [lookup(name) ?? "" for name in [
+        "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_API_KEY", "TWILIO_API_SECRET", "TWILIO_REGION", "TWILIO_EDGE",
+        "TELNYX_API_KEY", "PLIVO_AUTH_ID", "PLIVO_AUTH_TOKEN",
+    ]]
+    TelephonyAccounts {
+        twilio_account_sid: given[0].clone(), twilio_auth_token: given[1].clone(), twilio_api_key: filled(given[2]), twilio_api_secret: filled(given[3]),
+        twilio_region: filled(given[4]), twilio_edge: filled(given[5]), telnyx_api_key: given[6].clone(), plivo_auth_id: given[7].clone(),
+        plivo_auth_token: given[8].clone(),
+    }
+}
+
+priv fn filled(text: str) -> Option<str> { if text == "" { .None } else { .Some(text.clone()) } }
+
+/// The serializer of whichever telephony provider called, one of the five.
+pub struct TelephonySerializer {
+    pub twilio: Vec<pipecat.serializers.TwilioSerializer> = [],
+    pub telnyx: Vec<pipecat.serializers.TelnyxSerializer> = [],
+    pub plivo: Vec<pipecat.serializers.PlivoSerializer> = [],
+    pub exotel: Vec<pipecat.serializers.ExotelSerializer> = [],
+    pub connect: Vec<pipecat.wire.ConnectCodec> = [],
+}
+
+impl pipecat.serializers.FrameSerializer for TelephonySerializer {
+    fn setup(mut s: TelephonySerializer, start: pipecat.StartFrame) {
+        for x in mut s.twilio { x.setup(start) }
+        for x in mut s.telnyx { x.setup(start) }
+        for x in mut s.plivo { x.setup(start) }
+        for x in mut s.exotel { x.setup(start) }
+        for x in mut s.connect { x.setup(start) }
+    }
+    fn serialize(mut s: TelephonySerializer, frame: pipecat.Frame) -> Option<pipecat.serializers.Wire> {
+        for x in mut s.twilio { return x.serialize(frame) }
+        for x in mut s.telnyx { return x.serialize(frame) }
+        for x in mut s.plivo { return x.serialize(frame) }
+        for x in mut s.exotel { return x.serialize(frame) }
+        for x in mut s.connect { return x.serialize(frame) }
+        .None
+    }
+    fn deserialize(mut s: TelephonySerializer, wire: pipecat.serializers.Wire) -> Option<pipecat.Frame> {
+        for x in mut s.twilio { return x.deserialize(wire) }
+        for x in mut s.telnyx { return x.deserialize(wire) }
+        for x in mut s.plivo { return x.deserialize(wire) }
+        for x in mut s.exotel { return x.deserialize(wire) }
+        for x in mut s.connect { return x.deserialize(wire) }
+        .None
+    }
+    fn serialize_all(mut s: TelephonySerializer, frame: pipecat.Frame) -> Vec<pipecat.serializers.Wire> {
+        for x in mut s.twilio { return x.serialize_all(frame) }
+        for x in mut s.telnyx { return x.serialize_all(frame) }
+        for x in mut s.plivo { return x.serialize_all(frame) }
+        for x in mut s.exotel { return x.serialize_all(frame) }
+        for x in mut s.connect { return x.serialize_all(frame) }
+        []
+    }
+    fn deserialize_all(mut s: TelephonySerializer, wire: pipecat.serializers.Wire) -> Vec<pipecat.Frame> {
+        for x in mut s.twilio { return x.deserialize_all(wire) }
+        for x in mut s.telnyx { return x.deserialize_all(wire) }
+        for x in mut s.plivo { return x.deserialize_all(wire) }
+        for x in mut s.exotel { return x.deserialize_all(wire) }
+        for x in mut s.connect { return x.deserialize_all(wire) }
+        []
+    }
+    fn set_time(mut s: TelephonySerializer, mono_ns: u64, unix_ns: u64) {
+        for x in mut s.twilio { x.set_time(mono_ns, unix_ns) }
+        for x in mut s.telnyx { x.set_time(mono_ns, unix_ns) }
+        for x in mut s.plivo { x.set_time(mono_ns, unix_ns) }
+        for x in mut s.exotel { x.set_time(mono_ns, unix_ns) }
+        for x in mut s.connect { x.set_time(mono_ns, unix_ns) }
+    }
+    fn audio_in_sample_rate(s: TelephonySerializer) -> Option<u64> {
+        for x in s.twilio { return x.audio_in_sample_rate() }
+        for x in s.telnyx { return x.audio_in_sample_rate() }
+        for x in s.plivo { return x.audio_in_sample_rate() }
+        for x in s.exotel { return x.audio_in_sample_rate() }
+        for x in s.connect { return x.audio_in_sample_rate() }
+        .None
+    }
+    fn audio_out_sample_rate(s: TelephonySerializer) -> Option<u64> {
+        for x in s.twilio { return x.audio_out_sample_rate() }
+        for x in s.telnyx { return x.audio_out_sample_rate() }
+        for x in s.plivo { return x.audio_out_sample_rate() }
+        for x in s.exotel { return x.audio_out_sample_rate() }
+        for x in s.connect { return x.audio_out_sample_rate() }
+        .None
+    }
+    fn take_request(mut s: TelephonySerializer) -> Option<pipecat.HttpRequest> {
+        for x in mut s.twilio { return x.take_request() }
+        for x in mut s.telnyx { return x.take_request() }
+        for x in mut s.plivo { return x.take_request() }
+        for x in mut s.exotel { return x.take_request() }
+        for x in mut s.connect { return x.take_request() }
+        .None
+    }
+    fn take_error(mut s: TelephonySerializer) -> Option<str> {
+        for x in mut s.twilio { return x.take_error() }
+        for x in mut s.telnyx { return x.take_error() }
+        for x in mut s.plivo { return x.take_error() }
+        for x in mut s.exotel { return x.take_error() }
+        for x in mut s.connect { return x.take_error() }
+        .None
+    }
+}
+
+/// How to talk to a caller: what to give `WebsocketTransport.new`.
+pub struct TelephonyPlan {
+    pub params: TransportParams,
+    pub options: WebsocketOptions,
+    pub serializer: TelephonySerializer,
+    /// Why there will be no call. Send `options.greeting`, which tells the provider, and close.
+    pub refusal: Option<str> = .None,
+}
+
+priv fn made<T>(move serializer: Result<T, pipecat.serializers.SerializerError>) -> Vec<T> fails { TransportError } {
+    match move serializer { .Ok(s) => [move s], .Err(e) => fail TransportError { message: e.message } }
+}
+
+/// Settle on the serializer and parameters for `call`. Ports `_create_telephony_transport`. `headers` are
+/// those of the handshake request, from `pipecat.live.Net.client_headers`, and `seed` a random number;
+/// both are for Amazon Connect.
+pub fn plan_telephony(call: Call, params: TransportParams, accounts: TelephonyAccounts, headers: Vec<pipecat.Header>, seed: u64) -> TelephonyPlan fails { TransportError } {
+    let options = WebsocketOptions { add_wav_header: .Some(false) }
+    let stream = call.data.stream_id.clone() ?? ""
+    let serializer = TelephonySerializer {}
+    match call.provider {
+        .Twilio => {
+            serializer.twilio = made(try pipecat.serializers.TwilioSerializer.new(pipecat.serializers.TwilioOptions {
+                stream_sid: stream, call_sid: call.data.call_id.clone(), account_sid: .Some(accounts.twilio_account_sid.clone()), auth_token: .Some(accounts.twilio_auth_token.clone()),
+                api_key_sid: accounts.twilio_api_key.clone(), api_key_secret: accounts.twilio_api_secret.clone(), r#region: accounts.twilio_region.clone(), edge: accounts.twilio_edge.clone(),
+            }))?
+        },
+        .Telnyx => {
+            serializer.telnyx = made(try pipecat.serializers.TelnyxSerializer.new(pipecat.serializers.TelnyxOptions {
+                stream_id: stream, call_control_id: call.data.call_id.clone(), outbound_encoding: call.data.outbound_encoding.clone() ?? "", inbound_encoding: "PCMU",
+                api_key: .Some(accounts.telnyx_api_key.clone()),
+            }))?
+        },
+        .Plivo => {
+            serializer.plivo = made(try pipecat.serializers.PlivoSerializer.new(pipecat.serializers.PlivoOptions {
+                stream_id: stream, call_id: call.data.call_id.clone(), auth_id: .Some(accounts.plivo_auth_id.clone()), auth_token: .Some(accounts.plivo_auth_token.clone()),
+            }))?
+        },
+        .Exotel => {
+            serializer.exotel = [pipecat.serializers.ExotelSerializer.new(pipecat.serializers.ExotelOptions { stream_sid: stream, call_sid: call.data.call_id.clone() })]
+        },
+        .AmazonConnect => {
+            let request = if call.data.connect is .Some(c) { c.init_message.clone() } else { "" }
+            return plan_connect(request, params, move options, headers, seed)?
+        },
+        .Eval | .Unknown => fail TransportError {
+            message: "Unsupported telephony provider: ${call.provider.name()}. Supported providers: twilio, telnyx, plivo, exotel, amazon_connect",
+        },
+    }
+    TelephonyPlan { params: params.clone(), options: move options, serializer: move serializer }
+}
+
+/// Answer the `INIT_SESSION` request, and take from it whether the session is a voice call.
+priv fn plan_connect(request: str, params: TransportParams, move options: WebsocketOptions, headers: Vec<pipecat.Header>, seed: u64) -> TelephonyPlan fails { TransportError } {
+    let codec = pipecat.wire.ConnectCodec.new(pipecat.wire.ConnectParams {}, seed) catch { e => fail TransportError { message: e.message() } }
+    codec.set_trace_context(pipecat.live.header_value(headers, "traceparent"))
+    let frames = pipecat.serializers.FrameSerializer.deserialize_all(mut codec, .Text { text: request.clone() })
+    if codec.take_error() is .Some(message) { fail TransportError { message } }
+    let reply: Option<str> = .None
+    for f in frames { if reply.is_none() { reply = pipecat.wire.raw_reply(f) } }
+    let .Some(answer) = reply else { fail TransportError { message: "The Amazon Connect serializer produced no INIT_SESSION reply" } }
+    let refusal: Option<str> = .None
+    let decoded = std.json.decode<std.json.Value>(answer) catch { _ => .Null }
+    if decoded.get_view("error").is_some() {
+        refusal = .Some("Amazon Connect rejected the INIT_SESSION request as malformed")
+    }
+    options.greeting = .Some(answer)
+    let own = params.clone()
+    own.audio_in_enabled = codec.is_audio_session()
+    own.audio_out_enabled = own.audio_in_enabled
+    // Connect plays what it gets at its own pace, and a goodbye ends with the last word.
+    own.audio_out_auto_silence = false
+    own.audio_out_end_silence_secs = 0
+    own.audio_out_skip_pacing = true
+    TelephonyPlan { params: move own, options: move options, serializer: TelephonySerializer { connect: [move codec] }, refusal: move refusal }
+}

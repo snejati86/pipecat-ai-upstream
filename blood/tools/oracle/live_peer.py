@@ -385,8 +385,61 @@ class Client:
             self.closed = e.rcvd.code if e.rcvd else 1006
 
 
+async def twilio(c):
+    """A Twilio media stream: speak, talk over the bot's answer, press the pound key, hear it say goodbye."""
+
+    def event(kind, **more):
+        return json.dumps({"event": kind, "streamSid": "MZ1", **more})
+
+    async def next_event():
+        message = json.loads(await asyncio.wait_for(c.ws.recv(), 10))
+        assert message["streamSid"] == "MZ1", message
+        return message["event"], base64.b64decode(message.get("media", {}).get("payload", ""))
+
+    now = asyncio.get_running_loop().time
+    await c.open()
+    await c.ws.send(json.dumps({"event": "connected", "protocol": "Call", "version": "1.0.0"}))
+    start = {"streamSid": "MZ1", "callSid": "CA1", "accountSid": "AC1", "customParameters": {"from_number": "+15550001"}}
+    await c.ws.send(event("start", start=start))
+    # 200 ms of a loud square wave in mu-law, which the bot waits for before it answers.
+    for _ in range(10):
+        await c.ws.send(event("media", media={"payload": base64.b64encode((b"\x80" * 10 + b"\x00" * 10) * 8).decode()}))
+        await asyncio.sleep(0.02)
+    heard, times, sizes = b"", [], []
+    while len(times) < 8:
+        kind, audio = await next_event()
+        assert kind == "media", kind
+        heard += audio
+        times.append(now())
+        sizes.append(len(audio))
+    await c.ws.send(event("dtmf", dtmf={"digit": "1"}))
+    late = 0
+    while (kind := (await next_event())[0]) == "media":
+        late += 1
+    assert kind == "clear", kind
+    await c.ws.send(event("dtmf", dtmf={"digit": "#"}))
+    goodbye = b""
+    try:
+        while True:
+            kind, audio = await next_event()
+            assert kind == "media", kind
+            goodbye += audio
+    except Closed as e:
+        closed = e.code
+    except Exception as e:
+        if not (websockets and isinstance(e, websockets.ConnectionClosed)):
+            raise
+        closed = e.rcvd.code if e.rcvd else 1006
+    # The first two chunks are sent at once, and six more take 40 ms each.
+    paced = round(1000 * (times[-1] - times[0]))
+    print(json.dumps({"sizes": sorted(set(sizes[1:])), "paced": paced, "late": late, "goodbye": len(goodbye), "voices": [len(set(heard)) > 4, len(set(goodbye)) > 4], "closed": closed}))
+
+
 async def client(port, scenario):
     c = Client(port)
+    if scenario == "twilio":
+        await twilio(c)
+        return
     if scenario == "listen":
         await c.open()
         await c.ws.send("ready")
