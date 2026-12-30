@@ -21,7 +21,9 @@ Settings are a JSON object with upstream's names. Speechmatics is a processor of
 handshake and its retries and errors are not those of `WebsocketSTTService`.
 
 `tools/oracle/stt_streaming.py` runs upstream against local servers and records every address, header, message and frame.
-`oracle_tests.blood` plays the same steps.
+`oracle_tests.blood` plays the same steps. The cases in `stt_streaming_odd.py` are malformed messages, unusual settings and
+addresses, metrics and failing connections. `hostile_tests.blood` sends every service random messages, frames and drops,
+and checks that the pipeline still ends.
 
 ## Not ported
 
@@ -40,10 +42,12 @@ handshake and its retries and errors are not those of `WebsocketSTTService`.
 - A Soniox connection given up while resuming stays open until its server closes it or the stream is over. `IoCommand` can
   only close one in order, which would end the stream at Soniox, where upstream aborts it.
 - `language_hints` go to Soniox in the order given. Upstream sends them in the order of a Python set.
-- A Gladia session that cannot be opened is reported as an error and the pipeline starts without it. Upstream raises out
-  of `setup`.
+- A Gladia session that cannot be opened is reported with the category of its HTTP status, where upstream gives none.
+- Upstream's Soniox observer also takes untimed bot words as spoken when the transport releases them without audio. The tap
+  does not see that.
+- A Cartesia error whose `message` is not a string is reported as an unknown error. Upstream fails to report it.
 - Audio that comes while ElevenLabs realtime reconnects for new settings is sent afterwards. Upstream drops it.
-- An AssemblyAI or Speechmatics message that lacks something is reported in other words than Python's exceptions.
+- A message that is not JSON, or that AssemblyAI's models reject, is reported in other words than Python's exceptions. The
+  recordings show both as `invalid message`.
 - The text of a connection error that is not an HTTP status is the driver's.
 - The Cartesia Turns watchdog acts when silence is due, where upstream looks every 0.1 seconds.
-- Other query parameters in a Speechmatics address stay as written, where upstream decodes and encodes them again.

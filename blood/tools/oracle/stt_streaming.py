@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
+import stt_streaming_odd
 from aiohttp import web
 from loguru import logger
 from websockets.asyncio.client import connect as real_connect
@@ -57,7 +58,7 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.metrics.metrics import STTUsageMetricsData
+from pipecat.metrics.metrics import ProcessingMetricsData, STTUsageMetricsData, TTFBMetricsData
 from pipecat.observers.base_observer import FramePushed
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -96,14 +97,25 @@ def describe(frame) -> str | None:
         return f"translation|{frame.text}|{frame.user_id}|{frame.language or '-'}"
     if isinstance(frame, ErrorFrame):
         category = frame.category.value if frame.category else "none"
-        return f"error|{re.sub(r'(STTService)#[0-9]+', r'\1', frame.error)}|{category}"
+        # Python's own words for what is wrong with a message are not compared.
+        text = re.sub(r"\d+ validation errors? for .*", "invalid message", frame.error, flags=re.DOTALL)
+        text = re.sub(r"[A-Z][a-z ]+: line \d+ column \d+ \(char \d+\)", "invalid message", text)
+        text = re.sub(r"'int' object is not subscriptable", "invalid message", text)
+        return f"error|{re.sub(r'(STTService)#[0-9]+', r'\1', text)}|{category}"
     if isinstance(frame, STTMetadataFrame):
         strategies = type(frame.user_turn_strategies).__name__ if frame.user_turn_strategies else "-"
         interrupts = getattr(frame.user_turn_strategies, "enable_interruptions", "-")
         return f"metadata|{frame.ttfs_p99_latency:.2f}|{strategies}|{interrupts}"
     if isinstance(frame, MetricsFrame):
         usage = [d.value.audio_seconds for d in frame.data if isinstance(d, STTUsageMetricsData)]
-        return f"usage|{sum(usage):.6f}" if usage else None
+        if usage:
+            return f"usage|{sum(usage):.6f}"
+        # Only cases with `metrics` have these. How long they took depends on the clock, and the
+        # worker starts with one of each that is 0.
+        timed = [d for d in frame.data if getattr(d, "value", None)]
+        if any(isinstance(d, TTFBMetricsData) for d in timed):
+            return "ttfb"
+        return "processing" if any(isinstance(d, ProcessingMetricsData) for d in timed) else None
     if isinstance(
         frame,
         (
@@ -316,7 +328,9 @@ async def play(case: dict, build) -> dict:
                 cancel_on_idle_timeout=False,
                 enable_rtvi=False,
                 params=PipelineParams(
-                    enable_usage_metrics=True, audio_in_sample_rate=case.get("rate", 16000)
+                    enable_metrics=case.get("metrics", False),
+                    enable_usage_metrics=True,
+                    audio_in_sample_rate=case.get("rate", 16000),
                 ),
             )
             runner = WorkerRunner()
@@ -359,10 +373,11 @@ async def play(case: dict, build) -> dict:
                             user_id=args[1],
                         ),
                         "start": lambda: VADUserStartedSpeakingFrame(),
-                        "stop": lambda: VADUserStoppedSpeakingFrame(),
+                        "stop": lambda: VADUserStoppedSpeakingFrame(stop_secs=args[0] if args else 0.0),
                         "turn_end": lambda: UserStoppedSpeakingFrame(),
                         "settings": lambda: STTUpdateSettingsFrame(delta=settings_of(service, args[0])),
                         "assistant": lambda: LLMContextAssistantTurnFrame(text=args[0], timestamp=""),
+                        "interrupted": lambda: InterruptionFrame(),
                         "end": lambda: EndFrame(),
                         "cancel": lambda: CancelFrame(),
                     }[kind]()
@@ -383,7 +398,7 @@ def settings_of(service, values: dict):
         values["language"] = Language(values["language"])
     for name in ("language_hints", "language_codes"):
         if values.get(name):
-            values[name] = [Language(v) for v in values[name]]
+            values[name] = [Language(v) if v in Language._value2member_map_ else v for v in values[name]]
     return service.Settings(**values)
 
 
@@ -1489,6 +1504,11 @@ def languages() -> dict:
     return out
 
 
+async def record(name, cases, build):
+    played = [await play(case, build) for case in cases]
+    (OUT / f"{name}.json").write_text(json.dumps(played, indent=1, ensure_ascii=False) + "\n")
+
+
 async def main():
     logger.remove()
     # The kernel does not mask credentials in errors yet, and upstream masks a word it takes for one.
@@ -1498,8 +1518,11 @@ async def main():
         (OUT / "languages.json").write_text(json.dumps(languages(), indent=1) + "\n")
     for name in [n for n in sys.argv[1:] if n != "languages"] or (PROVIDERS if not sys.argv[1:] else []):
         cases, build = PROVIDERS[name]()
-        played = [await play(case, build) for case in cases]
-        (OUT / f"{name}.json").write_text(json.dumps(played, indent=1, ensure_ascii=False) + "\n")
+        await record(name, cases, build)
+        # The same, given what no provider should send.
+        patches = [case.get("patch") for case in cases[:1]]
+        odd = [case | ({"patch": patches[0]} if patches[0] else {}) for case in stt_streaming_odd.CASES[name]]
+        await record(f"{name}_odd", odd, build)
 
 
 if __name__ == "__main__":
