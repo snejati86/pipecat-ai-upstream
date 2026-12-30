@@ -27,6 +27,10 @@ upstream reports to event handlers comes from `SipTransport.take_events`.
   behavioural tests of `test_sip_transport.py`.
 - `oracle_tests` replays `testdata/sip/rules.json`, which `tools/oracle/sip.py` records from upstream: settings, headers,
   transfer targets, failure reasons, call quality, the ring tone, and the runner's account and arguments.
+- `edge_tests` replays `testdata/sip/edges.json` from `tools/oracle/sip_edges.py`: the same rules with characters of several
+  bytes, limits and near misses, and request bodies whose account is not made of texts.
+- `hostile_tests` is about far ends that behave unlike ours: broken messages and packets (also at random), registrars and
+  clocks with extreme values, lost ACKs, offers in the 200, a call that loses its encryption, a caller that vanishes.
 - `srtp_tests` uses the vectors of RFC 3711; `message_tests`, `rtp_tests` and `sdp_tests` hold texts and packets of the same kind.
 - `live_tests` makes calls on 127.0.0.1 with `tools/oracle/sip_peer.py`. By default the other end is a small endpoint of
   that script, for which a call is PCMU over UDP without encryption. With `PIPECAT_SIP_PYTHON` naming a Python that has upstream
@@ -42,7 +46,7 @@ upstream reports to event handlers comes from `SipTransport.take_events`.
 | Video: H.264 and VP8, `set_video_direction`, key frame requests, video parameters | No video codec. A video line in an offer is declined |
 | `medianat=ice` and `medianat=turn`, DTLS-SRTP | Upstream has them from baresip. `medianat=stun`, plain RTP and SDES are here; other `extra_params` than `medianat`, `stunserver` and `outbound` are refused |
 | NAPTR and SRV lookups, IPv6 | The standard library's resolver gives addresses only. Name the port in the domain where it is not the usual one |
-| Accepting TLS connections | Needs a server certificate, which upstream has no setting for either. Calls come in over the connection of the registration |
+| Accepting TLS connections | Needs a server certificate, which upstream has no setting for either. Calls come in over the connection of the registration. With `transport: .Tls` nothing is listened on; upstream still takes UDP and TCP at `sip_port` then |
 | `extra_config`, `native_log_level`, `sip_trace`, `SIP_CA_FILE` | They set baresip up. The first is refused; for the last, see `SipSockets.set_roots` |
 | Several accounts in one endpoint, and one registration shared by several pipelines | A `SipStack` has one account, and belongs to one pipeline. Upstream shares one runtime in the process. Each account can have its own `SipRuntime` |
 | Bridging calls of different accounts | Follows from that |
@@ -57,8 +61,13 @@ upstream reports to event handlers comes from `SipTransport.take_events`.
 - `transfer` and `attended_transfer` return once the request is sent. The outcome is an event: the call closes as
   `transferred`, or `TransferFailed` arrives. Upstream's coroutine waits for it.
 - A digit sent takes the place of 100 ms of audio, as RFC 4733 permits.
+- `displayName` of an incoming call is not in `CallData`: upstream always gives `None`.
+- An automatic attended transfer whose caller hangs up first drops the target at once and says `TransferFailed`; upstream lets
+  the target ring until it answers. A far end that does not know `Replaces` is found out before the two calls are put on hold.
+- The jitter buffer holds audio for a minute at most, and a registration is renewed at least once a day, whatever is asked for.
 - Audio reaches the pipeline when a packet is played out, not when a 10 ms poll finds it.
 - Resampling is `pipecat.audio`'s, not soxr's `QQ`, so samples differ slightly.
+- Media goes to an address in the session description; a host name there is not looked up.
 - `net_interface` is an address, not the name of an interface. Without it, the local address on a host with several networks
   is the one most like the peer's, as the standard library does not tell the route.
 - AES for SRTP uses tables, so its timing may tell something about the key to someone who shares the processor's cache.

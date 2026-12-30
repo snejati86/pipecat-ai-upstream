@@ -12,6 +12,10 @@ priv const T2: u64 = 4 * SEC
 priv const T4: u64 = 5 * SEC
 /// How long `dial` waits for an answer.
 priv const ESTABLISH_TIMEOUT_NS: u64 = 30 * SEC
+/// How long a call rings here before it is given up. baresip's `call_local_timeout`.
+priv const LOCAL_TIMEOUT_NS: u64 = 120 * SEC
+/// Registrations are renewed at least this often, whatever the registrar says.
+priv const REGISTER_MOST_S: u64 = 86_400
 priv const REGISTER_TIMEOUT_NS: u64 = 10 * SEC
 /// How long a closing endpoint waits for its registrar. Ports `_UNREGISTER_TIMEOUT`.
 priv const UNREGISTER_TIMEOUT_NS: u64 = 2 * SEC
@@ -228,6 +232,8 @@ priv struct Call {
     stun_tries: u64 = 0,
     stun_id: Vec<u8> = [],
     answer_wanted: bool = false,
+    /// The INVITE with this number asked for an offer, and its ACK has the answer.
+    answer_with_ack: Option<u64> = .None,
     hold: bool = false,
     remote_hold: bool = false,
     /// A re-INVITE of ours is out.
@@ -427,6 +433,8 @@ pub fn SipStack.draining(s: SipStack) -> bool {
     let .Some(by) = s.closing_by else { return false }
     if s.now >= by { return false }
     for c in s.client { if !c.done { return true } }
+    // A call whose answer is not acknowledged yet gets its BYE after that.
+    for c in s.calls { if c.bye_wanted { return true } }
     false
 }
 
@@ -569,7 +577,12 @@ pub fn SipStack.reject(mut s: SipStack, line: u64, status: u64, reason: Option<s
     check_headers(headers)?
     if status < 300 || status > 699 { fail SipError { message: "status must be a 3xx-6xx SIP code, got $status" } }
     if reason is .Some(r) && (r.is_empty() || r.contains("\r") || r.contains("\n")) { fail SipError { message: "reason must be a single, non-empty line" } }
-    if !(s.calls[i].phase is .Ringing) { fail SipError { message: "reject failed: Invalid argument" } }
+    if !(s.calls[i].phase is .Ringing) {
+        // Too late for a status: this hangs up.
+        if s.calls[i].phase is .Accepted | .Up { s.calls[i].close_headers = headers.clone() }
+        s.end_call(s.calls[i].id, LOCAL_HANGUP, false)
+        return
+    }
     let phrase = reason.clone() ?? reason_phrase(status)
     let id = s.calls[i].id
     s.refuse(id, status, phrase, headers)
@@ -1011,7 +1024,7 @@ fn SipStack.register_failed(mut s: SipStack, why: str) {
 
 fn SipStack.register_answered(mut s: SipStack, m: Message) {
     if m.status == 423 && m.header("Min-Expires") is .Some(text) && !s.registration.leaving {
-        let least = std.text.parse_u64(text) catch { _ => 0 }
+        let least = std.num.min(std.text.parse_u64(text) catch { _ => 0 }, REGISTER_MOST_S)
         if least > s.registration.interval {
             s.registration.interval = least
             s.send_register(least)
@@ -1035,7 +1048,7 @@ fn SipStack.register_answered(mut s: SipStack, m: Message) {
     s.registration.up = true
     s.registration.failures = 0
     s.registration.first_by = .None
-    s.registration.next_at = .Some(s.now + std.num.max(granted, 10) * 900 * MS)
+    s.registration.next_at = .Some(s.now + std.num.min(std.num.max(granted, 10), REGISTER_MOST_S) * 900 * MS)
     s.registration.ping_at = s.now + UDP_KEEPALIVE_NS
     s.announce()
 }
@@ -1182,6 +1195,11 @@ fn SipStack.authenticate(mut s: SipStack, t: u64, answer: Message) -> bool {
         let c = Challenge.parse(h.value, proxy) ?? continue
         if known && !c.stale { return false }
         let cseq = (old.cseq() ?? (0, "")).0 + 1
+        // Another request of the call may have taken that number meanwhile.
+        if !(purpose is .Register) {
+            let id = old.header("Call-ID") ?? ""
+            for i in 0..s.calls.len() { if s.calls[i].sip_call_id == id { cseq = std.num.max(cseq, s.calls[i].cseq + 1) } }
+        }
         let m = Message { method: old.method.clone(), uri: old.uri.clone(), body: old.body.clone() }
         for x in old.headers {
             match x.name { "Via" | "CSeq" | "Contact" => continue, _ => {} }
@@ -1237,7 +1255,7 @@ fn SipStack.accepted(mut s: SipStack, id: u64, m: Message) {
     routes.reverse()
     s.calls[i].routes = move routes
     s.calls[i].replaces = supports(m, "replaces")
-    s.send_ack(i)
+    s.send_ack(i, m)
     if s.calls[i].phase is .Over {
         // It crossed our CANCEL.
         s.bye(id)
@@ -1270,8 +1288,10 @@ fn SipStack.learn_target(mut s: SipStack, i: u64, m: Message) {
 }
 
 /// Acknowledge the answer to an INVITE of ours.
-fn SipStack.send_ack(mut s: SipStack, i: u64) {
+fn SipStack.send_ack(mut s: SipStack, i: u64, answer: Message) {
     let m = s.dialog_request(i, "ACK")
+    // Other requests may have been sent since the INVITE, whose number this has.
+    for k in 0..m.headers.len() { if m.headers[k].name == "CSeq" { m.headers[k].value = "${(answer.cseq() ?? (0, "")).0} ACK" } }
     for h in s.calls[i].invite.headers { match h.name { "Authorization" | "Proxy-Authorization" => m.headers.push(h.clone()), _ => {} } }
     let hop = s.next_hop(i) catch { _ => return }
     let kind = hop.transport(s.config.transport)
@@ -1291,7 +1311,7 @@ fn SipStack.send_ack(mut s: SipStack, i: u64) {
 /// The far end has not got our ACK.
 fn SipStack.repeat_ack(mut s: SipStack, m: Message) {
     let (id, tag) = (m.header("Call-ID") ?? "", tag_of(m.header("From") ?? ""))
-    for i in 0..s.calls.len() { if s.calls[i].sip_call_id == id && s.calls[i].local_tag == tag && (m.cseq() ?? (0, "")).0 == s.calls[i].cseq { s.send_ack(i) } }
+    for i in 0..s.calls.len() { if s.calls[i].sip_call_id == id && s.calls[i].local_tag == tag && (m.cseq() ?? (0, "")).0 <= s.calls[i].invite_cseq { s.send_ack(i, m) } }
 }
 
 // Requests of the far end.
@@ -1520,6 +1540,11 @@ fn SipStack.acknowledged(mut s: SipStack, id: u64, m: Message) {
         s.bye(id)
         return
     }
+    if s.calls[i].phase is .Up && s.calls[i].answer_with_ack == .Some(number) {
+        s.calls[i].answer_with_ack = .None
+        if !m.body.is_empty() { let _ = s.take_answer(i, m) }
+        return
+    }
     if !(s.calls[i].phase is .Accepted) { return }
     s.calls[i].phase = .Up
     s.calls[i].media.heard_at = s.now
@@ -1574,10 +1599,11 @@ fn SipStack.renegotiate(mut s: SipStack, t: u64, id: u64, m: Message) {
     if m.body.is_empty() {
         // It asks for an offer. The one we have stands.
         s.calls[i].offer = .None
+        s.calls[i].answer_with_ack = .Some((m.cseq() ?? (0, "")).0)
         s.learn_target(i, m)
         s.server[t].to_tag = s.calls[i].local_tag.clone()
         let body = std.bytes.of_str(s.write_session(i, .None))
-        s.respond(t, 200, "OK", s.session_headers(i), body)
+        s.respond(t, 200, "OK", s.session_headers(i, t), body)
         return
     }
     let .Some((sdp, index)) = s.read_offer(m.body) else {
@@ -1589,7 +1615,7 @@ fn SipStack.renegotiate(mut s: SipStack, t: u64, id: u64, m: Message) {
     s.server[t].to_tag = s.calls[i].local_tag.clone()
     let restarted = s.take_session(i, a, true)
     let answer = s.write_session(i, .Some((sdp, index)))
-    s.respond(t, 200, "OK", s.session_headers(i), std.bytes.of_str(answer))
+    s.respond(t, 200, "OK", s.session_headers(i, t), std.bytes.of_str(answer))
     s.look_at_hold(i, a.direction)
     if s.calls[i].established { s.events.push(.Renegotiated { line: s.calls[i].line, call: s.data(i), offer: true }) }
     if restarted { s.events.push(.MediaRestarted { line: s.calls[i].line }) }
@@ -1602,8 +1628,9 @@ fn SipStack.look_at_hold(mut s: SipStack, i: u64, theirs: Direction) {
     s.events.push(.RemoteHold { line: s.calls[i].line, call: s.data(i), on })
 }
 
-fn SipStack.session_headers(s: SipStack, i: u64) -> Vec<pipecat.Header> {
-    let kind = match s.calls[i].path { .Some(.Stream { id }) => if s.stream_index(id) is .Some(k) && s.streams[k].tls { SipTransportKind.Tls } else { SipTransportKind.Tcp }, _ => SipTransportKind.Udp }
+fn SipStack.session_headers(s: SipStack, i: u64, t: u64) -> Vec<pipecat.Header> {
+    // Where the request came in, which for a call of ours the call itself does not say.
+    let kind = match s.server[t].path { .Stream { id } => if s.stream_index(id) is .Some(k) && s.streams[k].tls { SipTransportKind.Tls } else { SipTransportKind.Tcp }, _ => SipTransportKind.Udp }
     [
         pipecat.Header { name: "Contact", value: s.contact(s.calls[i].local_ip, kind) }, pipecat.Header { name: "Allow", value: ALLOW.clone() },
         pipecat.Header { name: "Content-Type", value: "application/sdp" },
@@ -1831,7 +1858,8 @@ fn SipStack.take_session(mut s: SipStack, i: u64, theirs: AudioSide, offered: bo
     if formats.is_empty() { return false }
     let ip = Endpoint.parse_ip(theirs.address) ?? 0
     s.calls[i].media.remote = if ip == 0 || theirs.port == 0 { .None } else { .Some(Endpoint { ip, port: theirs.port }) }
-    s.calls[i].media.remote_rtcp = if ip == 0 || theirs.port == 0 { .None } else { .Some(Endpoint { ip, port: theirs.rtcp_port ?? theirs.port + 1 }) }
+    let reports = theirs.rtcp_port ?? theirs.port + 1
+    s.calls[i].media.remote_rtcp = if ip == 0 || theirs.port == 0 || reports > 65_535 { .None } else { .Some(Endpoint { ip, port: reports }) }
     s.calls[i].media.mux = theirs.rtcp_mux && offered
     s.calls[i].media.events_rx = .Some(TELEPHONE_EVENT)
     s.calls[i].media.direction = Direction { send: theirs.direction.recv, recv: theirs.direction.send && !s.calls[i].hold }
@@ -1850,6 +1878,7 @@ fn SipStack.take_session(mut s: SipStack, i: u64, theirs: AudioSide, offered: bo
             s.calls[i].media.rx_key = line.key.clone()
         }
     } else {
+        s.calls[i].crypto.clear()
         s.calls[i].media.tx_srtp.clear()
         s.calls[i].media.rx_srtp.clear()
     }
@@ -1902,7 +1931,7 @@ fn SipStack.accept(mut s: SipStack, i: u64) {
         s.calls[i].remote_hold = !a.direction.recv
     }
     let body = s.write_session(i, offer)
-    let headers = s.session_headers(i)
+    let headers = s.session_headers(i, t)
     headers.push(pipecat.Header { name: "Supported", value: "norefersub" })
     s.respond(t, 200, "OK", headers, std.bytes.of_str(body))
 }
@@ -1936,7 +1965,7 @@ fn SipStack.refreshed(mut s: SipStack, id: u64, m: Message) {
     s.calls[i].refreshing = false
     if m.status < 300 {
         s.learn_target(i, m)
-        s.send_ack(i)
+        s.send_ack(i, m)
         if s.calls[i].phase is .Over { return }
         let _ = s.take_answer(i, m)
         s.refresh(id)
@@ -2108,6 +2137,10 @@ fn SipStack.tick_call(mut s: SipStack, id: u64) {
         s.end_call(id, LOCAL_HANGUP, false)
         return
     }
+    if phase is .Ringing && s.now >= s.calls[i].started_at + LOCAL_TIMEOUT_NS {
+        s.end_call(id, "Local timeout", false)
+        return
+    }
     if s.calls[i].transfer is .Some(x) && s.now >= x.over_at {
         s.calls[i].transfer = .None
         s.events.push(.TransferFailed { line: s.calls[i].line, session_id: "$id", message: "no transfer outcome within 60 s", status: .None })
@@ -2121,7 +2154,7 @@ fn SipStack.tick_call(mut s: SipStack, id: u64) {
     s.calls[k].media.tick(s.now, s.wall_ns, mut out)
     s.send_media(id, move out)
     let quiet = s.config.rtp_timeout * SEC
-    if quiet > 0 && s.calls[k].phase is .Up && s.now >= s.calls[k].media.heard_at + quiet {
+    if quiet > 0 && s.calls[k].phase is .Up && s.calls[k].media.both_ways() && s.now >= s.calls[k].media.heard_at + quiet {
         s.calls[k].bye_reason = "SIP;cause=408;text=\"RTP timeout\""
         s.end_call(id, RTP_TIMEOUT_CLOSE_REASON, false)
     }
@@ -2157,11 +2190,12 @@ pub fn SipStack.deadline(s: SipStack) -> Option<u64> {
         if c.phase is .Over { continue }
         at = pipecat.earlier(at, c.media.deadline())
         if c.phase is .Preparing | .Calling { at = pipecat.earlier(at, .Some(c.started_at + ESTABLISH_TIMEOUT_NS)) }
-        if c.stun_tries > 0 && c.phase is .Preparing | .Ringing { at = pipecat.earlier(at, .Some(c.stun_at)) }
+        if c.phase is .Ringing { at = pipecat.earlier(at, .Some(c.started_at + LOCAL_TIMEOUT_NS)) }
+        if c.stun_tries > 0 && (c.mapped[0].is_none() || c.mapped[1].is_none()) && (c.phase is .Preparing | .Ringing) { at = pipecat.earlier(at, .Some(c.stun_at)) }
         if c.transfer is .Some(x) { at = pipecat.earlier(at, .Some(x.over_at)) }
         if c.refresh_wanted && !c.refreshing { at = pipecat.earlier(at, .Some(std.num.max(c.refresh_at, s.now + 10 * MS))) }
         if !c.info_digits.is_empty() { at = pipecat.earlier(at, .Some(std.num.max(c.info_at, s.now + 10 * MS))) }
-        if c.phase is .Up && s.config.rtp_timeout > 0 { at = pipecat.earlier(at, .Some(c.media.heard_at + s.config.rtp_timeout * SEC)) }
+        if c.phase is .Up && s.config.rtp_timeout > 0 && c.media.both_ways() { at = pipecat.earlier(at, .Some(c.media.heard_at + s.config.rtp_timeout * SEC)) }
     }
     at
 }
