@@ -1,0 +1,128 @@
+namespace pipecat.serializers
+
+/// Port of `TelnyxFrameSerializer.InputParams`. The encodings are constructor arguments upstream
+/// too, where they overwrite these fields, so they live in `TelnyxOptions`.
+@derive(Copy) pub struct TelnyxParams {
+    pub audio_in_sample_rate: u64 = 8000,
+    pub audio_out_sample_rate: u64 = 8000,
+    /// Terminate the call on `EndFrame` or `CancelFrame`.
+    pub auto_hang_up: bool = true,
+    pub ignore_rtvi_messages: bool = true,
+}
+
+/// Constructor arguments of `TelnyxFrameSerializer`. Auto hang-up needs `call_control_id` and
+/// `api_key`.
+pub struct TelnyxOptions {
+    pub stream_id: str = "",
+    /// Encoding of the audio Telnyx sends: `PCMU` or `PCMA`.
+    pub outbound_encoding: str = "PCMU",
+    /// Encoding of the audio sent to Telnyx: `PCMU` or `PCMA`.
+    pub inbound_encoding: str = "PCMU",
+    pub call_control_id: Option<str> = .None,
+    pub api_key: Option<str> = .None,
+    pub params: TelnyxParams = TelnyxParams {},
+}
+
+/// Port of `TelnyxFrameSerializer`: Telnyx media streaming. An unsupported encoding is refused
+/// when audio needs it, through `take_error`, as upstream raises there and not when constructed.
+pub struct TelnyxSerializer { priv options: TelnyxOptions, priv hangup_attempted: bool, priv link: WireLink }
+
+pub fn TelnyxSerializer.new(move options: TelnyxOptions) -> TelnyxSerializer fails { SerializerError } {
+    if options.params.auto_hang_up {
+        let missing: Vec<str> = []
+        if !wire_given(options.call_control_id) { missing.push("call_control_id") }
+        if !wire_given(options.api_key) { missing.push("api_key") }
+        wire_require(missing)?
+    }
+    TelnyxSerializer { options: move options, hangup_attempted: false, link: WireLink {} }
+}
+
+priv fn telnyx_hangup(o: TelnyxOptions) -> pipecat.HttpRequest {
+    pipecat.HttpRequest {
+        method: "POST",
+        url: "https://api.telnyx.com/v2/calls/${wire_option_text(o.call_control_id)}/actions/hangup",
+        headers: [
+            pipecat.Header { name: "Content-Type", value: "application/json" },
+            pipecat.Header { name: "Authorization", value: "Bearer ${wire_option_text(o.api_key)}" },
+        ],
+    }
+}
+
+/// What Telnyx's answer to the hang-up request means. A 422 with error code 90018 is a call that
+/// had already ended.
+pub fn TelnyxSerializer.hangup_result(s: TelnyxSerializer, status: u64, body: str) -> HangupResult {
+    if status == 200 { return .Terminated }
+    if status == 422 && telnyx_already_ended(body) { return .AlreadyTerminated }
+    .Failed("Failed to terminate Telnyx call ${wire_option_text(s.options.call_control_id)}: Status $status, Response: $body")
+}
+
+priv fn telnyx_already_ended(body: str) -> bool {
+    let .Some(answer) = wire_parse(body) else { return false }
+    let .Some(errors) = answer.get_view("errors") else { return false }
+    if !errors.is_array() { return false }
+    for i in 0..errors.len() {
+        let .Some(error) = errors.at_view(i) else { return false }
+        // Upstream gives up on the whole answer at an entry that is not an object.
+        if !error.is_object() { return false }
+        if error.get_view("code") is .Some(code) && code.as_str_view() is .Some(text) && text == "90018" { return true }
+    }
+    false
+}
+
+priv fn TelnyxSerializer.write(mut s: TelnyxSerializer, frame: pipecat.Frame) -> Option<Wire> fails { SerializerError } {
+    if s.options.params.auto_hang_up && !s.hangup_attempted && wire_ends_call(frame) {
+        s.hangup_attempted = true
+        s.link.request = .Some(telnyx_hangup(s.options))
+        return .None
+    }
+    if frame.is_a(.Interruption) {
+        wire_reset_out(mut s.link)
+        return .Some(wire_json_text(wire_single("event", wire_string("clear"))))
+    }
+    if frame.is_a(.OutputAudioRaw) {
+        let pcm = wire_audio_out(mut s.link, frame, s.options.params.audio_out_sample_rate)?
+        if pcm.is_empty() { return .None }
+        let data = match s.options.inbound_encoding {
+            "PCMU" => wire_to_ulaw(pcm)?,
+            "PCMA" => wire_to_alaw(pcm)?,
+            other => fail SerializerError { message: "Unsupported encoding: $other" },
+        }
+        let o = std.json.object()
+        o.push("event", wire_string("media"))
+        o.push("media", wire_single("payload", .Str(wire_base64(data))))
+        return .Some(wire_json_text(o.finish()))
+    }
+    wire_message(frame, s.options.params.ignore_rtvi_messages)
+}
+
+priv fn TelnyxSerializer.read(mut s: TelnyxSerializer, wire: Wire) -> Option<pipecat.Frame> fails { SerializerError } {
+    let .Some(message) = wire_object(wire)? else { return .None }
+    if wire_is_event(message, "media") {
+        let .Some(payload) = wire_media(message)? else { return .None }
+        let pcm = match s.options.outbound_encoding {
+            "PCMU" => wire_from_ulaw(payload),
+            "PCMA" => wire_from_alaw(payload),
+            other => fail SerializerError { message: "Unsupported encoding: $other" },
+        }
+        let audio = wire_audio_in(mut s.link, move pcm, s.options.params.audio_in_sample_rate)?
+        return wire_audio_frame(move audio, s.link.pipeline_rate)
+    }
+    if wire_is_event(message, "dtmf") { return wire_dtmf(message)? }
+    .None
+}
+
+impl FrameSerializer for TelnyxSerializer {
+    fn setup(mut s: TelnyxSerializer, start: pipecat.StartFrame) { s.link.pipeline_rate = start.audio_in_sample_rate }
+    fn serialize(mut s: TelnyxSerializer, frame: pipecat.Frame) -> Option<Wire> {
+        s.link.error = .None
+        s.write(frame) catch { SerializerError { message } => { s.link.error = .Some(message); .None } }
+    }
+    fn deserialize(mut s: TelnyxSerializer, wire: Wire) -> Option<pipecat.Frame> {
+        s.link.error = .None
+        s.read(wire) catch { SerializerError { message } => { s.link.error = .Some(message); .None } }
+    }
+    fn audio_in_sample_rate(s: TelnyxSerializer) -> Option<u64> { .Some(s.options.params.audio_in_sample_rate) }
+    fn audio_out_sample_rate(s: TelnyxSerializer) -> Option<u64> { .Some(s.options.params.audio_out_sample_rate) }
+    fn take_request(mut s: TelnyxSerializer) -> Option<pipecat.HttpRequest> { std.mem.replace(mut s.link.request, .None) }
+    fn take_error(mut s: TelnyxSerializer) -> Option<str> { std.mem.replace(mut s.link.error, .None) }
+}
