@@ -2,7 +2,7 @@
 """Record the requests upstream's avatar, Daily, LiveKit and WhatsApp code makes, as they arrive at a server.
 
 usage: PYTHONPATH=<upstream checkout>/src:<site with daily-python, livekit, livekit-api, simli-ai, aiortc> \
-    <upstream python> tools/oracle/avatars.py requests|tokens|simli|webhooks > testdata/avatars/<mode>.json
+    <upstream python> tools/oracle/avatars.py requests|tokens|simli|webhooks|readings > testdata/avatars/<mode>.json
 
 `requests` maps a name to the [method, path, headers, body] that a server on this machine receives. The names are
 those of the cases in pipecat/avatars/requests_tests.blood, which builds the same ones. No provider is contacted.
@@ -275,10 +275,153 @@ async def webhooks():
     return {"requests": out, "sdp": [[s, client._filter_sdp_for_whatsapp(s)] for s in sdps]}
 
 
+def changed(rng, value, pool):
+    """A copy of a JSON value with something in it replaced or left out."""
+    value = json.loads(json.dumps(value))
+    at, spots = [value], []
+    while at:
+        v = at.pop()
+        for k in (list(v) if isinstance(v, dict) else range(len(v))):
+            spots.append((v, k))
+            if isinstance(v[k], (dict, list)):
+                at.append(v[k])
+    v, k = rng.choice(spots)
+    if isinstance(v, dict) and rng.random() < 0.25:
+        del v[k]
+    else:
+        v[k] = rng.choice(pool)
+    return value
+
+
+async def sessions(rng, pool):
+    """Sessions of both HeyGen APIs, opened with answers of which one is not quite right."""
+    from pipecat.services.heygen.api_interactive_avatar import HeyGenApi, NewSessionRequest
+    from pipecat.services.heygen.api_liveavatar import LiveAvatarApi, LiveAvatarNewSessionRequest
+
+    class Answers:
+        ok, status = True, 200
+
+        def __init__(self, answers):
+            self.answers = list(answers)
+
+        def request(self, *args, **kwargs):
+            return self
+
+        post = request
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return self.answers.pop(0)
+
+    interactive = [{"code": 1, "data": {"session_id": "s", "access_token": "a", "livekit_agent_token": "g", "realtime_endpoint": "w", "url": "l"}}, {"code": 1, "data": None}]
+    live = [
+        {"code": 1000, "message": "m", "data": {"session_id": "s", "session_token": "t"}},
+        {"code": 1000, "message": "m", "data": {"session_id": "s", "livekit_url": "l", "livekit_client_token": "c", "livekit_agent_token": "g", "max_session_duration": 9, "ws_url": "w"}},
+    ]
+    out = []
+    for n in range(200):
+        answers = changed(rng, live if n % 2 else interactive, pool)
+        if len(answers) < 2:
+            continue
+        api = LiveAvatarApi("k", Answers(answers)) if n % 2 else HeyGenApi("k", Answers(answers))
+        try:
+            s = await api.new_session(LiveAvatarNewSessionRequest(avatar_id="a") if n % 2 else NewSessionRequest(avatar_id="a"))
+            opened = [s.session_id, s.access_token, s.livekit_agent_token, s.livekit_url, s.ws_url]
+        except Exception:
+            opened = None
+        out.append([[bool(n % 2), *answers], opened])
+    return out
+
+
+async def readings():
+    """What pydantic makes of answers and webhooks that are not quite right: null for what it refuses."""
+    from pydantic import ValidationError
+
+    from pipecat.transports.daily.utils import DailyRoomProperties, DailySIPClientPage
+    from pipecat.transports.whatsapp.api import WhatsAppWebhookRequest
+    from pipecat.transports.whatsapp.client import WhatsAppClient
+
+    rng = random.Random(3)
+    pool = [None, True, False, 0, 1, 2, 5.0, 5.5, -3, "", "x", "7", " 7 ", "7.0", "7.5", "1e3", "+4", "1_000", "yes", "ON", "2", "cloud", [], {}, [1], ["a"], {"a": 1}, {"audio": ["OPUS"]}, {"endpoint": "e"}]
+    config = {
+        "exp": 1700000000.5, "enable_chat": True, "enable_prejoin_ui": False, "enable_emoji_reactions": False, "eject_at_room_exp": True, "enable_dialout": True,
+        "enable_recording": "local", "enable_transcription_storage": False, "geo": "eu", "max_participants": 4, "start_video_off": True, "other": {"a": 1, "b": 2},
+        "recordings_bucket": {"bucket_name": "b", "bucket_region": "r", "assume_role_arn": "a", "allow_api_access": True},
+        "sip": {"display_name": "d", "video": True, "sip_mode": "dial-in", "num_endpoints": 2, "codecs": {"audio": ["OPUS"], "video": []}, "provider": "daily"},
+        "sip_uri": {"endpoint": "e", "x": 1},
+    }
+    rooms = []
+    for _ in range(300):
+        names = rng.sample(sorted(config), rng.randint(1, 3))
+        c = changed(rng, {n: config[n] for n in names}, pool)
+        try:
+            room = DailyRoomProperties(**c)
+            try:
+                endpoint = room.sip_endpoint
+            except KeyError:
+                endpoint = None
+            rooms.append([c, room.model_dump(exclude_none=True), endpoint])
+        except ValidationError:
+            rooms.append([c, None, None])
+
+    page = {"sip_clients": [{**SIP, "password": "p", "expires_at": "e"}], "total": 1, "limit": 50, "offset": 0}
+    pages = []
+    for _ in range(80):
+        c = changed(rng, page, pool)
+        try:
+            read = DailySIPClientPage(**c)
+            pages.append([c, [[x.username, x.domain, x.sip_uri, x.password, x.expires_at] for x in read.sip_clients] + [read.total, read.limit, read.offset]])
+        except ValidationError:
+            pages.append([c, None])
+
+    client = WhatsAppClient("t", "n", None)
+    seen = []
+
+    async def connect(call):
+        seen.extend(["connect", call.id, call.from_, call.to, call.session.sdp, call.session.sdp_type])
+
+    async def terminate(call):
+        seen.extend(["terminate", call.id, call.from_, call.to, call.status, call.duration])
+        return True
+
+    client._handle_connect_event, client._handle_terminate_event = connect, terminate
+    call = {"id": "c", "from": "1", "to": "2", "event": "connect", "timestamp": "9", "direction": None, "session": {"sdp": "v=0", "sdp_type": "offer"}}
+    over = {"id": "d", "from": "1", "to": "2", "event": "terminate", "timestamp": "9", "direction": "x", "status": "FAILED", "duration": 3}
+    value = {"messaging_product": "whatsapp", "metadata": {"display_phone_number": "1", "phone_number_id": "2"}}
+    contacts = [{"profile": {"name": "n"}, "wa_id": "w"}]
+    errors = [{"code": 1, "message": "m", "href": "h", "error_data": {}}]
+    hooks = []
+    for _ in range(240):
+        v = {**value, "calls": rng.sample([call, over, {**call, **over}], rng.randint(1, 2))}
+        v |= rng.choice([{}, {"contacts": contacts}, {"contacts": contacts}, {"errors": errors}, {"contacts": contacts, "errors": errors}])
+        c = {"object": "o", "entry": [{"id": "e", "changes": [{"field": "calls", "value": v}]}]}
+        if rng.random() < 0.8:
+            c = changed(rng, c, pool)
+        seen.clear()
+        try:
+            await client.handle_webhook_request(WhatsAppWebhookRequest.model_validate(c))
+            hooks.append([c, list(seen)])
+        except Exception as e:
+            hooks.append([c, "invalid" if type(e).__name__ == "ValidationError" else str(e)])
+    sdps = ["".join(rng.choice(["a", "b", "\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1e", "\x85", "\u2028", "a=fingerprint:sha-256 ", "a=fingerprint:sha-512"]) for _ in range(rng.randint(1, 8))) for _ in range(60)]
+    challenges = []
+    for text in ["123", " 7 ", "+5", "-5", "1_000", "_1", "1__0", "", "1.0", "x", "007", "9223372036854775807", "- 5", "+-5", "++5", "\n12\t"]:
+        try:
+            challenges.append([text, await client.handle_verify_webhook_request({"hub.mode": "subscribe", "hub.challenge": text, "hub.verify_token": "t"}, "t")])
+        except ValueError as e:
+            challenges.append([text, str(e)])
+    return {"sessions": await sessions(rng, pool), "rooms": rooms, "pages": pages, "webhooks": hooks, "sdp": [[x, client._filter_sdp_for_whatsapp(x)] for x in sdps], "challenges": challenges}
+
+
 if __name__ == "__main__":
     silence()
     freeze()
-    mode = {"requests": requests, "tokens": tokens, "simli": simli, "webhooks": webhooks}[sys.argv[1]]
+    mode = {"requests": requests, "tokens": tokens, "simli": simli, "webhooks": webhooks, "readings": readings}[sys.argv[1]]
     result = asyncio.run(mode()) if asyncio.iscoroutinefunction(mode) else mode()
     json.dump(result, sys.stdout, ensure_ascii=True, separators=(",", ":"))
     print()

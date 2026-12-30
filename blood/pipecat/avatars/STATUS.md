@@ -56,12 +56,16 @@ played by a test.
 | `simli.json` | How the `simli-ai` package takes messages |
 | `webhooks.json` | WhatsApp webhooks, well formed and not, and SDP answers |
 | `heygen_tts.json` | 35 conversations with HeyGen's voices: wire, frames, metrics and errors, step by step |
+| `readings.json` | Answers of HeyGen, LiveAvatar and Daily and webhooks of WhatsApp with something wrong in them, odd SDP and challenges |
+| `playout.json` | 120 conversations with `HeyGenVideoService`, `TavusVideoService` and both transports: what the avatar is sent, and when |
 
-`tools/oracle/avatars.py MODE` prints the first four, and `tools/oracle/heygen_tts.py` writes the last. The tests that
-replay it are in `pipecat/tts/heygen_tests.blood`, beside the kit they share with the other voices.
+`tools/oracle/avatars.py MODE` prints `requests`, `tokens`, `simli`, `webhooks` and `readings`,
+`tools/oracle/avatars_playout.py` writes `playout.json`, and `tools/oracle/heygen_tts.py` writes `heygen_tts.json`. The tests that
+replay the last are in `pipecat/tts/heygen_tests.blood`, beside the kit they share with the other voices.
 
-The timing of audio to HeyGen, Tavus and Simli is not compared with a recording. It is tested against the numbers of
-upstream's own tests, ported here, and against a reading of its code.
+`playout.json` has things happen at least a millisecond apart, and its transports are cancelled, not ended: how much of
+the closing silence still goes out is a race upstream. The timing of audio to Simli, and LemonSlice's session, are not
+compared with a recording, only with a reading of the code.
 
 ## Differences
 
@@ -74,6 +78,12 @@ upstream's own tests, ported here, and against a reading of its code.
   Avatar's. One that does not match the service named is ignored with a warning, as upstream.
 - A word without a delivery and one with an empty delivery look the same in a `TTSTextFrame`. `TavusVideo` and
   `TavusLink` take the emotion to neutral for either while expressive conversation is on.
+- An interruption while Simli's session is not up gives an error and goes on downstream. Upstream raises, and the
+  `InterruptionFrame` is lost.
+- When a pipeline ends, `TavusLink` still sends the output's closing silence. Upstream has cancelled its sender by then.
+- `WhatsAppClient` has fields to set in place of `update_whatsapp_token` and its kind. There is none for the phone number:
+  make a new client.
+- `verify_whatsapp_webhook` takes a challenge of up to 64 bits, in ASCII digits.
 - Texts of validation errors are not pydantic's.
 - `Accept: */*`, and the content type of a `POST` without a body, are left to the HTTP client. `aiohttp` adds both.
 - A resampler starts over when the rate of the bot's audio changes.
