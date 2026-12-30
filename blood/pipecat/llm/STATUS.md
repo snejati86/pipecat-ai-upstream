@@ -18,6 +18,9 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
   frame, so it does not wait while a response streams. An id the service does not know passes on.
 - A dialect outside this namespace builds on `SseParser.new()`, and a service that is no `LLMService` on `Output.new`,
   `Calls.new` and `SpeculationGate.new`.
+- A provider with its own stream format, retries or time limits overrides `Dialect`'s `policy`, `read`, `read_end` and
+  `end_stream`; `StreamEnd.Continue` sends another request within the same response. `pipecat.google` is the example.
+  `start_exchange` makes a single request with the same retries.
 - `inference_request` and `inference_text` are the two halves of upstream's `run_inference`.
 
 ## Different by design

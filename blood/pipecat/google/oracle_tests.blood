@@ -1,0 +1,518 @@
+/// Replays what upstream did, as recorded by `tools/oracle/google.py`.
+namespace pipecat.google
+
+priv fn load_cases(file: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = std.json.Value.parse(std.sys.Fs.read_text("testdata/google/$file.json")?)?
+    if all is .List { items: list } { list.view_of().to_vec() } else { [] }
+}
+
+priv fn value_at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+priv fn float_at(v: std.json.Value, key: str) -> Option<f64> { value_at(v, key).as_f64() }
+
+priv fn flag_at(v: std.json.Value, key: str, missing: bool) -> bool { value_at(v, key).as_bool() ?? missing }
+
+priv fn texts_at(v: std.json.Value, key: str) -> Vec<str> { [x.as_str() ?? "" for x in items(v, key)] }
+
+priv fn json_str(s: str) -> std.json.Value { pipecat.context.str_value(s) }
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value { pipecat.context.list_value(items) }
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool { pipecat.context.values_equal(a, b) }
+
+priv fn context_of(v: std.json.Value) -> pipecat.LLMContext {
+    let tools = [pipecat.ToolSchema {
+        name: text(t, "name"), description: text(t, "description"), properties: value_at(t, "properties"), required: texts_at(t, "required"),
+    } for t in items(v, "tools")]
+    let custom = items(v, "custom_tools")
+    pipecat.LLMContext {
+        messages: items(v, "messages"), tools: move tools, tool_choice: value_at(v, "tool_choice"),
+        custom_tools: if custom.is_empty() { [] } else { [pipecat.CustomTools { adapter: .Gemini, tools: move custom }] },
+    }
+}
+
+priv fn settings_of(c: std.json.Value) -> pipecat.llm.LLMSettings {
+    let s = google_settings(if text(c, "service").contains("vertex") { VERTEX_DEFAULT_MODEL } else { GEMINI_DEFAULT_MODEL })
+    let _ = s.apply_update(pipecat.llm.LLMSettings.from_json(value_at(c, "settings")))
+    s
+}
+
+priv fn client_of(c: std.json.Value) -> GoogleClient {
+    if !text(c, "service").contains("vertex") { return GoogleClient.with_key("key-1") }
+    let options = value_at(c, "options")
+    let quota: Option<str> = if field(options, "quota_project").is_some() { .Some(text(options, "quota_project")) } else { .None }
+    let location = if field(options, "location").is_some() { text(options, "location") } else { "global" }
+    GoogleClient.for_vertex(VertexTarget { project: "proj", location: move location, access_token: "token-1", quota_project: quota })
+}
+
+priv fn idle_of(options: std.json.Value) -> Option<f64> {
+    if options.get_view("stream_idle_timeout_secs") is .Some(v) { v.as_f64() } else { .Some(STREAM_IDLE_TIMEOUT) }
+}
+
+priv fn gemini_of(c: std.json.Value) -> GeminiDialect {
+    let options = value_at(c, "options")
+    let d = GeminiDialect.new(client_of(c))
+    d.tools = items(options, "tools")
+    d.tool_config = value_at(options, "tool_config")
+    d.stream_idle_timeout_secs = idle_of(options)
+    d
+}
+
+priv fn interactions_of(c: std.json.Value) -> InteractionsDialect {
+    let options = value_at(c, "options")
+    let d = InteractionsDialect.new(client_of(c))
+    d.tools = items(options, "tools")
+    d.tool_config = value_at(options, "tool_config")
+    d.stream_idle_timeout_secs = idle_of(options)
+    d
+}
+
+priv fn body_of(r: pipecat.HttpRequest) -> std.json.Value { std.json.Value.parse(std.text.from_utf8_lossy(r.body)) catch { std.json.Bad {..} => .Null } }
+
+priv fn header_of(r: pipecat.HttpRequest, name: str) -> str {
+    for h in r.headers {
+        if std.text.ascii_lower_str(h.name) == name { return h.value.clone() }
+    }
+    "<none>"
+}
+
+/// The words used here for a problem that Python or the transport words in its own way.
+priv fn own_words(error: str) -> str {
+    let out = error.clone()
+    for (python, words) in [
+        ("Error mapping context messages to provider format: Malformed data URL: ", "Error mapping context messages to provider format: Malformed data URL"),
+        ("Error mapping context messages to provider format: No way to resolve file URL ", "Error mapping context messages to provider format: Malformed data URL"),
+        ("Error mapping context messages to provider format: not enough values to unpack", "Error mapping context messages to provider format: Malformed data URL"),
+        ("Error mapping context messages to provider format: Expecting ", "Error mapping context messages to provider format: The arguments of a function call are not JSON"),
+        ("Unknown error occurred: 'utf-8' codec can't decode", "Unknown error occurred: The response stream holds bytes that are not UTF-8"),
+        ("Unknown error occurred: Response payload is not completed", "Unknown error occurred: reset"),
+        ("Unknown error occurred: Server disconnected", "Unknown error occurred: reset"),
+        ("Unknown error occurred: peer closed connection", "Unknown error occurred: reset"),
+    ] {
+        if error.starts_with(python) { out = words.clone() }
+    }
+    out.replace("peer closed connection without sending complete message body (incomplete chunked read)", "reset")
+}
+
+/// Check the request of one case, or the error upstream reports instead. Returns the difference, if any.
+priv fn check_request<D: pipecat.llm.Dialect>(d: D, c: std.json.Value) -> str {
+    let context = context_of(value_at(c, "context"))
+    let settings = settings_of(c)
+    let want = value_at(c, "request")
+    let name = text(c, "name")
+    let inference = value_at(c, "inference")
+    let options = pipecat.llm.InferenceOptions {
+        max_tokens: value_at(inference, "max_tokens").as_u64(), system_instruction: value_at(inference, "system_instruction").as_str(),
+        response_schema: value_at(inference, "response_schema"),
+    }
+    let error = ""
+    let got = pipecat.HttpRequest { method: "", url: "", headers: [], body: [] }
+    try {
+        got = if c.get_view("inference").is_none() { d.stream_request(context, context.tools, settings)? } else { d.inference_request(context, settings, options)? }
+    } catch {
+        e => { error = if e.missing { "${d.error_prefix()}${e.cause}" } else { e.message() } },
+    }
+    let wrong = if want.get_view("error").is_some() { own_words(texts_at(want, "error")[0]) } else { "" }
+    if error != wrong { return "$name: got error '$error', want '$wrong'" }
+    if !wrong.is_empty() { return "" }
+    if got.url != text(want, "url") || got.method != text(want, "method") { return "$name: ${got.method} ${got.url}, want ${text(want, "url")}" }
+    if value_at(want, "headers") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let sent = header_of(got, keys[i])
+            let wanted = values[i].as_str() ?? ""
+            // The SDK also names itself and Python.
+            let is_same = if keys[i] == "x-goog-api-client" { sent.starts_with("pipecat/") && wanted.contains(" pipecat/") } else { sent == wanted }
+            if !is_same { return "$name: ${keys[i]} is '$sent', want '$wanted'" }
+        }
+    }
+    let body = body_of(got)
+    if !same(body, value_at(want, "body")) { return "$name\n got  ${body.encode()}\n want ${value_at(want, "body").encode()}" }
+    if want.get_view("text").is_some() {
+        let answer: std.json.Value = if d.inference_text(value_at(c, "answer")) is .Some(t) { json_str(t) } else { .Null }
+        if !same(answer, value_at(want, "text")) { return "$name: text ${answer.encode()}, want ${value_at(want, "text").encode()}" }
+    }
+    ""
+}
+
+test "requests match the ones upstream's Google client sends" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for c in load_cases("requests")? {
+            let difference = if text(c, "service").starts_with("interactions") { check_request(interactions_of(c), c) } else { check_request(gemini_of(c), c) }
+            if !difference.is_empty() { wrong.push(move difference) }
+        }
+        std.test.assert_eq_str("differences", std.text.join(wrong, "\n\n"), "")
+    }
+}
+
+/// Leaves every call pending for the script to finish.
+@derive(Copy)
+priv struct Scripted {}
+
+impl pipecat.llm.ToolHandler for Scripted {
+    fn call(mut h: Scripted, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> pipecat.llm.ToolOutcome { .Pending }
+    fn client_result(mut h: Scripted, call: pipecat.FunctionCall, result: std.json.Value) -> pipecat.llm.ToolOutcome { .Pending }
+    fn cancelled(mut h: Scripted, call: pipecat.FunctionCall) {}
+}
+
+priv fn optional(v: Option<bool>) -> std.json.Value { if v is .Some(b) { .Bool(b) } else { .Null } }
+
+priv fn optional_json(v: Option<str>) -> std.json.Value { if v is .Some(s) { json_str(s) } else { .Null } }
+
+priv fn optional_count(v: Option<u64>) -> std.json.Value { if v is .Some(n) { std.json.Value.from_u64(n) } else { .Null } }
+
+priv fn data_value(v: Vec<u8>) -> std.json.Value { json_str(std.enc.base64_str(v.view_of(), .Standard)) }
+
+priv fn category_name(c: pipecat.ErrorCategory) -> str {
+    match c {
+        .Unknown => "UNKNOWN", .Authentication => "AUTHENTICATION", .Authorization => "AUTHORIZATION",
+        .InvalidRequest => "INVALID_REQUEST", .RateLimit => "RATE_LIMIT", .Quota => "QUOTA", .Connectivity => "CONNECTIVITY",
+        .Server => "SERVER", .Application => "APPLICATION", .ContentFiltered => "CONTENT_FILTERED",
+    }
+}
+
+/// An id made here is as good as one upstream made.
+priv fn id_value(id: str) -> std.json.Value { json_str(if id.starts_with("gemini-") { "generated" } else { id }) }
+
+priv fn size_value(s: pipecat.ImageSize) -> std.json.Value { json_list([std.json.Value.from_u64(s.width), std.json.Value.from_u64(s.height)]) }
+
+/// A frame as the oracle's `describe` writes it.
+priv fn describe(f: pipecat.Frame) -> std.json.Value {
+    let o = std.json.object()
+    let name = f.kind.class_name()
+    match f.kind {
+        .LLMText(v) => {
+            o.push("text", json_str(v.text))
+            o.push("skip_tts", optional(v.skip_tts))
+        },
+        .LLMFullResponseStart(v) => o.push("skip_tts", optional(v.skip_tts)),
+        .LLMFullResponseEnd(v) => o.push("skip_tts", optional(v.skip_tts)),
+        .Text(v) => o.push("text", json_str(v.text)),
+        .LLMThoughtText(v) => o.push("text", json_str(v.text)),
+        .Error(v) => {
+            o.push("error", json_str(v.error))
+            o.push("category", json_str(category_name(v.category ?? .Unknown)))
+        },
+        .Metrics(v) => o.push("data", json_list([describe_metric(d) for d in v.data])),
+        .FunctionCallsStarted(v) => {
+            o.push("calls", json_list([pipecat.context.object_value([
+                ("name", json_str(c.function_name)), ("id", id_value(c.tool_call_id)), ("arguments", c.arguments.clone()),
+            ]) for c in v.function_calls]))
+            o.push("grouped", .Bool(v.group_id.is_some()))
+        },
+        .FunctionCallInProgress(v) => {
+            o.push("function_name", json_str(v.function_name))
+            o.push("tool_call_id", id_value(v.tool_call_id))
+            o.push("arguments", v.arguments)
+            o.push("cancel_on_interruption", .Bool(v.cancel_on_interruption))
+            o.push("client_function", .Bool(v.client_function))
+            o.push("grouped", .Bool(v.group_id.is_some()))
+        },
+        .FunctionCallResult(v) => {
+            o.push("function_name", json_str(v.function_name))
+            o.push("tool_call_id", id_value(v.tool_call_id))
+            o.push("arguments", v.arguments)
+            o.push("result", v.result)
+            o.push("run_llm", optional(v.run_llm))
+            o.push("error", optional_json(v.error))
+            o.push("properties", .Null)
+        },
+        .FunctionCallCancel(v) => {
+            o.push("function_name", json_str(v.function_name))
+            o.push("tool_call_id", id_value(v.tool_call_id))
+            o.push("run_llm", .Bool(v.run_llm))
+        },
+        .LLMServiceMetadata(v) => o.push("kind", optional_json(v.kind)),
+        .LLMMessagesAppend(v) => {
+            o.push("messages", json_list([with_generated_id(m) for m in v.messages]))
+            o.push("run_llm", optional(v.run_llm))
+        },
+        .AssistantImageRaw(v) => {
+            o.push("image", data_value(v.image))
+            o.push("size", size_value(v.size))
+            o.push("format", optional_json(v.format))
+            o.push("original_data", if v.original_data is .Some(b) { data_value(b) } else { .Null })
+            o.push("original_mime_type", optional_json(v.original_mime_type))
+        },
+        .URLImageRaw(v) => {
+            o.push("url", optional_json(v.url))
+            o.push("image", data_value(v.image))
+            o.push("size", size_value(v.size))
+            o.push("format", optional_json(v.format))
+        },
+        .OutputTransportMessage(v) => {
+            if LLMSearchResponse.from_message(v.message) is .Some(r) {
+                name = "LLMSearchResponseFrame"
+                o.push("search_result", json_str(r.search_result))
+                o.push("rendered_content", optional_json(r.rendered_content))
+                o.push("origins", json_list([pipecat.context.object_value([
+                    ("site_uri", optional_json(x.site_uri)), ("site_title", optional_json(x.site_title)),
+                    ("results", json_list([pipecat.context.object_value([
+                        ("text", json_str(part.text)), ("confidence", json_list([std.json.Value.from_f64(n) for n in part.confidence])),
+                    ]) for part in x.results])),
+                ]) for x in r.origins]))
+            }
+        },
+        _ => {},
+    }
+    merged(pipecat.context.object_value([("frame", json_str(name))]), o.finish())
+}
+
+priv fn with_generated_id(message: std.json.Value) -> std.json.Value {
+    let own = value_at(message, "message")
+    let id = text(value_at(own, "bookmark"), "function_call")
+    if !id.starts_with("gemini-") { return message.clone() }
+    let bookmark = pipecat.context.object_value([("function_call", json_str("generated"))])
+    pipecat.context.with_field(message, "message", pipecat.context.with_field(own, "bookmark", bookmark))
+}
+
+priv fn describe_metric(d: pipecat.MetricsData) -> std.json.Value {
+    let o = std.json.object()
+    let kind = match d.value {
+        .Ttfb { .. } => "TTFBMetricsData", .Processing { .. } => "ProcessingMetricsData", .LlmUsage { .. } => "LLMUsageMetricsData",
+        .Ttfat { .. } => "TTFATMetricsData", _ => "other",
+    }
+    o.push("type", json_str(kind))
+    o.push("processor", json_str(d.processor))
+    o.push("model", optional_json(d.model))
+    if d.value is .LlmUsage { usage } {
+        o.push("usage", pipecat.context.object_value([
+            ("prompt_tokens", std.json.Value.from_u64(usage.prompt_tokens)),
+            ("completion_tokens", std.json.Value.from_u64(usage.completion_tokens)),
+            ("total_tokens", std.json.Value.from_u64(usage.total_tokens)),
+            ("cache_read_input_tokens", optional_count(usage.cache_read_input_tokens)),
+            ("cache_creation_input_tokens", optional_count(usage.cache_creation_input_tokens)),
+            ("reasoning_tokens", optional_count(usage.reasoning_tokens)),
+        ]))
+    }
+    o.finish()
+}
+
+/// The recorded pixels as the RGB that upstream says they are. It pushes the image's own channels.
+priv fn as_rgb(f: std.json.Value) -> std.json.Value {
+    let size = items(f, "size")
+    let n = (size[0].as_u64() ?? 0) * (size[1].as_u64() ?? 0)
+    let pixels = decoded_base64(text(f, "image")) ?? []
+    let out: Vec<u8> = []
+    for i in 0..n {
+        for channel in 0..3 {
+            out.push(if pixels.len() == n { pixels[i] } else { pixels[i * (pixels.len() / n) + channel] })
+        }
+    }
+    pipecat.context.with_field(f, "image", data_value(out))
+}
+
+/// What upstream pushed, in the words used here.
+priv fn expected_frames(recorded: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for f in recorded {
+        let own = f.clone()
+        if f.get_view("error").is_some() && pipecat.context.field_is(f, "frame", "ErrorFrame") { own = pipecat.context.with_field(f, "error", json_str(own_words(text(f, "error")))) }
+        if pipecat.context.field_is(f, "frame", "AssistantImageRawFrame") { own = as_rgb(f) }
+        if pipecat.context.field_is(f, "frame", "LLMMessagesAppendFrame") {
+            // Marks a signature that is text rather than bytes, which is the same here.
+            own = pipecat.context.with_field(f, "messages", json_list([pipecat.context.with_field(m, "message", pipecat.context.without_field(value_at(m, "message"), "text_signature")) for m in items(f, "messages")]))
+        }
+        if pipecat.context.field_is(f, "frame", "LLMSearchResponseFrame") {
+            // Without scores there is no list of them.
+            own = std.json.Value.parse(f.encode().replace("\"confidence\":null", "\"confidence\":[]")) catch { std.json.Bad {..} => .Null }
+        }
+        out.push(move own)
+    }
+    out
+}
+
+/// The frames of calls that start as a response ends, before the start of the next response. Upstream runs calls in tasks, so
+/// the event loop decides which comes first; `pipecat/llm/STATUS.md` says why calls do here.
+priv fn calls_first(frames: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let held: Option<std.json.Value> = .None
+    let after_end = false
+    for f in frames {
+        let is_call = pipecat.context.field_is(f, "frame", "FunctionCallInProgressFrame") || pipecat.context.field_is(f, "frame", "FunctionCallResultFrame")
+        if pipecat.context.field_is(f, "frame", "LLMFullResponseEndFrame") { after_end = true }
+        if !is_call && held.take() is .Some(start) { out.push(start) }
+        if after_end && pipecat.context.field_is(f, "frame", "LLMFullResponseStartFrame") { held = .Some(f.clone()) } else { out.push(f.clone()) }
+    }
+    if held is .Some(start) { out.push(start.clone()) }
+    json_list(out)
+}
+
+priv fn frame_of(step: std.json.Value) -> pipecat.FrameKind {
+    match text(step, "frame") {
+        "context" => {
+            let context = if step.get_view("context") is .Some(c) { context_of(c.to_owned()) } else {
+                pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Hi")] }
+            }
+            .LLMContext(pipecat.LLMContextFrame { context: move context })
+        },
+        "text" => .Text(pipecat.TextFrame { text: text(step, "text") }),
+        "interruption" => .Interruption(pipecat.InterruptionFrame {}),
+        _ => .LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: value_at(step, "delta") }),
+    }
+}
+
+priv fn to_ns(secs: f64) -> u64 { (secs * 1_000_000_000.0).to_u64() }
+
+/// Run one recorded script and compare every step. Returns the first difference, or an empty string.
+priv fn replay<D: pipecat.llm.Dialect>(move dialect: D, c: std.json.Value) -> str {
+    let options = value_at(c, "options")
+    let service = pipecat.llm.LLMService.new(move dialect, Scripted {}, settings_of(c), pipecat.llm.ServiceOptions {
+        name: "llm", retry_on_timeout: flag_at(options, "retry_on_timeout", false), retry_timeout_secs: float_at(options, "retry_timeout_secs") ?? 5.0,
+    })
+    for name in texts_at(c, "functions") { service.register_function(name, pipecat.llm.FunctionOptions {}) catch { e => return e.message } }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.set_time(0, 1_798_000_000_000)
+    let requests: Vec<(u64, pipecat.HttpRequest)> = []
+    let closed: Vec<u64> = []
+    let metrics = flag_at(c, "metrics", false)
+    let at: u64 = 0
+    for r in items(c, "record") {
+        let step = value_at(r, "step")
+        let which = count(step, "request")
+        let op: u64 = if step.get_view("request").is_some() && which < requests.len() { requests[which].0 } else { 0 }
+        let is_open = op != 0 && !closed.contains(op)
+        match text(step, "op") {
+            "start" => p.send_kind(.Start(pipecat.StartFrame { enable_metrics: metrics, enable_usage_metrics: metrics })),
+            "send" => p.send_kind(frame_of(step)),
+            "head" if is_open => {
+                let headers: Vec<pipecat.Header> = []
+                if value_at(step, "headers") is .Object { keys, values } {
+                    for i in 0..keys.len() { headers.push(pipecat.Header { name: keys[i].clone(), value: values[i].as_str() ?? "" }) }
+                }
+                p.deliver(1, .HttpHead { op, status: value_at(step, "status").as_u64() ?? 200, headers: move headers })
+            },
+            "chunk" if is_open => {
+                let data = if step.get_view("b64").is_some() { decoded_base64(text(step, "b64")) ?? [] } else { std.bytes.of_str(text(step, "data")) }
+                p.deliver(1, .HttpChunk { op, data: move data })
+            },
+            "close" if is_open => p.deliver(1, .HttpDone { op }),
+            "fail" if is_open => p.deliver(1, .Failed { op, message: "reset" }),
+            "finish" => {
+                let id = text(step, "id")
+                for call in p.stage.inner.running_calls() {
+                    if id == "generated" && call.tool_call_id.starts_with("gemini-") { id = call.tool_call_id.clone() }
+                }
+                p.stage.inner.resolve_call(id, value_at(step, "result"), .None)
+            },
+            "sleep" => p.advance(to_ns((float_at(step, "secs") ?? 0.0) + 0.022)),
+            _ => {},
+        }
+        // The oracle gives upstream about this long to act on a step.
+        p.advance(to_ns(0.0199))
+        for io in move p.take_io() {
+            match move io.command {
+                .Http { op: own, request } => requests.push((own, move request)),
+                .Close { op: own } => closed.push(own),
+                _ => {},
+            }
+        }
+        let label = "${text(c, "name")}, step $at ${step.encode()}"
+        at += 1
+        let down = calls_first([describe(f) for f in p.take_down()])
+        let up = json_list([describe(f) for f in p.take_up()])
+        let want_down = calls_first(expected_frames(items(r, "down")))
+        let want_up = json_list(expected_frames(items(r, "up")))
+        if !same(down, want_down) { return "$label\n down got  ${down.encode()}\n down want ${want_down.encode()}" }
+        if !same(up, want_up) { return "$label\n up got  ${up.encode()}\n up want ${want_up.encode()}" }
+        if requests.len() != count(r, "requests") { return "$label\n ${requests.len()} requests, want ${count(r, "requests")}" }
+        if p.stage.inner.is_usable() != flag_at(r, "usable", true) { return "$label\n usable is ${p.stage.inner.is_usable()}" }
+    }
+    let bodies = items(c, "bodies")
+    for i in 0..bodies.len() {
+        let got = body_of(requests[i].1)
+        if !same(got, bodies[i]) { return "${text(c, "name")}, body $i\n got  ${got.encode()}\n want ${bodies[i].encode()}" }
+    }
+    ""
+}
+
+/// Replay every case, and fail with all the differences.
+priv fn check_replays(cases: Vec<std.json.Value>) needs { std.test.Asserts } {
+    let wrong: Vec<str> = []
+    for c in cases {
+        let difference = if text(c, "service").starts_with("interactions") { replay(interactions_of(c), c) } else { replay(gemini_of(c), c) }
+        if !difference.is_empty() { wrong.push(move difference) }
+    }
+    std.test.assert_eq_str("differences", std.text.join(wrong, "\n\n"), "")
+}
+
+test "scripted conversations match upstream step by step" {
+    provide { std.sys.Host } { check_replays(load_cases("scripts")?) }
+}
+
+test "generated conversations match upstream step by step" {
+    provide { std.sys.Host } { check_replays(load_cases("fuzz")?) }
+}
+
+/// Generate images for one case. Returns the difference from upstream, if any.
+priv fn check_images(c: std.json.Value) -> str {
+    let settings = ImageSettings {}
+    let given = value_at(c, "settings")
+    if given.get_view("model").is_some() { settings.model = text(given, "model") }
+    if given.get_view("number_of_images").is_some() { settings.number_of_images = count(given, "number_of_images") }
+    if given.get_view("aspect_ratio") is .Some(v) { settings.aspect_ratio = v.as_str() }
+    if given.get_view("image_size") is .Some(v) { settings.image_size = v.as_str() }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(GoogleImageGenService.new("image", GoogleClient.with_key("key-1"), move settings)))
+    p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    p.send_kind(.Text(pipecat.TextFrame { text: "a red square" }))
+    let answers = items(c, "answers")
+    let sent: Vec<pipecat.HttpRequest> = []
+    while sent.len() <= answers.len() {
+        let io = p.take_io()
+        if io.is_empty() { break }
+        for command in move io {
+            let .Http { op, request } = move command.command else { continue }
+            let answer = if answers[sent.len()] is .List { items: list } { list.view_of().to_vec() } else { [] }
+            sent.push(move request)
+            p.deliver(1, .HttpHead { op, status: answer[0].as_u64() ?? 0, headers: [pipecat.Header { name: "content-type", value: "application/json" }] })
+            p.deliver(1, .HttpChunk { op, data: std.bytes.of_str(answer[1].encode()) })
+            p.deliver(1, .HttpDone { op })
+        }
+    }
+    let name = text(c, "name")
+    let down = json_list([describe(f) for f in p.take_down()])
+    let up = json_list([describe(f) for f in p.take_up()])
+    if !same(down, value_at(c, "down")) { return "$name\n down got  ${down.encode()}\n down want ${value_at(c, "down").encode()}" }
+    if !same(up, value_at(c, "up")) { return "$name\n up got  ${up.encode()}\n up want ${value_at(c, "up").encode()}" }
+    let paths = json_list([json_str(r.url.replace("https://generativelanguage.googleapis.com", "")) for r in sent])
+    if !same(paths, value_at(c, "paths")) { return "$name: ${paths.encode()}" }
+    let bodies = json_list([body_of(r) for r in sent])
+    if !same(bodies, value_at(c, "bodies")) { return "$name: ${bodies.encode()}" }
+    ""
+}
+
+test "generated images match upstream's" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for c in load_cases("images")? {
+            let difference = check_images(c)
+            if !difference.is_empty() { wrong.push(move difference) }
+        }
+        std.test.assert_eq_str("differences", std.text.join(wrong, "\n\n"), "")
+    }
+}
+
+test "models, file URLs and bookmarks are judged as upstream judges them" {
+    provide { std.sys.Host } {
+        let c = load_cases("models")?[0].clone()
+        let wrong: Vec<str> = []
+        for m in items(c, "models") {
+            let model = text(m, "model")
+            let got = pipecat.context.object_value([
+                ("model", json_str(model)), ("name", json_str(model_name(model))), ("thinking", thinking_default(model, false)), ("can_think", .Bool(can_think(model, false))),
+                ("level", thinking_default(model, true)), ("can_level", .Bool(can_think(model, true))), ("takes_level", .Bool(takes_thinking_level(model))),
+                ("trailing_user", .Bool(needs_trailing_user(model))), ("schema", .Bool(enforces_schema(model))),
+            ])
+            if !same(got, m) { wrong.push("got ${got.encode()}\nwant ${m.encode()}") }
+        }
+        for u in items(c, "urls") {
+            let .List { items: pair } = u else { continue }
+            if reads_file_url(pair[0].as_str() ?? "", false) != (pair[1].as_bool() ?? false) { wrong.push(u.encode()) }
+        }
+        for b in items(c, "bookmarks") {
+            let .List { items: three } = b else { continue }
+            if text_bookmark_matches(three[0].as_str() ?? "", three[1].as_str() ?? "") != (three[2].as_bool() ?? false) { wrong.push(b.encode()) }
+        }
+        std.test.assert_eq_str("differences", std.text.join(wrong, "\n"), "")
+    }
+}

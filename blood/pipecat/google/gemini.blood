@@ -1,0 +1,364 @@
+/// The generateContent API of the Gemini API and Vertex AI. Ports `services/google/llm.py` and `services/google/vertex/llm.py`.
+namespace pipecat.google
+
+/// How long to wait for each event of a stream, in seconds.
+pub const STREAM_IDLE_TIMEOUT: f64 = 20.0
+
+/// The settings a service starts with. Give `VERTEX_DEFAULT_MODEL` for Vertex AI.
+pub fn google_settings(model: str) -> pipecat.llm.LLMSettings {
+    pipecat.llm.openai_settings(model).with_i64("max_tokens", 4096)
+}
+
+/// `GoogleLLMService` and `GoogleVertexLLMService`, as the dialect of an `LLMService`.
+///
+/// Beside the common settings it knows `thinking`, an object with `thinking_level`, `thinking_budget` and
+/// `include_thoughts`, and `safety_settings`, a list of `{"category", "threshold", "method"}`. Any other name is a field
+/// of the request.
+pub struct GeminiDialect {
+    pub client: GoogleClient = GoogleClient {},
+    /// Built-in tools, as `{"google_search": {}}`, for contexts without tools.
+    pub tools: Vec<std.json.Value> = [],
+    /// How the model may use tools, as `{"function_calling_config": {"mode": "ANY"}}`.
+    pub tool_config: std.json.Value = .Null,
+    /// The files behind `file_url` items that Google does not fetch itself. The application downloads them first.
+    pub files: pipecat.context.FileCache = pipecat.context.FileCache.new(),
+    /// `.None` waits forever.
+    pub stream_idle_timeout_secs: Option<f64> = .Some(STREAM_IDLE_TIMEOUT),
+    priv decoder: PayloadDecoder = PayloadDecoder.new(),
+    priv continuation: GeminiContinuation = GeminiContinuation.new(),
+    /// The answer so far.
+    priv said: str = "",
+    priv search: Option<LLMSearchResponse> = .None,
+    priv unnamed_calls: u64 = 0,
+}
+
+pub fn GeminiDialect.new(move client: GoogleClient) -> GeminiDialect { GeminiDialect { client: move client } }
+
+impl pipecat.llm.Dialect for GeminiDialect {
+    fn stream_request(d: GeminiDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let own = pipecat.LLMContext { messages: context.messages.clone(), tools: tools.clone(), tool_choice: context.tool_choice.clone(), custom_tools: context.custom_tools.clone() }
+        let config = d.config(own, settings, .None)?
+        if !config.contains("tools") && !d.tools.is_empty() { config.insert("tools", pipecat.context.list_value(d.tools)) }
+        if !config.contains("tool_config") && is_truthy(d.tool_config) { config.insert("tool_config", d.tool_config.clone()) }
+        d.request(settings.model(), "streamGenerateContent?alt=sse", config)
+    }
+    fn begin_response(mut d: GeminiDialect) {
+        d.decoder = PayloadDecoder.new()
+        d.continuation = GeminiContinuation.new()
+        d.said = ""
+        d.search = .None
+    }
+    fn map_event(mut d: GeminiDialect, event: pipecat.llm.SseEvent) -> Vec<pipecat.llm.LlmDelta> { d.chunk_deltas(event.data) }
+    fn read(mut d: GeminiDialect, mut parser: pipecat.llm.SseParser, chunk: Vec<u8>) -> Vec<pipecat.llm.LlmDelta> {
+        d.payload_deltas(d.decoder.feed(chunk))
+    }
+    fn read_end(mut d: GeminiDialect) -> Vec<pipecat.llm.LlmDelta> { d.payload_deltas(d.decoder.finish()) }
+    fn end_stream(mut d: GeminiDialect, request: pipecat.HttpRequest, move failure: Option<pipecat.llm.HttpFailure>) -> pipecat.llm.StreamEnd {
+        match move d.continuation.end_request(move failure) {
+            .Err(f) => .Failed(f),
+            .Ok(.None) => .Done,
+            .Ok(.Some(token)) => {
+                d.decoder = PayloadDecoder.new()
+                .Continue(with_body_field(request, "continuationToken", token))
+            },
+        }
+    }
+    fn closing_frames(mut d: GeminiDialect) -> Vec<pipecat.FrameKind> {
+        let .Some(found) = std.mem.take(mut d.search) else { return [] }
+        found.search_result = d.said.clone()
+        [.OutputTransportMessage(pipecat.OutputTransportMessageFrame { message: found.to_message() })]
+    }
+    fn inference_request(d: GeminiDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, options: pipecat.llm.InferenceOptions) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let config = d.config(context, settings, options.system_instruction)?
+        if options.max_tokens is .Some(n) { config.insert("max_output_tokens", std.json.Value.from_u64(n)) }
+        if !options.response_schema.is_null() && enforces_schema(settings.model()) {
+            config.insert("response_mime_type", pipecat.context.str_value("application/json"))
+            config.insert("response_json_schema", options.response_schema.clone())
+        }
+        d.request(settings.model(), "generateContent", config)
+    }
+    fn inference_text(d: GeminiDialect, body: std.json.Value) -> Option<str> {
+        let candidates = items(body, "candidates")
+        if candidates.is_empty() { return .None }
+        let .Some(content) = field(candidates[0], "content") else { return .None }
+        let out = ""
+        for p in items(content, "parts") {
+            if !is_thought(p) { out.push(text(p, "text")) }
+        }
+        if out.is_empty() { .None } else { .Some(move out) }
+    }
+    fn classify(d: GeminiDialect, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> { .None }
+    fn policy(d: GeminiDialect) -> pipecat.llm.ClientPolicy {
+        // The SDK asks again only when the connection fails before an answer.
+        pipecat.llm.ClientPolicy {
+            max_retries: 1, first_retry_delay_secs: 1.0, max_retry_delay_secs: 1.0, retries_statuses: false, only_200: true, read_timeout_secs: .None,
+            limits: .EventsFromRequest(d.stream_idle_timeout_secs),
+            usage_unless_sent: .Some(token_usage(Usage {})), measures_processing: false,
+        }
+    }
+    fn error_message(d: GeminiDialect, failure: pipecat.llm.HttpFailure) -> str { api_error_text(failure) }
+    fn error_prefix(d: GeminiDialect) -> str { ERROR_PREFIX }
+    fn category(d: GeminiDialect, failure: pipecat.llm.HttpFailure, context: pipecat.LLMContext) -> pipecat.ErrorCategory {
+        let .Some(code) = failure.status else { return .Unknown }
+        // Gemini does not name the invalid field, so a file nobody accepted yet is the suspect.
+        let is_invalid = error_status(error_details(failure)).as_str_view() is .Some(s) && s == "INVALID_ARGUMENT"
+        if is_invalid && code >= 400 && code < 500 && pipecat.llm.has_unaccepted_file(context) { return .Application }
+        if failure.in_stream { .Unknown } else { pipecat.llm.category_of_status(code) }
+    }
+}
+
+const ERROR_PREFIX: str = "Unknown error occurred: "
+
+/// Upstream's count of a response: tool results and thoughts are input and output too.
+priv fn token_usage(u: Usage) -> pipecat.TokenUsage {
+    let prompt = u.prompt + u.tool_use
+    let completion = u.candidates + u.thoughts
+    pipecat.TokenUsage {
+        prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion,
+        cache_read_input_tokens: .Some(u.cached), reasoning_tokens: .Some(u.thoughts),
+    }
+}
+
+priv fn is_thought(part: std.json.Value) -> bool { if part.get_view("thought") is .Some(t) { is_truthy(t) } else { false } }
+
+/// The request with another field in its body.
+fn with_body_field(request: pipecat.HttpRequest, name: str, value: str) -> pipecat.HttpRequest {
+    let body = std.json.Value.parse(std.text.from_utf8_lossy(request.body)) catch { std.json.Bad {..} => empty_object() }
+    let own = pipecat.context.with_field(body, name, pipecat.context.str_value(value))
+    pipecat.HttpRequest { method: request.method.clone(), url: request.url.clone(), headers: request.headers.clone(), body: std.bytes.of_str(own.encode()) }
+}
+
+/// The SDK's `GenerateContentConfig`, with the contents under "contents". Ports `_build_generation_params`.
+priv fn GeminiDialect.config(
+    d: GeminiDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, instruction: Option<str>,
+) -> std.OrderedMap<str, std.json.Value> fails { pipecat.llm.ConversionError } {
+    let model = settings.model()
+    let system: Option<str> = if instruction is .Some(i) && !i.is_empty() { .Some(i.clone()) } else if settings.text("system_instruction") is .Some(i) { .Some(i.to_owned()) } else { .None }
+    let adapter = GeminiAdapter.new(d.client.is_vertex(), d.files)
+    let params = adapter.invocation_params(context, system, needs_trailing_user(model)) catch { e => fail pipecat.llm.ConversionError { cause: e.cause } }
+    if params.contents.is_empty() { fail pipecat.llm.ConversionError { cause: "contents are required.", missing: true } }
+    if model.is_empty() { fail pipecat.llm.ConversionError { cause: "model is required.", missing: true } }
+    let out = std.OrderedMap.new<str, std.json.Value>()
+    out.insert("contents", pipecat.context.list_value([c.to_json() for c in params.contents]))
+    if params.system_instruction is .Some(i) { out.insert("system_instruction", pipecat.context.str_value(i)) }
+    for (from, to) in [("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"), ("max_tokens", "max_output_tokens"), ("seed", "seed"), ("safety_settings", "safety_settings")] {
+        if settings.get(from) is .Some(v) && !v.is_null() { out.insert(to.clone(), v.to_owned()) }
+    }
+    if params.tools is .Some(own) && !own.is_empty() { out.insert("tools", pipecat.context.list_value(own)) }
+    if settings.get("thinking") is .Some(t) && !t.is_null() { out.insert("thinking_config", t.to_owned()) }
+    for e in settings.extra() {
+        if e.0 != "thinking" && e.0 != "safety_settings" { out.insert(e.0.clone(), e.1.clone()) }
+    }
+    let wants_default = settings.get("use_provider_thinking_default") is .Some(own) && is_truthy(own)
+    if !out.contains("thinking_config") && !wants_default {
+        let default = thinking_default(model, false)
+        if !default.is_null() { out.insert("thinking_config", move default) }
+    }
+    out
+}
+
+/// Put the configuration where the REST API has each part of it.
+priv fn GeminiDialect.request(d: GeminiDialect, model: str, method: str, config: std.OrderedMap<str, std.json.Value>) -> pipecat.HttpRequest {
+    let body = std.json.object()
+    let generation = std.json.object()
+    for e in config.entries() {
+        if e.1.is_null() { continue }
+        let name = camel_case(e.0)
+        match name {
+            "contents" | "safetySettings" | "labels" => body.push(name, e.1),
+            "systemInstruction" => body.push(name, instruction_content(e.1)),
+            "tools" => body.push(name, wire_tools(e.1)),
+            "toolConfig" => body.push(name, camel_keys(e.1, 2)),
+            "cachedContent" => body.push(name, pipecat.context.str_value(d.client.cached_content_name(e.1.as_str() ?? ""))),
+            "thinkingConfig" => generation.push(name, upper_level(e.1)),
+            _ => generation.push(name, e.1),
+        }
+    }
+    let own = generation.finish()
+    if is_truthy(own) { body.push("generationConfig", own) }
+    d.client.post(d.client.model_url(model, method), "*/*", body.finish())
+}
+
+/// An instruction as the turn it is sent as. One that is no text is sent as given.
+priv fn instruction_content(v: std.json.Value) -> std.json.Value {
+    if v.as_str_view() is .Some(t) { Content { role: "user", parts: [text_part(t.to_owned())] }.to_json() } else { v.clone() }
+}
+
+/// The SDK writes levels in upper case, as the API's enum has them.
+priv fn upper_level(config: std.json.Value) -> std.json.Value {
+    let level = text(config, "thinking_level")
+    if level.is_empty() { config.clone() } else { pipecat.context.with_field(config, "thinking_level", pipecat.context.str_value(std.text.ascii_upper_str(level))) }
+}
+
+/// The names of an object and of `depth - 1` levels under it in camel case.
+priv fn camel_keys(v: std.json.Value, depth: u64) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    if depth == 0 { return v.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(camel_case(keys[i]), camel_keys(values[i], depth - 1)) }
+    out.finish()
+}
+
+/// Tools as the REST API has them: all functions in one tool, after the built-in ones.
+priv fn wire_tools(tools: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let functions: Vec<std.json.Value> = []
+    let .List { items: list } = tools else { return tools.clone() }
+    for t in list.view_of() {
+        let own = std.json.object()
+        let is_empty = true
+        if t is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let name = camel_case(keys[i])
+                if name == "functionDeclarations" {
+                    for f in items(t, keys[i]) { functions.push(wire_declaration(f)) }
+                } else {
+                    own.push(name, values[i].clone())
+                    is_empty = false
+                }
+            }
+        }
+        if !is_empty { out.push(own.finish()) }
+    }
+    if !functions.is_empty() { out.push(pipecat.context.object_value([("functionDeclarations", pipecat.context.list_value(functions))])) }
+    pipecat.context.list_value(out)
+}
+
+priv fn wire_declaration(f: std.json.Value) -> std.json.Value {
+    if f.get_view("parameters") is .Some(p) { pipecat.context.with_field(f, "parameters", wire_schema(p)) } else { f.clone() }
+}
+
+/// A schema in the API's own `Schema` type: types in upper case, and names in snake case, but for those of properties.
+priv fn wire_schema(schema: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let name = snake_case(keys[i])
+        let value = values[i]
+        match name {
+            "type" => out.push(name, if value.as_str_view() is .Some(t) { pipecat.context.str_value(std.text.ascii_upper_str(t.to_owned())) } else { value.clone() }),
+            "properties" => {
+                let own = std.json.object()
+                if value is .Object { keys: names, values: schemas } {
+                    for j in 0..names.len() { own.push(names[j], wire_schema(schemas[j])) }
+                }
+                out.push(name, own.finish())
+            },
+            "items" => out.push(name, wire_schema(value)),
+            "any_of" => {
+                if value is .List { items: options } {
+                    let own = [wire_schema(o) for o in options.view_of()]
+                    out.push(name, pipecat.context.list_value(own))
+                }
+            },
+            _ => out.push(name, value.clone()),
+        }
+    }
+    out.finish()
+}
+
+priv fn GeminiDialect.payload_deltas(mut d: GeminiDialect, payloads: Vec<str>) -> Vec<pipecat.llm.LlmDelta> {
+    let out: Vec<pipecat.llm.LlmDelta> = []
+    for p in payloads { out.append_move(d.chunk_deltas(p)) }
+    out
+}
+
+priv fn broken(message: str) -> pipecat.llm.LlmDelta {
+    .Broken(pipecat.llm.HttpFailure { message: message.clone(), detail: message.clone(), in_stream: true })
+}
+
+/// What one `GenerateContentResponse` says. Ports the loop body of `_process_context`.
+priv fn GeminiDialect.chunk_deltas(mut d: GeminiDialect, payload: str) -> Vec<pipecat.llm.LlmDelta> {
+    let chunk = std.json.Value.parse(payload) catch {
+        std.json.Bad {..} => return [broken("Failed to parse response as JSON. Raw response: $payload")],
+    }
+    let .Object { keys, .. } = chunk else { return [broken("The response stream holds an event that is not an object")] }
+    if keys.len() > 0 && keys[0] == "error" {
+        let status: Option<u64> = if chunk.get_view("error") is .Some(e) && e.get_view("code") is .Some(code) { code.as_u64() } else { .None }
+        let own = if status.is_some() { "" } else { "None ${pipecat.context.python_str(error_status(chunk))}. ${pipecat.context.python_str(chunk)}" }
+        return [.Broken(pipecat.llm.HttpFailure { message: own.clone(), detail: own.clone(), status, body: chunk.clone(), in_stream: true })]
+    }
+    let out: Vec<pipecat.llm.LlmDelta> = [.Alive]
+    if d.continuation.observe(chunk) is .Some(u) { out.push(.Usage(token_usage(u))) }
+    let candidates = items(chunk, "candidates")
+    // A first chunk may hold usage and no output.
+    if candidates.is_empty() { return out }
+    out.push(.Output)
+    for candidate in candidates {
+        if field(candidate, "content") is .Some(content) {
+            for part in items(content, "parts") { d.part_deltas(part, mut out) }
+        }
+        if field(candidate, "groundingMetadata") is .Some(m) && grounding_of(m) is .Some(found) { d.search = .Some(found) }
+    }
+    out
+}
+
+fn thought_frames(thought: str) -> Vec<pipecat.llm.LlmDelta> {
+    [
+        .Frame(.LLMThoughtStart(pipecat.LLMThoughtStartFrame {})),
+        .Frame(.LLMThoughtText(pipecat.LLMThoughtTextFrame { text: thought.clone() })),
+        .Frame(.LLMThoughtEnd(pipecat.LLMThoughtEndFrame {})),
+    ]
+}
+
+/// Put a signature into the context, where a later request finds it.
+fn signature_frame(signature: str, bookmark: std.json.Value) -> pipecat.llm.LlmDelta {
+    let message = pipecat.context.specific_message(GOOGLE_LLM, thought_signature_message(signature, bookmark))
+    .Frame(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [move message] }))
+}
+
+priv fn GeminiDialect.part_deltas(mut d: GeminiDialect, part: std.json.Value, mut out: Vec<pipecat.llm.LlmDelta>) {
+    let words = text(part, "text")
+    let call = field(part, "functionCall")
+    let blob = field(part, "inlineData")
+    let data = if blob is .Some(b) { text(b, "data") } else { "" }
+    let call_id = ""
+    if !words.is_empty() {
+        if is_thought(part) {
+            out.append_move(thought_frames(words))
+        } else {
+            d.said.push(words)
+            out.push(.Text(words.clone()))
+        }
+    } else if call is .Some(c) {
+        call_id = text(c, "id")
+        if call_id.is_empty() {
+            d.unnamed_calls += 1
+            call_id = "gemini-${d.unnamed_calls}-${std.hash.fnv1a(std.bytes.of_str(part.encode()).view_of())}"
+        }
+        let arguments = if field(c, "args") is .Some(a) { a.to_owned() } else { empty_object() }
+        out.push(.Answer)
+        out.push(.Call(pipecat.FunctionCall { function_name: text(c, "name"), tool_call_id: call_id.clone(), arguments: move arguments }))
+    } else if !data.is_empty() && blob is .Some(b) {
+        let .Some(bytes) = decoded_base64(data) else { return out.push(broken("Incorrect padding")) }
+        let .Some((pixels, size)) = rgb_image(bytes) else { return out.push(broken("cannot identify image file")) }
+        let mime: Option<str> = if pipecat.context.str_field(b, "mimeType") is .Some(m) { .Some(m.to_owned()) } else { .None }
+        out.push(.Frame(.AssistantImageRaw(pipecat.AssistantImageRawFrame {
+            image: move pixels, size, format: .Some("RGB"), original_data: .Some(move bytes), original_mime_type: mime,
+        })))
+    }
+    let signature = text(part, "thoughtSignature")
+    if signature.is_empty() { return }
+    signature = canonical_base64(signature, .Standard) ?? signature
+    if call.is_some() {
+        out.push(signature_frame(signature, pipecat.context.object_value([("function_call", pipecat.context.str_value(call_id))])))
+    } else if !data.is_empty() && blob is .Some(b) {
+        let own = pipecat.context.object_value([
+            ("mime_type", b.get("mimeType") ?? .Null), ("data", pipecat.context.str_value(canonical_base64(data, .Standard) ?? data)),
+        ])
+        out.push(signature_frame(signature, pipecat.context.object_value([("inline_data", move own)])))
+    } else if part.get_view("text") is .Some(t) && !t.is_null() {
+        // The signature may come with the first piece of the text, or after the last in a part with none.
+        out.push(signature_frame(signature, pipecat.context.object_value([("text", pipecat.context.str_value(d.said))])))
+    }
+}
+
+/// The pixels of an encoded image as RGB, without its transparency.
+fn rgb_image(bytes: Vec<u8>) -> Option<(Vec<u8>, pipecat.ImageSize)> {
+    let picture = image.decode(bytes.view_of(), image.Caps.default()) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    let pixels = Vec.with_capacity_u8(picture.pixels.len() / 4 * 3)
+    for i in 0..picture.pixels.len() {
+        if i % 4 != 3 { pixels.push(picture.pixels[i]) }
+    }
+    .Some((move pixels, pipecat.ImageSize { width: picture.w.to_u64(), height: picture.h.to_u64() }))
+}

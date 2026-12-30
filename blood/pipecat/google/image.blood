@@ -1,0 +1,166 @@
+/// Image generation with Gemini's image models. Ports `services/google/image.py`, and what it uses of `ImageGenService`.
+namespace pipecat.google
+
+/// What to generate. The fields can be changed at any time, and count from the next prompt on.
+pub struct ImageSettings {
+    pub model: str = IMAGE_DEFAULT_MODEL,
+    /// Images for each prompt, one after the other.
+    pub number_of_images: u64 = 1,
+    /// As "16:9". `.None` leaves it to the model.
+    pub aspect_ratio: Option<str> = .Some("1:1"),
+    /// "1K", "2K", "4K" or "8K". `.None` leaves it to the model.
+    pub image_size: Option<str> = .None,
+}
+
+/// A prompt being worked on.
+priv struct Generation { exchange: pipecat.llm.Exchange, request: pipecat.HttpRequest, left: u64, processing_from: u64, ttfb_from: Option<u64> }
+
+/// Makes images of every `TextFrame`: `GoogleImageGenService`. It pushes the text on, and after it the images as
+/// `URLImageRawFrame`s without a URL. Later frames wait until they are done.
+pub struct GoogleImageGenService {
+    pub settings: ImageSettings = ImageSettings {},
+    pub client: GoogleClient,
+    priv name: str,
+    priv metrics_enabled: bool = false,
+    priv generation: Option<Generation> = .None,
+}
+
+pub fn GoogleImageGenService.new(name: str, move client: GoogleClient, move settings: ImageSettings) -> GoogleImageGenService {
+    GoogleImageGenService { name: name.clone(), client: move client, settings: move settings }
+}
+
+/// Every image is a request of its own.
+priv fn GoogleImageGenService.request(s: GoogleImageGenService, prompt: str) -> pipecat.HttpRequest {
+    let config = std.json.object()
+    if s.settings.aspect_ratio is .Some(r) { config.push("aspectRatio", pipecat.context.str_value(r)) }
+    if s.settings.image_size is .Some(size) { config.push("imageSize", pipecat.context.str_value(size)) }
+    let generation = pipecat.context.object_value([
+        ("responseModalities", pipecat.context.list_value([pipecat.context.str_value("IMAGE")])), ("imageConfig", config.finish()),
+    ])
+    let body = pipecat.context.object_value([
+        ("contents", pipecat.context.list_value([Content { role: "user", parts: [text_part(prompt)] }.to_json()])), ("generationConfig", move generation),
+    ])
+    s.client.post(s.client.model_url(s.settings.model, "generateContent"), "*/*", body)
+}
+
+priv fn image_policy() -> pipecat.llm.ClientPolicy {
+    pipecat.llm.ClientPolicy { max_retries: 1, first_retry_delay_secs: 1.0, retries_statuses: false, only_200: true, read_timeout_secs: .None }
+}
+
+priv fn GoogleImageGenService.metric(s: GoogleImageGenService, move value: pipecat.MetricsValue, mut ctx: pipecat.Ctx) {
+    let data = pipecat.MetricsData { processor: s.name.clone(), model: .Some(s.settings.model.clone()), value: move value }
+    ctx.down(.Metrics(pipecat.MetricsFrame { data: [move data] }))
+}
+
+priv fn seconds(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1_000_000_000.0 }
+
+priv fn GoogleImageGenService.start(mut s: GoogleImageGenService, prompt: str, mut ctx: pipecat.Ctx) {
+    let now = ctx.now()
+    if s.settings.model.is_empty() { ctx.push_error("Google image generation model must be specified", .Unknown) }
+    if s.settings.model.is_empty() || s.settings.number_of_images == 0 {
+        if s.metrics_enabled { s.metric(.Processing(0.0), mut ctx) }
+        return
+    }
+    let request = s.request(prompt)
+    let exchange = pipecat.llm.start_exchange(request.clone(), .None, true, image_policy(), mut ctx)
+    s.generation = .Some(Generation {
+        exchange: move exchange, request: move request, left: s.settings.number_of_images - 1, processing_from: now, ttfb_from: .Some(now),
+    })
+    ctx.hold_frames()
+}
+
+/// The prompt is dealt with.
+priv fn GoogleImageGenService.finish(s: GoogleImageGenService, move g: Generation, mut ctx: pipecat.Ctx) {
+    if s.metrics_enabled { s.metric(.Processing(seconds(g.processing_from, ctx.now())), mut ctx) }
+    ctx.release_frames()
+}
+
+priv fn GoogleImageGenService.stop(mut s: GoogleImageGenService, mut ctx: pipecat.Ctx) {
+    let .Some(g) = s.generation.take() else { return }
+    g.exchange.close(mut ctx)
+    ctx.release_frames()
+}
+
+/// The first image in any candidate of a response.
+priv fn image_data(body: std.json.Value) -> Option<Vec<u8>> {
+    for c in items(body, "candidates") {
+        let .Some(content) = field(c, "content") else { continue }
+        for p in items(content, "parts") {
+            if field(p, "inlineData") is .Some(blob) && !text(blob, "data").is_empty() { return decoded_base64(text(blob, "data")) }
+        }
+    }
+    .None
+}
+
+priv fn GoogleImageGenService.progress(mut s: GoogleImageGenService, move g: Generation, move p: pipecat.llm.Progress, mut ctx: pipecat.Ctx) {
+    match move p {
+        .Nothing | .Data { .. } => { s.generation = .Some(move g) },
+        .Failed { failure } => {
+            ctx.push_error("Image generation error: ${api_error_text(failure)}", .Unknown)
+            s.finish(move g, mut ctx)
+        },
+        .Finished => {
+            if g.ttfb_from is .Some(from) && s.metrics_enabled { s.metric(.Ttfb(seconds(from, ctx.now())), mut ctx) }
+            g.ttfb_from = .None
+            let source = std.text.from_utf8_lossy(g.exchange.body)
+            let body = std.json.Value.parse(source) catch {
+                std.json.Bad {..} => {
+                    ctx.push_error("Image generation error: Failed to parse response as JSON. Raw response: $source", .Unknown)
+                    return s.finish(move g, mut ctx)
+                },
+            }
+            let .Some(bytes) = image_data(body) else {
+                ctx.push_error("Image generation failed: no image returned", .Unknown)
+                return s.finish(move g, mut ctx)
+            }
+            let .Some((pixels, size)) = rgb_image(bytes) else {
+                ctx.push_error("Image generation error: cannot identify image file", .Unknown)
+                return s.finish(move g, mut ctx)
+            }
+            ctx.down(.URLImageRaw(pipecat.URLImageRawFrame { image: move pixels, size, format: .Some("RGB") }))
+            if g.left == 0 { return s.finish(move g, mut ctx) }
+            g.left -= 1
+            g.exchange = pipecat.llm.start_exchange(g.request.clone(), .None, true, image_policy(), mut ctx)
+            s.generation = .Some(move g)
+        },
+    }
+}
+
+impl pipecat.Processor for GoogleImageGenService {
+    fn name(s: GoogleImageGenService) -> str { s.name.clone() }
+
+    fn process(mut s: GoogleImageGenService, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let prompt: Option<str> = .None
+        match frame.kind {
+            .Start(f) => { s.metrics_enabled = f.enable_metrics },
+            .Text(f) => { prompt = .Some(f.text.clone()) },
+            .Interruption(_) | .Cancel(_) => s.stop(mut ctx),
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+        if prompt is .Some(p) { s.start(p, mut ctx) }
+    }
+
+    fn on_io(mut s: GoogleImageGenService, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let op: u64 = match event {
+            .HttpHead { op, .. } => op,
+            .HttpChunk { op, .. } => op,
+            .HttpDone { op } => op,
+            .Failed { op, .. } => op,
+            _ => 0,
+        }
+        if s.generation is .Some(g) && g.exchange.op == op && op != 0 {
+            let .Some(g) = s.generation.take() else { return }
+            let p = g.exchange.on_event(move event, mut ctx)
+            s.progress(move g, move p, mut ctx)
+        }
+    }
+
+    fn on_timer(mut s: GoogleImageGenService, mut ctx: pipecat.Ctx) {
+        let .Some(g) = s.generation.take() else { return }
+        let p = g.exchange.on_timer(mut ctx)
+        s.progress(move g, move p, mut ctx)
+    }
+
+    fn deadline(s: GoogleImageGenService) -> Option<u64> { if s.generation is .Some(g) { g.exchange.deadline() } else { .None } }
+}
