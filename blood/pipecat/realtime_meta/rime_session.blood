@@ -1,0 +1,551 @@
+/// One Prism conversation: the connection, the requests that wait for their answers, and the replies there have been.
+/// Ports `realtime/_session.py` of the SDK.
+///
+/// Prism answers every request, and the conversation can't go on without knowing what became of one. So an answer that
+/// does not come, or that makes no sense, ends the session.
+namespace pipecat.realtime_meta
+
+/// The most replies kept once they are over, and the most that are not over.
+const RETAINED: u64 = 128
+/// The most events that wait while the session opens.
+const EARLY_EVENTS: u64 = 256
+
+/// A message of a reply.
+struct PrismSpoken {
+    item_id: str,
+    /// Names the message in the pipeline.
+    context_id: str,
+    /// The length of its text so far.
+    chars: u64 = 0,
+    audio_ms: f64 = 0.0,
+    /// When it began to play, in seconds.
+    started_at: Option<f64> = .None,
+    closed: bool = false,
+}
+
+/// A reply, from its start until nothing refers to it. Ports `_Response` of the SDK and `Response` of the service.
+struct PrismResponse {
+    id: str,
+    input_ids: Vec<str> = [],
+    /// Prism said it is over.
+    ended: bool = false,
+    /// The calls it made, with their results once Prism has them.
+    calls: Vec<(str, Option<str>)> = [],
+    /// How many messages it had.
+    messages: u64 = 0,
+    drain_token: Option<str> = .None,
+    /// Prism was asked for the reply to its calls.
+    asked_on: bool = false,
+    /// The service keeps it for its calls or for what it still has to do about it.
+    held: bool = true,
+    /// It awaits a receipt.
+    unsettled: bool = false,
+
+    outputs: Vec<PrismSpoken> = [],
+    /// The calls the pipeline still runs.
+    open_calls: Vec<str> = [],
+    stopped: bool = false,
+    audible: bool = true,
+    /// A reply to its calls was requested, and has not started if `continuing`.
+    continued: bool = false,
+    continuing: bool = false,
+    tools_disabled: bool = false,
+    operations: u64 = 0,
+}
+
+/// Whether it must be kept.
+priv fn PrismResponse.is_protected(r: PrismResponse) -> bool { !r.ended || r.held || r.unsettled || r.calls.any({ c => c.1.is_none() }) }
+
+@derive(Copy, Eq) enum PrismAsk { Update, Item, Result, Delete, Truncate, Create, Cancel }
+
+priv fn PrismAsk.wire(a: PrismAsk) -> str {
+    match a {
+        .Update => "session.update",
+        .Item | .Result => "conversation.item.create",
+        .Delete => "conversation.item.delete",
+        .Truncate => "conversation.item.truncate",
+        .Create => "response.create",
+        .Cancel => "response.cancel",
+    }
+}
+
+/// A request Prism has yet to answer.
+priv struct Asked {
+    number: u64,
+    event_id: str,
+    what: PrismAsk,
+    /// The item, call or reply it is about, or the reply it continues.
+    target: str,
+    /// The id the new item has to have, if it is one for the history.
+    item: Option<str>,
+    /// The result it gives.
+    output: str,
+    /// The setting it changes.
+    interrupts: Option<bool>,
+    deadline: u64,
+    epoch: u64,
+}
+
+priv enum Answer { Done { id: str }, Refused { problem: RimeProblem } }
+
+/// Whether each reply can be interrupted, by the revision of the settings it started with.
+/// Ports `InterruptionPolicies`.
+priv struct InterruptionPolicies {
+    /// A revision and what holds from it on, `.None` if that can't be told.
+    changes: Vec<(u64, Option<bool>)> = [],
+    current: bool = true,
+    last_revision: Option<u64> = .None,
+}
+
+priv fn InterruptionPolicies.record(mut p: InterruptionPolicies, revision: Option<u64>, interrupt: bool) {
+    let unknown = !p.changes.is_empty() && p.changes[p.changes.len() - 1].1.is_none()
+    if p.changes.is_empty() { p.changes.push((revision ?? 0, .Some(interrupt))) }
+    else if revision is .Some(r) { if unknown || interrupt != p.current { p.changes.push((r, .Some(interrupt))) } }
+    else if interrupt != p.current && !unknown { p.changes.push((if p.last_revision is .Some(l) { l + 1 } else { 0 }, .None)) }
+    if p.changes.len() > RETAINED { p.changes.drop_front(1) }
+    if revision.is_some() { p.last_revision = revision }
+    p.current = interrupt
+}
+
+/// Fails if a reply comes with settings that can't be told.
+priv fn InterruptionPolicies.check(p: InterruptionPolicies, revision: Option<u64>) fails { RimeProblem } {
+    let .Some(r) = revision else { return }
+    if p.changes.is_empty() { return }
+    let i = p.changes.len()
+    while i > 0 {
+        i -= 1
+        if p.changes[i].0 > r { continue }
+        if p.changes[i].1.is_none() { fail broken("Reply interruption policy revision is unknown") }
+        return
+    }
+    fail broken("Reply settings revision is no longer retained")
+}
+
+enum PrismPhase {
+    Down,
+    /// Until this time.
+    Dialing { until: u64 },
+    /// Connected, and Prism has yet to say hello.
+    Greeting { until: u64 },
+    /// Prism has yet to take the settings.
+    Configuring { request: u64 },
+    Open,
+    Over,
+}
+
+struct PrismSession {
+    timeouts: RimeTimeouts = RimeTimeouts {},
+    phase: PrismPhase = .Down,
+    /// What Prism has yet to be told as the session starts.
+    opening: std.json.Value = .Null,
+    info: PrismSessionInfo = PrismSessionInfo {},
+    /// Events the service has yet to look at.
+    events: std.VecDeque<PrismEvent> = std.VecDeque.new<PrismEvent>(),
+    /// Why it is over.
+    failure: Option<RimeProblem> = .None,
+    responses: Vec<PrismResponse> = [],
+    /// The latest reply, unless the user spoke since.
+    latest: Option<str> = .None,
+    /// Prism can take a turn that isn't speech.
+    ready: bool = false,
+    priv op: u64 = 0,
+    priv greeted: bool = false,
+    /// Counts what changes `ready`.
+    priv epoch: u64 = 0,
+    priv asked: Vec<Asked> = [],
+    priv answers: Vec<(u64, Answer)> = [],
+    /// Replies forgotten not long ago.
+    priv completed: Vec<str> = [],
+    priv policies: InterruptionPolicies = InterruptionPolicies {},
+}
+
+fn PrismSession.new(timeouts: RimeTimeouts) -> PrismSession { PrismSession { timeouts } }
+
+fn PrismSession.is_open(s: PrismSession) -> bool { s.phase is .Open }
+fn PrismSession.owns(s: PrismSession, op: u64) -> bool { s.op != 0 && s.op == op }
+
+fn PrismSession.dial(mut s: PrismSession, url: str, move headers: Vec<pipecat.Header>, move opening: std.json.Value, mut ctx: pipecat.Ctx) {
+    s = PrismSession { timeouts: s.timeouts, opening: move opening, op: ctx.next_id(), phase: .Dialing { until: ctx.now() + pipecat.stt.nanos(s.timeouts.connect_secs) } }
+    ctx.start_io(.WsConnect { op: s.op, url: url.clone(), headers: move headers, protocol: .None })
+}
+
+fn PrismSession.connected(mut s: PrismSession, mut ctx: pipecat.Ctx) { s.phase = .Greeting { until: ctx.now() + pipecat.stt.nanos(s.timeouts.connect_secs) } }
+
+/// The connection is gone by itself.
+fn PrismSession.lost(mut s: PrismSession, problem: RimeProblem, mut ctx: pipecat.Ctx) {
+    s.op = 0
+    s.end(problem, mut ctx)
+}
+
+/// End the session, unless it is over. Ports `_fail`.
+fn PrismSession.end(mut s: PrismSession, problem: RimeProblem, mut ctx: pipecat.Ctx) {
+    if s.phase is .Over { return }
+    s.failure = .Some(problem.clone())
+    s.close(mut ctx)
+}
+
+fn PrismSession.close(mut s: PrismSession, mut ctx: pipecat.Ctx) {
+    if s.op != 0 { ctx.start_io(if s.phase is .Dialing { .. } { pipecat.IoCommand.Abort { op: s.op } } else { .Close { op: s.op } }) }
+    s.op = 0
+    s.phase = .Over
+    s.events.clear()
+    s.asked = []
+    s.answers = []
+}
+
+/// The time of the next thing to do if nothing comes.
+fn PrismSession.deadline(s: PrismSession) -> Option<u64> {
+    let out: Option<u64> = match s.phase {
+        .Dialing { until } | .Greeting { until } => .Some(until),
+        _ => .None,
+    }
+    for a in s.asked { out = pipecat.earlier(out, .Some(a.deadline)) }
+    out
+}
+
+/// End the session if an answer is overdue.
+fn PrismSession.expire(mut s: PrismSession, mut ctx: pipecat.Ctx) {
+    let now = ctx.now()
+    if s.phase is .Dialing { until } && until <= now { return s.end(broken("Realtime connection timed out"), mut ctx) }
+    if s.phase is .Greeting { until } && until <= now { return s.end(broken("No session.created event arrived"), mut ctx) }
+    for a in s.asked {
+        if a.deadline <= now {
+            let what = a.what.wire()
+            return s.end(broken("$what: no acknowledgment; outcome unknown"), mut ctx)
+        }
+    }
+}
+
+// Requests
+
+fn PrismSession.send(mut s: PrismSession, kind: str, move fields: Vec<(str, std.json.Value)>, mut ctx: pipecat.Ctx) {
+    if s.op == 0 { return }
+    let all: Vec<(str, std.json.Value)> = [("type", text_value(kind))]
+    all.append_move(move fields)
+    ctx.start_io(.WsSendText { op: s.op, text: pipecat.context.json_dumps(obj(move all), true) })
+}
+
+/// Send a request, and return the number `finished` takes. Ports `_run_request`.
+priv fn PrismSession.request(mut s: PrismSession, move a: Asked, move fields: Vec<(str, std.json.Value)>, mut ctx: pipecat.Ctx) -> u64 {
+    a.number = ctx.next_id()
+    a.event_id = "evt_${hex_id(mut ctx)}"
+    a.deadline = ctx.now() + pipecat.stt.nanos(s.timeouts.request_secs)
+    a.epoch = s.epoch
+    let all: Vec<(str, std.json.Value)> = [("event_id", text_value(a.event_id))]
+    all.append_move(move fields)
+    let kind = a.what.wire()
+    let number = a.number
+    s.asked.push(move a)
+    s.send(kind, move all, mut ctx)
+    number
+}
+
+priv fn asking(what: PrismAsk, target: str) -> Asked { Asked { number: 0, event_id: "", what, target: target.clone(), item: .None, output: "", interrupts: .None, deadline: 0, epoch: 0 } }
+
+fn PrismSession.update(mut s: PrismSession, settings: std.json.Value, mut ctx: pipecat.Ctx) -> u64 {
+    let a = asking(.Update, "")
+    a.interrupts = field(field(settings, "turn_detection"), "interrupt_response").as_bool()
+    s.request(move a, [("session", settings.clone())], mut ctx)
+}
+
+/// Add an item to the history: at the end, or after another one, `root` being the start.
+fn PrismSession.create_item(mut s: PrismSession, item: PrismItem, after: Option<str>, mut ctx: pipecat.Ctx) -> u64 fails { RimeProblem } {
+    if item.problem() is .Some(p) { fail p }
+    let fields: Vec<(str, std.json.Value)> = [("item", item.value.clone())]
+    if after is .Some(id) { fields.push(("previous_item_id", text_value(id))) }
+    let a = if item.result_of is .Some(call) { asking(.Result, call) } else { asking(.Item, "") }
+    a.item = .Some(item.id.clone() ?? "")
+    a.output = text_at(item.value, "output")
+    s.request(move a, move fields, mut ctx)
+}
+
+fn PrismSession.delete_item(mut s: PrismSession, id: str, mut ctx: pipecat.Ctx) -> u64 { s.request(asking(.Delete, id), [("item_id", text_value(id))], mut ctx) }
+
+/// Give a call's result. `.None` if Prism has it already.
+fn PrismSession.submit_result(mut s: PrismSession, response: str, call: str, output: str, mut ctx: pipecat.Ctx) -> Option<u64> fails { RimeProblem } {
+    if s.recorded(response, call)? is .Some(known) {
+        if known != output { fail input_problem("A recorded tool result cannot change") }
+        return .None
+    }
+    let a = asking(.Result, call)
+    a.output = output.clone()
+    .Some(s.request(move a, [("item", result_item(call, output).value)], mut ctx))
+}
+
+/// Ask for a reply that isn't one to the calls of another.
+fn PrismSession.create(mut s: PrismSession, response: std.json.Value, mut ctx: pipecat.Ctx) -> u64 {
+    let number = s.request(asking(.Create, ""), [("response", response.clone())], mut ctx)
+    s.ready = false
+    number
+}
+
+/// Ask for the reply to all the calls of `parent`.
+fn PrismSession.continue_reply(mut s: PrismSession, parent: str, mut ctx: pipecat.Ctx) -> u64 {
+    if s.find(parent) is .Some(i) { s.responses[i].asked_on = true }
+    let metadata = obj([("prism_cause", .Str("tool_continuation")), ("prism_parent_response_id", text_value(parent))])
+    s.request(asking(.Create, parent), [("response", obj([("metadata", move metadata)]))], mut ctx)
+}
+
+fn PrismSession.cancel(mut s: PrismSession, response: str, mut ctx: pipecat.Ctx) -> u64 { s.request(asking(.Cancel, response), [("response_id", text_value(response))], mut ctx) }
+
+fn PrismSession.truncate(mut s: PrismSession, item: str, audio_end_ms: u64, mut ctx: pipecat.Ctx) -> u64 {
+    s.request(asking(.Truncate, item), [("item_id", text_value(item)), ("content_index", std.json.Value.from_u64(0)), ("audio_end_ms", std.json.Value.from_u64(audio_end_ms))], mut ctx)
+}
+
+/// Whether a request like this is on its way.
+fn PrismSession.awaits(s: PrismSession, what: PrismAsk, target: Option<str>) -> bool { s.asked.any({ a => a.what == what && (target.is_none() || target == .Some(a.target.clone())) }) }
+
+/// What came of a request: `.None` while Prism has not answered, or the id of the item or reply it made.
+fn PrismSession.finished(mut s: PrismSession, number: u64) -> Option<str> fails { RimeProblem } {
+    for i in 0..s.answers.len() {
+        if s.answers[i].0 != number { continue }
+        let .Ok((_, answer)) = try s.answers.remove(i) else { return .None }
+        match move answer {
+            .Done { id } => return .Some(id),
+            .Refused { problem } => fail problem,
+        }
+    }
+    .None
+}
+
+priv fn PrismSession.asked_as(s: PrismSession, event_id: Option<str>) -> Option<u64> {
+    let .Some(id) = event_id else { return .None }
+    for i in 0..s.asked.len() { if s.asked[i].event_id == id { return .Some(i) } }
+    .None
+}
+
+priv fn PrismSession.settle(mut s: PrismSession, i: u64, id: str) {
+    let .Ok(a) = try s.asked.remove(i) else { return }
+    s.answers.push((a.number, .Done { id: id.clone() }))
+}
+
+/// Prism refused a request. Some refusals of a reply leave things as they were before it was asked for.
+priv fn PrismSession.reject(mut s: PrismSession, i: u64, problem: RimeProblem) {
+    let .Ok(a) = try s.asked.remove(i) else { return }
+    if a.what == .Create {
+        if a.target.is_empty() {
+            if problem.refuses(["invalid_typed_input", "invalid_instruction"]) && a.epoch == s.epoch { s.ready = true }
+        } else if problem.refuses(["tool_continuation_not_ready"]) && s.find(a.target) is .Some(r) { s.responses[r].asked_on = false }
+    }
+    s.answers.push((a.number, .Refused { problem: problem.clone() }))
+}
+
+// Replies
+
+fn PrismSession.find(s: PrismSession, id: str) -> Option<u64> {
+    for i in 0..s.responses.len() { if s.responses[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The result Prism has for a call.
+fn PrismSession.recorded(s: PrismSession, response: str, call: str) -> Option<str> fails { RimeProblem } {
+    let .Some(i) = s.find(response) else { fail input_problem("Unknown or expired response reference") }
+    for c in s.responses[i].calls { if c.0 == call { return c.1.clone() } }
+    fail input_problem("Unknown tool call reference")
+}
+
+/// Forget replies nothing refers to, but for the latest.
+priv fn PrismSession.prune(mut s: PrismSession) {
+    let ordinary: u64 = 0
+    for r in s.responses { if !r.is_protected() { ordinary += 1 } }
+    let i: u64 = 0
+    while ordinary >= RETAINED && i < s.responses.len() {
+        if s.responses[i].is_protected() {
+            i += 1
+            continue
+        }
+        let .Ok(r) = try s.responses.remove(i) else { return }
+        s.completed.push(r.id)
+        if s.completed.len() > RETAINED { s.completed.drop_front(1) }
+        ordinary -= 1
+    }
+}
+
+// Events
+
+/// Take a message. What the service has to know of it goes to `events`, and the end of the session to `failure`.
+fn PrismSession.receive(mut s: PrismSession, text: str, mut ctx: pipecat.Ctx) {
+    if s.op == 0 || s.phase is .Over { return }
+    match try read_prism_event(text, s.greeted) {
+        .Ok(.Some(event)) => match try s.dispatch(move event, mut ctx) {
+            .Ok(_) => {},
+            .Err(p) => s.end(p, mut ctx),
+        },
+        .Ok(.None) => {},
+        .Err(e) => s.end(broken(e.message), mut ctx),
+    }
+}
+
+/// The kind of answer an event is, for those that name the request they answer.
+priv fn acknowledgment(p: PrismPayload) -> str {
+    match p {
+        .SessionUpdated { .. } => "session.updated",
+        .ItemCreated { .. } => "item.created",
+        .ToolResultCreated { .. } => "tool.result.created",
+        .HistoryListed => "history.listed",
+        .ItemDeleted { .. } => "item.deleted",
+        .ResponseStarted { .. } => "response.started",
+        _ => "",
+    }
+}
+
+/// End the session if an event answers a request with something else than was asked for.
+priv fn PrismSession.check_answer(s: PrismSession, a: Asked, p: PrismPayload) fails { RimeProblem } {
+    let kind = acknowledgment(p)
+    if kind.is_empty() { return }
+    let fits = match a.what {
+        .Update => "session.updated",
+        .Item => "item.created",
+        .Result => "tool.result.created",
+        .Delete => "item.deleted",
+        .Create => "response.started",
+        .Truncate | .Cancel => "",
+    }
+    if kind != fits { fail broken("Unexpected $kind acknowledgment for ${a.what.wire()}") }
+    if a.item is .Some(wanted) {
+        let made = match p {
+            .ItemCreated { item_id } => item_id.clone(),
+            .ToolResultCreated { item_id, .. } => item_id.clone() ?? "",
+            _ => "",
+        }
+        if made.is_empty() || (!wanted.is_empty() && made != wanted) { fail broken("History acknowledgment names an invalid item") }
+    }
+    if p is .ToolResultCreated { call_id, .. } && call_id != a.target { fail broken("Tool result acknowledgment names another call") }
+}
+
+/// Ports `_dispatch`.
+priv fn PrismSession.dispatch(mut s: PrismSession, move event: PrismEvent, mut ctx: pipecat.Ctx) fails { RimeProblem } {
+    let answered = s.asked_as(event.request_id)
+    if answered is .Some(i) { s.check_answer(s.asked[i], event.payload)? }
+    match event.payload {
+        .ReviewRequested => fail broken("Speech review arrived without a configured callback"),
+        .SessionIdle { secs } => fail broken("Realtime session idle for ${short_number(secs)} seconds"),
+        .SessionCreated { session } => {
+            if std.mem.replace(mut s.greeted, true) { return }
+            s.info = session.clone()
+            let opening = std.mem.replace(mut s.opening, .Null)
+            s.phase = .Configuring { request: s.update(opening, mut ctx) }
+            return
+        },
+        .SessionUpdated { session } => {
+            let .Some(i) = answered else { return }
+            s.on_updated(session, s.asked[i].interrupts)
+            return s.settle(i, "")
+        },
+        .ItemDeleted { item_id } => {
+            let .Some(i) = answered else { return }
+            if s.asked[i].target != item_id { fail broken("Deletion acknowledgment names another item") }
+            return s.settle(i, item_id)
+        },
+        .HistoryListed | .AudioCleared => return,
+        .ToolResultCreated { call_id, item_id } => {
+            let .Some(i) = answered else { return }
+            let output = s.asked[i].output.clone()
+            for r in mut s.responses { for c in mut r.calls { if c.0 == call_id && c.1.is_none() { c.1 = .Some(output.clone()) } } }
+            return s.settle(i, item_id.clone() ?? "")
+        },
+        .ItemCreated { item_id } => {
+            if answered is .Some(i) { s.settle(i, item_id) }
+            return
+        },
+        .ItemTruncated { item_id, content_index } => {
+            let k: u64 = 0
+            while k < s.asked.len() {
+                if s.asked[k].what == .Truncate && s.asked[k].target == item_id && content_index == 0 { s.settle(k, "") } else { k += 1 }
+            }
+        },
+        .InputReady => {
+            s.epoch += 1
+            s.ready = true
+        },
+        .SpeechStarted { .. } => {
+            s.epoch += 1
+            s.ready = false
+            s.latest = .None
+        },
+        .ResponseStarted { response } => {
+            s.on_started(response)?
+            if answered is .Some(i) { s.settle(i, response.id) }
+        },
+        .ResponseEnded { response_id, drain_token, .. } => {
+            let .Some(i) = s.find(response_id) else {
+                if s.completed.contains(response_id) { return }
+                fail broken("Event refers to an unknown response")
+            }
+            if s.responses[i].ended { return }
+            s.responses[i].ended = true
+            s.responses[i].drain_token = drain_token.clone()
+            let k: u64 = 0
+            while k < s.asked.len() { if s.asked[k].what == .Cancel && s.asked[k].target == response_id { s.settle(k, "") } else { k += 1 } }
+        },
+        .ToolCall { response_id, call_id, .. } => if !s.on_call(response_id, call_id)? { return },
+        .MessageStarted { output } => {
+            let .Some(i) = s.find(output.response_id) else { fail broken(LOST) }
+            if s.responses[i].messages >= RETAINED { fail broken("Too many messages in one response") }
+            s.responses[i].messages += 1
+        },
+        .TextDelta { output, .. } | .TextDone { output, .. } | .AudioDelta { output, .. } | .AudioDone { output } => {
+            if s.find(output.response_id).is_none() { fail broken("Event refers to an unknown response") }
+        },
+        .Fault { fault } => {
+            let problem = refused(fault)
+            if is_not_ready(fault.code) { s.ready = false }
+            if answered is .Some(i) { s.reject(i, problem) }
+            if fault.scope == "session" { fail problem }
+        },
+        _ => {},
+    }
+    // Before the session has an id, no event can say where it is from.
+    if !s.greeted { fail broken(LOST) }
+    if s.events.len() >= EARLY_EVENTS { fail broken("Realtime event consumer is too slow") }
+    s.events.push_back(move event)
+}
+
+/// A number of at least 1 with six digits, as Python's `:g` writes it.
+priv fn short_number(x: f64) -> str {
+    let scale: f64 = 100000.0
+    let size: f64 = x
+    while size >= 10.0 && scale > 1.0 {
+        size /= 10.0
+        scale /= 10.0
+    }
+    let near = (x * scale).round() / scale
+    if near.floor() == near { "${near.to_u64()}" } else { "$near" }
+}
+
+const LOST: str = "Invalid event or lost realtime connection"
+
+fn is_not_ready(code: str) -> bool { code == "typed_turn_busy" || code == "instructions_busy" || code == "proactive_unavailable" }
+
+/// Prism took settings. What it doesn't repeat stays as it was.
+priv fn PrismSession.on_updated(mut s: PrismSession, session: PrismSessionInfo, asked: Option<bool>) {
+    let before = std.mem.replace(mut s.info, session.clone())
+    s.info.session_id = before.session_id
+    if s.info.version.is_none() { s.info.version = before.version }
+    let interrupts = session.interrupt_on_speech ?? (asked ?? (if s.phase is .Open { before.interrupt_on_speech ?? true } else { true }))
+    s.info.interrupt_on_speech = .Some(interrupts)
+    s.policies.record(session.settings_revision, interrupts)
+}
+
+priv fn PrismSession.on_started(mut s: PrismSession, r: PrismResponseStart) fails { RimeProblem } {
+    if s.find(r.id).is_some() || s.completed.contains(r.id) { fail broken("Duplicate response.created") }
+    let protected: u64 = 0
+    for known in s.responses { if known.is_protected() { protected += 1 } }
+    if protected >= RETAINED { fail broken("Too many protected realtime responses") }
+    s.policies.check(r.settings_revision)?
+    s.prune()
+    s.responses.push(PrismResponse { id: r.id.clone(), input_ids: r.input_item_ids.clone() })
+    s.latest = .Some(r.id.clone())
+    s.epoch += 1
+    s.ready = false
+}
+
+/// Note a function call. False for one that came before.
+priv fn PrismSession.on_call(mut s: PrismSession, response: str, call: str) -> bool fails { RimeProblem } {
+    let .Some(i) = s.find(response) else { fail broken(LOST) }
+    if s.responses[i].calls.any({ c => c.0 == call }) { return false }
+    if s.responses.any({ r => r.calls.any({ c => c.0 == call }) }) { fail broken("Tool call ID reused by another response") }
+    if s.responses[i].calls.len() >= RETAINED { fail broken("Too many tool calls in one response") }
+    s.responses[i].calls.push((call.clone(), .None))
+    true
+}
