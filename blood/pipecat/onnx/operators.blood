@@ -1,0 +1,607 @@
+/// The operators that compute.
+namespace pipecat.onnx
+
+/// A matrix to multiply by from the right, ready for the kernels.
+priv enum Weight { Ints { panels: IntPanels, scales: Vec<f32> }, Floats(FloatPanels) }
+
+/// The numbers of `t`, a matrix that lies in memory as `depth` rows, or as columns if `across`.
+priv fn weight_of(t: Tensor, depth: u64, cols: u64, across: bool) -> Weight { weight_part(t, 0, depth, cols, across) }
+
+/// The same of a matrix that begins at number `from`.
+priv fn weight_part(t: Tensor, from: u64, depth: u64, cols: u64, across: bool) -> Weight {
+    if t.steps is .Some(s) && depth <= MAX_DEPTH_I16 {
+        let single = s.scales.len() == 1
+        // With scales for each column, a sum of products still has a single scale.
+        let by_column = s.scales.len() == cols && s.axis == (if across { 0u64 } else { t.dims.len() - 1 })
+        if single || by_column {
+            let scales = if single { Vec.filled<f32>(cols, s.scales[0]) } else { s.scales.clone() }
+            let zeros = if single { Vec.filled<i32>(cols, s.zeros[0]) } else { s.zeros.clone() }
+            if t.data is .I8(v) {
+                let x = v.view_of()
+                return .Ints { panels: int_panels(depth, cols, { row, col => x[from + (if across { col * depth + row } else { row * cols + col })].to_i32() - zeros[col] }), scales }
+            }
+            if t.data is .U8(v) {
+                let x = v.view_of()
+                return .Ints { panels: int_panels(depth, cols, { row, col => x[from + (if across { col * depth + row } else { row * cols + col })].to_i32() - zeros[col] }), scales }
+            }
+        }
+    }
+    let x = t.values()
+    .Floats(float_panels(depth, cols, { row, col => x[from + (if across { col * depth + row } else { row * cols + col })] }))
+}
+
+priv fn weight_depth(w: Weight) -> u64 {
+    match w {
+        .Ints { panels, .. } => panels.depth,
+        .Floats(p) => p.depth,
+    }
+}
+
+priv fn weight_cols(w: Weight) -> u64 {
+    match w {
+        .Ints { panels, .. } => panels.cols,
+        .Floats(p) => p.cols,
+    }
+}
+
+/// The floats that integer panels stand for, for the case that the left side has none.
+priv fn as_float_panels(p: IntPanels, scales: Vec<f32>) -> FloatPanels {
+    let stride = round_up(p.depth, 2)
+    float_panels(p.depth, p.cols, { row, col => p.data[col / PANEL * PANEL * stride + col % PANEL * 2 + row / 2 * PANEL * 2 + row % 2].to_f32() * scales[col] })
+}
+
+/// `rows` rows of a tensor's numbers from `from` on, times `w`. Integers remain integers, with a scale for each column.
+priv enum Product { Sums { sums: Vec<i32>, scales: Vec<f32> }, Floats(Vec<f32>) }
+
+/// Bytes with a single scale, or floats.
+priv enum Left { Bytes { data: Vec<u8>, scale: f32, zero: i32 }, Floats(Vec<f32>) }
+
+priv fn left_of(t: Tensor) -> Left {
+    if t.steps is .Some(s) && s.scales.len() == 1 && t.data is .U8(v) { return .Bytes { data: v.clone(), scale: s.scales[0], zero: s.zeros[0] } }
+    .Floats(t.values())
+}
+
+priv fn times(left: Left, from: u64, rows: u64, w: Weight) -> Product {
+    let depth = weight_depth(w)
+    let at = from
+    let to = from + rows * depth
+    if left is .Bytes { data, scale, zero } && w is .Ints { panels, scales } {
+        let sums = Vec.filled<i32>(rows * panels.cols, 0)
+        multiply_int(data.view_of()[from..to], zero, panels, mut sums)
+        return .Sums { sums: move sums, scales: scales.map { s => scale * s } }
+    }
+    let out = Vec.filled<f32>(rows * weight_cols(w), 0.0)
+    let made: Vec<f32> = []
+    if left is .Bytes { data, scale, zero } {
+        for q in data.view_of()[from..to] { made.push((q.to_i32() - zero).to_f32() * scale) }
+        at = 0
+        to = made.len()
+    }
+    let x: [f32] = if left is .Floats(v) { v.view_of() } else { made.view_of() }
+    match w {
+        .Ints { panels, scales } => multiply_float(x[at..to], as_float_panels(panels, scales), mut out),
+        .Floats(p) => multiply_float(x[at..to], p, mut out),
+    }
+    .Floats(move out)
+}
+
+/// `MatMul`. A right side that is a constant comes as `ready`.
+priv fn matmul(a: Tensor, b: Option<view Tensor>, ready: Option<view Weight>) -> Tensor fails { OnnxError } {
+    let rank = a.dims.len()
+    if rank < 2 { fail unsupported("a product with a vector") }
+    let depth = a.dims[rank - 1]
+    let dims = a.dims.clone()
+    let left = left_of(a)
+    if ready is .Some(w) {
+        if weight_depth(w) != depth { fail mismatch("a product of shape ${a.dims} and ${weight_depth(w)} rows") }
+        dims[rank - 1] = weight_cols(w)
+        let _ = elements(dims)?
+        let rows = product(a.dims.view_of()[0..rank - 1])
+        return match move times(left, 0, rows, w) {
+            .Sums { sums, scales } => summed(move dims, move sums, move scales),
+            .Floats(v) => Tensor { dims: move dims, data: .F32(move v) },
+        }
+    }
+    let .Some(t) = b else { fail mismatch("a product without a right side") }
+    let other = t.dims.len()
+    if other < 2 { fail unsupported("a product with a vector") }
+    if t.dims[other - 2] != depth { fail mismatch("a product of shapes ${a.dims} and ${t.dims}") }
+    let cols = t.dims[other - 1]
+    dims[rank - 1] = cols
+    let _ = elements(dims)?
+    let rows = a.dims[rank - 2]
+    let batches = product(a.dims.view_of()[0..rank - 2])
+    // One matrix for all, or as many as on the left.
+    if other > 2 && !std.slice.eq(t.dims.view_of()[0..other - 2], a.dims.view_of()[0..rank - 2]) { fail unsupported("a product of shapes ${a.dims} and ${t.dims}") }
+    if other == 2 {
+        let w = weight_of(t, depth, cols, false)
+        return matmul(a, .None, .Some(w))?
+    }
+    if t.steps is .Some(s) && s.scales.len() != 1 {
+        // Scales for each column would be the same in every batch, but no model here has them.
+        let plain = Tensor { dims: t.dims.clone(), data: .F32(t.values()) }
+        return matmul(a, .Some(plain), .None)?
+    }
+    let all_sums: Vec<i32> = []
+    let all_floats: Vec<f32> = []
+    let all_scales: Vec<f32> = []
+    for i in 0..batches {
+        let w = weight_part(t, i * depth * cols, depth, cols, false)
+        match move times(left, i * rows * depth, rows, w) {
+            .Sums { sums, scales } => {
+                all_sums.append_move(move sums)
+                all_scales = move scales
+            }
+            .Floats(v) => all_floats.append_move(move v),
+        }
+    }
+    if all_scales.len() > 0 { summed(move dims, move all_sums, move all_scales) } else { Tensor { dims: move dims, data: .F32(move all_floats) } }
+}
+
+/// Integer sums, with a scale for each index of the last axis.
+priv fn summed(move dims: Vec<u64>, move sums: Vec<i32>, move scales: Vec<f32>) -> Tensor {
+    let zeros = Vec.filled<i32>(scales.len(), 0)
+    let axis = dims.len() - 1
+    Tensor { dims: move dims, data: .I32(move sums), steps: .Some(Steps { scales: move scales, zeros: move zeros, axis }) }
+}
+
+/// Add a bias of one number for each column to a product.
+priv fn with_bias(move p: Product, bias: Option<view Tensor>, cols: u64) -> Product fails { OnnxError } {
+    let .Some(b) = bias else { return p }
+    if b.dims.len() == 0 || count_of(b.data) != cols { fail mismatch("a bias of shape ${b.dims} for $cols columns") }
+    match move p {
+        .Sums { sums, scales } => {
+            // The bias of a quantised layer is made of the same steps as its sums, but nothing says so except its scales.
+            if b.steps is .Some(s) && b.data is .I32(v) && same_scales(s, scales) {
+                for i in 0..sums.len() { sums[i] = sums[i].saturating_add(v[i % cols]) }
+                return .Sums { sums: move sums, scales: move scales }
+            }
+            let x = b.values()
+            let out = Vec.with_capacity<f32>(sums.len())
+            for i in 0..sums.len() { out.push(sums[i].to_f32() * scales[i % cols] + x[i % cols]) }
+            .Floats(move out)
+        }
+        .Floats(v) => {
+            let x = b.values()
+            for i in 0..v.len() { v[i] = v[i] + x[i % cols] }
+            .Floats(move v)
+        }
+    }
+}
+
+priv fn same_scales(s: Steps, scales: Vec<f32>) -> bool {
+    for i in 0..scales.len() {
+        let c = if s.scales.len() == 1 { 0u64 } else { i }
+        if s.zeros[c] != 0 || std.f32.abs(s.scales[c] - scales[i]) > scales[i] * 1.0e-5 { return false }
+    }
+    true
+}
+
+/// `Gemm`, as `a * w + bias`.
+priv fn gemm(a: Tensor, w: Weight, bias: Option<view Tensor>) -> Tensor fails { OnnxError } {
+    if a.dims.len() != 2 || a.dims[1] != weight_depth(w) { fail mismatch("a layer for ${weight_depth(w)} numbers with shape ${a.dims}") }
+    let dims: Vec<u64> = [a.dims[0], weight_cols(w)]
+    let _ = elements(dims)?
+    match move with_bias(times(left_of(a), 0, a.dims[0], w), bias, weight_cols(w))? {
+        .Sums { sums, scales } => summed(move dims, move sums, move scales),
+        .Floats(v) => Tensor { dims: move dims, data: .F32(move v) },
+    }
+}
+
+/// How a convolution over one axis moves: `Conv` with `strides`, `pads` and the length of its kernel.
+@derive(Copy) priv struct Sliding { stride: u64, before: u64, after: u64 }
+
+/// What the kernel sees at each place, one row for each: `channels * kernel` numbers.
+priv fn windows<T: std.Copy>(x: [T], channels: u64, length: u64, kernel: u64, s: Sliding, places: u64, fill: T) -> Vec<T> {
+    let out = Vec.filled<T>(places * channels * kernel, fill)
+    for p in 0..places {
+        // The first and last positions of the kernel that lie on the signal.
+        let start = p * s.stride
+        let first = if start < s.before { std.num.min(s.before - start, kernel) } else { 0u64 }
+        let last = std.num.max(first, std.num.min(kernel, (length + s.before) - std.num.min(start, length + s.before)))
+        if first == last { continue }
+        let source = start + first - s.before
+        for c in 0..channels {
+            let to = (p * channels + c) * kernel + first
+            let from = c * length + source
+            for k in 0..last - first { out[to + k] = x[from + k] }
+        }
+    }
+    out
+}
+
+/// `Conv` over one axis in one group. `w` has the kernel of `kernel` numbers for each channel as its rows.
+priv fn conv(x: Tensor, w: Weight, kernel: u64, bias: Option<view Tensor>, s: Sliding) -> Tensor fails { OnnxError } {
+    if x.dims.len() != 3 { fail unsupported("a convolution over shape ${x.dims}") }
+    let (batches, channels, length) = (x.dims[0], x.dims[1], x.dims[2])
+    if kernel == 0 || channels * kernel != weight_depth(w) { fail mismatch("a convolution for ${weight_depth(w)} numbers with kernel $kernel over shape ${x.dims}") }
+    let padded = length + s.before + s.after
+    if padded < kernel { fail mismatch("a kernel of $kernel over $length numbers") }
+    let places = (padded - kernel) / s.stride + 1
+    let rows: Vec<u64> = [batches, places, weight_depth(w)]
+    let _ = elements(rows)?
+    let flat: Vec<u64> = [batches, places, weight_cols(w)]
+    let _ = elements(flat)?
+    let size = channels * length
+    let seen: Left = match move left_of(x) {
+        .Bytes { data, scale, zero } => {
+            let all: Vec<u8> = []
+            for b in 0..batches { all.append_move(windows(data.view_of()[b * size..(b + 1) * size], channels, length, kernel, s, places, zero.to_u8())) }
+            .Bytes { data: move all, scale, zero }
+        }
+        .Floats(v) => {
+            let all: Vec<f32> = []
+            for b in 0..batches { all.append_move(windows(v.view_of()[b * size..(b + 1) * size], channels, length, kernel, s, places, 0.0f32)) }
+            .Floats(move all)
+        }
+    }
+    let cols = weight_cols(w)
+    let made = with_bias(times(seen, 0, batches * places, w), bias, cols)?
+    // The channels go before the places.
+    let counts: Vec<u64> = [batches, cols, places]
+    let strides: Vec<i64> = [(places * cols).to_i64(), 1, cols.to_i64()]
+    match move made {
+        .Sums { sums, scales } => {
+            let zeros = Vec.filled<i32>(cols, 0)
+            Tensor { dims: counts.clone(), data: .I32(walk(sums, 0, counts, strides)), steps: .Some(Steps { scales: move scales, zeros: move zeros, axis: 1 }) }
+        }
+        .Floats(v) => Tensor { dims: counts.clone(), data: .F32(walk(v, 0, counts, strides)) },
+    }
+}
+
+/// `LSTM`, one layer forward. Its gates are in the order input, output, forget, cell, and all are in `w` and `r` side by side.
+priv fn lstm(x: Tensor, w: Weight, r: Weight, bias: Option<view Tensor>, h0: Option<view Tensor>, c0: Option<view Tensor>, hidden: u64) -> Vec<Tensor> fails { OnnxError } {
+    if x.dims.len() != 3 || x.dims[2] != weight_depth(w) || weight_depth(r) != hidden || weight_cols(w) != 4 * hidden || weight_cols(r) != 4 * hidden {
+        fail mismatch("a recurrent layer of $hidden for ${weight_depth(w)} numbers with shape ${x.dims}")
+    }
+    let (steps, batch) = (x.dims[0], x.dims[1])
+    let state: Vec<u64> = [1, batch, hidden]
+    let _ = elements([steps, batch, 4, hidden])?
+    let shift = Vec.filled<f32>(4 * hidden, 0.0)
+    if bias is .Some(b) {
+        if b.dims != [1, 8 * hidden] { fail mismatch("a bias of shape ${b.dims} for a recurrent layer of $hidden") }
+        let v = b.values()
+        for i in 0..4 * hidden { shift[i] = v[i] + v[4 * hidden + i] }
+    }
+    let h = initial_state(h0, state)?
+    let c = initial_state(c0, state)?
+    let left = left_of(x)
+    let all: Vec<f32> = []
+    for t in 0..steps {
+        let gates = floats_of(times(left, t * batch * weight_depth(w), batch, w))
+        let from_state = floats_of(times(.Floats(h.clone()), 0, batch, r))
+        for i in 0..gates.len() { gates[i] = gates[i] + from_state[i] + shift[i % (4 * hidden)] }
+        for b in 0..batch {
+            let g = gates.slice_mut(b * 4 * hidden, (b + 1) * 4 * hidden)
+            sigmoid_all(mut g[0..3 * hidden])
+            tanh_all(mut g[3 * hidden..4 * hidden])
+            let cell = c.slice_mut(b * hidden, (b + 1) * hidden)
+            for i in 0..hidden { cell[i] = g[2 * hidden + i] * cell[i] + g[i] * g[3 * hidden + i] }
+            let out = h.slice_mut(b * hidden, (b + 1) * hidden)
+            let _ = std.slice.copy_from(mut out, cell)
+            tanh_all(mut out)
+            for i in 0..hidden { out[i] = out[i] * g[hidden + i] }
+        }
+        for v in h { all.push(v) }
+    }
+    [
+        Tensor { dims: [steps, 1, batch, hidden], data: .F32(move all) }, Tensor { dims: state.clone(), data: .F32(move h) },
+        Tensor { dims: move state, data: .F32(move c) },
+    ]
+}
+
+priv fn initial_state(t: Option<view Tensor>, dims: Vec<u64>) -> Vec<f32> fails { OnnxError } {
+    let .Some(s) = t else { return Vec.filled<f32>(product(dims), 0.0) }
+    if s.dims != dims { fail mismatch("a state of shape ${s.dims} instead of $dims") }
+    s.values()
+}
+
+priv fn floats_of(move p: Product) -> Vec<f32> {
+    match move p {
+        .Floats(v) => v,
+        .Sums { sums, scales } => {
+            let out = Vec.with_capacity<f32>(sums.len())
+            for i in 0..sums.len() { out.push(sums[i].to_f32() * scales[i % scales.len()]) }
+            out
+        }
+    }
+}
+
+/// `QuantizeLinear` to bytes, with one scale and zero point.
+priv fn quantized(x: Tensor, scale: f32, zero: u8) -> Tensor {
+    let out = Vec.filled<u8>(count_of(x.data), 0)
+    if x.steps is .Some(s) {
+        // What was bytes with the same steps is the same bytes.
+        if s.scales.len() == 1 && s.scales[0] == scale && s.zeros[0] == zero.to_i32() && x.data is .U8(v) { return Tensor { dims: x.dims.clone(), data: .U8(v.clone()) } }
+        if x.data is .I32(sums) && s.scales.len() > 1 {
+            let factors = s.scales.map { f => f / scale }
+            let n = s.scales.len()
+            let inner = product(x.dims.view_of()[s.axis + 1..x.dims.len()])
+            let at: u64 = 0
+            while at < sums.len() {
+                if inner == 1 {
+                    let row = out.slice_mut(at, at + n)
+                    requantize_row(sums.view_of()[at..at + n], factors, zero, mut row)
+                    at += n
+                } else {
+                    let same = Vec.filled<f32>(inner, factors[at / inner % n])
+                    let row = out.slice_mut(at, at + inner)
+                    requantize_row(sums.view_of()[at..at + inner], same, zero, mut row)
+                    at += inner
+                }
+            }
+            return Tensor { dims: x.dims.clone(), data: .U8(move out) }
+        }
+    }
+    if x.steps.is_none() && x.data is .F32(v) {
+        quantize(v, scale, zero, mut out)
+    } else {
+        quantize(x.values(), scale, zero, mut out)
+    }
+    Tensor { dims: x.dims.clone(), data: .U8(move out) }
+}
+
+/// `DequantizeLinear`, which only notes what the numbers mean.
+priv fn dequantized(x: Tensor, scale: Tensor, zero: Option<view Tensor>, axis: i64) -> Tensor fails { OnnxError } {
+    if x.steps.is_some() || scale.steps.is_some() || !(x.data is .U8(_) | .I8(_) | .I32(_)) { fail unsupported("dequantising what are not bytes or 32-bit integers") }
+    let .F32(scales) = scale.data else { fail unsupported("scales that are no floats") }
+    let single = scales.len() == 1
+    let at: u64 = 0
+    if !single {
+        at = axis_of(axis, x.dims.len())?
+        if scale.dims.len() != 1 || x.dims[at] != scales.len() || scales.len() == 0 { fail mismatch("${scales.len()} scales for shape ${x.dims}") }
+    }
+    let zeros = Vec.filled<i32>(scales.len(), 0)
+    if zero is .Some(z) {
+        if count_of(z.data) != scales.len() || (!single && z.dims.len() != 1) { fail mismatch("zero points of shape ${z.dims} for scales of ${scale.dims}") }
+        zeros = match (z.data, x.data) {
+            (.U8(v), .U8(_)) => v.map { q => q.to_i32() },
+            (.I8(v), .I8(_)) => v.map { q => q.to_i32() },
+            (.I32(v), .I32(_)) => v.clone(),
+            _ => fail mismatch("zero points of another type"),
+        }
+    }
+    Tensor { dims: x.dims.clone(), data: x.data.clone(), steps: .Some(Steps { scales: scales.clone(), zeros: move zeros, axis: at }) }
+}
+
+/// `Softmax` along `axis`.
+priv fn softmax(t: Tensor, axis: i64) -> Tensor fails { OnnxError } {
+    floats_or_fail(t)?
+    let at = axis_of(axis, t.dims.len())?
+    let n = t.dims[at]
+    if n == 0 { return t.clone() }
+    if at + 1 != t.dims.len() && t.dims.view_of()[at + 1..t.dims.len()] != Vec.filled<u64>(t.dims.len() - at - 1, 1).view_of() {
+        // The axis goes last, and back.
+        let order: Vec<u64> = []
+        for i in 0..t.dims.len() {
+            if i != at { order.push(i) }
+        }
+        order.push(at)
+        let back = Vec.filled<u64>(order.len(), 0)
+        for i in 0..order.len() { back[order[i]] = i }
+        return transpose(softmax(transpose(t, order)?, -1)?, back)?
+    }
+    let total = count_of(t.data)
+    let row: u64 = 0
+    let out = t.values()
+    while row < total {
+        let r = out.slice_mut(row, row + n)
+        softmax_row(mut r)
+        row += n
+    }
+    Tensor { dims: t.dims.clone(), data: .F32(move out) }
+}
+
+/// `Softmax` followed by `QuantizeLinear`.
+priv fn quantized_softmax(t: Tensor, axis: i64, scale: f32, zero: u8) -> Tensor fails { OnnxError } {
+    let at = axis_of(axis, t.dims.len())?
+    let parts = std.f32.round_ties_even(1.0 / scale)
+    if t.steps is .Some(s) && s.scales.len() == 1 && t.data is .U8(v) && at + 1 == t.dims.len() && t.dims[at] > 0 && parts >= 1.0 && parts < 1.0e6 {
+        let n = t.dims[at]
+        let table = exp_steps(s.scales[0], n)
+        let out = Vec.filled<u8>(v.len(), 0)
+        let row: u64 = 0
+        while row < v.len() {
+            let to = out.slice_mut(row, row + n)
+            softmax_steps(v.view_of()[row..row + n], table, parts.to_u64(), zero.to_u64(), mut to)
+            row += n
+        }
+        return Tensor { dims: t.dims.clone(), data: .U8(move out) }
+    }
+    quantized(softmax(t, axis)?, scale, zero)
+}
+
+/// `LayerNormalization` over the last axis.
+priv fn normalized(move t: Tensor, axis: i64, epsilon: f32, scale: Tensor, bias: Option<view Tensor>) -> Tensor fails { OnnxError } {
+    floats_or_fail(t)?
+    let at = axis_of(axis, t.dims.len())?
+    if at + 1 != t.dims.len() { fail unsupported("normalisation over several axes") }
+    let n = t.dims[at]
+    let factors = scale.values()
+    let shifts = if bias is .Some(b) { b.values() } else { Vec.filled<f32>(n, 0.0) }
+    if factors.len() != n || shifts.len() != n { fail mismatch("normalisation with ${factors.len()} scales for shape ${t.dims}") }
+    let dims = t.dims.clone()
+    let out = into_floats(move t)
+    let row: u64 = 0
+    while row < out.len() {
+        let r = out.slice_mut(row, row + n)
+        normalize_row(mut r, epsilon, factors, shifts)
+        row += n
+    }
+    Tensor { dims: move dims, data: .F32(move out) }
+}
+
+/// `ReduceMean` and `ReduceSum`, over all axes if none are given.
+priv fn reduced(t: Tensor, axes: Option<Vec<i64>>, keep: bool, mean: bool) -> Tensor fails { OnnxError } {
+    floats_or_fail(t)?
+    let gone = Vec.filled<bool>(t.dims.len(), axes.is_none())
+    if axes is .Some(list) {
+        for a in list { gone[axis_of(a, t.dims.len())?] = true }
+    }
+    let order: Vec<u64> = []
+    let dims: Vec<u64> = []
+    let n: u64 = 1
+    for i in 0..gone.len() {
+        if !gone[i] { order.push(i) }
+        if !gone[i] { dims.push(t.dims[i]) } else if keep { dims.push(1) }
+    }
+    for i in 0..gone.len() {
+        if gone[i] {
+            order.push(i)
+            n *= t.dims[i]
+        }
+    }
+    let x = into_floats(transpose(t, order)?)
+    let out: Vec<f32> = []
+    for i in 0..elements(dims)? {
+        let sum = sum_of(x.view_of()[i * n..(i + 1) * n])
+        out.push(if mean { sum / n.to_f32() } else { sum })
+    }
+    Tensor { dims: move dims, data: .F32(move out) }
+}
+
+/// `Pad` with what lies inwards of each end, mirrored there.
+priv fn pad_reflect(t: Tensor, pads: Vec<i64>) -> Tensor fails { OnnxError } {
+    let rank = t.dims.len()
+    if pads.len() != 2 * rank { fail mismatch("${pads.len()} pads for shape ${t.dims}") }
+    let out = t.clone()
+    for axis in 0..rank {
+        let (before, after) = (pads[axis], pads[rank + axis])
+        if before == 0 && after == 0 { continue }
+        let n = t.dims[axis].to_i64()
+        if before < 0 || after < 0 || before >= n || after >= n { fail unsupported("pads $pads for shape ${t.dims}") }
+        let picks: Vec<u64> = []
+        for i in 0..before { picks.push((before - i).to_u64()) }
+        for i in 0..n { picks.push(i.to_u64()) }
+        for i in 0..after { picks.push((n - 2 - i).to_u64()) }
+        out = picked(out, axis, picks)?
+    }
+    out
+}
+
+@derive(Copy, Eq, Show) priv enum Arithmetic { Add, Mul, Div, Pow }
+
+@inline(always) priv fn both(op: Arithmetic, x: f32, y: f32) -> f32 {
+    match op {
+        .Add => x + y,
+        .Mul => x * y,
+        .Div => x / y,
+        .Pow => if y == 2.0 { x * x } else { std.f64.pow(x.to_f64(), y.to_f64()).to_f32() },
+    }
+}
+
+/// `op` with every number of `y`, or with its only one.
+priv fn combine_row(op: Arithmetic, mut x: [f32], y: [f32]) requires y.len() == x.len() || y.len() == 1 {
+    let n = x.len()
+    if y.len() == 1 {
+        let s = y[0]
+        match op {
+            .Add => { for i in 0..n { x[i] = x[i] + s } }
+            .Mul => { for i in 0..n { x[i] = x[i] * s } }
+            .Div => { for i in 0..n { x[i] = x[i] / s } }
+            .Pow => { for i in 0..n { x[i] = both(.Pow, x[i], s) } }
+        }
+        return
+    }
+    match op {
+        .Add => { for i in 0..n { x[i] = x[i] + y[i] } }
+        .Mul => { for i in 0..n { x[i] = x[i] * y[i] } }
+        .Div => { for i in 0..n { x[i] = x[i] / y[i] } }
+        .Pow => { for i in 0..n { x[i] = both(.Pow, x[i], y[i]) } }
+    }
+}
+
+/// The shape two tensors have together, axes of length 1 being stretched.
+priv fn joint_shape(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> fails { OnnxError } {
+    let rank = std.num.max(a.len(), b.len())
+    let out: Vec<u64> = []
+    for i in 0..rank {
+        let x = if i + a.len() < rank { 1u64 } else { a[i + a.len() - rank] }
+        let y = if i + b.len() < rank { 1u64 } else { b[i + b.len() - rank] }
+        if x != y && x != 1 && y != 1 { fail mismatch("shapes $a and $b") }
+        out.push(if x == 1 { y } else { x })
+    }
+    let _ = elements(out)?
+    out
+}
+
+/// Strides that walk a tensor of shape `dims` as one of shape `out`.
+priv fn stretched_strides(dims: Vec<u64>, out: Vec<u64>) -> Vec<i64> {
+    let own = strides_of(dims)
+    let skip = out.len() - dims.len()
+    let strides = Vec.filled<i64>(out.len(), 0)
+    for i in 0..dims.len() {
+        if dims[i] != 1 { strides[skip + i] = own[i] }
+    }
+    strides
+}
+
+priv fn combined(op: Arithmetic, move a: Tensor, b: Tensor) -> Tensor fails { OnnxError } {
+    floats_or_fail(a)?
+    floats_or_fail(b)?
+    let dims = joint_shape(a.dims, b.dims)?
+    if a.dims != dims && product(a.dims) != product(dims) { a = walked(a, 0, dims, stretched_strides(a.dims, dims)) }
+    let x = into_floats(move a)
+    let made: Vec<f32> = []
+    if b.steps.is_some() || !(b.data is .F32(_)) { made = b.values() }
+    let y: [f32] = if made.len() == 0 && b.data is .F32(v) { v.view_of() } else { made.view_of() }
+    if x.len() == 0 { return Tensor { dims: move dims, data: .F32(move x) } }
+    // The last axes on which `b` has as many numbers, or on which it has only one.
+    let strides = stretched_strides(b.dims, dims)
+    let run: u64 = 1
+    let outer = dims.len()
+    let one = true
+    while outer > 0 {
+        let (s, d) = (strides[outer - 1], dims[outer - 1])
+        if d != 1 {
+            if run == 1 { one = s == 0 } else if one != (s == 0) { break }
+            if !one && s != run.to_i64() { break }
+        }
+        run *= d
+        outer -= 1
+    }
+    let index = Vec.filled<u64>(outer, 0)
+    let at: i64 = 0
+    let row: u64 = 0
+    while row < x.len() {
+        let r = x.slice_mut(row, row + run)
+        combine_row(op, mut r, y[at.to_u64()..at.to_u64() + (if one { 1u64 } else { run })])
+        row += run
+        let d = outer
+        while d > 0 {
+            d -= 1
+            index[d] += 1
+            at += strides[d]
+            if index[d] < dims[d] { break }
+            at -= strides[d] * index[d].to_i64()
+            index[d] = 0
+        }
+    }
+    Tensor { dims: move dims, data: .F32(move x) }
+}
+
+/// `Equal`, of integers.
+priv fn equal(a: Tensor, b: Tensor) -> Tensor fails { OnnxError } {
+    let dims = joint_shape(a.dims, b.dims)?
+    let x = walk(ints_of(a)?, 0, dims, stretched_strides(a.dims, dims))
+    let y = walk(ints_of(b)?, 0, dims, stretched_strides(b.dims, dims))
+    let out: Vec<bool> = []
+    for i in 0..x.len() { out.push(x[i] == y[i]) }
+    Tensor { dims: move dims, data: .Bool(move out) }
+}
+
+/// `Cast` to `kind`, a number of `TensorProto.DataType`.
+priv fn cast(t: Tensor, kind: i64) -> Tensor fails { OnnxError } {
+    let ints: Vec<i64> = if t.data is .I64(v) { v.clone() } else if t.data is .I32(v) && t.steps.is_none() { v.map { x => x.to_i64() } } else { [] }
+    let whole = ints.len() > 0
+    let data: Data = match kind {
+        1 => .F32(t.values()),
+        6 if whole => .I32(ints.map { x => x.to_i32() }),
+        6 => .I32(t.values().map { x => x.to_i32() }),
+        7 if whole => .I64(move ints),
+        7 => .I64(t.values().map { x => x.to_i64() }),
+        9 => .Bool(t.values().map { x => x != 0.0 }),
+        _ => fail unsupported("a cast to ONNX data type $kind"),
+    }
+    Tensor { dims: t.dims.clone(), data: move data }
+}

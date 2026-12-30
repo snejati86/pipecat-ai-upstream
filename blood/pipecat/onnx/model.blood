@@ -1,0 +1,743 @@
+/// Models: loading one, and running it.
+///
+/// A graph is made ready once. Names become numbered places, whatever depends on constants alone is computed, and constant
+/// matrices are laid out for the kernels. A run then goes through the nodes in the order of the file.
+namespace pipecat.onnx
+
+/// What is applied to every number of a tensor.
+@derive(Copy, Eq, Show) priv enum Curve { Relu, Sigmoid, Erf, Tanh, Sqrt }
+
+/// The operators of the two models, with their attributes.
+priv enum Op {
+    Identity, Equal, Not, Size, Unsqueeze, Squeeze, Slice, Pad, MatMul, Gemm, Quantize, If,
+    Shape { from: i64, to: Option<i64> },
+    Gather { axis: i64 },
+    Cast { to: i64 },
+    Concat { axis: i64 },
+    Reshape { allow_zero: bool },
+    Transpose { order: Option<Vec<i64>> },
+    /// `ConstantOfShape`.
+    Fill { value: Tensor },
+    Each { curve: Curve },
+    Combine { op: Arithmetic },
+    Mean { axes: Option<Vec<i64>>, keep: bool },
+    Sum { keep: bool, idle: bool },
+    Softmax { axis: i64 },
+    /// A `Softmax` and the `QuantizeLinear` after it. ONNX Runtime computes the two at once in whole numbers, and so does this.
+    QuantizedSoftmax { axis: i64 },
+    Normalize { axis: i64, epsilon: f32 },
+    Conv { by: Sliding },
+    Lstm { hidden: u64 },
+    Dequantize { axis: i64 },
+}
+
+/// The place of an input or output that a node leaves out.
+priv const NOWHERE: u64 = std.u64.MAX
+
+priv struct Step {
+    op: Op,
+    /// How messages call the node.
+    label: str,
+    inputs: Vec<u64>,
+    outputs: Vec<u64>,
+    /// Constant matrices of the inputs, ready to multiply by.
+    ready: Vec<Weight> = [],
+    /// Numbers in the kernel of a convolution.
+    kernel: u64 = 0,
+    /// The two graphs of an `If`, the one for true first.
+    branches: Vec<Block> = [],
+    /// Places nobody reads after this step.
+    done: Vec<u64> = [],
+}
+
+priv struct Block { steps: Vec<Step>, outputs: Vec<u64> }
+
+/// A model, ready to run. It has no state: what one run is to know of the last is among its inputs.
+pub struct Model {
+    priv block: Block,
+    /// By place. Those that are not constants are empty.
+    priv constants: Vec<Option<Tensor>>,
+    priv inputs: Vec<(str, u64)>,
+    priv outputs: Vec<(str, u64)>,
+    /// Places whose values `run_watched` gives out, with their names.
+    priv watched: Vec<(u64, str)>,
+}
+
+priv struct Builder { constants: Vec<Option<Tensor>>, watch: Vec<str>, watched: Vec<(u64, str)> }
+
+priv fn new_place(mut b: Builder, move constant: Option<Tensor>) -> u64 {
+    b.constants.push(move constant)
+    b.constants.len() - 1
+}
+
+/// The attributes of a node, each asked for once. One nobody asks for changes what the operator does, so it is refused.
+priv struct Wanted { op: str, attributes: Vec<Attribute> }
+
+priv fn take_attribute(mut w: Wanted, name: str) -> Option<AttributeValue> {
+    for i in 0..w.attributes.len() {
+        if w.attributes[i].name == name {
+            let a = w.attributes.swap_remove(i) ?? return .None
+            return .Some(move a.value)
+        }
+    }
+    .None
+}
+
+priv fn int_attribute(mut w: Wanted, name: str, default: i64) -> i64 fails { OnnxError } {
+    match move take_attribute(mut w, name) {
+        .None => default,
+        .Some(.Int(i)) => i,
+        .Some(_) => fail malformed("attribute $name of ${w.op} is no integer"),
+    }
+}
+
+priv fn ints_attribute(mut w: Wanted, name: str) -> Option<Vec<i64>> fails { OnnxError } {
+    match move take_attribute(mut w, name) {
+        .None => .None,
+        .Some(.Ints(v)) => .Some(move v),
+        .Some(_) => fail malformed("attribute $name of ${w.op} is no list of integers"),
+    }
+}
+
+priv fn text_attribute(mut w: Wanted, name: str, default: str) -> str fails { OnnxError } {
+    match move take_attribute(mut w, name) {
+        .None => default.clone(),
+        .Some(.Text(s)) => s,
+        .Some(_) => fail malformed("attribute $name of ${w.op} is no text"),
+    }
+}
+
+priv fn float_attribute(mut w: Wanted, name: str, default: f32) -> f32 fails { OnnxError } {
+    match move take_attribute(mut w, name) {
+        .None => default,
+        .Some(.Float(x)) => x,
+        .Some(_) => fail malformed("attribute $name of ${w.op} is no float"),
+    }
+}
+
+priv fn expect_int(mut w: Wanted, name: str, value: i64) fails { OnnxError } {
+    let got = int_attribute(mut w, name, value)?
+    if got != value { fail unsupported("${w.op} with $name = $got") }
+}
+
+/// Read the attributes of any node but `Constant` and `If`.
+priv fn op_of(mut w: Wanted) -> Op fails { OnnxError } {
+    let name = w.op.clone()
+    match name {
+        "Identity" => .Identity,
+        "Equal" => .Equal,
+        "Not" => .Not,
+        "Size" => .Size,
+        "Unsqueeze" => .Unsqueeze,
+        "Squeeze" => .Squeeze,
+        "Slice" => .Slice,
+        "MatMul" => .MatMul,
+        "QuantizeLinear" => {
+            let _ = int_attribute(mut w, "axis", 1)?
+            expect_int(mut w, "saturate", 1)?
+            .Quantize
+        }
+        "DequantizeLinear" => .Dequantize { axis: int_attribute(mut w, "axis", 1)? },
+        "Shape" => {
+            let from = int_attribute(mut w, "start", 0)?
+            let to: Option<i64> = match move take_attribute(mut w, "end") {
+                .None => .None,
+                .Some(.Int(i)) => .Some(i),
+                .Some(_) => fail malformed("attribute end of Shape is no integer"),
+            }
+            .Shape { from, to }
+        }
+        "Gather" => .Gather { axis: int_attribute(mut w, "axis", 0)? },
+        "Cast" => {
+            expect_int(mut w, "saturate", 1)?
+            .Cast { to: int_attribute(mut w, "to", 0)? }
+        }
+        "Concat" => .Concat { axis: int_attribute(mut w, "axis", 0)? },
+        "Reshape" => .Reshape { allow_zero: int_attribute(mut w, "allowzero", 0)? != 0 },
+        "Transpose" => .Transpose { order: ints_attribute(mut w, "perm")? },
+        "ConstantOfShape" => match move take_attribute(mut w, "value") {
+            .None => .Fill { value: Tensor { dims: [1], data: .F32([0.0]) } },
+            .Some(.One(t)) if count_of(t.data) == 1 => .Fill { value: move t },
+            .Some(_) => fail malformed("ConstantOfShape without a value"),
+        },
+        "Pad" => {
+            let mode = text_attribute(mut w, "mode", "constant")?
+            if mode != "reflect" { fail unsupported("Pad with mode = $mode") }
+            .Pad
+        }
+        "Relu" => .Each { curve: .Relu },
+        "Sigmoid" => .Each { curve: .Sigmoid },
+        "Erf" => .Each { curve: .Erf },
+        "Tanh" => .Each { curve: .Tanh },
+        "Sqrt" => .Each { curve: .Sqrt },
+        "Add" => .Combine { op: .Add },
+        "Mul" => .Combine { op: .Mul },
+        "Div" => .Combine { op: .Div },
+        "Pow" => .Combine { op: .Pow },
+        "ReduceMean" => .Mean { axes: ints_attribute(mut w, "axes")?, keep: int_attribute(mut w, "keepdims", 1)? != 0 },
+        "ReduceSum" => .Sum { keep: int_attribute(mut w, "keepdims", 1)? != 0, idle: int_attribute(mut w, "noop_with_empty_axes", 0)? != 0 },
+        "Softmax" => .Softmax { axis: int_attribute(mut w, "axis", -1)? },
+        "LayerNormalization" => {
+            expect_int(mut w, "stash_type", 1)?
+            .Normalize { axis: int_attribute(mut w, "axis", -1)?, epsilon: float_attribute(mut w, "epsilon", 1.0e-5)? }
+        }
+        "Gemm" => {
+            expect_int(mut w, "transA", 0)?
+            // The default is 0, but a layer always has its weights this way round.
+            if int_attribute(mut w, "transB", 0)? != 1 { fail unsupported("Gemm with transB = 0") }
+            let (alpha, beta) = (float_attribute(mut w, "alpha", 1.0)?, float_attribute(mut w, "beta", 1.0)?)
+            if alpha != 1.0 || beta != 1.0 { fail unsupported("Gemm with alpha = $alpha and beta = $beta") }
+            .Gemm
+        }
+        "Conv" => {
+            expect_int(mut w, "group", 1)?
+            let auto = text_attribute(mut w, "auto_pad", "NOTSET")?
+            if auto != "NOTSET" { fail unsupported("Conv with auto_pad = $auto") }
+            let _ = ints_attribute(mut w, "kernel_shape")?
+            let spread = ints_attribute(mut w, "dilations")? ?? [1]
+            let strides = ints_attribute(mut w, "strides")? ?? [1]
+            let pads = ints_attribute(mut w, "pads")? ?? [0, 0]
+            let limit = MAX_ELEMENTS.to_i64()
+            if spread != [1] || strides.len() != 1 || strides[0] < 1 || strides[0] > limit || pads.len() != 2 || pads[0] < 0 || pads[1] < 0 || pads[0] > limit || pads[1] > limit {
+                fail unsupported("Conv with dilations = $spread, strides = $strides and pads = $pads")
+            }
+            .Conv { by: Sliding { stride: strides[0].to_u64(), before: pads[0].to_u64(), after: pads[1].to_u64() } }
+        }
+        "LSTM" => {
+            let way = text_attribute(mut w, "direction", "forward")?
+            if way != "forward" { fail unsupported("LSTM with direction = $way") }
+            expect_int(mut w, "layout", 0)?
+            expect_int(mut w, "input_forget", 0)?
+            let hidden = int_attribute(mut w, "hidden_size", 0)?
+            if hidden < 1 || hidden > 65536 { fail malformed("LSTM with hidden_size = $hidden") }
+            .Lstm { hidden: hidden.to_u64() }
+        }
+        _ => fail unsupported("operator $name"),
+    }
+}
+
+/// The inputs of an operator at most. Those that are not optional are looked for in the run.
+priv fn inputs_of(op: Op) -> u64 {
+    match op {
+        .Concat { .. } => std.u64.MAX,
+        .Lstm { .. } => 8,
+        .Slice => 5,
+        .Pad | .Normalize { .. } | .Conv { .. } | .Gemm | .Quantize | .Dequantize { .. } => 3,
+        .Equal | .Combine { .. } | .MatMul | .Gather { .. } | .Reshape { .. } | .Unsqueeze | .Squeeze | .Mean { .. } | .Sum { .. } => 2,
+        _ => 1,
+    }
+}
+
+/// Make a graph's nodes ready. `names` are the places it can see: its own, and those of the graphs around it.
+priv fn build(mut b: Builder, move g: GraphProto, move names: Map<str, u64>) -> (Block, Map<str, u64>) fails { OnnxError } {
+    let GraphProto { nodes, constants, outputs, .. } = move g
+    for c in move constants {
+        let (name, t) = move c
+        let place = new_place(mut b, .Some(move t))
+        names.insert(move name, place)
+    }
+    let steps: Vec<Step> = []
+    let reads = Map.new<str, u64>()
+    for node in nodes {
+        for name in node.inputs { reads.insert(name.clone(), (reads.lookup(name) ?? 0) + 1) }
+        // Its branches may read anything.
+        if node.op == "If" { for c in nodes { for name in c.outputs { reads.insert(name.clone(), 2) } } }
+    }
+    for name in outputs { reads.insert(name.clone(), 2) }
+    for node in move nodes {
+        let NodeProto { op, domain, inputs, outputs, attributes } = move node
+        if domain != "" && domain != "ai.onnx" { fail unsupported("operator $op of $domain") }
+        let label = "$op (${if outputs.len() > 0 { outputs[0].clone() } else { "" }})"
+        let places: Vec<u64> = []
+        for name in inputs {
+            if name == "" {
+                places.push(NOWHERE)
+            } else {
+                let .Some(p) = names.lookup(name) else { fail malformed("$label reads $name before there is one") }
+                places.push(p)
+            }
+        }
+        let w = Wanted { op: op.clone(), attributes: move attributes }
+        let made: Vec<Option<Tensor>> = []
+        let step: Option<Step> = .None
+        if op == "Constant" {
+            let value: Tensor = match move take_attribute(mut w, "value") {
+                .Some(.One(t)) => t,
+                _ => fail unsupported("a Constant that is no tensor"),
+            }
+            made.push(.Some(move value))
+        } else if op == "If" {
+            let branches: Vec<Block> = []
+            for which in ["then_branch", "else_branch"] {
+                let graph: Box<GraphProto> = match move take_attribute(mut w, which) {
+                    .Some(.Graph(x)) => x,
+                    _ => fail malformed("an If without $which"),
+                }
+                let (block, _) = build(mut b, Box.into_inner(move graph), names.clone())?
+                if block.outputs.len() != outputs.len() { fail malformed("$label has ${outputs.len()} outputs and its $which ${block.outputs.len()}") }
+                branches.push(move block)
+            }
+            step = .Some(Step { op: .If, label: label.clone(), inputs: places.clone(), outputs: [], branches: move branches })
+        } else {
+            let kind = op_of(mut w)?
+            if inputs.len() > inputs_of(kind) { fail unsupported("$label with ${inputs.len()} inputs") }
+            let s = Step { op: move kind, label: label.clone(), inputs: places.clone(), outputs: Vec.filled<u64>(outputs.len(), NOWHERE) }
+            let known = true
+            for p in places {
+                if p != NOWHERE && b.constants[p].is_none() { known = false }
+            }
+            if known {
+                let nothing: Vec<Option<Tensor>> = []
+                for t in move compute(s, b.constants, mut nothing) catch { e => fail within(e, label) } { made.push(move t) }
+            } else {
+                prepare(mut s, mut b.constants)?
+                if s.op is .Quantize && inputs.len() == 3 && (reads.lookup(inputs[0]) ?? 0) == 1 && !b.watch.contains(inputs[0]) { join_softmax(mut s, mut steps) }
+                step = .Some(move s)
+            }
+        }
+        if w.attributes.len() > 0 { fail unsupported("${w.op} with attribute ${w.attributes[0].name}") }
+        let results: Vec<u64> = []
+        for i in 0..outputs.len() {
+            if outputs[i] == "" {
+                results.push(NOWHERE)
+                continue
+            }
+            let value: Option<Tensor> = if i < made.len() { std.mem.replace(mut made[i], .None) } else { .None }
+            if step.is_none() && value.is_none() { fail unsupported("output ${outputs[i]} of $label") }
+            let place = new_place(mut b, move value)
+            if b.watch.contains(outputs[i]) { b.watched.push((place, outputs[i].clone())) }
+            if names.contains(outputs[i]) { fail malformed("two values with the name ${outputs[i]}") }
+            names.insert(outputs[i].clone(), place)
+            results.push(place)
+        }
+        if move step is .Some(s) {
+            s.outputs = move results
+            steps.push(move s)
+        }
+    }
+    let ends: Vec<u64> = []
+    for name in outputs {
+        let .Some(p) = names.lookup(name) else { fail malformed("an output $name that nothing makes") }
+        ends.push(p)
+    }
+    (Block { steps: move steps, outputs: move ends }, move names)
+}
+
+priv fn within(move e: OnnxError, label: str) -> OnnxError { OnnxError { trouble: e.trouble, message: "$label: ${e.message}" } }
+
+priv fn constant_at(constants: Vec<Option<Tensor>>, s: Step, k: u64) -> Option<view Tensor> {
+    if k >= s.inputs.len() || s.inputs[k] == NOWHERE { return .None }
+    match constants[s.inputs[k]] {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+}
+
+/// Lay out the constant matrices of a step, which then no longer reads them itself.
+priv fn prepare(mut s: Step, mut constants: Vec<Option<Tensor>>) fails { OnnxError } {
+    match s.op {
+        .MatMul => {
+            if constant_at(constants, s, 1) is .Some(t) && t.dims.len() == 2 {
+                s.ready.push(weight_of(t, t.dims[0], t.dims[1], false))
+                s.inputs[1] = NOWHERE
+            }
+        }
+        .Gemm => {
+            let .Some(t) = constant_at(constants, s, 1) else { fail unsupported("${s.label} without constant weights") }
+            if t.dims.len() != 2 { fail mismatch("${s.label} with weights of shape ${t.dims}") }
+            s.ready.push(weight_of(t, t.dims[1], t.dims[0], true))
+            s.inputs[1] = NOWHERE
+        }
+        .Conv { .. } => {
+            let .Some(t) = constant_at(constants, s, 1) else { fail unsupported("${s.label} without constant weights") }
+            if t.dims.len() != 3 { fail unsupported("${s.label} with weights of shape ${t.dims}") }
+            let kernel = t.dims[2]
+            s.ready.push(weight_of(t, t.dims[1] * kernel, t.dims[0], true))
+            s.kernel = kernel
+            s.inputs[1] = NOWHERE
+        }
+        .Lstm { .. } => {
+            for k in 1..=2 {
+                let .Some(t) = constant_at(constants, s, k) else { fail unsupported("${s.label} without constant weights") }
+                if t.dims.len() != 3 || t.dims[0] != 1 { fail mismatch("${s.label} with weights of shape ${t.dims}") }
+                s.ready.push(weight_of(reshaped(t.to_owned(), [t.dims[1], t.dims[2]]), t.dims[2], t.dims[1], true))
+                s.inputs[k] = NOWHERE
+            }
+            for k in [4u64, 7] {
+                if k < s.inputs.len() && s.inputs[k] != NOWHERE { fail unsupported("${s.label} with lengths or peepholes") }
+            }
+        }
+        _ => {},
+    }
+}
+
+/// Take the step before into the `Quantize` step `s`, if it is the `Softmax` of what `s` reads.
+priv fn join_softmax(mut s: Step, mut steps: Vec<Step>) {
+    if steps.len() == 0 { return }
+    let axis: i64 = 0
+    let from = NOWHERE
+    if steps[steps.len() - 1].op is .Softmax { axis: a } && steps[steps.len() - 1].outputs == [s.inputs[0]] {
+        axis = a
+        from = steps[steps.len() - 1].inputs[0]
+    }
+    if from == NOWHERE { return }
+    steps.truncate(steps.len() - 1)
+    s.op = .QuantizedSoftmax { axis }
+    s.inputs[0] = from
+}
+
+/// The places a step reads, also in its branches.
+priv fn reads_of(s: Step, mut out: Set<u64>) {
+    for p in s.inputs { let _ = out.insert(p) }
+    for b in s.branches {
+        for p in b.outputs { let _ = out.insert(p) }
+        for inner in b.steps { reads_of(inner, mut out) }
+    }
+}
+
+/// Note after which step each place that `b` fills is no longer read. `given` are places filled for it.
+priv fn settle(mut b: Block, given: Vec<u64>) {
+    let own = Set.new<u64>()
+    for p in given { let _ = own.insert(p) }
+    for s in b.steps {
+        for p in s.outputs { let _ = own.insert(p) }
+    }
+    let needed = Set.new<u64>()
+    for p in b.outputs { let _ = needed.insert(p) }
+    let i = b.steps.len()
+    while i > 0 {
+        i -= 1
+        let reads = Set.new<u64>()
+        reads_of(b.steps[i], mut reads)
+        for p in b.steps[i].outputs { let _ = reads.insert(p) }
+        let done: Vec<u64> = []
+        for p in reads.items_view() {
+            if p != NOWHERE && own.contains(p) && !needed.contains(p) { done.push(p) }
+            let _ = needed.insert(p)
+        }
+        b.steps[i].done = move done
+        for branch in mut b.steps[i].branches { settle(mut branch, []) }
+    }
+}
+
+/// Read a model from the bytes of its file.
+pub fn Model.from_bytes(bytes: [u8]) -> Model fails { OnnxError } { Model.watching(bytes, [])? }
+
+/// The same, with a list of inner values that `run_watched` is to give out besides the outputs.
+pub fn Model.watching(bytes: [u8], watch: Vec<str>) -> Model fails { OnnxError } {
+    let g = read_model(bytes)?
+    let b = Builder { constants: [], watch: watch.clone(), watched: [] }
+    let names = Map.new<str, u64>()
+    let inputs: Vec<(str, u64)> = []
+    let outputs = g.outputs.clone()
+    for name in g.inputs {
+        // Older files list constants among the inputs.
+        let constant = false
+        for c in g.constants { constant = constant || c.0 == name }
+        if constant { continue }
+        let place = new_place(mut b, .None)
+        names.insert(name.clone(), place)
+        inputs.push((name.clone(), place))
+    }
+    let (block, _) = build(mut b, move g, move names)?
+    let given = inputs.map { i => i.1 }
+    settle(mut block, given)
+    // Constants that were laid out or folded into others are no longer needed.
+    let used = Set.new<u64>()
+    for s in block.steps { reads_of(s, mut used) }
+    for p in block.outputs { let _ = used.insert(p) }
+    let Builder { constants, watched, .. } = move b
+    for i in 0..constants.len() {
+        if !used.contains(i) { constants[i] = .None }
+    }
+    let ends: Vec<(str, u64)> = []
+    for i in 0..outputs.len() { ends.push((outputs[i].clone(), block.outputs[i])) }
+    Model { block: move block, constants: move constants, inputs: move inputs, outputs: move ends, watched: move watched }
+}
+
+/// Read a model from a file.
+pub fn Model.load(path: str) -> Model needs { std.sys.Fs } fails { OnnxError } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail OnnxError { trouble: .Unreadable, message: "$e" } }
+    Model.from_bytes(bytes) catch { e => fail within(e, path) }
+}
+
+/// The names of the inputs, in the order of the file.
+pub fn Model.input_names(m: Model) -> Vec<str> { m.inputs.map { i => i.0.clone() } }
+
+/// Compute the outputs, in the order of the file.
+pub fn Model.run(m: Model, move inputs: Vec<(str, Tensor)>) -> Vec<Tensor> fails { OnnxError } {
+    let (out, _) = m.run_watched(move inputs)?
+    out
+}
+
+/// The same, and the values `watching` asked for, by their names.
+pub fn Model.run_watched(m: Model, move inputs: Vec<(str, Tensor)>) -> (Vec<Tensor>, Vec<(str, Tensor)>) fails { OnnxError } {
+    let values = Vec.filled<Option<Tensor>>(m.constants.len(), .None)
+    for i in move inputs {
+        let (name, t) = move i
+        let place = NOWHERE
+        for known in m.inputs {
+            if known.0 == name { place = known.1 }
+        }
+        if place == NOWHERE { fail mismatch("the model has no input $name") }
+        values[place] = .Some(move t)
+    }
+    for known in m.inputs {
+        if values[known.1].is_none() { fail mismatch("input ${known.0} is missing") }
+    }
+    let seen: Vec<(str, Tensor)> = []
+    run_block(m, m.block, mut values, mut seen)?
+    let out: Vec<Tensor> = []
+    for o in m.outputs { out.push(dissolved(tensor_at(m.constants, values, o.1)?)) }
+    (move out, move seen)
+}
+
+priv fn tensor_at(constants: Vec<Option<Tensor>>, values: Vec<Option<Tensor>>, place: u64) -> view Tensor fails { OnnxError } {
+    if place != NOWHERE {
+        if place < values.len() && values[place] is .Some(t) { return t }
+        if constants[place] is .Some(t) { return t }
+    }
+    fail mismatch("an input is missing")
+}
+
+priv fn run_block(m: Model, b: Block, mut values: Vec<Option<Tensor>>, mut seen: Vec<(str, Tensor)>) fails { OnnxError } {
+    for s in b.steps {
+        if s.op is .If {
+            if s.inputs.len() != 1 { fail malformed("${s.label} without a condition") }
+            let condition = tensor_at(m.constants, values, s.inputs[0])?
+            let which = condition.data is .Bool(v) && v.len() == 1 && v[0]
+            if !(condition.data is .Bool(v) && v.len() == 1) { fail mismatch("${s.label} with a condition that is no truth value") }
+            let branch = s.branches[if which { 0u64 } else { 1u64 }]
+            run_block(m, branch, mut values, mut seen)?
+            for i in 0..s.outputs.len() {
+                if s.outputs[i] != NOWHERE { values[s.outputs[i]] = .Some(tensor_at(m.constants, values, branch.outputs[i])?.to_owned()) }
+            }
+        } else {
+            let made = compute(s, m.constants, mut values) catch { e => fail within(e, s.label) }
+            for i in 0..s.outputs.len() {
+                if s.outputs[i] == NOWHERE { continue }
+                if i >= made.len() { fail unsupported("output $i of ${s.label}") }
+                values[s.outputs[i]] = std.mem.replace(mut made[i], .None)
+            }
+        }
+        for w in m.watched {
+            if s.outputs.contains(w.0) { seen.push((w.1.clone(), dissolved(tensor_at(m.constants, values, w.0)?))) }
+        }
+        for p in s.done { values[p] = .None }
+    }
+}
+
+/// Input `k` of a step as a tensor of its own: the value itself if nobody reads it later.
+priv fn own_input(s: Step, k: u64, constants: Vec<Option<Tensor>>, mut values: Vec<Option<Tensor>>) -> Tensor fails { OnnxError } {
+    if k >= s.inputs.len() { fail mismatch("an input is missing") }
+    let place = s.inputs[k]
+    if place < values.len() && s.done.contains(place) && !reads_twice(s, place) {
+        if move std.mem.replace(mut values[place], .None) is .Some(t) { return t }
+    }
+    tensor_at(constants, values, place)?.to_owned()
+}
+
+priv fn reads_twice(s: Step, place: u64) -> bool {
+    let n: u64 = 0
+    for p in s.inputs {
+        if p == place { n += 1 }
+    }
+    n > 1
+}
+
+priv fn input_at(s: Step, k: u64, constants: Vec<Option<Tensor>>, values: Vec<Option<Tensor>>) -> view Tensor fails { OnnxError } {
+    if k >= s.inputs.len() { fail mismatch("an input is missing") }
+    tensor_at(constants, values, s.inputs[k])?
+}
+
+/// An input that may be left out.
+priv fn maybe_input(s: Step, k: u64, constants: Vec<Option<Tensor>>, values: Vec<Option<Tensor>>) -> Option<view Tensor> fails { OnnxError } {
+    if k >= s.inputs.len() || s.inputs[k] == NOWHERE { return .None }
+    .Some(tensor_at(constants, values, s.inputs[k])?)
+}
+
+priv fn maybe_ints(s: Step, k: u64, constants: Vec<Option<Tensor>>, values: Vec<Option<Tensor>>) -> Option<Vec<i64>> fails { OnnxError } {
+    let .Some(t) = maybe_input(s, k, constants, values)? else { return .None }
+    .Some(ints_of(t)?)
+}
+
+/// Run any step but an `If`. The outputs are never empty options; those make it easy to take one out.
+priv fn compute(s: Step, constants: Vec<Option<Tensor>>, mut values: Vec<Option<Tensor>>) -> Vec<Option<Tensor>> fails { OnnxError } {
+    let one: Tensor = match s.op {
+        .Lstm { hidden } => {
+            if s.ready.len() != 2 { fail unsupported("constant inputs") }
+            let x = input_at(s, 0, constants, values)?
+            let made = lstm(x, s.ready[0], s.ready[1], maybe_input(s, 3, constants, values)?, maybe_input(s, 5, constants, values)?, maybe_input(s, 6, constants, values)?, hidden)?
+            let out: Vec<Option<Tensor>> = []
+            for t in move made { out.push(.Some(move t)) }
+            return out
+        }
+        .If => fail unsupported("an If here"),
+        .Identity => own_input(s, 0, constants, mut values)?,
+        .Equal => equal(input_at(s, 0, constants, values)?, input_at(s, 1, constants, values)?)?,
+        .Not => {
+            let x = input_at(s, 0, constants, values)?
+            let .Bool(v) = x.data else { fail mismatch("the opposite of numbers") }
+            Tensor { dims: x.dims.clone(), data: .Bool(v.map { b => !b }) }
+        }
+        .Size => Tensor.integer(count_of(input_at(s, 0, constants, values)?.data).to_i64()),
+        .Shape { from, to } => {
+            let dims = input_at(s, 0, constants, values)?.dims
+            let n = dims.len().to_i64()
+            let out: Vec<i64> = []
+            let start = shape_end(from, n)
+            let end = shape_end(to ?? n, n)
+            for i in start..std.num.max(start, end) { out.push(dims[i.to_u64()].to_i64()) }
+            Tensor { dims: [out.len()], data: .I64(move out) }
+        }
+        .Gather { axis } => {
+            let t = input_at(s, 0, constants, values)?
+            let indices = input_at(s, 1, constants, values)?
+            gather(t, indices, axis)?
+        }
+        .Cast { to } => cast(input_at(s, 0, constants, values)?, to)?,
+        .Unsqueeze => {
+            let axes = maybe_ints(s, 1, constants, values)? ?? []
+            unsqueeze(own_input(s, 0, constants, mut values)?, axes)?
+        }
+        .Squeeze => {
+            let axes = maybe_ints(s, 1, constants, values)?
+            squeeze(own_input(s, 0, constants, mut values)?, axes)?
+        }
+        .Concat { axis } => concat(s, axis, constants, values)?,
+        .Slice => {
+            let (starts, ends) = (maybe_ints(s, 1, constants, values)? ?? [], maybe_ints(s, 2, constants, values)? ?? [])
+            slice(input_at(s, 0, constants, values)?, starts, ends, maybe_ints(s, 3, constants, values)?, maybe_ints(s, 4, constants, values)?)?
+        }
+        .Reshape { allow_zero } => {
+            let wanted = ints_of(input_at(s, 1, constants, values)?)?
+            reshape(own_input(s, 0, constants, mut values)?, wanted, allow_zero)?
+        }
+        .Transpose { order } => {
+            let t = input_at(s, 0, constants, values)?
+            let perm: Vec<u64> = []
+            if order is .Some(o) { for a in o { perm.push(axis_of(a, t.dims.len())?) } } else { for i in 0..t.dims.len() { perm.push(t.dims.len() - 1 - i) } }
+            transpose(t, perm)?
+        }
+        .Fill { value } => {
+            let dims = shape_of(ints_of(input_at(s, 0, constants, values)?)?)?
+            let _ = elements(dims)?
+            walked(value, 0, dims, Vec.filled<i64>(dims.len(), 0))
+        }
+        .Pad => pad_reflect(input_at(s, 0, constants, values)?, ints_of(input_at(s, 1, constants, values)?)?)?,
+        .Each { curve } => {
+            let t = own_input(s, 0, constants, mut values)?
+            floats_or_fail(t)?
+            let dims = t.dims.clone()
+            let x = into_floats(move t)
+            match curve {
+                .Relu => relu_all(mut x),
+                .Sigmoid => sigmoid_all(mut x),
+                .Erf => erf_all(mut x),
+                .Tanh => tanh_all(mut x),
+                .Sqrt => sqrt_all(mut x),
+            }
+            Tensor { dims: move dims, data: .F32(move x) }
+        }
+        .Combine { op } => {
+            let (n0, n1) = (count_of(input_at(s, 0, constants, values)?.data), count_of(input_at(s, 1, constants, values)?.data))
+            // Write into the larger side, or the one that nobody reads later.
+            let swap = (op == .Add || op == .Mul) && (n1 > n0 || (n1 == n0 && !s.done.contains(s.inputs[0]) && s.done.contains(s.inputs[1])))
+            let (left, right): (u64, u64) = if swap { (1, 0) } else { (0, 1) }
+            let a = own_input(s, left, constants, mut values)?
+            combined(op, move a, input_at(s, right, constants, values)?)?
+        }
+        .Mean { axes, keep } => {
+            // The axes are an attribute up to opset 17, and an input after.
+            let given = maybe_ints(s, 1, constants, values)?
+            reduced(input_at(s, 0, constants, values)?, if given.is_some() { given } else { axes.clone() }, keep, true)?
+        }
+        .Sum { keep, idle } => {
+            let axes = maybe_ints(s, 1, constants, values)?
+            let none = if axes is .Some(a) { a.len() == 0 } else { true }
+            if none && idle { own_input(s, 0, constants, mut values)? } else { reduced(input_at(s, 0, constants, values)?, if none { .None } else { axes }, keep, false)? }
+        }
+        .Softmax { axis } => softmax(input_at(s, 0, constants, values)?, axis)?,
+        .Normalize { axis, epsilon } => {
+            let t = own_input(s, 0, constants, mut values)?
+            normalized(move t, axis, epsilon, input_at(s, 1, constants, values)?, maybe_input(s, 2, constants, values)?)?
+        }
+        .MatMul => {
+            let ready: Option<view Weight> = if s.ready.len() > 0 { .Some(s.ready[0]) } else { .None }
+            matmul(input_at(s, 0, constants, values)?, maybe_input(s, 1, constants, values)?, ready)?
+        }
+        .Gemm => {
+            if s.ready.len() == 0 { fail unsupported("constant inputs") }
+            gemm(input_at(s, 0, constants, values)?, s.ready[0], maybe_input(s, 2, constants, values)?)?
+        }
+        .Conv { by } => {
+            if s.ready.len() == 0 { fail unsupported("constant inputs") }
+            conv(input_at(s, 0, constants, values)?, s.ready[0], s.kernel, maybe_input(s, 2, constants, values)?, by)?
+        }
+        .Quantize => {
+            let (scale, zero) = byte_steps(s, constants, values)?
+            let x = input_at(s, 0, constants, values)?
+            floats_or_fail(x)?
+            quantized(x, scale, zero)
+        }
+        .QuantizedSoftmax { axis } => {
+            let (scale, zero) = byte_steps(s, constants, values)?
+            quantized_softmax(input_at(s, 0, constants, values)?, axis, scale, zero)?
+        }
+        .Dequantize { axis } => dequantized(input_at(s, 0, constants, values)?, input_at(s, 1, constants, values)?, maybe_input(s, 2, constants, values)?, axis)?,
+    }
+    [.Some(move one)]
+}
+
+/// The scale and zero point of `QuantizeLinear`.
+priv fn byte_steps(s: Step, constants: Vec<Option<Tensor>>, values: Vec<Option<Tensor>>) -> (f32, u8) fails { OnnxError } {
+    let scale = input_at(s, 1, constants, values)?
+    let .Some(zero) = maybe_input(s, 2, constants, values)? else { fail unsupported("quantising without a zero point") }
+    if scale.data is .F32(v) && zero.data is .U8(z) && v.len() == 1 && z.len() == 1 { return (v[0], z[0]) }
+    fail unsupported("quantising other than to bytes with one scale")
+}
+
+/// The start or end of `Shape`, clamped to the rank `n`.
+priv fn shape_end(at: i64, n: i64) -> i64 { std.num.clamp(if at < 0 { std.num.max(at, -n) + n } else { at }, 0, n) }
+
+priv fn gather(t: Tensor, indices: Tensor, axis: i64) -> Tensor fails { OnnxError } {
+    let at = axis_of(axis, t.dims.len())?
+    let picks: Vec<u64> = []
+    for i in ints_of(indices)? { picks.push(axis_of(i, t.dims[at])?) }
+    let out = picked(t, at, picks)?
+    let dims: Vec<u64> = []
+    for i in 0..t.dims.len() {
+        if i != at { dims.push(t.dims[i]) } else { for d in indices.dims { dims.push(d) } }
+    }
+    reshaped(move out, move dims)
+}
+
+priv fn concat(s: Step, axis: i64, constants: Vec<Option<Tensor>>, values: Vec<Option<Tensor>>) -> Tensor fails { OnnxError } {
+    let parts: Vec<Tensor> = []
+    for k in 0..s.inputs.len() {
+        let t = input_at(s, k, constants, values)?
+        parts.push(if t.steps.is_some() { Tensor { dims: t.dims.clone(), data: .F32(t.values()) } } else { t.to_owned() })
+    }
+    if parts.len() == 0 { fail malformed("nothing to join") }
+    let dims = parts[0].dims.clone()
+    let at = axis_of(axis, dims.len())?
+    let total: u64 = 0
+    for p in parts {
+        if p.dims.len() != dims.len() { fail mismatch("shapes $dims and ${p.dims} joined") }
+        for i in 0..dims.len() {
+            if i != at && p.dims[i] != dims[i] { fail mismatch("shapes $dims and ${p.dims} joined on axis $at") }
+        }
+        total += p.dims[at]
+    }
+    dims[at] = total
+    let _ = elements(dims)?
+    let inner = product(dims.view_of()[at + 1..dims.len()])
+    let data = none_of(parts[0].data)
+    for o in 0..product(dims.view_of()[0..at]) {
+        for p in parts {
+            let n = p.dims[at] * inner
+            data = appended(move data, p.data, o * n, n)?
+        }
+    }
+    Tensor { dims: move dims, data: move data }
+}

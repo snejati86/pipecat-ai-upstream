@@ -66,5 +66,5 @@ transport of `pipecat.evals`, and `Talk.eval` tells the bot. It gets the paramet
 - `/start` for MoQ does not wait until the bot is there.
 - At most 64 connections and sessions at a time, one thread each. Ports have to be from 0 to 65535.
 - A session's host names are looked up in its own thread, so audio pauses for as long as that takes.
-- The user's turn ends after a pause of 0.6 seconds. Upstream's default asks its smart turn model, which is not ported.
+- The user's turn ends after a pause of 0.6 seconds. Upstream's default asks its smart turn model, which is in `pipecat.onnx` but not used here.
 - The log has a "Listening" line instead of the page to open.

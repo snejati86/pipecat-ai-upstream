@@ -72,7 +72,7 @@ half for each of that half's calls. Nothing is shared by reference, and either h
 - Deprecated parameters: `filter_incomplete_user_turns` and `user_turn_completion_config` (use
   `UserTurnStrategies.filter_incomplete`), `enable_context_summarization` and `context_summarization_config` (use the
   `auto_` ones).
-- The Silero and smart-turn models. They need an ONNX runtime; give a detector and an analyzer.
+- Loading the Silero and smart-turn models by default. They are in `pipecat.onnx`; give a detector and an analyzer.
 - `tests/test_realtime_appended_messages.py` and the rest of `LLMContextRealtimePatch`'s producers: they belong to
   the realtime LLM services. The assistant half applies the patch an edit carries (`RealtimePatch.to_json`),
   and context frames tell a service that keeps the conversation itself which patches were applied (`PatchLog.metadata`).
