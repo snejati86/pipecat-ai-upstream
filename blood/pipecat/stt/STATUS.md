@@ -12,6 +12,10 @@ Services connect in `setup` and hold `StartFrame` until the connection is open o
 a `Pipeline.setup` they connect on `StartFrame`. A refused handshake is `IoEvent.WsRefused`, whose status and
 `Retry-After` decide whether to try again. The live driver applies the close and send timeouts.
 
+`OpenAIRealtimeSTTService` and other providers are in `pipecat.stt_more`. For them a dialect may ask the server for a
+session before the connection counts (`greets`), connect only when there is audio (`on_demand`), wait for the
+server's last words at the end (`on_stop`), refuse settings (`check_settings`) and split long segments (`longest`).
+
 ## Not ported
 
 | Part | Reason |
@@ -19,9 +23,7 @@ a `Pipeline.setup` they connect on `StartFrame`. A refused handshake is `IoEvent
 | Event handlers (`on_connected` and the like) | The kernel has no event handlers. |
 | Tracing | There is no tracing here yet. |
 | Logging, with its warnings about unknown keys and codes | The core does no I/O. |
-| `OpenAIRealtimeSTTService` | It is another protocol, for a later provider wave. |
 | SageMaker transports | They need the AWS bidirectional HTTP/2 stream, which `IoCommand` does not have. |
-| Other providers | A later wave. |
 | Deprecated API (`LiveOptions`, `InputParams`, `set_model`, `send_with_retry`) | Upstream is removing it. |
 
 ## Differences

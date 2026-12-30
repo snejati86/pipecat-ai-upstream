@@ -1,0 +1,126 @@
+/// Mistral's Voxtral realtime transcription. Ports `MistralSTTService`, and the part of Mistral's
+/// SDK it speaks through.
+///
+/// A connection that ends stays down until there is audio to send.
+namespace pipecat.stt_more
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const MISTRAL_TTFS_P99: f64 = 1.89
+
+/// The model that takes neither a language nor a bias toward words.
+priv const MISTRAL_PLAIN_MODEL: str = "voxtral-mini-transcribe-realtime-2602"
+
+pub struct MistralOptions {
+    pub api_key: str = "",
+    /// The API's address, with `https`, `http`, `wss` or `ws`.
+    pub base_url: str = "https://api.mistral.ai",
+    /// Milliseconds the model waits before it settles on a word. More is more accurate.
+    pub target_streaming_delay_ms: Option<u64> = .None,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct MistralDialect {
+    pub options: MistralOptions,
+    /// What was heard since the last transcript.
+    priv text: str = "",
+    /// The language the server last named.
+    priv detected: Option<str> = .None,
+}
+
+/// A Mistral service.
+pub fn mistral_stt(
+    move options: MistralOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<MistralDialect> {
+    let settings = pipecat.stt.SttSettings.new([("model", .Str(MISTRAL_PLAIN_MODEL)), ("language", .Null), ("context_bias", .Null)])
+    let _ = settings.apply(options.settings)
+    link.greets = true
+    link.on_demand = true
+    link.retry_first = false
+    link.reconnect_on_error = false
+    link.normal_close_ends = true
+    pipecat.stt.SttStream.new(MistralDialect { options: move options }, move stt, move settings, move link, MISTRAL_TTFS_P99)
+}
+
+/// The `session.update` message for the current settings.
+pub fn MistralDialect.session_update(d: MistralDialect, core: pipecat.stt.SttCore) -> std.json.Value {
+    let s = core.settings
+    let session: Vec<(str, std.json.Value)> = [
+        ("audio_format", object([("encoding", .Str("pcm_s16le")), ("sample_rate", number(core.sample_rate))])),
+    ]
+    if d.options.target_streaming_delay_ms is .Some(ms) { session.push(("target_streaming_delay_ms", number(ms))) }
+    if s.text("model") != .Some(MISTRAL_PLAIN_MODEL) {
+        let bias = s.items("context_bias")
+        if !bias.is_empty() { session.push(("context_bias", pipecat.stt.json_list(bias))) }
+        if s.text("language") is .Some(code) && code != "" { session.push(("language", .Str(base_code(code)))) }
+    }
+    object([("type", .Str("session.update")), ("session", object(move session))])
+}
+
+/// The message in an error event, as Mistral's SDK reads it while connecting.
+priv fn mistral_refusal(data: std.json.Value) -> str {
+    let message = member(member(data, "error"), "message")
+    message.as_str() ?? (member_text(message, "detail") ?? "Realtime transcription error")
+}
+
+impl pipecat.stt.SttDialect for MistralDialect {
+    fn label(d: MistralDialect) -> str { "MistralSTTService" }
+
+    fn connect(mut d: MistralDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        let base = pipecat.stt.websocket_base_url(d.options.base_url)
+        while std.text.ends_with(base, "/") { base = base[0..base.len() - 1].clone() }
+        pipecat.stt.WsEndpoint {
+            url: "$base/v1/audio/transcriptions/realtime?${query_of([("model", core.settings.value("model"))])}",
+            headers: [bearer(d.options.api_key)],
+        }
+    }
+
+    fn describe(d: MistralDialect, error: pipecat.stt.ConnectError) -> str { "Error connecting to Mistral STT: Failed to connect: ${error.message}" }
+
+    fn greeting(mut d: MistralDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> pipecat.stt.Greeting {
+        let .Some(data) = parse_object(text) else { return .Wait }
+        match member_text(data, "type") ?? "" {
+            "session.created" => .Accepted,
+            "error" => .Refused { message: "Error connecting to Mistral STT: ${mistral_refusal(data)}" },
+            _ => .Wait,
+        }
+    }
+
+    fn on_open(mut d: MistralDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let _ = s.link.send_text(d.session_update(s.core).encode(), mut ctx)
+    }
+
+    fn send_audio(mut d: MistralDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let _ = send_json(s, [("type", .Str("input_audio.append")), ("audio", .Str(base64(pcm)))], mut ctx)
+    }
+
+    fn on_message(mut d: MistralDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        let .Some(data) = parse_object(text) else { return .None }
+        match member_text(data, "type") ?? "" {
+            "transcription.text.delta" => {
+                d.text.push(member_text(data, "text") ?? "")
+                s.core.push_interim(d.text.clone(), .None, .Null, mut ctx)
+            }
+            "transcription.done" => {
+                let said = member_text(data, "text") ?? ""
+                if said != "" { push_final(mut s.core, said, d.detected, .Null, false, mut ctx) }
+                d.text = ""
+            }
+            "transcription.language" => { d.detected = member_text(data, "audio_language") }
+            "error" => s.core.error("Mistral STT error: ${py_str(member(member(data, "error"), "message"))}", .Unknown, false, mut ctx),
+            _ => {}
+        }
+        .None
+    }
+
+    fn on_speech_started(mut d: MistralDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) { d.text = "" }
+
+    fn on_speech_stopped(mut d: MistralDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if s.link.is_open() { let _ = send_json(s, [("type", .Str("input_audio.flush"))], mut ctx) }
+    }
+
+    fn on_settings(mut d: MistralDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        s.core.reconnect_at_once()
+    }
+}

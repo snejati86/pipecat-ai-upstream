@@ -1,0 +1,374 @@
+/// The parts of `SttDialect`, `SegmentDialect` and `WsLink` that only some providers use.
+namespace pipecat.stt
+
+/// A provider with a say in everything: it asks for a session with "hello", "yes" accepts one and
+/// "no" refuses it. Its goodbye is "bye", and "last" is its last word.
+priv struct Fussy { log: Vec<str> = [], nonces: Vec<u64> = [], farewell: Option<f64> = .None }
+
+impl SttDialect for Fussy {
+    fn label(d: Fussy) -> str { "FussySTT" }
+    fn check_start(d: Fussy, core: SttCore) -> Option<(str, pipecat.ErrorCategory)> {
+        if core.sample_rate == 44100 { .Some(("odd rate", .InvalidRequest)) } else { .None }
+    }
+    fn connect(mut d: Fussy, core: SttCore) -> WsEndpoint { WsEndpoint { url: "ws://fussy" } }
+    fn prepare(mut d: Fussy, nonce: u64) { d.nonces.push(nonce) }
+    fn on_greeting(mut d: Fussy, mut s: SttSession, mut ctx: pipecat.Ctx) { let _ = s.link.send_text("hello", mut ctx) }
+    fn greeting(mut d: Fussy, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) -> Greeting {
+        match text {
+            "yes" => .Accepted,
+            "no" => .Refused { message: "refused" },
+            "never" => .Refused { message: "refused for good", category: .Authentication, permanent: true },
+            _ => .Wait,
+        }
+    }
+    fn on_open(mut d: Fussy, mut s: SttSession, mut ctx: pipecat.Ctx) { d.log.push("open") }
+    fn on_drop(mut d: Fussy, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        let code = if s.link.close_code() is .Some((n, why)) { "$n $why" } else { "none" }
+        d.log.push("drop $code")
+    }
+    fn on_give_up(mut d: Fussy, mut s: SttSession, mut ctx: pipecat.Ctx) { d.log.push("give up") }
+    fn on_message(mut d: Fussy, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        match text {
+            "restart" => s.core.reconnect_at_once(),
+            "turn" => s.core.hold_reconnects(true),
+            "turn over" => {
+                s.core.hold_reconnects(false)
+                if s.core.turn_ended() { s.core.request_reconnect() }
+            }
+            "last" => s.core.finish_farewell(),
+            _ => s.core.push_transcript(pipecat.TranscriptionFrame { text: text.clone() }, mut ctx),
+        }
+        .None
+    }
+    fn on_stop(mut d: Fussy, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<f64> {
+        if d.farewell.is_some() { let _ = s.link.send_text("bye", mut ctx) }
+        d.farewell
+    }
+    fn before_close(mut d: Fussy, mut s: SttSession, mut ctx: pipecat.Ctx) { let _ = s.link.send_text("closing", mut ctx) }
+    fn check_settings(d: Fussy, delta: std.json.Value, core: SttCore) -> Option<(str, pipecat.ErrorCategory)> {
+        if delta.get_view("bad").is_some() { .Some(("bad setting", .InvalidRequest)) } else { .None }
+    }
+}
+
+priv fn fussy(move d: Fussy, move link: WsLinkOptions) -> pipecat.Pipeline<pipecat.Node<SttStream<Fussy>>> {
+    let settings = SttSettings.new([("model", .Null), ("language", .Null)])
+    pipecat.Pipeline.new(pipecat.Node.new(SttStream.new(move d, SttOptions {}, move settings, move link, 0.8)))
+}
+
+priv fn greets() -> WsLinkOptions { WsLinkOptions { greets: true, greeting_timeout: .Some(5.0), jitter: .Some(0.0) } }
+
+/// Set up a pipeline, and open its first socket.
+priv fn open_socket<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) {
+    p.set_time(1000 * SEC, 1_000_000)
+    p.setup(pipecat.Setup { audio_in_sample_rate: 16000 })
+    p.deliver(1, .WsOpen { op: 1 })
+    p.send_kind(.Start(pipecat.StartFrame { audio_in_sample_rate: 16000 }))
+}
+
+test "a session opens when the server accepts it, and the start waits for that" {
+    let p = fussy(Fussy {}, greets())
+    open_socket(mut p)
+    assert io_lines(p.take_io()) == ["connect 1 ws://fussy", "text 1 hello"]
+    say(mut p, 1, "wait")
+    assert p.take_down().is_empty() && p.stage.inner.dialect.log.is_empty()
+    say(mut p, 1, "yes")
+    assert pipecat.class_names(p.take_down()) == "StartFrame STTMetadataFrame"
+    assert p.stage.inner.dialect.log == ["open"]
+    // From here on "yes" is a transcript, and the time to accept is over.
+    p.advance(60 * SEC)
+    say(mut p, 1, "yes")
+    assert heard_lines(p.take_down()) == ["final|yes||-|False|-"]
+    assert p.take_io().is_empty()
+}
+
+test "a refused, unanswered or closed session is retried, and the start goes on" {
+    for how in ["no", "timeout", "close", "drop"] {
+        let p = fussy(Fussy {}, greets())
+        open_socket(mut p)
+        match how {
+            "timeout" => p.advance(5 * SEC),
+            "close" => p.deliver(1, .WsClosed { op: 1, code: 1008, reason: "go away" }),
+            "drop" => p.deliver(1, .Failed { op: 1, message: "reset" }),
+            _ => say(mut p, 1, how),
+        }
+        assert pipecat.class_names(p.take_down()) == "StartFrame STTMetadataFrame"
+        assert error_lines(p.take_up()) == [match how {
+            "timeout" => "Unable to connect: timed out waiting for the server to accept the session",
+            "close" => "Unable to connect: received 1008 (policy violation) go away; then sent 1008 (policy violation) go away",
+            "drop" => "Unable to connect: reset",
+            _ => "refused",
+        }]
+        assert with_prefix(io_lines(p.take_io()), "connect 2").len() == 1
+        p.deliver(1, .WsOpen { op: 2 })
+        say(mut p, 2, "yes")
+        assert p.stage.inner.dialect.log == ["open"] && p.stage.inner.session.link.is_open()
+        // Each connection got its own number.
+        let nonces = p.stage.inner.dialect.nonces
+        assert nonces.len() == 2 && nonces[0] != nonces[1]
+    }
+}
+
+test "a session refused for good is not retried" {
+    let p = fussy(Fussy {}, greets())
+    open_socket(mut p)
+    say(mut p, 1, "never")
+    let up = p.take_up()
+    assert error_lines(up) == ["refused for good"] && error_categories(up) == [.Authentication]
+    let _ = p.take_io()
+    p.advance(60 * SEC)
+    assert p.take_io().is_empty() && !p.stage.inner.session.core.usable
+}
+
+test "the pipeline can stop while a session is not accepted" {
+    let p = fussy(Fussy {}, greets())
+    open_socket(mut p)
+    say(mut p, 1, "no")
+    p.deliver(1, .WsOpen { op: 2 })
+    let _ = p.take_io()
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    assert io_lines(p.take_io()) == ["close 2"]
+    p.advance(60 * SEC)
+    assert p.take_io().is_empty()
+}
+
+test "a dialect that cannot take the audio never connects" {
+    let p = fussy(Fussy {}, WsLinkOptions {})
+    p.setup(pipecat.Setup { audio_in_sample_rate: 44100 })
+    p.send_kind(.Start(pipecat.StartFrame { audio_in_sample_rate: 44100 }))
+    let up = p.take_up()
+    assert error_lines(up) == ["odd rate"] && error_categories(up) == [.InvalidRequest]
+    assert pipecat.class_names(p.take_down()) == "StartFrame STTMetadataFrame"
+    p.send_kind(input_audio(silence(160)))
+    p.advance(60 * SEC)
+    assert p.take_io().is_empty()
+}
+
+test "a dialect refuses settings before they are applied" {
+    let p = fussy(Fussy {}, WsLinkOptions {})
+    open_socket(mut p)
+    let _ = p.take_io()
+    p.send_kind(delta("{\"language\":\"es\",\"bad\":1}"))
+    let up = p.take_up()
+    assert error_lines(up) == ["bad setting"] && error_categories(up) == [.InvalidRequest]
+    assert p.take_io().is_empty() && p.stage.inner.session.core.settings.text("language").is_none()
+    p.send_kind(delta("{\"language\":\"es\"}"))
+    assert io_lines(p.take_io()) == ["text 1 closing", "close 1", "connect 2 ws://fussy"]
+}
+
+test "a restart does not wait for the user's turn, a reconnect does" {
+    let p = fussy(Fussy {}, WsLinkOptions {})
+    open_socket(mut p)
+    let _ = p.take_io()
+    p.send_kind(started())
+    say(mut p, 1, "restart")
+    assert io_lines(p.take_io()) == ["text 1 closing", "close 1", "connect 2 ws://fussy"]
+    p.send_kind(stopped())
+    p.send_kind(.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {}))
+    p.deliver(1, .WsOpen { op: 2 })
+    // A turn the provider found holds reconnects back too.
+    say(mut p, 2, "turn")
+    p.send_kind(delta("{\"language\":\"es\"}"))
+    assert p.take_io().is_empty()
+    say(mut p, 2, "turn over")
+    assert io_lines(p.take_io()) == ["text 2 closing", "close 2", "connect 3 ws://fussy"]
+}
+
+test "the end waits for the server's last words, its close, or the time given" {
+    for how in ["last", "close", "timeout"] {
+        let p = fussy(Fussy { farewell: .Some(2.0) }, WsLinkOptions {})
+        open_socket(mut p)
+        let _ = p.take_io()
+        let _ = p.take_down()
+        p.send_kind(.End(pipecat.EndFrame {}))
+        assert io_lines(p.take_io()) == ["text 1 bye"] && p.take_down().is_empty()
+        say(mut p, 1, "more")
+        assert heard_lines(p.take_down()) == ["final|more||-|False|-"]
+        match how {
+            "last" => say(mut p, 1, "last"),
+            "close" => p.deliver(1, .WsClosed { op: 1, code: 1000, reason: "" }),
+            _ => {
+                p.advance(1999 * MS)
+                assert p.take_down().is_empty()
+                p.advance(MS)
+            }
+        }
+        assert pipecat.class_names(p.take_down()) == "EndFrame"
+        // There is nobody left to say goodbye to when the server closed.
+        assert io_lines(p.take_io()) == (if how == "close" { [] } else { ["text 1 closing", "close 1"] })
+        p.advance(60 * SEC)
+        assert p.take_io().is_empty() && error_lines(p.take_up()).is_empty()
+    }
+    // Without a goodbye, or without a connection, the end does not wait.
+    for farewell in [Option<f64>.None, .Some(2.0)] {
+        let p = fussy(Fussy { farewell }, WsLinkOptions {})
+        open_socket(mut p)
+        if farewell.is_some() { p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" }) }
+        let _ = p.take_down()
+        p.send_kind(.End(pipecat.EndFrame {}))
+        assert pipecat.class_names(p.take_down()) == "EndFrame"
+    }
+}
+
+test "a dialect learns how its connection was lost, and when that is final" {
+    let p = fussy(Fussy {}, WsLinkOptions { jitter: .Some(0.0) })
+    open_socket(mut p)
+    p.advance(9 * SEC)
+    p.deliver(1, .WsClosed { op: 1, code: 4000, reason: "bad" })
+    for op in 2..10 {
+        p.deliver(1, .Failed { op, message: "down" })
+        p.advance(10 * SEC)
+    }
+    assert p.stage.inner.dialect.log == ["open", "drop 4000 bad", "give up"]
+}
+
+test "a connection on demand comes with the audio that needs it" {
+    let p = fussy(Fussy {}, WsLinkOptions { on_demand: true, retry_first: false, reconnect_on_error: false, backoff_min: 1.0, jitter: .Some(0.0) })
+    open_socket(mut p)
+    p.advance(9 * SEC)
+    let _ = p.take_io()
+    p.deliver(1, .Failed { op: 1, message: "gone" })
+    // Nothing restores the connection until there is audio, which is replayed on the new one.
+    p.advance(60 * SEC)
+    assert p.take_io().is_empty()
+    p.send_kind(input_audio(silence(160)))
+    p.send_kind(input_audio(silence(80)))
+    assert io_lines(p.take_io()) == ["connect 2 ws://fussy"]
+    p.deliver(1, .WsOpen { op: 2 })
+    assert io_lines(p.take_io()) == ["binary 2 320", "binary 2 160"]
+    // An attempt that fails takes its audio along. The one after it comes at once, and later ones wait.
+    p.deliver(1, .Failed { op: 2, message: "gone" })
+    for op in [3u64, 4] {
+        p.send_kind(input_audio(silence(160)))
+        assert io_lines(p.take_io()) == ["connect $op ws://fussy"]
+        p.deliver(1, .Failed { op, message: "down" })
+        assert p.take_io().is_empty()
+    }
+    p.send_kind(input_audio(silence(160)))
+    assert p.take_io().is_empty()
+    p.advance(10 * SEC)
+    p.send_kind(input_audio(silence(80)))
+    assert io_lines(p.take_io()) == ["connect 5 ws://fussy"]
+    p.deliver(1, .WsOpen { op: 5 })
+    assert io_lines(p.take_io()) == ["binary 5 160"]
+}
+
+/// A provider that takes at most 10 ms per request.
+@derive(Copy) priv struct Brief {}
+
+impl SegmentDialect for Brief {
+    fn label(d: Brief) -> str { "BriefSTT" }
+    fn request(mut d: Brief, audio: Vec<u8>, nonce: u64, core: SttCore) -> pipecat.HttpRequest {
+        pipecat.HttpRequest { method: "POST", url: "http://brief/${audio.len()}", headers: [], body: audio.clone() }
+    }
+    fn parse(mut d: Brief, body: str, language: Option<str>, core: SttCore) -> SegmentOutcome {
+        if body == "" { .Empty } else { .Transcript(Heard { text: body.clone() }) }
+    }
+    fn wants_wav(d: Brief) -> bool { false }
+    fn longest(d: Brief) -> Option<f64> { .Some(0.01) }
+    fn join(d: Brief, heard: Vec<Heard>, language: Option<str>, core: SttCore) -> Option<Heard> {
+        let text = std.text.join([h.text.clone() for h in heard if h.text != "-"], " ")
+        if text == "" { .None } else { .Some(Heard { text: move text }) }
+    }
+    fn check_settings(d: Brief, delta: std.json.Value, core: SttCore) -> Option<(str, pipecat.ErrorCategory)> {
+        if delta.get_view("bad").is_some() { .Some(("bad setting", .InvalidRequest)) } else { .None }
+    }
+}
+
+priv fn brief() -> pipecat.Pipeline<pipecat.Node<SegmentedStt<Brief>>> {
+    let s = SegmentedStt.new(Brief {}, SttOptions {}, SttSettings.new([("model", .Null), ("language", .Null)]), 1.0)
+    s.trailing_silence = 0.0
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move s))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let _ = p.take_down()
+    let _ = p.take_up()
+    p
+}
+
+/// Speak for 25 ms.
+priv fn brief_speech<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) {
+    p.send_kind(started())
+    p.send_kind(input_audio(silence(400)))
+    p.send_kind(stopped())
+}
+
+priv fn reply<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, op: u64, status: u64, body: str) {
+    p.deliver(1, .HttpHead { op, status, headers: [] })
+    p.deliver(1, .HttpChunk { op, data: std.bytes.of_str(body) })
+    p.deliver(1, .HttpDone(op))
+}
+
+test "a long segment goes out in pieces, one after the other, and gives one transcript" {
+    let p = brief()
+    brief_speech(mut p)
+    assert io_lines(p.take_io()) == ["http 1 http://brief/320"]
+    reply(mut p, 1, 200, "one")
+    assert io_lines(p.take_io()) == ["http 2 http://brief/320"] && heard_lines(p.take_down()).is_empty()
+    reply(mut p, 2, 200, "-")
+    assert io_lines(p.take_io()) == ["http 3 http://brief/160"]
+    reply(mut p, 3, 200, "three")
+    assert heard_lines(p.take_down()) == ["final|one three||-|True|-"]
+    // Pieces that say nothing give no transcript.
+    brief_speech(mut p)
+    for op in 4..7 { reply(mut p, op, 200, "-") }
+    assert heard_lines(p.take_down()).is_empty() && error_lines(p.take_up()).is_empty()
+}
+
+test "a piece that fails ends its segment, and the next one goes on" {
+    let p = brief()
+    brief_speech(mut p)
+    brief_speech(mut p)
+    reply(mut p, 1, 200, "one")
+    reply(mut p, 2, 400, "no")
+    assert error_lines(p.take_up()).len() == 1
+    for op in 3..6 { reply(mut p, op, 200, "w$op") }
+    assert heard_lines(p.take_down()) == ["final|w3 w4 w5||-|True|-"]
+}
+
+test "a segmented dialect refuses settings before they are applied" {
+    let p = brief()
+    p.send_kind(delta("{\"language\":\"es\",\"bad\":1}"))
+    assert error_lines(p.take_up()) == ["bad setting"]
+    assert p.stage.inner.core.settings.text("language").is_none()
+}
+
+// Flux
+
+test "Flux updates made while a Configure is unanswered go out as one, whatever the answer" {
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions {})?
+    begin(mut p)
+    say(mut p, 1, CONNECTED)
+    // An answer to nothing changes nothing.
+    say(mut p, 1, "{\"type\":\"ConfigureSuccess\"}")
+    p.send_kind(delta("{\"eot_threshold\":0.1}"))
+    p.send_kind(delta("{\"eager_eot_threshold\":0.2}"))
+    p.send_kind(delta("{\"eager_eot_threshold\":0.9}"))
+    assert texts(mut p) == ["{\"type\":\"Configure\",\"thresholds\":{\"eot_threshold\":0.1}}"]
+    say(mut p, 1, "{\"type\":\"ConfigureSuccess\"}")
+    assert texts(mut p) == ["{\"type\":\"Configure\",\"thresholds\":{\"eager_eot_threshold\":0.9}}"]
+    p.send_kind(delta("{\"eot_timeout_ms\":3000}"))
+    assert p.take_io().is_empty() && error_lines(p.take_up()).is_empty()
+    say(mut p, 1, "{\"type\":\"ConfigureFailure\",\"error_code\":\"bad\",\"description\":\"nope\"}")
+    assert texts(mut p) == ["{\"type\":\"Configure\",\"thresholds\":{\"eot_timeout_ms\":3000}}"]
+    assert error_lines(p.take_up()) == ["Configure rejected: [bad] nope"]
+}
+
+test "Flux warnings and turn ends that lost the race are not errors" {
+    let p = flux("{}", DeepgramFluxOptions { vad_force_turn_endpoint: true }, WsLinkOptions {})?
+    begin(mut p)
+    say(mut p, 1, CONNECTED)
+    for code in ["NO_ACTIVE_TURN", "SOMETHING_NEW"] { say(mut p, 1, "{\"type\":\"Warning\",\"code\":\"$code\",\"description\":\"d\"}") }
+    assert error_lines(p.take_up()).is_empty() && p.take_io().is_empty() && p.stage.inner.session.core.usable
+}
+
+test "Flux connections that are never confirmed are given up on after three" {
+    let p = flux("{}", DeepgramFluxOptions {}, WsLinkOptions { jitter: .Some(0.0) })?
+    begin(mut p)
+    let connects: u64 = 1
+    for op in 2..8 {
+        p.advance(10 * SEC)
+        let made = with_prefix(io_lines(p.take_io()), "connect").len()
+        connects += made
+        if made > 0 { p.deliver(1, .WsOpen { op }) }
+    }
+    assert connects == 3 && !p.stage.inner.session.core.usable
+}

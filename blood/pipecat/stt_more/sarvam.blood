@@ -1,0 +1,553 @@
+/// Sarvam's speech to text for India's languages. Ports `SarvamSTTService`,
+/// `SarvamRealtimeSTTService` and `SarvamHttpSTTService`, with the wire format of Sarvam's SDK.
+namespace pipecat.stt_more
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const SARVAM_TTFS_P99: f64 = 1.17
+pub const SARVAM_REALTIME_TTFS_P99: f64 = 1.0
+pub const SARVAM_HTTP_TTFS_P99: f64 = 1.0
+
+/// The code Sarvam closes a connection with when it does not accept its settings.
+priv const SARVAM_REJECTED: u64 = 4000
+
+/// Milliseconds of audio per message of the realtime API.
+priv const SARVAM_CHUNK_MS: u64 = 50
+
+/// The longest audio one HTTP request takes, in seconds.
+priv const SARVAM_HTTP_MAX_SECS: f64 = 30.0
+
+priv const SARVAM_LANGUAGES: str = " kok=kok-IN kok-IN mai=mai-IN mai-IN bn=bn-IN bn-IN gu=gu-IN gu-IN sd=sd-IN sd-IN ur=ur-IN ur-IN hi=hi-IN hi-IN kn=kn-IN kn-IN ml=ml-IN ml-IN mr=mr-IN mr-IN ta=ta-IN ta-IN te=te-IN te-IN pa=pa-IN pa-IN or=od-IN or-IN=od-IN en=en-IN en-IN as=as-IN as-IN brx=brx-IN brx-IN doi=doi-IN doi-IN ks=ks-IN ks-IN mni=mni-IN mni-IN ne=ne-IN ne-IN sa=sa-IN sa-IN sat=sat-IN sat-IN "
+
+/// The realtime API's codes, which spell Odia as everyone else does.
+priv const SARVAM_REALTIME_LANGUAGES: str = " as=as-IN as-IN bn=bn-IN bn-IN brx=brx-IN brx-IN doi=doi-IN doi-IN en=en-IN en-IN gu=gu-IN gu-IN hi=hi-IN hi-IN kn=kn-IN kn-IN kok=kok-IN kok-IN ks=ks-IN ks-IN mai=mai-IN mai-IN ml=ml-IN ml-IN mni=mni-IN mni-IN mr=mr-IN mr-IN ne=ne-IN ne-IN or=or-IN or-IN pa=pa-IN pa-IN sa=sa-IN sa-IN sat=sat-IN sat-IN sd=sd-IN sd-IN ur=ur-IN ur-IN ta=ta-IN ta-IN te=te-IN te-IN "
+
+/// The settings for the server's voice activity detection, in the order of upstream's settings.
+priv const SARVAM_VAD_SETTINGS: [str; 10] = [
+    "positive_speech_threshold", "negative_speech_threshold", "min_speech_frames", "first_turn_min_speech_frames", "negative_frames_count",
+    "negative_frames_window", "start_speech_volume_threshold", "interrupt_min_speech_frames", "pre_speech_pad_frames", "num_initial_ignored_frames",
+]
+
+/// The realtime settings a session takes while it runs.
+priv const SARVAM_RUNTIME_SETTINGS: [str; 7] = [
+    "stream_type", "mode", "prompt", "keyterms", "threshold", "silence_duration_ms", "min_speech_duration_ms",
+]
+
+pub struct SarvamOptions {
+    pub api_key: str = "",
+    pub base_url: str = "wss://api.sarvam.ai",
+    /// `transcribe`, `translate`, `verbatim`, `translit` or `codemix`.
+    pub mode: str = "transcribe",
+    pub keyterms: Option<Vec<str>> = .None,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct SarvamDialect {
+    pub options: SarvamOptions,
+    /// Whether the server has heard speech start and not end.
+    priv speaking: bool = false,
+}
+
+/// Ports `language_to_sarvam_language`.
+pub fn sarvam_language(code: str) -> str { full_language(code, SARVAM_LANGUAGES) }
+
+/// Ports `language_to_sarvam_realtime_language`.
+pub fn sarvam_realtime_language(code: str) -> str { full_language(code, SARVAM_REALTIME_LANGUAGES) }
+
+/// The language of one of Sarvam's codes, or `.None` for one that upstream does not map.
+priv fn sarvam_frame_language(code: str) -> Option<str> {
+    if code == "od-IN" { return .Some("or-IN") }
+    if code == "en-US" || (std.text.ends_with(code, "-IN") && code != "or-IN" && std.text.contains(SARVAM_LANGUAGES, " $code ")) {
+        .Some(code.clone())
+    } else {
+        .None
+    }
+}
+
+/// The language transcripts are labelled with: the one the server heard, else the setting.
+priv fn sarvam_heard_language(code: Option<str>, setting: Option<str>) -> Option<str> {
+    let heard = code ?? ""
+    sarvam_frame_language(if heard != "" { heard } else { sarvam_code(setting) })
+}
+
+/// The code to ask for. Without a setting the server detects the language.
+priv fn sarvam_code(setting: Option<str>) -> str {
+    let code = setting ?? ""
+    if code == "" { "unknown" } else { code.clone() }
+}
+
+/// Why Sarvam has no such model.
+priv fn sarvam_model_error(model: std.json.Value) -> Option<str> {
+    let name = py_str(model)
+    if name == "saaras:v3" || name == "saaras:v4" { .None } else { .Some("Unsupported model '$name'. Allowed values: saaras:v3, saaras:v4.") }
+}
+
+/// A streaming Sarvam service.
+pub fn sarvam_stt(
+    move options: SarvamOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<SarvamDialect> fails { pipecat.stt.SttConfigError } {
+    let declared: Vec<(str, std.json.Value)> = [
+        ("model", .Str("saaras:v4")), ("language", .Null), ("vad_signals", .Null), ("high_vad_sensitivity", .Null),
+    ]
+    for name in SARVAM_VAD_SETTINGS { declared.push((name.clone(), .Null)) }
+    let settings = pipecat.stt.SttSettings.new(move declared)
+    let _ = settings.apply(options.settings)
+    if sarvam_model_error(settings.value("model")) is .Some(why) { fail .Bad(why) }
+    let server_turns = settings.flag("vad_signals")
+    let service = pipecat.stt.SttStream.new(SarvamDialect { options: move options }, move stt, move settings, move link, SARVAM_TTFS_P99)
+    if server_turns { service.session.core.turn_strategies = .Some(.External { enable_interruptions: true }) }
+    service
+}
+
+/// A message with audio.
+priv fn sarvam_audio(pcm: [u8], core: pipecat.stt.SttCore) -> std.json.Value {
+    object([("audio", object([("data", .Str(base64(pcm))), ("sample_rate", number(core.sample_rate)), ("encoding", .Str("audio/wav"))]))])
+}
+
+priv fn SarvamDialect.end_speech(mut d: SarvamDialect, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut d.speaking, false) { propose_stop(mut ctx) }
+}
+
+impl pipecat.stt.SttDialect for SarvamDialect {
+    fn label(d: SarvamDialect) -> str { "SarvamSTTService" }
+    fn language(d: SarvamDialect, code: str) -> str { sarvam_language(code) }
+
+    fn connect(mut d: SarvamDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        let s = core.settings
+        let query: Vec<(str, std.json.Value)> = [
+            ("language-code", .Str(sarvam_code(s.text("language")))), ("model", s.value("model")), ("mode", .Str(d.options.mode.clone())),
+            ("sample_rate", number(core.sample_rate)), ("high_vad_sensitivity", s.value("high_vad_sensitivity")),
+        ]
+        for name in SARVAM_VAD_SETTINGS { query.push((name.clone(), s.value(name))) }
+        query.push(("vad_signals", s.value("vad_signals")))
+        if !s.flag("vad_signals") { query.push(("flush_signal", .Bool(true))) }
+        if d.options.keyterms is .Some(terms) { query.push(("keyterms", .Str(ascii_json(json_dumps(pipecat.stt.json_strs(terms)))))) }
+        pipecat.stt.WsEndpoint {
+            url: "${pipecat.stt.websocket_base_url(d.options.base_url)}/speech-to-text/ws?${query_of(query)}",
+            headers: [header("Api-Subscription-Key", d.options.api_key), header("User-Agent", "Pipecat/$VERSION")],
+        }
+    }
+
+    /// Sarvam's SDK has its own words for a refused handshake.
+    fn describe(d: SarvamDialect, error: pipecat.stt.ConnectError) -> str {
+        let .Some(status) = error.status else { return "Failed to connect to Sarvam: ${error.message}" }
+        let why = if status == 401 { "Websocket initialized with invalid credentials." } else { "Unexpected error when initializing websocket connection." }
+        "Failed to connect to Sarvam: headers: None, status_code: $status, body: $why"
+    }
+
+    fn send_audio(mut d: SarvamDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let _ = s.link.send_text(sarvam_audio(pcm, s.core).encode(), mut ctx)
+    }
+
+    /// Unlike other services' silence, this is not counted as audio.
+    fn keep_alive(mut d: SarvamDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let silence = Vec.filled(s.core.sample_rate / 10 * 2, 0u8)
+        let _ = s.link.send_text(sarvam_audio(silence, s.core).encode(), mut ctx)
+    }
+
+    fn on_message(mut d: SarvamDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        let .Some(message) = parse_object(text) else { return .None }
+        let data = member(message, "data")
+        match member_text(message, "type") ?? "" {
+            "events" => match member_text(data, "signal_type") ?? "" {
+                "START_SPEECH" => {
+                    d.speaking = true
+                    propose_start(mut ctx)
+                }
+                "END_SPEECH" => {
+                    d.speaking = false
+                    propose_stop(mut ctx)
+                }
+                _ => {}
+            },
+            "data" => {
+                let said = member_text(data, "transcript") ?? ""
+                if pipecat.stt.strip(said) != "" {
+                    let language = sarvam_heard_language(member_text(data, "language_code"), s.core.settings.text("language"))
+                    push_final(mut s.core, said, language, message, true, mut ctx)
+                }
+            }
+            _ => {}
+        }
+        .None
+    }
+
+    fn on_drop(mut d: SarvamDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if s.link.close_code() is .Some((code, reason)) && code == SARVAM_REJECTED {
+            s.core.error("Sarvam rejected the connection: $reason", .InvalidRequest, false, mut ctx)
+        }
+        d.end_speech(mut ctx)
+    }
+
+    fn on_close(mut d: SarvamDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) { if !s.core.usable { d.speaking = false } }
+
+    fn on_give_up(mut d: SarvamDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) { s.core.usable = false }
+
+    /// The server marks the end of speech itself when it sends its voice activity.
+    fn on_speech_stopped(mut d: SarvamDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if !s.core.settings.flag("vad_signals") { let _ = send_json(s, [("type", .Str("flush"))], mut ctx) }
+    }
+
+    fn on_settings(mut d: SarvamDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        for c in changes {
+            if c.name == "language" || one_of(SARVAM_VAD_SETTINGS, c.name) {
+                d.end_speech(mut ctx)
+                s.core.reconnect_at_once()
+                return
+            }
+        }
+    }
+}
+
+// Realtime
+
+/// Who decides when the user's turns start and end.
+@derive(Copy, Eq) pub enum SarvamEndpointing {
+    /// The server.
+    Vad,
+    /// The pipeline's VAD.
+    Manual,
+}
+
+pub struct SarvamRealtimeOptions {
+    pub api_key: str = "",
+    pub base_url: str = "wss://api.sarvam.ai/speech-to-text-realtime/ws",
+    pub endpointing: SarvamEndpointing = .Vad,
+    pub return_timestamps: bool = false,
+    /// Milliseconds of audio to keep from before speech starts, with the server's detection.
+    pub prefix_padding_ms: Option<u64> = .None,
+    /// Whether the user interrupts the bot when the server hears them. Upstream's `should_interrupt`.
+    pub enable_interruptions: bool = true,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct SarvamRealtimeDialect {
+    pub options: SarvamRealtimeOptions,
+    priv audio: Chunker = Chunker {},
+    priv request_id: Option<str> = .None,
+    /// The last partial transcript that no final one has replaced.
+    priv partial: std.json.Value = .Null,
+    priv speaking: bool = false,
+    /// Where in the connection's audio the last speech ended, in seconds.
+    priv speech_end: Option<f64> = .None,
+    /// Bytes of audio sent on this connection.
+    priv sent: u64 = 0,
+    /// Whether the user is speaking, by the pipeline's VAD.
+    priv turn_open: bool = false,
+}
+
+/// A realtime Sarvam service.
+pub fn sarvam_realtime_stt(
+    move options: SarvamRealtimeOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions { confirm_timeout: .Some(10.0) },
+) -> pipecat.stt.SttStream<SarvamRealtimeDialect> fails { pipecat.stt.SttConfigError } {
+    if stt.sample_rate is .Some(rate) && sarvam_rate_error(rate) is .Some(why) { fail .Bad(why) }
+    let settings = pipecat.stt.SttSettings.new([
+        ("model", .Str("saaras:v4")), ("language", .Str("en-IN")), ("stream_type", .Str("balanced")), ("mode", .Str("transcribe")),
+        ("prompt", .Null), ("keyterms", .Null), ("threshold", .Null), ("silence_duration_ms", .Null), ("min_speech_duration_ms", .Null),
+    ])
+    let _ = settings.apply(options.settings)
+    let model = py_str(settings.value("model"))
+    if model != "saaras:v3-realtime" && model != "saaras:v4" {
+        fail .Bad("Unsupported model '$model'. Allowed values: saaras:v3-realtime, saaras:v4.")
+    }
+    let strategies: Option<pipecat.RecommendedTurnStrategies> = if options.endpointing == .Vad {
+        .Some(.External { enable_interruptions: options.enable_interruptions })
+    } else {
+        .None
+    }
+    let service = pipecat.stt.SttStream.new(
+        SarvamRealtimeDialect { options: move options }, move stt, move settings, move link, SARVAM_REALTIME_TTFS_P99,
+    )
+    service.session.core.turn_strategies = strategies
+    service
+}
+
+/// Why the realtime API cannot take audio at a rate.
+priv fn sarvam_rate_error(rate: u64) -> Option<str> {
+    if rate == 8000 || rate == 16000 { .None } else { .Some("Unsupported sample_rate '$rate'. Allowed values: 8000, 16000.") }
+}
+
+/// The code of the language setting, or `auto` to have it detected.
+priv fn realtime_code(core: pipecat.stt.SttCore) -> str {
+    let code = core.settings.text("language") ?? ""
+    if code == "" { "auto" } else { code.clone() }
+}
+
+/// The language of a message. A short code is for the one in the settings if it matches, else for
+/// the one spoken in India. Ports `_language_for_frame`.
+priv fn realtime_language(core: pipecat.stt.SttCore, reported: Option<str>) -> Option<str> {
+    let configured = realtime_code(core)
+    let code = (reported ?? "").clone()
+    if code == "" { code = configured.clone() }
+    if code != "auto" && !std.text.contains(code, "-") {
+        code = if std.text.starts_with(configured, "$code-") { configured.clone() } else { table_code(SARVAM_REALTIME_LANGUAGES, code) ?? code.clone() }
+    }
+    if code == "auto" { .None } else { pipecat.stt.frame_language(.Some(code.clone())) }
+}
+
+/// A transcript message with the members that can be missing. Ports `_result_payload`.
+priv fn SarvamRealtimeDialect.payload(d: SarvamRealtimeDialect, message: std.json.Value) -> std.json.Value {
+    let out = message.clone()
+    if d.request_id is .Some(id) && message.get_view("request_id").is_none() { out = with_member(out, "request_id", .Str(id.clone())) }
+    if !member(message, "confidence").is_number() { out = with_member(out, "confidence", std.json.Value.from_f64(1.0)) }
+    out
+}
+
+/// A payload that also says where in the audio the speech ended.
+priv fn SarvamRealtimeDialect.final_payload(d: SarvamRealtimeDialect, message: std.json.Value) -> std.json.Value {
+    with_member(d.payload(message), "speech_end_audio_position_s", if d.speech_end is .Some(at) { std.json.Value.from_f64(at) } else { .Null })
+}
+
+priv fn SarvamRealtimeDialect.end_speech(mut d: SarvamRealtimeDialect, core: pipecat.stt.SttCore, mut ctx: pipecat.Ctx) {
+    if !std.mem.replace(mut d.speaking, false) { return }
+    d.speech_end = .Some(d.sent.to_f64() / (core.sample_rate * 2).to_f64())
+    propose_stop(mut ctx)
+}
+
+priv fn SarvamRealtimeDialect.send_chunk(mut d: SarvamRealtimeDialect, chunk: Vec<u8>, s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if send_json(s, [("event", .Str("audio_input")), ("audio", .Str(base64(chunk)))], mut ctx) { d.sent += chunk.len() }
+}
+
+/// Send the audio that does not fill a message.
+priv fn SarvamRealtimeDialect.flush(mut d: SarvamRealtimeDialect, s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let rest = rest_of_audio(mut d.audio)
+    if !rest.is_empty() && s.link.is_open() { d.send_chunk(rest, s, mut ctx) }
+}
+
+/// The category of an error event. One that does not end the session has none. Ports
+/// `_error_event_category`.
+priv fn realtime_error_category(message: std.json.Value) -> pipecat.ErrorCategory {
+    if member(message, "is_fatal").as_bool() != .Some(true) { return .Unknown }
+    if member(message, "status_code").as_u64() is .Some(status) {
+        let category = pipecat.stt.classify_http_status(status)
+        if category != .Unknown { return category }
+    }
+    match member_text(message, "code") ?? "" {
+        "invalid_subscription_key" => .Authentication,
+        "beta_access_required" => .Authorization,
+        "invalid_model" | "invalid_request" => .InvalidRequest,
+        "rate_limit_exceeded" => .RateLimit,
+        "quota_exceeded" => .Quota,
+        _ => .Unknown,
+    }
+}
+
+impl pipecat.stt.SttDialect for SarvamRealtimeDialect {
+    fn label(d: SarvamRealtimeDialect) -> str { "SarvamRealtimeSTTService" }
+    fn language(d: SarvamRealtimeDialect, code: str) -> str { sarvam_realtime_language(code) }
+
+    /// The pipeline's rate can be one the API does not take.
+    fn check_start(d: SarvamRealtimeDialect, core: pipecat.stt.SttCore) -> Option<(str, pipecat.ErrorCategory)> {
+        if sarvam_rate_error(core.sample_rate) is .Some(why) { .Some((why, pipecat.ErrorCategory.InvalidRequest)) } else { .None }
+    }
+
+    fn connect(mut d: SarvamRealtimeDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        let s = core.settings
+        d.audio.size = core.sample_rate * 2 * SARVAM_CHUNK_MS / 1000
+        let server = d.options.endpointing == .Vad
+        let query: Vec<(str, std.json.Value)> = [
+            ("language_code", .Str(realtime_code(core))), ("stream_type", s.value("stream_type")),
+            ("endpointing", .Str(if server { "vad" } else { "manual" })), ("encoding", .Str("linear16")), ("sample_rate", number(core.sample_rate)),
+            ("model", s.value("model")), ("mode", s.value("mode")), ("return_timestamps", .Bool(d.options.return_timestamps)),
+        ]
+        if !s.value("keyterms").is_null() { query.push(("keyterms", .Str(ascii_json(json_dumps(s.value("keyterms")))))) }
+        query.push(("prompt", s.value("prompt")))
+        if server {
+            query.push(("prefix_padding_ms", if d.options.prefix_padding_ms is .Some(ms) { number(ms) } else { .Null }))
+            for name in ["threshold", "silence_duration_ms", "min_speech_duration_ms"] { query.push((name.clone(), s.value(name))) }
+        }
+        pipecat.stt.WsEndpoint {
+            url: "${d.options.base_url}?${query_of(query)}",
+            headers: [header("API-SUBSCRIPTION-KEY", d.options.api_key), header("User-Agent", "Pipecat/$VERSION")],
+        }
+    }
+
+    fn describe(d: SarvamRealtimeDialect, error: pipecat.stt.ConnectError) -> str { "Unable to connect to Sarvam realtime STT: ${error.message}" }
+
+    fn on_open(mut d: SarvamRealtimeDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.sent = 0
+        // The server does not know of a turn that began on the connection before.
+        if d.turn_open { let _ = send_json(s, [("event", .Str("speech_start"))], mut ctx) }
+    }
+
+    fn send_audio(mut d: SarvamRealtimeDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let chunks = cut_audio(mut d.audio, pcm)
+        for chunk in chunks { d.send_chunk(chunk, s, mut ctx) }
+    }
+
+    fn keep_alive(mut d: SarvamRealtimeDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let _ = send_json(s, [("event", .Str("ping"))], mut ctx)
+    }
+
+    fn on_message(mut d: SarvamRealtimeDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        let .Some(message) = parse_object(text) else { return .None }
+        let server = d.options.endpointing == .Vad
+        match member_text(message, "event") ?? "" {
+            "session.begin" => {
+                d.request_id = member_text(message, "request_id")
+                s.link.confirm()
+            }
+            "vad.speech_start" => if server && !d.speaking {
+                d.speaking = true
+                d.speech_end = .None
+                propose_start(mut ctx)
+            },
+            "vad.speech_end" => if server { d.end_speech(s.core, mut ctx) },
+            "transcript.partial" => {
+                let said = pipecat.stt.strip(member_text(message, "text") ?? "")
+                if said == "" { return .None }
+                s.core.push_interim(move said, realtime_language(s.core, member_text(message, "language")), d.payload(message), mut ctx)
+                d.partial = move message
+            }
+            "transcript.final" => {
+                d.partial = .Null
+                let said = pipecat.stt.strip(member_text(message, "text") ?? "")
+                if said == "" {
+                    s.core.emit_usage(mut ctx)
+                } else {
+                    push_final(mut s.core, said, realtime_language(s.core, member_text(message, "language")), d.final_payload(message), true, mut ctx)
+                }
+            }
+            "session.end" => {
+                let id = member_text(message, "request_id") ?? ""
+                if id != "" { d.request_id = .Some(move id) }
+                d.end_speech(s.core, mut ctx)
+            }
+            "error" => s.core.error("Sarvam realtime STT error: ${json_dumps(message)}", realtime_error_category(message), false, mut ctx),
+            _ => {}
+        }
+        .None
+    }
+
+    /// The utterance ends where the connection did, with the last partial transcript for its text.
+    fn on_drop(mut d: SarvamRealtimeDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if s.link.close_code() is .Some((code, reason)) && code == SARVAM_REJECTED && s.core.usable {
+            s.core.error("Sarvam realtime STT rejected the connection: $reason", .InvalidRequest, false, mut ctx)
+        }
+        d.end_speech(s.core, mut ctx)
+        let partial = std.mem.replace(mut d.partial, .Null)
+        if partial.is_null() { return }
+        let said = pipecat.stt.strip(member_text(partial, "text") ?? "")
+        push_final(mut s.core, said, realtime_language(s.core, member_text(partial, "language")), d.final_payload(partial), false, mut ctx)
+    }
+
+    fn on_give_up(mut d: SarvamRealtimeDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) { s.core.usable = false }
+
+    fn before_close(mut d: SarvamRealtimeDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.flush(s, mut ctx)
+        let _ = send_json(s, [("event", .Str("end"))], mut ctx)
+    }
+
+    fn on_speech_started(mut d: SarvamRealtimeDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if d.options.endpointing == .Vad { return }
+        d.turn_open = true
+        let _ = send_json(s, [("event", .Str("speech_start"))], mut ctx)
+    }
+
+    fn on_speech_stopped(mut d: SarvamRealtimeDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        if d.options.endpointing == .Vad { return }
+        d.turn_open = false
+        d.flush(s, mut ctx)
+        let _ = send_json(s, [("event", .Str("speech_end"))], mut ctx)
+    }
+
+    /// The session takes new settings as it is.
+    fn on_settings(mut d: SarvamRealtimeDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let update: Vec<(str, std.json.Value)> = [("event", .Str("config.update"))]
+        for c in changes {
+            if c.name == "language" { update.push(("language_code", .Str(realtime_code(s.core)))) }
+            if one_of(SARVAM_RUNTIME_SETTINGS, c.name) { update.push((c.name.clone(), s.core.settings.value(c.name))) }
+        }
+        if update.len() > 1 { let _ = send_json(s, move update, mut ctx) }
+    }
+}
+
+// HTTP
+
+pub struct SarvamHttpOptions {
+    pub api_key: str = "",
+    pub base_url: str = "https://api.sarvam.ai",
+    /// `transcribe`, `translate`, `verbatim`, `translit` or `codemix`.
+    pub mode: str = "transcribe",
+    pub keyterms: Option<Vec<str>> = .None,
+    /// Settings that differ from the defaults, by upstream's names: `model` and `language`.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct SarvamHttpDialect { pub options: SarvamHttpOptions }
+
+/// A Sarvam service with a request per utterance.
+pub fn sarvam_http_stt(
+    move options: SarvamHttpOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+) -> pipecat.stt.SegmentedStt<SarvamHttpDialect> fails { pipecat.stt.SttConfigError } {
+    let settings = pipecat.stt.SttSettings.new([("model", .Str("saaras:v4")), ("language", .Null)])
+    let _ = settings.apply(options.settings)
+    if sarvam_model_error(settings.value("model")) is .Some(why) { fail .Bad(why) }
+    pipecat.stt.SegmentedStt.new(SarvamHttpDialect { options: move options }, move stt, move settings, SARVAM_HTTP_TTFS_P99)
+}
+
+impl pipecat.stt.SegmentDialect for SarvamHttpDialect {
+    fn label(d: SarvamHttpDialect) -> str { "SarvamHttpSTTService" }
+    fn language(d: SarvamHttpDialect, code: str) -> str { sarvam_language(code) }
+    fn timeout(d: SarvamHttpDialect) -> f64 { 60.0 }
+    fn longest(d: SarvamHttpDialect) -> Option<f64> { .Some(SARVAM_HTTP_MAX_SECS) }
+
+    fn request(mut d: SarvamHttpDialect, audio: Vec<u8>, nonce: u64, core: pipecat.stt.SttCore) -> pipecat.HttpRequest {
+        let boundary = "${std.text.fmt_hex_u64(nonce, 16)}${std.text.fmt_hex_u64(std.rand.splitmix_mix(nonce), 16)}"
+        let fields: Vec<(str, str)> = [
+            ("model", core.settings.text("model") ?? ""), ("mode", d.options.mode.clone()), ("language_code", sarvam_code(core.settings.text("language"))),
+        ]
+        if d.options.keyterms is .Some(terms) { fields.push(("keyterms", ascii_json(json_dumps(pipecat.stt.json_strs(terms))))) }
+        pipecat.HttpRequest {
+            method: "POST", url: "${d.options.base_url}/speech-to-text",
+            headers: [
+                header("Content-Type", "multipart/form-data; boundary=$boundary"), header("api-subscription-key", d.options.api_key),
+                header("User-Agent", "Pipecat/$VERSION"),
+            ],
+            body: pipecat.stt.multipart_body(boundary, fields, "segment.wav", "audio/wav", audio),
+        }
+    }
+
+    fn parse(mut d: SarvamHttpDialect, body: str, language: Option<str>, core: pipecat.stt.SttCore) -> pipecat.stt.SegmentOutcome {
+        let data = std.json.Value.parse(body) catch { std.json.Bad { .. } => return .Failed("Sarvam HTTP STT error: the response is not JSON") }
+        // `join` decides what counts as nothing, as later pieces still have to be asked for.
+        .Transcript(pipecat.stt.Heard {
+            text: pipecat.stt.strip(member_text(data, "transcript") ?? ""), language: member_text(data, "language_code"), result: move data,
+        })
+    }
+
+    fn join(d: SarvamHttpDialect, heard: Vec<pipecat.stt.Heard>, language: Option<str>, core: pipecat.stt.SttCore) -> Option<pipecat.stt.Heard> {
+        let text = std.text.join([h.text.clone() for h in heard if h.text != ""], " ")
+        if text == "" { return .None }
+        let code: Option<str> = .None
+        for h in heard { if (code ?? "") == "" { code = h.language.clone() } }
+        let result = if heard.len() == 1 { heard[0].result.clone() } else { pipecat.stt.json_list([h.result.clone() for h in heard]) }
+        .Some(pipecat.stt.Heard { text: move text, language: sarvam_heard_language(code, language), result: move result })
+    }
+
+    fn check_settings(d: SarvamHttpDialect, delta: std.json.Value, core: pipecat.stt.SttCore) -> Option<(str, pipecat.ErrorCategory)> {
+        if delta.get_view("model") is .Some(model) && sarvam_model_error(model) is .Some(why) { rejected(why) } else { .None }
+    }
+
+    fn describe(d: SarvamHttpDialect, failure: pipecat.stt.SegmentFailure) -> (str, pipecat.ErrorCategory) {
+        if failure.status is .Some(status) {
+            return ("Sarvam HTTP STT error: status_code: $status, body: ${failure.detail}", pipecat.stt.classify_http_status(status))
+        }
+        ("Sarvam HTTP STT error: ${failure.detail}", if failure.timed_out { .Connectivity } else { .Unknown })
+    }
+
+    /// The SDK's retries: two, after a second and then two, give or take a tenth. It sends nothing
+    /// again that got no response.
+    fn retry_wait(d: SarvamHttpDialect, failure: pipecat.stt.SegmentFailure, attempt: u64, draw: f64) -> Option<f64> {
+        if attempt > 2 { return .None }
+        let .Some(status) = failure.status else { return .None }
+        if status < 500 && status != 408 && status != 409 && status != 429 { return .None }
+        if pipecat.stt.retry_after(failure.headers) is .Some(asked) && asked > 0.0 { return .Some(std.f64.min(asked, 60.0)) }
+        .Some(sarvam_backoff(attempt, draw))
+    }
+}
+
+priv fn sarvam_backoff(attempt: u64, draw: f64) -> f64 { std.f64.exp2(attempt.to_f64() - 1.0) * (0.9 + 0.2 * draw) }

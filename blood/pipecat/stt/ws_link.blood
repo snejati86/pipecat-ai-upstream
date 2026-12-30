@@ -30,6 +30,13 @@ pub struct WsLinkOptions {
     pub normal_close_ends: bool = false,
     /// Seconds to wait for `confirm` after the handshake, for a server that confirms a connection.
     pub confirm_timeout: Option<f64> = .None,
+    /// Whether the server has to accept the session before the connection counts as open. Until then
+    /// the link is greeting: messages pass both ways, and the owner calls `accept` or `refuse`.
+    pub greets: bool = false,
+    /// Seconds the server has for that. `.None` waits for as long as it takes.
+    pub greeting_timeout: Option<f64> = .None,
+    /// Whether a service that lost its connection connects when it next has audio to send.
+    pub on_demand: bool = false,
     /// Text messages sent before the link closes an open connection.
     pub farewell: Vec<str> = [],
     /// Seconds the first handshake may take. Its server may still be starting up.
@@ -64,6 +71,8 @@ pub struct ConnectError {
 pub enum LinkEvent {
     /// Call `dial` now.
     Dial,
+    /// The handshake succeeded, and the server has yet to accept the session.
+    Greeting,
     /// The handshake succeeded, with these response headers.
     Opened { headers: Vec<pipecat.Header> },
     Text { text: str },
@@ -166,6 +175,8 @@ priv fn close_text(code: u64, reason: str) -> str {
     Waiting { until: u64 },
     /// A `Dial` is out, or its handshake is.
     Dialing { until: u64 },
+    /// The socket is open, and the server has yet to accept the session.
+    Greeting { until: Option<u64> },
     Open,
 }
 
@@ -181,6 +192,8 @@ pub struct WsLink {
     /// When the latest connection was made.
     priv connected_at: u64,
     priv confirm_by: Option<u64>,
+    /// How the server closed the latest connection, if it did.
+    priv closed: Option<(u64, str)>,
     /// Failed handshakes in a row, and the time before which no other starts.
     priv handshake_failures: u64,
     priv not_before: u64,
@@ -190,12 +203,22 @@ pub fn WsLink.new(move name: str, move options: WsLinkOptions) -> WsLink {
     let quick = QuickFailureTracker { min_stable: options.min_stable, max_failures: options.max_quick_failures }
     WsLink {
         name: move name, options: move options, phase: .Down, op: 0, attempt: 0, quick: move quick,
-        connected_at: 0, confirm_by: .None, handshake_failures: 0, not_before: 0,
+        connected_at: 0, confirm_by: .None, closed: .None, handshake_failures: 0, not_before: 0,
     }
 }
 
 /// Whether messages can be sent.
 pub fn WsLink.is_open(l: WsLink) -> bool { l.phase is .Open }
+
+/// Whether the server has yet to accept the session of an open socket.
+pub fn WsLink.is_greeting(l: WsLink) -> bool { l.phase is .Greeting { .. } }
+
+/// Whether the link is restoring a lost connection.
+pub fn WsLink.is_retrying(l: WsLink) -> bool { l.attempt > 0 }
+
+/// The code and reason the server closed the latest connection with, or `.None` when it is open or
+/// was lost some other way.
+pub fn WsLink.close_code(l: WsLink) -> Option<(u64, str)> { l.closed.clone() }
 
 /// Whether the link is neither open nor trying to be.
 pub fn WsLink.is_down(l: WsLink) -> bool { l.phase is .Down }
@@ -257,15 +280,15 @@ priv fn WsLink.hang_up(mut l: WsLink, mut ctx: pipecat.Ctx) {
     if l.phase is .Open {
         for text in l.options.farewell { ctx.start_io(.WsSendText { op: l.op, text: text.clone() }) }
         ctx.start_io(.Close(l.op))
-    } else if l.phase is .Dialing { .. } {
+    } else if l.phase is .Dialing { .. } | .Greeting { .. } {
         ctx.start_io(.Close(l.op))
     }
     l.confirm_by = .None
 }
 
-/// Send a text message. False, and nothing sent, unless the connection is open.
+/// Send a text message. False, and nothing sent, unless the connection is open or greeting.
 pub fn WsLink.send_text(l: WsLink, move text: str, mut ctx: pipecat.Ctx) -> bool {
-    if !l.is_open() { return false }
+    if !l.is_open() && !l.is_greeting() { return false }
     ctx.start_io(.WsSendText { op: l.op, text: move text })
     true
 }
@@ -282,6 +305,38 @@ pub fn WsLink.confirm(mut l: WsLink) { l.confirm_by = .None }
 
 /// Whether the open connection still awaits `confirm`.
 pub fn WsLink.is_unconfirmed(l: WsLink) -> bool { l.confirm_by.is_some() }
+
+/// The server accepted the session of a greeting link.
+pub fn WsLink.accept(mut l: WsLink, ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    if !l.is_greeting() { return [] }
+    l.phase = .Open
+    l.attempt = 0
+    l.connected_at = ctx.now()
+    if l.options.confirm_timeout is .Some(t) { l.confirm_by = .Some(ctx.now() + nanos(t)) }
+    [.Opened([])]
+}
+
+/// The server refused the session of a greeting link. The owner has reported that.
+pub fn WsLink.refuse(mut l: WsLink, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    if !l.is_greeting() { return [] }
+    l.hang_up(mut ctx)
+    let out: Vec<LinkEvent> = []
+    l.connect_failed(usable, mut out, mut ctx)
+    out
+}
+
+/// A greeting link got no answer. The handshake itself succeeded, so it does not count as failed.
+priv fn WsLink.ungreeted(mut l: WsLink, move text: str, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
+    let out: Vec<LinkEvent> = [.ConnectFailed(ConnectError { message: move text, category: .Unknown })]
+    l.connect_failed(usable, mut out, mut ctx)
+    out
+}
+
+/// Stop trying to restore the connection, as the service can no longer be given work.
+pub fn WsLink.abandon(mut l: WsLink) {
+    l.phase = .Down
+    l.attempt = 0
+}
 
 /// Drop the open connection because handling one of its messages failed, and reconnect.
 pub fn WsLink.fail(mut l: WsLink, message: str, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
@@ -375,19 +430,25 @@ priv fn WsLink.handshake_failed(
         l.not_before = ctx.now() + nanos(wait)
     }
     out.push(.ConnectFailed(ConnectError { message: move text, status, headers: move headers, category }))
+    l.connect_failed(still, mut out, mut ctx)
+    out
+}
+
+/// Decide what follows an attempt to connect that was reported as failed.
+priv fn WsLink.connect_failed(mut l: WsLink, usable: bool, mut out: Vec<LinkEvent>, mut ctx: pipecat.Ctx) {
     if l.attempt == 0 {
-        l.first_failed(still, mut out, mut ctx)
-        return out
+        l.first_failed(usable, mut out, mut ctx)
+        return
     }
     let failed = "${l.name} websocket reconnection failed verification"
     out.push(.Error {
         message: "${l.name} reconnection attempt ${l.attempt} failed: $failed",
         category: .Connectivity, permanent: false,
     })
-    if !still {
+    if !usable {
         l.phase = .Down
         out.push(.Stopped)
-        return out
+        return
     }
     if l.attempt >= l.options.max_retries {
         l.phase = .Down
@@ -396,20 +457,20 @@ priv fn WsLink.handshake_failed(
             category: .Connectivity, permanent: true,
         })
         out.push(.Stopped)
-        return out
+        return
     }
     // Sessions dropped by the same outage spread out their attempts.
     let spread = l.options.jitter ?? random_unit(ctx, l.op)
     let wait = std.f64.min(l.backoff(l.attempt) * (1.0 + 0.5 * spread), l.options.backoff_max)
     l.attempt += 1
     l.redial(ctx.now() + nanos(wait), mut out, mut ctx)
-    out
 }
 
 /// Take an event of this link's connection. One for any other `op` gives nothing.
 pub fn WsLink.on_io(mut l: WsLink, move event: pipecat.IoEvent, usable: bool, mut ctx: pipecat.Ctx) -> Vec<LinkEvent> {
     let dialing = l.phase is .Dialing { .. }
-    if !dialing && !l.is_open() { return [] }
+    let greeting = l.is_greeting()
+    if !dialing && !greeting && !l.is_open() { return [] }
     let out: Vec<LinkEvent> = []
     match move event {
         .WsRefused { op, status, headers } => if op == l.op && dialing {
@@ -417,10 +478,15 @@ pub fn WsLink.on_io(mut l: WsLink, move event: pipecat.IoEvent, usable: bool, mu
             return l.handshake_failed(move message, .Some((status, move headers)), usable, mut ctx)
         },
         .WsOpen { op, headers } => if op == l.op && dialing {
-            l.phase = .Open
-            l.attempt = 0
             l.handshake_failures = 0
             l.not_before = 0
+            l.closed = .None
+            if l.options.greets {
+                l.phase = .Greeting(if l.options.greeting_timeout is .Some(t) { .Some(ctx.now() + nanos(t)) } else { .None })
+                return [.Greeting]
+            }
+            l.phase = .Open
+            l.attempt = 0
             l.connected_at = ctx.now()
             if l.options.confirm_timeout is .Some(t) { l.confirm_by = .Some(ctx.now() + nanos(t)) }
             out.push(.Opened(move headers))
@@ -429,6 +495,11 @@ pub fn WsLink.on_io(mut l: WsLink, move event: pipecat.IoEvent, usable: bool, mu
         .WsBinary { op, data } => if op == l.op && !dialing { out.push(.Binary(move data)) },
         .WsClosed { op, code, reason } => if op == l.op {
             if dialing { return l.handshake_failed("connection closed during opening handshake", .None, usable, mut ctx) }
+            if greeting {
+                let c = close_text(code, reason)
+                return l.ungreeted(if code == 1006 { "no close frame received or sent" } else { "received $c; then sent $c" }, usable, mut ctx)
+            }
+            l.closed = .Some((code, reason.clone()))
             let normal = code == 1000 || code == 1001 || code == 1005
             if normal && l.options.normal_close_ends {
                 l.phase = .Down
@@ -447,6 +518,7 @@ pub fn WsLink.on_io(mut l: WsLink, move event: pipecat.IoEvent, usable: bool, mu
         },
         .Failed { op, message, .. } => if op == l.op {
             if dialing { return l.handshake_failed(move message, .None, usable, mut ctx) }
+            if greeting { return l.ungreeted(move message, usable, mut ctx) }
             l.dropped("${l.name} connection closed, but with an error: $message", usable, mut out, mut ctx)
         },
         .HttpHead { .. } | .HttpChunk { .. } | .HttpDone { .. } => {}
@@ -459,6 +531,7 @@ pub fn WsLink.deadline(l: WsLink) -> Option<u64> {
     match l.phase {
         .Down => .None,
         .Waiting(until) | .Dialing(until) => .Some(until),
+        .Greeting(until) => until,
         .Open => l.confirm_by,
     }
 }
@@ -474,6 +547,10 @@ pub fn WsLink.on_timer(mut l: WsLink, usable: bool, mut ctx: pipecat.Ctx) -> Vec
         .Dialing { .. } => {
             l.hang_up(mut ctx)
             return l.handshake_failed("timed out during opening handshake", .None, usable, mut ctx)
+        }
+        .Greeting { .. } => {
+            l.hang_up(mut ctx)
+            return l.ungreeted("timed out waiting for the server to accept the session", usable, mut ctx)
         }
         .Open => {
             l.hang_up(mut ctx)
