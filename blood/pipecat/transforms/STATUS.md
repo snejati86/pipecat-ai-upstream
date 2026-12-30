@@ -20,9 +20,12 @@ application gives `replace_text`.
 - `num2words` speaks only English and Spanish here, the languages upstream's `num2words`-based languages use it for. A
   registered language gives `Rules.cardinal`, and `Rules.say_ordinal` for ordinals, itself.
 - Text on which upstream raises, dropping it, is kept: an abbreviation written with a letter that only matches its
-  own when case is ignored ("5 lbſ"), or text that already has the private-use characters `strip_markdown` uses.
+  own when case is ignored ("5 lbſ"), a currency code the language maps to a currency it doesn't name, or text that
+  already has the private-use characters `strip_markdown` uses.
 - In the regular expressions, a group captured inside a repeat that can match nothing may keep a different capture
-  than in Python. Lookbehinds of varying width, conditional groups, `(?L)`, `(?a)` and `(?x)` are refused as invalid.
+  than in Python. Lookbehinds of varying width, conditional groups, `(?L)`, `(?a)`, `(?x)`
+  and `\N{...}` are refused as invalid, as is a pattern that comes to over 100,000 steps once its counted repeats are
+  written out.
 
 ## Not ported
 

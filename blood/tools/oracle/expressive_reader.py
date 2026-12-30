@@ -166,6 +166,8 @@ async def call(seed):
     specs = [source_spec(r, i, hears) for i, hears in enumerate(ears)]
     if sum(q["name"] == "tone" for s in specs for q in s["questions"]) > 1:
         specs[-1]["questions"][0]["name"] = "other"
+    if sum(q["name"] == "tone" for s in specs for q in s["questions"]) > 1:
+        specs[0]["questions"][0]["name"] = "another"
     replace = r.random() < 0.2
     entries, base = [], asyncio.get_running_loop().time()
 

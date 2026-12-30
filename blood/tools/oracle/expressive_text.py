@@ -120,7 +120,9 @@ class Adapter(BaseExpressionAdapter):
 
 NAMES = ["warm", "calm", "happy", "laugh", "laughs", "sigh", "chuckle", "slow", "neutral", "whispering", "my  mood", "excited", "breath", " calm ", "", "/x", "é", "emphasis", "pause 5"]
 WORDS = ["Hi", " there", ", ", ". ", "!", "؟", "？ ", " ", "  ", "\t", "\n", "it's", " up", " 42", " drop ", "x", "é", "日本", "a < b", "^", "<b>", "[s]", ":", "(", ")", "…", "'", "\\"]
-PIECES = ["<<", ">>", "[[", "]]", "^^", "pause", "react:", "slow:"]
+# Spaces, digits, letters and marks beyond ASCII, and tags cut short.
+WORDS += ["Hi","\u2028","\x1c","\xa0","\u3000 ","e\u0301","\u0130stanbul","\u0661\u0662\u0663\u0664\u0665","\u017forry","SORRY","apolog\u0131ze","\r\n","\n","\t\t","\U0001f600","\u0e01\u0e33","\uff11\uff12\uff13\uff14\uff15","Slow\xa0down","A-B-7-4-","a@b.c.d-e_f","1 2-3 4 5.","12345,6","2345","x\u20ac12345","\u00bd","\u2160\u2161","AB\u0661CD","K","\u0300","  ","\u200b","\x00","\x85","one-more time","oh","ZERO","\u212a1ABC",",","\u060c x",") ","\uff1f\uff01","\u3002","drop","x","<","]","[","^^","\n<<a","<<a: b\n","\u0964"]
+PIECES = ["<<\n","[[a ","<<a:","<<a: ","<< ","[[react: x","^^^","^^^^","<<<x>>>","[[[y]]]","<<:x>>","<<a::b>>","[[pause  5]]","[[ pause 5 ]]","[[react:x]]","<<\u0661>>","<<\xa0calm\xa0>>","<<calm:\tx>>","<<", ">>", "[[", "]]", "^^", "pause", "react:", "slow:"]
 
 
 def unit(r):
@@ -269,7 +271,7 @@ def taught(r):
 
 
 def number(r):
-    return r.choice([0.0, 1.0, 0.5, 0.125, 0.005, 0.7, 2.675, r.random(), r.random(), round(r.random(), 2), r.uniform(-1e3, 1e8), 10 ** r.uniform(-9, 20)])
+    return r.choice([1000005.0,2000005.0,3000015.0,999999.5,999998.5,100000.5,0.00012345650,1.5e300,5e-324,-1.005,0.00009999995,1e6,123456.5,0.015,0.045,1.115,float(r.randint(0,10**8))/2**r.randint(0,30),0.0, 1.0, 0.5, 0.125, 0.005, 0.7, 2.675, r.random(), r.random(), round(r.random(), 2), r.uniform(-1e3, 1e8), 10 ** r.uniform(-9, 20)])
 
 
 def signals(r):

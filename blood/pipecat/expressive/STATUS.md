@@ -29,6 +29,11 @@ Upstream runs these models on the machine. Here the application gives them:
   which the kernel has no frame for.
 - A `breaths_per_reply`, layout or class list of the wrong type in `config.json` keeps the tagger from loading. Upstream
   fails later, or runs with it.
+- An answer a classifier leaves out is left out of the reading. Upstream's read fails with a `KeyError`, and nothing is
+  read.
+- Breath kinds whose shares add up to nothing leave a breath plain. Upstream fails, and speaks the sentence untagged.
+- Lengths, times and places no sentence or clock can hold, from a classifier, a VAD or a network, are brought into range.
+  Upstream raises on some of them.
 
 ## Not ported
 

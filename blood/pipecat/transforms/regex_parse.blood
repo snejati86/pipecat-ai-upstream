@@ -27,20 +27,27 @@ priv enum Tree {
     Look { behind: bool, negate: bool, body: Vec<Tree> },
     Atomic { body: Vec<Tree> },
     At { anchor: Anchor },
-    Backref { group: u64, ignore: bool },
+    /// `least` and `most` are the width of the group it repeats.
+    Backref { group: u64, ignore: bool, least: u64, most: Option<u64> },
 }
 
 /// Flags, as Python's `re.IGNORECASE`, `re.MULTILINE` and `re.DOTALL`.
 @derive(Copy, Eq, Show) pub struct RegexFlags { pub ignore_case: bool = false, pub multi_line: bool = false, pub dot_all: bool = false }
 
-priv struct Parser { text: str, at: u64, groups: u64, names: Vec<(str, u64)>, closed: Vec<bool> }
+priv struct Parser {
+    text: str, at: u64, groups: u64, names: Vec<(str, u64)>,
+    /// The width of each group, once it is closed.
+    widths: Vec<Option<(u64, Option<u64>)>>,
+    /// How many groups there were before the outermost lookbehind being read.
+    before_lookbehind: Option<u64>,
+}
 
 /// A parsed pattern: its tree, how many groups it has, and those with names.
 priv struct Parsed { tree: Tree, groups: u64, names: Vec<(str, u64)> }
 
 priv fn parse_pattern(pattern: str, flags: RegexFlags) -> Parsed fails { RegexError } {
-    let p = Parser { text: pattern.clone(), at: 0, groups: 0, names: [], closed: [] }
-    let tree = p.alternatives(flags)?
+    let p = Parser { text: pattern.clone(), at: 0, groups: 0, names: [], widths: [], before_lookbehind: .None }
+    let tree = p.alternatives(flags, true)?
     if !p.done() { fail p.wrong("unbalanced parenthesis") }
     let Parser { names, groups, .. } = move p
     Parsed { tree, groups, names }
@@ -100,21 +107,48 @@ priv fn Parser.until(mut p: Parser, close: str) -> str fails { RegexError } {
     name
 }
 
-priv fn Parser.alternatives(mut p: Parser, flags: RegexFlags) -> Tree fails { RegexError } {
+/// A group's name, up to `close`: a Python identifier.
+priv fn Parser.name(mut p: Parser, close: str) -> str fails { RegexError } {
+    let name = p.until(close)?
+    if name.is_empty() { fail p.wrong("missing group name") }
+    let first = true
+    for c in name.chars() {
+        let fits = c == '_' || (if first { is_letter(c) } else { pipecat.text.is_alnum(c) })
+        if !fits { fail p.wrong("bad character in group name '$name'") }
+        first = false
+    }
+    name
+}
+
+/// `is_top` for the pattern itself, the only place where flags for all of it may be.
+priv fn Parser.alternatives(mut p: Parser, flags: RegexFlags, is_top: bool) -> Tree fails { RegexError } {
     let now = flags
-    let arms: Vec<Tree> = [p.sequence(mut now)?]
-    while p.take("|") { arms.push(p.sequence(mut now)?) }
+    let arms: Vec<Tree> = [p.sequence(mut now, is_top)?]
+    while p.take("|") { arms.push(p.sequence(mut now, false)?) }
     if arms.len() == 1 { return arms.pop() ?? .Empty }
     .Alt(move arms)
 }
 
-priv fn Parser.sequence(mut p: Parser, mut flags: RegexFlags) -> Tree fails { RegexError } {
+priv fn Parser.sequence(mut p: Parser, mut flags: RegexFlags, takes_flags: bool) -> Tree fails { RegexError } {
     let parts: Vec<Tree> = []
     while !p.done() {
         let c = p.peek()
         if c == '|' || c == ')' { break }
-        let atom = p.atom(mut flags)?
-        parts.push(p.repeated(move atom)?)
+        if p.count()? is .Some(count) {
+            // A comment before the quantifier says nothing, so what is before the comment is repeated.
+            let atom = parts.pop() catch { _ => { fail p.wrong("nothing to repeat") } }
+            if atom is .At(_) { fail p.wrong("nothing to repeat") }
+            if atom is .Repeat { .. } { fail p.wrong("multiple repeat") }
+            let (min, max) = count
+            let how: Quantifier = if p.take("?") { .Lazy } else if p.take("+") { .Possessive } else { .Greedy }
+            let copies = std.num.max(max ?? 0, min + 1)
+            if copies > MAX_STEPS || size_of(atom) * copies > MAX_STEPS { fail p.wrong("a pattern too large") }
+            parts.push(.Repeat { body: [move atom], min, max, how })
+            continue
+        }
+        let part = p.atom(mut flags, takes_flags && parts.is_empty())?
+        if part is .Empty { continue }
+        parts.push(move part)
     }
     .Cat(move parts)
 }
@@ -126,37 +160,44 @@ priv fn Parser.number(mut p: Parser) -> Option<u64> {
     .Some(std.text.parse_u64(p.text[from..p.at]) ?? std.u64.MAX)
 }
 
-/// `atom` with the quantifier written after it.
-priv fn Parser.repeated(mut p: Parser, move atom: Tree) -> Tree fails { RegexError } {
-    let min: u64 = 0
-    let max: Option<u64> = .None
-    let start = p.at
-    if p.take("*") {
-    } else if p.take("+") {
-        min = 1
-    } else if p.take("?") {
-        max = .Some(1)
-    } else if p.take("{") {
-        let low = p.number()
-        let has_comma = p.take(",")
-        let high = if has_comma { p.number() } else { low }
-        if (low.is_none() && !has_comma) || !p.take("}") {
-            // A brace that starts no quantifier is a character of its own.
-            p.at = start
-            return atom
-        }
-        min = low ?? 0
-        max = high
-        if max is .Some(most) && most < min { fail p.wrong("min repeat greater than max repeat") }
-    } else {
-        return atom
+/// The most steps a pattern may compile to. A repeat with a count is written out that many times.
+priv const MAX_STEPS: u64 = 100_000
+
+/// How many steps a tree compiles to, about.
+priv fn size_of(t: Tree) -> u64 {
+    match t {
+        .Empty | .Char { .. } | .Any(_) | .Class(_) | .At(_) | .Backref { .. } => 1,
+        .Cat(parts) | .Alt(parts) => sizes_of(parts),
+        .Group { body, .. } | .Look { body, .. } => sizes_of(body),
+        .Atomic(body) => sizes_of(body),
+        .Repeat { body, min, max, .. } => sizes_of(body) * std.num.max(max ?? 0, min + 1),
     }
-    if atom is .Empty | .At(_) { fail p.wrong("nothing to repeat") }
-    let how: Quantifier = if p.take("?") { .Lazy } else if p.take("+") { .Possessive } else { .Greedy }
-    if min > 1000 || (max ?? 0) > 1000 { fail p.wrong("a count over 1000") }
-    let next = p.peek()
-    if next == '*' || next == '+' || next == '?' { fail p.wrong("multiple repeat") }
-    .Repeat { body: [move atom], min, max, how }
+}
+
+priv fn sizes_of(parts: Vec<Tree>) -> u64 {
+    let size: u64 = 2
+    for part in parts { size += size_of(part) }
+    size
+}
+
+/// The least and most times a quantifier here repeats what is before it; `.None` when there is none.
+priv fn Parser.count(mut p: Parser) -> Option<(u64, Option<u64>)> fails { RegexError } {
+    if p.take("*") { return .Some((0, .None)) }
+    if p.take("+") { return .Some((1, .None)) }
+    if p.take("?") { return .Some((0, .Some(1))) }
+    let start = p.at
+    if !p.take("{") { return .None }
+    let low = p.number()
+    let has_comma = p.take(",")
+    let high = if has_comma { p.number() } else { low }
+    if (low.is_none() && !has_comma) || !p.take("}") {
+        // A brace that starts no quantifier is a character of its own.
+        p.at = start
+        return .None
+    }
+    let min = std.num.min(low ?? 0, MAX_STEPS)
+    if high is .Some(most) && most < (low ?? 0) { fail p.wrong("min repeat greater than max repeat") }
+    .Some((min, high))
 }
 
 priv fn literal(c: u32, flags: RegexFlags) -> Tree {
@@ -167,21 +208,25 @@ priv fn kind_class(kind: ClassKind, negate: bool) -> Tree {
     .Class(CharClass { items: [.Kind { kind, negate }], negate: false, ignore: false })
 }
 
-priv fn Parser.atom(mut p: Parser, mut flags: RegexFlags) -> Tree fails { RegexError } {
+priv fn Parser.atom(mut p: Parser, mut flags: RegexFlags, takes_flags: bool) -> Tree fails { RegexError } {
     let c = p.next()
-    if c == '(' { return p.group(mut flags)? }
+    if c == '(' { return p.group(mut flags, takes_flags)? }
     if c == '[' { return .Class(p.class(flags)?) }
     if c == '.' { return .Any(flags.dot_all) }
     if c == '^' { return .At(if flags.multi_line { .LineStart } else { .TextStart }) }
     if c == '$' { return .At(if flags.multi_line { .LineEnd } else { .EndOrNewline }) }
-    if c == '*' || c == '+' || c == '?' { fail p.wrong("nothing to repeat") }
     if c != '\\' { return literal(c, flags) }
     if p.done() { fail p.wrong("bad escape (end of pattern)") }
     let e = p.peek()
     if e >= '1' && e <= '9' {
-        let group = p.number() ?? 0
-        if group > p.closed.len() || !p.closed[group - 1] { fail p.wrong("invalid group reference $group") }
-        return .Backref { group, ignore: flags.ignore_case }
+        let is_octal_escape = is_octal(p.text, p.at) && is_octal(p.text, p.at + 1) && is_octal(p.text, p.at + 2)
+        if !is_octal_escape {
+            // A group's number has at most two digits.
+            let end = if is_ascii_digit_at(p.text, p.at + 1) { p.at + 2 } else { p.at + 1 }
+            let group = std.text.parse_u64(p.text[p.at..end]) ?? 0
+            p.at = end
+            return p.backref(group, flags)?
+        }
     }
     p.at += pipecat.text.char_at(p.text, p.at).1
     if e == 'b' { return .At(.WordEdge) }
@@ -211,13 +256,24 @@ priv fn Parser.escaped(mut p: Parser, e: u32) -> u32 fails { RegexError } {
     if e == 'f' { return 12 }
     if e == 'v' { return 11 }
     if e == 'a' { return 7 }
-    if e == '0' { return 0 }
+    if e >= '0' && e <= '7' {
+        // The caller has read the first of up to three octal digits.
+        let end = p.at
+        while end < p.at + 2 && is_octal(p.text, end) { end += 1 }
+        let value = std.num.parse_u64_radix(p.text[p.at - 1..end], 8) catch { _ => 0 }
+        if value > 0xff { fail p.wrong("octal escape value outside of range 0-0o377") }
+        p.at = end
+        return value.to_u32()
+    }
     let digits: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else if e == 'U' { 8 } else { 0 }
     if digits > 0 {
-        let end = p.at + digits
-        if end > p.text.len() || !p.text.is_char_boundary(end) { fail p.wrong("incomplete escape") }
-        let value = std.num.parse_u64_radix(p.text[p.at..end], 16) catch { _ => { fail p.wrong("incomplete escape") } }
-        p.at = end
+        let value: u64 = 0
+        for _ in 0..digits {
+            let c = p.next()
+            let digit = if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { fail p.wrong("incomplete escape") }
+            value = value * 16 + digit.to_u64()
+        }
+        if value > 0x10ffff { fail p.wrong("bad escape") }
         return value.to_u32()
     }
     if e < 128 && std.text.is_ascii_alnum(e.to_u8()) { fail p.wrong("bad escape \\${std.text.from_scalar(e)}") }
@@ -245,10 +301,14 @@ priv fn Parser.class(mut p: Parser, flags: RegexFlags) -> CharClass fails { Rege
     while first || p.peek() != ']' {
         if p.done() { fail p.wrong("unterminated character set") }
         first = false
-        let .Some(lo) = p.class_char(mut items)? else { continue }
+        let low = p.class_char(mut items)?
+        let is_range = p.peek() == '-' && p.at + 1 < p.text.len() && p.text.byte(p.at + 1) != ']'
+        let .Some(lo) = low else {
+            if is_range { fail p.wrong("bad character range") }
+            continue
+        }
         let hi = lo
-        let dash = p.peek() == '-' && p.at + 1 < p.text.len() && p.text.byte(p.at + 1) != ']'
-        if dash {
+        if is_range {
             p.at += 1
             let .Some(end) = p.class_char(mut items)? else { fail p.wrong("bad character range") }
             hi = end
@@ -280,8 +340,16 @@ priv fn push_folded(mut items: Vec<ClassItem>, lo: u32, hi: u32) {
     if hi > cased { items.push(.Range { lo: std.num.max(c, lo), hi }) }
 }
 
+/// The group numbered `index` matched again.
+priv fn Parser.backref(p: Parser, index: u64, flags: RegexFlags) -> Tree fails { RegexError } {
+    if index == 0 || index > p.groups { fail p.wrong("invalid group reference $index") }
+    let .Some(width) = p.widths[index - 1] else { fail p.wrong("cannot refer to an open group") }
+    if p.before_lookbehind is .Some(earlier) && index > earlier { fail p.wrong("cannot refer to group defined in the same lookbehind subpattern") }
+    .Backref { group: index, ignore: flags.ignore_case, least: width.0, most: width.1 }
+}
+
 /// A group, its `(` already read.
-priv fn Parser.group(mut p: Parser, mut flags: RegexFlags) -> Tree fails { RegexError } {
+priv fn Parser.group(mut p: Parser, mut flags: RegexFlags, takes_flags: bool) -> Tree fails { RegexError } {
     if !p.take("?") { return p.capture(flags, "")? }
     if p.take(":") { return p.inside(flags)? }
     if p.take("=") { return .Look { behind: false, negate: false, body: [p.inside(flags)?] } }
@@ -294,58 +362,89 @@ priv fn Parser.group(mut p: Parser, mut flags: RegexFlags) -> Tree fails { Regex
         return .Empty
     }
     if p.take("P=") {
-        let name = p.until(")")?
+        let name = p.name(")")?
         for known in p.names {
-            if known.0 == name && p.closed[known.1 - 1] { return .Backref { group: known.1, ignore: flags.ignore_case } }
+            if known.0 == name { return p.backref(known.1, flags)? }
         }
         fail p.wrong("unknown group name '$name'")
     }
     if p.take("P<") {
-        let name = p.until(">")?
+        let name = p.name(">")?
+        for known in p.names {
+            if known.0 == name { fail p.wrong("redefinition of group name '$name'") }
+        }
         return p.capture(flags, name)?
     }
-    p.flag_group(mut flags)?
+    p.flag_group(mut flags, takes_flags)?
 }
 
 priv fn Parser.lookbehind(mut p: Parser, negate: bool, flags: RegexFlags) -> Tree fails { RegexError } {
+    let outer = p.before_lookbehind
+    if outer.is_none() { p.before_lookbehind = .Some(p.groups) }
     let body = p.inside(flags)?
+    p.before_lookbehind = outer
     let (least, most) = width_of(body)
     if most != .Some(least) { fail p.wrong("look-behind requires fixed-width pattern") }
     .Look { behind: true, negate, body: [move body] }
 }
 
 priv fn Parser.inside(mut p: Parser, flags: RegexFlags) -> Tree fails { RegexError } {
-    let body = p.alternatives(flags)?
+    let body = p.alternatives(flags, false)?
     if !p.take(")") { fail p.wrong("missing ), unterminated subpattern") }
     body
 }
 
 priv fn Parser.capture(mut p: Parser, flags: RegexFlags, name: str) -> Tree fails { RegexError } {
     p.groups += 1
-    p.closed.push(false)
+    p.widths.push(.None)
     let index = p.groups
     if name != "" { p.names.push((name.clone(), index)) }
     let body = p.inside(flags)?
-    p.closed[index - 1] = true
+    p.widths[index - 1] = .Some(width_of(body))
     .Group { index, body: [move body] }
 }
 
 /// `(?i)`, `(?i:...)` or `(?-i:...)`, its `(?` already read.
-priv fn Parser.flag_group(mut p: Parser, mut flags: RegexFlags) -> Tree fails { RegexError } {
-    let at_start = p.at == 2
-    let inner = flags
-    let on = true
-    while !p.done() {
-        let c = p.next()
-        if c == ')' && at_start {
-            flags = inner
-            return .Empty
-        }
-        if c == ':' { return p.inside(inner)? }
-        if c == '-' { on = false } else if c == 'i' { inner.ignore_case = on } else if c == 'm' { inner.multi_line = on } else if c == 's' { inner.dot_all = on } else if c != 'u' { fail p.wrong("unknown extension") }
+priv fn Parser.flag_group(mut p: Parser, mut flags: RegexFlags, takes_flags: bool) -> Tree fails { RegexError } {
+    let on = p.flag_letters()
+    if p.take(")") {
+        if on.is_empty() { fail p.wrong("unknown extension ?)") }
+        if !takes_flags { fail p.wrong("global flags not at the start of the expression") }
+        flags = with_flags(flags, on, true)
+        return .Empty
     }
-    fail p.wrong("missing )")
+    let off = ""
+    if p.take("-") {
+        off = p.flag_letters()
+        if off.is_empty() || off.contains("u") { fail p.wrong("bad inline flags") }
+    } else if on.is_empty() {
+        fail p.wrong("unknown extension")
+    }
+    for c in on.chars() {
+        if off.contains(std.text.from_scalar(c)) { fail p.wrong("bad inline flags: flag turned on and off") }
+    }
+    if !p.take(":") { fail p.wrong("missing :") }
+    p.inside(with_flags(with_flags(flags, on, true), off, false))?
 }
+
+priv fn Parser.flag_letters(mut p: Parser) -> str {
+    let from = p.at
+    while !p.done() && "imsu".contains(std.text.from_scalar(p.peek())) { p.at += 1 }
+    p.text[from..p.at].clone()
+}
+
+priv fn with_flags(flags: RegexFlags, letters: str, value: bool) -> RegexFlags {
+    RegexFlags {
+        ignore_case: if letters.contains("i") { value } else { flags.ignore_case },
+        multi_line: if letters.contains("m") { value } else { flags.multi_line },
+        dot_all: if letters.contains("s") { value } else { flags.dot_all },
+    }
+}
+
+/// The widest a pattern's width is counted.
+priv const MAX_WIDTH: u64 = 0x7fff_ffff
+
+priv fn times(a: u64, b: u64) -> u64 { std.num.min(std.num.min(a, MAX_WIDTH) * std.num.min(b, MAX_WIDTH), MAX_WIDTH) }
 
 /// The fewest and the most characters a tree matches; `.None` for no limit.
 priv fn width_of(t: Tree) -> (u64, Option<u64>) {
@@ -367,10 +466,11 @@ priv fn width_of(t: Tree) -> (u64, Option<u64>) {
         }
         .Repeat { body, min, max, .. } => {
             let (lo, hi) = sum_widths(body)
-            let most: Option<u64> = match (max, hi) { (.Some(m), .Some(h)) => .Some(m * h), _ => .None }
-            (min * lo, most)
+            if hi == .Some(0) { return (0, hi) }
+            let most: Option<u64> = match (max, hi) { (.Some(m), .Some(h)) => .Some(times(m, h)), _ => .None }
+            (times(min, lo), most)
         }
-        .Backref { .. } => (0, .None),
+        .Backref { least, most, .. } => (least, most),
     }
 }
 

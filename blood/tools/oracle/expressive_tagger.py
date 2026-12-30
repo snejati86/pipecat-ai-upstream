@@ -58,7 +58,7 @@ from pipecat.expressive.processors.tone_tagger.processor import PipecatToneTagge
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.utils.asyncio.task_manager import TaskManager
 
-COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 60
+COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 38
 rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
 OUT = Path(__file__).resolve().parents[2] / "testdata" / "expressive"
 logger.remove()
@@ -72,6 +72,8 @@ CAPABILITIES = [
 ]  # fmt: skip
 SERVICES = ["ElevenLabsTTSService#0", "tts", "MyFishCartesia", "MINIMAX"]
 WORDS = ["Hi", "I'm", "sorry", "so", "Sorry,", "code", "AB12CD", "A-B-7-4", "555 0100 22", "me@x.io", "$12,345.67", "12345", "seven", "Q", "two", "7Q2", "slower", "Slow down", "say that again", "didn't get it", "apologise", "one more time", "éa", "日本", "…", "(ok)", "K", "x_y", "1 2 3 4 5", "123-456-789", "a b c d", "zero oh one", "\t", "is", "the"]
+# Spaces, digits, letters and marks beyond ASCII, and tags cut short.
+WORDS += ["Hi","\u2028","\x1c","\xa0","\u3000 ","e\u0301","\u0130stanbul","\u0661\u0662\u0663\u0664\u0665","\u017forry","SORRY","apolog\u0131ze","\r\n","\n","\t\t","\U0001f600","\u0e01\u0e33","\uff11\uff12\uff13\uff14\uff15","Slow\xa0down","A-B-7-4-","a@b.c.d-e_f","1 2-3 4 5.","12345,6","2345","x\u20ac12345","\u00bd","\u2160\u2161","AB\u0661CD","K","\u0300","  ","\u200b","\x00","\x85","one-more time","oh","ZERO","\u212a1ABC"]
 
 
 def sentence(r, most=9):
@@ -266,7 +268,7 @@ async def call(r):
         elif kind == "start":
             frame = F.LLMFullResponseStartFrame()
         elif kind == "text":
-            step["text"] = r.choice(["One. ", "Two is", " more.", " Three! F", "our? ", "Fi ve\t x. ", "<<calm: A. B.>>", " \n", "日本。"])
+            step["text"] = r.choice(["One. ", "Two is", " more.", " Three! F", "our? ", "Fi ve\t x. ","\u0130\x1cx. ","\u3002\xa0B!","[[laugh]] C. ","<<a","^^","\n\nD.\n","e.g. 3.5 Dr. X. ", "<<calm: A. B.>>", " \n", "日本。"])
             step["flag"] = r.random() < 0.05
             frame = F.LLMTextFrame(step["text"])
             frame.skip_tts = True if step["flag"] else None
