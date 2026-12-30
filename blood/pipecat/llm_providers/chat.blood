@@ -245,6 +245,9 @@ pub fn connect(provider: ChatProvider, options: ProviderOptions, settings: pipec
     let azure_version: Option<str> = .None
     match provider {
         .Azure => {
+            // Upstream takes these and gives its client none of them.
+            base.organization = .None
+            base.project = .None
             let trimmed = options.endpoint.trim_bytes { b => b == '/' }
             if trimmed.ends_with("/openai/v1") {
                 base.base_url = trimmed.clone()
@@ -271,7 +274,7 @@ pub fn connect(provider: ChatProvider, options: ProviderOptions, settings: pipec
         },
         _ => {},
     }
-    for h in options.default_headers {
+    for h in if provider == .Azure { [] } else { options.default_headers.clone() } {
         add_header(mut base, if std.text.ascii_lower_str(h.name) == SESSION_AFFINITY_HEADER { SESSION_AFFINITY_HEADER } else { h.name }, h.value)
     }
     match provider {
@@ -340,8 +343,8 @@ priv fn ChatDialect.params(
     match d.provider {
         .DeepSeek => {
             reshape(mut params, { all => deepseek_messages(all) })
-            merge_extra(mut params, "thinking", settings.get("thinking"))
-            if settings.get("safety_check") is .Some(c) && !c.is_null() { merge_extra(mut params, "safety_check", .Some(without_nulls(c))) }
+            if settings.get("thinking") is .Some(t) && !t.is_null() { merge_extra(mut params, "thinking", .Some(only_fields(t, ["type"]))) }
+            if settings.get("safety_check") is .Some(c) && !c.is_null() { merge_extra(mut params, "safety_check", .Some(only_fields(c, ["level"]))) }
         },
         .Deepgram => if d.mip_opt_out is .Some(b) { merge_extra(mut params, "mip_opt_out", .Some(std.json.Value.Bool(b))) },
         .Inception => merge_extra(mut params, "realtime", settings.get("realtime")),
@@ -357,7 +360,15 @@ priv fn ChatDialect.params(
             if std.text.lower(settings.model()).contains("gemini") { reshape(mut params, { all => one_system_message(all) }) }
         },
         .PerplexitySonar => reshape(mut params, { all => perplexity_messages(all) }),
-        .Sarvam => sarvam_params(d.base.base_url, mut params, settings)?,
+        .Sarvam => {
+            // Only what the context asks for is checked, not what the extra settings put in its place.
+            let bare = shared.clone()
+            for e in shared.extra() { bare.unset(e.0) }
+            if sarvam_problem(d.base.params(context, tools, bare)?, settings) is .Some(cause) {
+                fail pipecat.llm.ConversionError { cause: move cause, refused: true }
+            }
+            sarvam_params(d.base.base_url, mut params, settings)
+        },
         .Smallest => merge_extra(mut params, "prompt_cache_key", settings.get("prompt_cache_key")),
         .Together => merge_extra(mut params, "reasoning", settings.get("reasoning")),
         .Xai => merge_extra(mut params, "guidelines", settings.get("guidelines")),
@@ -454,7 +465,9 @@ priv fn ChatDialect.request(d: ChatDialect, move params: std.OrderedMap<str, std
     // A deployment has its own address.
     let own = d.base.clone()
     own.base_url.push("/")
-    std.enc.push_percent(mut own.base_url, model, .Path)
+    let deployment = ""
+    std.enc.push_percent(mut deployment, model, .Path)
+    own.base_url.push(deployment.replace("/", "%2F"))
     let query = pipecat.context.object_value([("api-version", str_at(version))])
     if params.get_view("extra_query") is .Some(q) && q is .Object { keys, values } {
         for i in 0..keys.len() { query = pipecat.context.with_field(query, keys[i], values[i]) }
@@ -488,9 +501,9 @@ impl pipecat.llm.Dialect for ChatDialect {
             },
             .Xai => {
                 for x in mut deltas {
-                    if x is .Usage { usage } && usage.reasoning_tokens is .Some(n) && usage.total_tokens == usage.prompt_tokens + usage.completion_tokens + n {
+                    if x is .Usage { usage } && usage.reasoning_tokens is .Some(n) && usage.total_tokens == plus(plus(usage.prompt_tokens, usage.completion_tokens), n) {
                         let own = usage
-                        own.completion_tokens += n
+                        own.completion_tokens = plus(own.completion_tokens, n)
                         x = .Usage { usage: move own }
                     }
                 }
@@ -502,6 +515,8 @@ impl pipecat.llm.Dialect for ChatDialect {
                 for x in move deltas {
                     match move x {
                         .ToolCall { index, id, name, arguments } => d.keep_part(index, move id, name, arguments),
+                        // Its own loop times the transcript of spoken output like text.
+                        .Frame { kind: .LLMText(t) } => out.push(.Text { text: t.text.clone() }),
                         other => out.push(move other),
                     }
                 }
@@ -540,6 +555,9 @@ impl pipecat.llm.Dialect for ChatDialect {
     }
 }
 
+/// The sum of two counts from a server, which may be too large to add.
+priv fn plus(a: u64, b: u64) -> u64 { std.u64.saturating_add(a, b) }
+
 /// Modal reports reasoning tokens beside the other counts.
 priv fn top_level_reasoning(data: str) -> Option<u64> {
     let chunk = std.json.Value.parse(data) catch { std.json.Bad {..} => return .None }
@@ -577,7 +595,12 @@ priv fn ChatDialect.split_thoughts(mut d: ChatDialect, data: str, move deltas: V
     }
     for x in move deltas {
         if x is .Text(_) && !content.is_empty() {
-            if !visible.is_empty() { out.push(.Text { text: visible.clone() }) }
+            if !visible.is_empty() {
+                out.push(.Text { text: visible.clone() })
+            } else if present(delta, "audio") is .Some(a) && !text_of(a, "transcript").is_empty() {
+                // With no text left, the chunk counts for its transcript.
+                out.push(.Frame(.LLMText(pipecat.LLMTextFrame { text: text_of(a, "transcript") })))
+            }
         } else { out.push(move x) }
     }
     out
@@ -626,7 +649,7 @@ priv fn ChatDialect.whole_calls(mut d: ChatDialect) -> Vec<pipecat.llm.LlmDelta>
     let out: Vec<pipecat.llm.LlmDelta> = []
     for c in calls {
         if c.arguments.is_empty() { continue }
-        let arguments = std.json.Value.parse(c.arguments) catch { std.json.Bad {..} => continue }
+        let arguments = pipecat.llm.parse_json(c.arguments) catch { std.json.Bad {..} => continue }
         out.push(.Call(pipecat.FunctionCall { function_name: c.name.clone(), tool_call_id: c.id.clone(), arguments: move arguments }))
     }
     out

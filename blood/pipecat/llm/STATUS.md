@@ -33,7 +33,7 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 - After `[DONE]` the response is left to run dry, and later events are ignored.
 - An update addressed to another service is forwarded once. Upstream pushes it twice.
 - The `transcript` of audio output becomes text. Upstream means to do this, but the installed SDK's object has no `get`,
-  so it raises instead.
+  so it raises instead. As in upstream's code, it does not end the time to the first answer token.
 - A failed call's `error` is the handler's message; upstream puts the exception's class name in front.
 - Group ids are derived from the service's name and a frame id instead of a UUID.
 - An event that is not JSON, not an object or not UTF-8 ends the response as upstream, but is reported in different words.

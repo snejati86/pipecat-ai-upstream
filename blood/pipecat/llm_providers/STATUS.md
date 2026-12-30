@@ -9,7 +9,9 @@ together,xai}/llm.py` with their adapters, `services/openai/responses/llm.py` (H
 `testdata/llm_providers`: the requests its clients were about to send, and step scripts of streams, connections and
 messages. The tests replay them and compare every request, frame, message and usability flag. No provider was called:
 requests are checked against upstream's, not against the live APIs. `llm_responses.py <dir> <seed> <count>` records
-random WebSocket scripts to `<dir>`, in the same form; those are not kept here.
+random WebSocket scripts to `<dir>`, in the same form; those are not kept here. `llm_providers_verify.py` records more cases,
+most of them generated: a seed and a count after the directory make others. Hundreds of each kind were compared that way,
+and a few are kept.
 
 ## Using it
 
@@ -28,10 +30,13 @@ random WebSocket scripts to `<dir>`, in the same form; those are not kept here.
 - Azure's `token_provider` is a callable. Here `entra_token` is the token itself, so a service lasts as long as the token.
 - Settings are one map, so a provider's setting and an extra field of the same name are the same thing. Upstream lets both
   be given, and for Sarvam's `reasoning_effort` treats them differently.
-- The Responses adapter takes files at `http(s)` URLs only once the application has put their content in its `FileCache`,
-  like the other adapters.
+- The Responses adapter passes a file's `http(s)` URL on, as upstream does with a public one. Upstream looks the host up to
+  tell; here the application does, with `pending_files` and `FileCache.set_reachability`. Content it has put in the cache for
+  an address that is not public goes inline.
 - A WebSocket message that is not a JSON object ends the response as upstream, but is reported in different words. Fields of
-  the wrong type count as missing.
+  the wrong type count as missing, in every provider's events. Upstream passes some on as they are, and ends the response
+  with a Python exception for others.
+- The counts of xAI's usage stop at the largest `u64` when added.
 - Errors that quote a Python exception have the words of the driver instead, where the driver gives any.
 
 ## Not ported
