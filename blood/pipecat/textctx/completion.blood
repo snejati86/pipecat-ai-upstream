@@ -1,0 +1,212 @@
+/// Per-frame bookkeeping for the words a TTS provider reports speaking, ported from
+/// `utils/context/word_completion_tracker.py`.
+namespace pipecat.textctx
+
+/// Follows one `AggregatedTextFrame` from dispatch until it is fully spoken. Ports `WordCompletionTracker`.
+///
+/// For each word event it answers what text the emitted word frame carries, which of the LLM's own text
+/// that stands for, how much of the frame is spoken, and what part of the word belongs to the next
+/// frame. `TextSegmentMap` holds the positions; this adds the recovery from events the provider drops.
+pub struct WordCompletionTracker {
+    priv map: TextSegmentMap,
+    priv has_llm_text: bool,
+    /// Mirror the map's positions, and go further where the tracker takes text no word will name.
+    priv user_facing_pos: u64,
+    priv llm_pos: u64,
+    priv llm_spoken_pos: u64,
+    /// This frame's share of the last word, the next frame's, and the LLM text the word stands for.
+    priv frame_word: Option<Vec<std.text.Char>>,
+    priv overflow_word: Option<Vec<std.text.Char>>,
+    priv consumed: Option<Vec<std.text.Char>>,
+    /// Set when the frame ended early; the map does not move then, so it cannot answer.
+    priv force_completed: bool,
+}
+
+/// `tts_text` is what was sent to the TTS, and what words are matched against. `llm_text` is what the
+/// LLM wrote, delimiters included; without it no word is attributed back. `user_facing_text` is what a
+/// client displays, by default `tts_text` without its tags.
+pub fn WordCompletionTracker.new(
+    tts_text: str, llm_text: Option<str>, user_facing_text: Option<str>, llm_markup: Option<LlmMarkup>,
+) -> WordCompletionTracker {
+    let tts = chars_of(tts_text)
+    let user_facing = if user_facing_text is .Some(t) { chars_of(t) } else { strip_complete_markup(tts) }
+    let llm = if llm_text is .Some(t) { chars_of(t) } else { user_facing.clone() }
+    WordCompletionTracker {
+        map: map_texts(move tts, move user_facing, move llm, llm_markup),
+        has_llm_text: llm_text.is_some(),
+        user_facing_pos: 0, llm_pos: 0, llm_spoken_pos: 0,
+        frame_word: .None, overflow_word: .None, consumed: .None,
+        force_completed: false,
+    }
+}
+
+/// Record one word the provider reported speaking. True once nothing is left for this frame to speak.
+///
+/// A word that does not match what is left means the provider dropped an event: the frame ends there,
+/// its unspoken remainder becomes its word, and the word comes back as overflow. Once the frame is
+/// finished, words are ignored.
+pub fn WordCompletionTracker.add_word(mut t: WordCompletionTracker, word: str) -> bool {
+    t.frame_word = .None
+    t.overflow_word = .None
+    t.consumed = .None
+    // By position rather than by completeness: a trailing emoji has no letters, but its event is wanted.
+    if t.force_completed || t.map.raw_pos() >= t.map.tts_text.len() { return true }
+    let chars = chars_of(word)
+    if !t.belongs(chars) {
+        t.force_complete(move chars)
+        return true
+    }
+    let llm_before = t.llm_pos
+    let spoken_before = t.llm_spoken_pos
+    let raw_before = t.map.raw_pos()
+    advance_map(mut t.map, chars)
+    let overflow = t.map.last_overflow_len()
+    let spoken = cut(t.map.tts_text, raw_before, t.map.raw_pos()).to_vec()
+    if alnum_count(strip_markup(spoken)) > alnum_count(chars) {
+        // The provider skipped some text. It will never be reported, so it goes out with this word.
+        t.frame_word = .Some(move spoken)
+    } else {
+        // The word's start may repeat a mark the last word took, and its end may belong to the next frame.
+        let head = if t.has_llm_text { t.map.last_leading_duplicate() } else { 0 }
+        let own: Vec<std.text.Char> = []
+        // The space the text has is kept, for callers that put none before the word themselves.
+        if leading_space(chars) == 0 { append(mut own, spoken.view_of()[..leading_space(spoken)]) }
+        append(mut own, cut(chars, head, chars.len() - overflow))
+        t.frame_word = .Some(move own)
+    }
+    if overflow > 0 { t.overflow_word = .Some(tail(chars, chars.len() - overflow).to_vec()) }
+    t.user_facing_pos = t.map.user_facing_pos()
+    t.llm_pos = t.map.llm_pos()
+    t.llm_spoken_pos = t.map.llm_spoken_pos()
+    if t.has_llm_text { t.record_llm_span(chars.len(), llm_before, spoken_before) }
+    let complete = t.is_complete()
+    // What is left, such as a closing tag, will never be reported, and belongs to this frame.
+    if complete { t.user_facing_pos = t.map.original_text.len() }
+    complete
+}
+
+/// End the frame early because `word` does not belong to it. The map stays where it is, since nothing
+/// was spoken.
+priv fn WordCompletionTracker.force_complete(mut t: WordCompletionTracker, move word: Vec<std.text.Char>) {
+    t.frame_word = .Some(strip_complete_markup(tail(t.map.tts_text, t.map.raw_pos())))
+    if t.has_llm_text { t.consumed = .Some(tail(t.map.llm_text, t.llm_spoken_pos).to_vec()) }
+    t.take_remaining_as_spoken()
+    t.force_completed = true
+    t.overflow_word = .Some(move word)
+}
+
+/// Move the cursors to the end, for a caller that emits the remainder itself, so the accumulated and
+/// remaining views agree with the text that went out.
+pub fn WordCompletionTracker.take_remaining_as_spoken(mut t: WordCompletionTracker) {
+    t.user_facing_pos = t.map.original_text.len()
+    if t.has_llm_text { t.take_llm_text() }
+}
+
+priv fn WordCompletionTracker.take_llm_text(mut t: WordCompletionTracker) {
+    t.llm_pos = t.map.llm_text.len()
+    t.llm_spoken_pos = t.llm_pos
+}
+
+/// Record which part of the LLM's text the word just added stands for.
+priv fn WordCompletionTracker.record_llm_span(mut t: WordCompletionTracker, word_len: u64, llm_before: u64, spoken_before: u64) {
+    if t.is_complete() {
+        // The word that finishes the frame takes the rest, closing tags included.
+        t.consumed = .Some(tail(t.map.llm_text, llm_before).to_vec())
+        t.take_llm_text()
+    } else if t.map.in_transformed_segment() {
+        // Only the word completing a rewritten span carries its text.
+        t.consumed = .None
+    } else if t.llm_spoken_pos == spoken_before && t.llm_pos == llm_before && t.map.at.completed.is_none() {
+        // The word matched nothing: a symbol the text spells differently, which no other event will
+        // report. Spend the word's own length on it.
+        let start = t.llm_pos + leading_space(tail(t.map.llm_text, t.llm_pos))
+        t.consumed = .Some(cut(t.map.llm_text, start, start + word_len).to_vec())
+        t.llm_pos = start + word_len
+    } else {
+        t.consumed = .Some(cut(t.map.llm_text, llm_before, t.llm_pos).to_vec())
+    }
+}
+
+/// Whether `word` plausibly continues what this frame has left to say. False means the provider dropped an
+/// event, so the word can be offered to the next frame. No word belongs to a frame that is only markup.
+pub fn WordCompletionTracker.word_belongs_here(t: WordCompletionTracker, word: str) -> bool { t.belongs(chars_of(word)) }
+
+priv fn WordCompletionTracker.belongs(t: WordCompletionTracker, word: [std.text.Char]) -> bool {
+    !is_blank(strip_complete_markup(t.map.tts_text)) && map_expects(t.map, word)
+}
+
+/// Whether the last word must not be written to the conversation context: it is one step inside a
+/// rewritten span, or an earlier word already covered its text.
+pub fn WordCompletionTracker.suppress_in_context(t: WordCompletionTracker) -> bool {
+    t.map.in_transformed_segment() || (t.has_llm_text && !has_text(t.consumed))
+}
+
+priv fn has_text(text: Option<Vec<std.text.Char>>) -> bool { if text is .Some(cs) { !is_blank(cs) } else { false } }
+
+priv fn word_span(text: Option<Vec<std.text.Char>>, strip: bool) -> Option<str> {
+    let .Some(cs) = text else { return .None }
+    .Some(str_of(if strip { trim(cs) } else { cs.view_of() }))
+}
+
+/// This frame's share of the last word: the text to emit for it. Without `strip` it keeps the space the
+/// text has before it, for words that carry their own spacing.
+pub fn WordCompletionTracker.word_for_frame(t: WordCompletionTracker, strip: bool) -> Option<str> { word_span(t.frame_word, strip) }
+
+/// The part of the last word that belongs to the next frame.
+pub fn WordCompletionTracker.overflow_word(t: WordCompletionTracker) -> Option<str> { word_span(t.overflow_word, true) }
+
+/// The LLM's own text the last word stands for, tags included. `None` when there is nothing to attribute.
+pub fn WordCompletionTracker.llm_consumed(t: WordCompletionTracker, strip: bool) -> Option<str> {
+    if has_text(t.consumed) { word_span(t.consumed, strip) } else { .None }
+}
+
+/// The part of the frame spoken so far, as the user sees it.
+pub fn WordCompletionTracker.accumulated_user_facing_text(t: WordCompletionTracker) -> str {
+    str_of(cut(t.map.original_text, 0, t.user_facing_pos))
+}
+
+/// The part of the frame not yet spoken, as the user sees it.
+pub fn WordCompletionTracker.remaining_user_facing_text(t: WordCompletionTracker, strip: bool) -> str {
+    rest_of(t.map.original_text, t.user_facing_pos, strip)
+}
+
+/// Everything spoken so far, as it was sent to the TTS.
+pub fn WordCompletionTracker.accumulated_tts_text(t: WordCompletionTracker) -> str {
+    str_of(cut(t.map.tts_text, 0, t.map.raw_pos()))
+}
+
+/// What is left to speak, as it was sent to the TTS.
+pub fn WordCompletionTracker.remaining_tts_text(t: WordCompletionTracker, strip: bool) -> str {
+    rest_of(t.map.tts_text, t.map.raw_pos(), strip)
+}
+
+/// Everything spoken so far, as the LLM wrote it. `None` without an LLM text.
+pub fn WordCompletionTracker.accumulated_llm_text(t: WordCompletionTracker) -> Option<str> {
+    if t.has_llm_text { .Some(str_of(cut(t.map.llm_text, 0, t.llm_spoken_pos))) } else { .None }
+}
+
+/// What is left to speak, as the LLM wrote it. `None` without an LLM text, or when only spaces are left.
+pub fn WordCompletionTracker.remaining_llm_text(t: WordCompletionTracker, strip: bool) -> Option<str> {
+    if !t.has_llm_text || is_blank(tail(t.map.llm_text, t.llm_spoken_pos)) { return .None }
+    .Some(rest_of(t.map.llm_text, t.llm_spoken_pos, strip))
+}
+
+priv fn rest_of(text: [std.text.Char], from: u64, strip: bool) -> str {
+    let rest = tail(text, from)
+    str_of(if strip { trim(rest) } else { rest })
+}
+
+/// Whether nothing is left to speak. A remainder of only punctuation or tags counts as finished.
+pub fn WordCompletionTracker.is_complete(t: WordCompletionTracker) -> bool { t.force_completed || t.map.is_complete() }
+
+/// Rewind to the start of the frame, keeping its texts.
+pub fn WordCompletionTracker.reset(mut t: WordCompletionTracker) {
+    t.map.reset()
+    t.user_facing_pos = 0
+    t.llm_pos = 0
+    t.llm_spoken_pos = 0
+    t.frame_word = .None
+    t.overflow_word = .None
+    t.consumed = .None
+    t.force_completed = false
+}

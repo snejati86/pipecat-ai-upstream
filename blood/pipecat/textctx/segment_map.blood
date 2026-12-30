@@ -1,0 +1,446 @@
+/// Keeps a position in three versions of the same text as a TTS speaks it, ported from
+/// `utils/context/text_segment_map.py`. Positions are code point offsets, as upstream's are.
+namespace pipecat.textctx
+
+/// A piece of the utterance, paired with what the TTS was given in its place. Ports `TextSegment`.
+@derive(Eq, Show) pub struct TextSegment {
+    /// The piece as a client displays it.
+    pub original: str,
+    /// The same piece as it was sent to the TTS; empty if it was dropped.
+    pub tts: str,
+    /// Where the piece starts in the full original text.
+    pub original_start: u64,
+    pub original_end: u64,
+}
+
+/// Whether the two sides cannot be followed together, character by character: their letters, their
+/// number of words, or the tags on the TTS side differ.
+pub fn TextSegment.is_transformed(s: TextSegment) -> bool { sides_differ(chars_of(s.original), chars_of(s.tts)) }
+
+/// How many letters and digits the spoken side has.
+pub fn TextSegment.tts_alnum_count(s: TextSegment) -> u64 { alnum_count(chars_of(s.tts)) }
+
+/// How many letters and digits the original side has.
+pub fn TextSegment.original_alnum_count(s: TextSegment) -> u64 { alnum_count(chars_of(s.original)) }
+
+priv struct Segment {
+    original: Vec<std.text.Char>,
+    tts: Vec<std.text.Char>,
+    original_start: u64,
+    tts_start: u64,
+    transformed: bool,
+}
+
+priv fn sides_differ(original: [std.text.Char], tts: [std.text.Char]) -> bool {
+    has_complete_tag(tts) || !same(alnum_only(original), alnum_only(tts)) || word_count(original) != word_count(tts)
+}
+
+priv fn has_complete_tag(cs: [std.text.Char]) -> bool { strip_complete_markup(cs).len() != cs.len() }
+
+/// `len(text.split())`.
+priv fn word_count(cs: [std.text.Char]) -> u64 {
+    let n: u64 = 0
+    for i in 0..cs.len() {
+        if !is_space(cs[i]) && (i == 0 || is_space(cs[i - 1])) { n += 1 }
+    }
+    n
+}
+
+/// What happened when a word was offered to one segment.
+@derive(Copy) priv enum Hop {
+    /// The word fits here. Move this far and stop.
+    Placed { advance: u64 },
+    /// This segment holds only the word's first characters; the rest goes to the next one.
+    Crosses { consumed: u64 },
+    /// Nothing here can be spoken. Finish the segment and try the whole word on the next one.
+    Exhausted,
+    /// Nothing matches, usually a symbol the provider reports differently from the text. Step past
+    /// the next run of punctuation, which the word stands for, and stop.
+    NoMatch { advance: u64 },
+}
+
+/// How many words a word may be placed past when the provider dropped or garbled an event.
+priv const LOOKAHEAD_WORDS: u64 = 3
+
+/// Answers "where are we?" in three versions of one utterance, word by word. Ports `TextSegmentMap`.
+///
+/// `tts_text` is what is spoken, `original_text` what a client displays, and `llm_text` what the LLM
+/// wrote. The first two are diffed once into segments that are either unchanged, where the cursors keep
+/// pace, or rewritten, where the other cursors wait and then jump to the end of the span.
+pub struct TextSegmentMap {
+    priv tts_text: Vec<std.text.Char>,
+    priv original_text: Vec<std.text.Char>,
+    priv llm_text: Vec<std.text.Char>,
+    /// The LLM's text with its extra markup masked out, at the same length.
+    priv llm_scan: Vec<std.text.Char>,
+    priv segments: Vec<Segment>,
+    priv at: Cursors,
+}
+
+@derive(Copy, Default) priv struct Cursors {
+    /// The segment being spoken, and how far into its TTS side.
+    seg: u64,
+    seg_raw: u64,
+    user_facing: u64,
+    llm: u64,
+    llm_spoken: u64,
+    /// What the last word did.
+    completed: Option<u64>,
+    /// How much of the last word's end ran past the text.
+    overflow: u64,
+    leading_duplicate: u64,
+}
+
+/// Line the texts up. `llm_text` defaults to `original_text`; `llm_markup` finds the tags only the
+/// LLM's text carries, beyond `<...>` markup, which its cursor passes over.
+pub fn TextSegmentMap.new(tts_text: str, original_text: str, llm_text: Option<str>, llm_markup: Option<LlmMarkup>) -> TextSegmentMap {
+    let original = chars_of(original_text)
+    let llm = if llm_text is .Some(t) { chars_of(t) } else { original.clone() }
+    map_texts(chars_of(tts_text), move original, move llm, llm_markup)
+}
+
+priv fn map_texts(
+    move tts_text: Vec<std.text.Char>, move original_text: Vec<std.text.Char>, move llm_text: Vec<std.text.Char>, llm_markup: Option<LlmMarkup>,
+) -> TextSegmentMap {
+    let segments = build_segments(tts_text, original_text)
+    let llm_scan = if llm_markup is .Some(m) { masked(llm_text, m) } else { llm_text.clone() }
+    TextSegmentMap {
+        tts_text: move tts_text, original_text: move original_text, llm_text: move llm_text,
+        llm_scan: move llm_scan, segments: move segments, at: Cursors.default(),
+    }
+}
+
+/// Mask out the LLM's own tags. A tag takes the spaces after it, so the cursor never counts a space
+/// the spoken words didn't cross.
+priv fn masked(cs: [std.text.Char], markup: LlmMarkup) -> Vec<std.text.Char> {
+    let out = cs.to_vec()
+    let find = markup.find
+    for (start, end) in find(cs) {
+        let i = start
+        while i < cs.len() && (i < end || cs[i] == ' ' || cs[i] == '\t') {
+            out[i] = std.text.Char(MARKUP_MASK)
+            i += 1
+        }
+    }
+    out
+}
+
+/// Diff the two texts a word at a time, spaces included, into segments covering both. An equal piece is
+/// cut around any tag inside it, so one tag does not make the whole sentence all-or-nothing.
+priv fn build_segments(tts_text: [std.text.Char], original_text: [std.text.Char]) -> Vec<Segment> {
+    let original = split_spaces(original_text)
+    let tts = split_spaces(tts_text)
+    let out: Vec<Segment> = []
+    let o: u64 = 0
+    let t: u64 = 0
+    for op in opcodes([match_key(w) for w in original], [match_key(w) for w in tts]) {
+        let o_end = o + total_len(original, op.a0, op.a1)
+        let t_end = t + total_len(tts, op.b0, op.b1)
+        // Both sides of an equal piece hold the same text but for capitals, so one length cuts both.
+        let runs: Vec<u64> = if op.equal { markup_run_lengths(original_text[o..o_end]) } else { [] }
+        for n in runs {
+            out.push(Segment.new(original_text, o, o + n, tts_text, t, t + n))
+            o += n
+            t += n
+        }
+        if !op.equal { out.push(Segment.new(original_text, o, o_end, tts_text, t, t_end)) }
+        o = o_end
+        t = t_end
+    }
+    out
+}
+
+priv fn Segment.new(original: [std.text.Char], o0: u64, o1: u64, tts: [std.text.Char], t0: u64, t1: u64) -> Segment {
+    let spoken = tts[t0..t1]
+    let shown = original[o0..o1]
+    Segment { original: shown.to_vec(), tts: spoken.to_vec(), original_start: o0, tts_start: t0, transformed: sides_differ(shown, spoken) }
+}
+
+priv fn total_len(words: Vec<Vec<std.text.Char>>, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { n += words[i].len() }
+    n
+}
+
+/// A word sent in other capitals, such as "BACK" for stress, still lines up with the original.
+priv fn match_key(word: [std.text.Char]) -> str {
+    if lower_same_length(word) is .Some(lowered) { str_of(lowered) } else { str_of(word) }
+}
+
+/// The lengths of `word` to try: as it arrived, without its last mark, and without every trailing mark,
+/// since a TTS can add punctuation the text never had. Empty ones are left out.
+priv fn variant_lengths(word: [std.text.Char]) -> Vec<u64> {
+    let bare = len_without_trailing_punctuation(word)
+    let out: Vec<u64> = [word.len()]
+    if bare < word.len() {
+        if word.len() - 1 > bare { out.push(word.len() - 1) }
+        out.push(bare)
+    }
+    [n for n in out if n > 0]
+}
+
+/// Compare `word` to `text` from each offset, character for character. With `whole_words` the match must
+/// end where a word ends in the text, so "account" does not match the start of "Accountant".
+priv fn literal_hop(text: [std.text.Char], offsets: Vec<u64>, word: [std.text.Char], whole_words: bool) -> Option<Hop> {
+    for n in variant_lengths(word) {
+        let variant = word[..n]
+        for offset in offsets {
+            let candidate = text[offset..]
+            if starts_with(candidate, variant) {
+                let mid_word = whole_words && n < candidate.len() && is_alnum(candidate[n])
+                if !mid_word { return .Some(.Placed(offset + n)) }
+            } else if candidate.len() > 0 && starts_with(variant, candidate) {
+                return .Some(.Crosses(candidate.len()))
+            }
+        }
+    }
+    .None
+}
+
+/// The starting points a word may be matched from: the text as it is, past its spaces, and past
+/// everything that is not a letter or digit, stopping at a tag.
+priv fn match_offsets(text: [std.text.Char]) -> Vec<u64> {
+    let spaces = leading_space(text)
+    let marks: u64 = 0
+    while marks < text.len() && !is_alnum(text[marks]) && markup_end(text, marks, true).is_none() { marks += 1 }
+    let out: Vec<u64> = [0]
+    if spaces > 0 { out.push(spaces) }
+    if marks > 0 && marks != spaces { out.push(marks) }
+    out
+}
+
+/// Match with tags removed from both sides, for a provider that wraps a word in tags the text doesn't
+/// have or the other way round.
+priv fn markup_hop(text: [std.text.Char], word: [std.text.Char]) -> Option<Hop> {
+    let spaces = leading_space(text)
+    let stripped = text[spaces..]
+    let clean = strip_markup(stripped)
+    let clean_word = strip_markup(word)
+    for n in variant_lengths(clean_word) {
+        if starts_with(clean, clean_word.view_of()[..n]) {
+            return .Some(.Placed(spaces + raw_offset_after_clean_chars(stripped, n)))
+        }
+    }
+    .None
+}
+
+/// Look for `word` a few words further in, for when the provider dropped or garbled an event. Only whole
+/// words anchor the match, and text holding markup is left alone.
+priv fn lookahead_hop(text: [std.text.Char], folded: [std.text.Char], word: [std.text.Char]) -> Option<Hop> {
+    if has_markup(text) { return .None }
+    let starts: u64 = 0
+    for i in 0..text.len() {
+        if !is_alnum(text[i]) || (i > 0 && is_alnum(text[i - 1])) { continue }
+        starts += 1
+        // The first word start is where the other strategies already looked.
+        if starts == 1 { continue }
+        if starts > 1 + LOOKAHEAD_WORDS { return .None }
+        if literal_hop(folded, [i], word, true) is .Some(hop) && hop is .Placed(_) { return .Some(hop) }
+    }
+    .None
+}
+
+/// Decide what `word` does to the text left in a segment, trying each more forgiving match in turn.
+priv fn classify_hop(text: [std.text.Char], word: [std.text.Char]) -> Hop {
+    let offsets = match_offsets(text)
+    if literal_hop(text, offsets, word, false) is .Some(hop) { return hop }
+    let folded = fold_for_matching(text)
+    let folded_word = fold_for_matching(word)
+    if literal_hop(folded, offsets, folded_word, true) is .Some(hop) { return hop }
+    if markup_hop(text, word) is .Some(hop) { return hop }
+    if lookahead_hop(text, folded, folded_word) is .Some(hop) { return hop }
+    if has_alnum(text) { .NoMatch(unmatched_symbol_len(text)) } else { .Exhausted }
+}
+
+/// How far a word that matched nothing moves the cursor: past the next run of punctuation, and no
+/// further than the space after it, since later symbols arrive as events of their own.
+priv fn unmatched_symbol_len(text: [std.text.Char]) -> u64 {
+    let i = leading_space(text)
+    while i < text.len() && !is_alnum(text[i]) && !is_space(text[i]) { i += 1 }
+    i
+}
+
+/// Move every cursor to `to` within the current segment, and finish the segment if that is its end.
+/// Through an unchanged segment the other cursors keep pace; through a rewritten one they wait.
+priv fn TextSegmentMap.advance_cursors(mut m: TextSegmentMap, to: u64) {
+    let i = m.at.seg
+    let transformed = m.segments[i].transformed
+    let len = m.segments[i].tts.len()
+    let end = to
+    if transformed {
+        // Only a closing tag or the like is left, which no event will name.
+        if !has_alnum(tail(m.segments[i].tts, to)) { end = len }
+    } else {
+        m.keep_pace(to)
+    }
+    m.at.seg_raw = end
+    if end < len { return }
+    if transformed {
+        // The span is spoken in full or not at all, so every cursor lands together.
+        let seg = m.segments[i]
+        m.at.user_facing = seg.original_start + seg.original.len()
+        m.at.llm = advance_by_alnums(m.llm_scan, m.at.llm, alnum_count(seg.original))
+        m.at.llm_spoken = m.at.llm
+    }
+    m.at.completed = .Some(i)
+    m.at.seg += 1
+    m.at.seg_raw = 0
+}
+
+/// Move the other cursors by what this step spoke in an unchanged segment.
+priv fn TextSegmentMap.keep_pace(mut m: TextSegmentMap, to: u64) {
+    let seg = m.segments[m.at.seg]
+    let crossed = cut(seg.tts, m.at.seg_raw, to)
+    let crossed_len = crossed.len()
+    let n = alnum_count(crossed)
+    m.at.user_facing = if n > 0 {
+        advance_by_alnums(m.original_text, m.at.user_facing, n)
+    } else {
+        // Punctuation set off by a space, as in "va ?", has no letters to count by. Both sides are
+        // the same here, so the raw offset is exact.
+        seg.original_start + trim_end(cut(seg.tts, 0, to)).len()
+    }
+    // What was spoken stops at the characters crossed; what is attributed to the word also takes the
+    // mark stuck to its end, and never trails what was spoken.
+    m.at.llm_spoken = advance_by_chars(m.llm_scan, m.at.llm_spoken, crossed_len)
+    m.at.llm = std.num.max(advance_by_alnums(m.llm_scan, m.at.llm, n), m.at.llm_spoken)
+}
+
+/// What each segment answers for `word`, in order, and how many of its characters no segment took.
+priv fn TextSegmentMap.plan_hops(m: TextSegmentMap, word: [std.text.Char]) -> (Vec<Hop>, u64) {
+    let hops: Vec<Hop> = []
+    let used: u64 = 0
+    let seg = m.at.seg
+    let from = m.at.seg_raw
+    while used < word.len() && seg < m.segments.len() {
+        let hop = classify_hop(tail(m.segments[seg].tts, from), word[used..])
+        hops.push(hop)
+        match hop {
+            .Placed(_) | .NoMatch(_) => return (move hops, 0),
+            .Crosses(n) => { used += n },
+            .Exhausted => {},
+        }
+        seg += 1
+        from = 0
+    }
+    (move hops, word.len() - used)
+}
+
+/// Take one spoken word and move every cursor to where it ends.
+pub fn TextSegmentMap.advance_word(mut m: TextSegmentMap, word: str) { advance_map(mut m, chars_of(word)) }
+
+priv fn advance_map(mut m: TextSegmentMap, word: [std.text.Char]) {
+    m.at.completed = .None
+    m.at.overflow = 0
+    m.at.leading_duplicate = 0
+    if word.len() == 0 { return }
+    m.at.leading_duplicate = m.leading_duplicate_of(word)
+    let (hops, overflow) = m.plan_hops(word)
+    for hop in hops {
+        let to = match hop {
+            .Placed(n) | .NoMatch(n) => m.at.seg_raw + n,
+            .Crosses(_) | .Exhausted => m.segments[m.at.seg].tts.len(),
+        }
+        m.advance_cursors(to)
+    }
+    m.at.overflow = overflow
+}
+
+/// Count the punctuation at the start of `word` that the previous word already took, as when "Yeah,"
+/// is followed by ", I". Zero for new punctuation, and for a word that is nothing else.
+priv fn TextSegmentMap.leading_duplicate_of(m: TextSegmentMap, word: [std.text.Char]) -> u64 {
+    let i: u64 = 0
+    while i < word.len() && (is_space(word[i]) || is_punctuation(word[i])) { i += 1 }
+    if i == word.len() { return 0 }
+    let mark = trim(word[..i])
+    if mark.len() == 0 || mark.len() > m.at.llm { return 0 }
+    if same(cut(m.llm_text, m.at.llm - mark.len(), m.at.llm), mark) { i } else { 0 }
+}
+
+/// Whether `word` could be the next thing spoken here. False means the provider skipped ahead, and the
+/// word should go to the next frame.
+pub fn TextSegmentMap.word_belongs_current_segment(m: TextSegmentMap, word: str) -> bool { map_expects(m, chars_of(word)) }
+
+priv fn map_expects(m: TextSegmentMap, word: [std.text.Char]) -> bool {
+    if word.len() == 0 || m.can_consume(word) { return true }
+    !has_alnum(word) && m.symbol_belongs(word)
+}
+
+priv fn TextSegmentMap.can_consume(m: TextSegmentMap, word: [std.text.Char]) -> bool {
+    if m.at.seg >= m.segments.len() { return false }
+    let (hops, _) = m.plan_hops(word)
+    hops.len() == 0 || !(hops[hops.len() - 1] is .NoMatch(_))
+}
+
+/// Whether a word made only of punctuation or symbols belongs here: either it is still ahead, counting
+/// marks taken along with the last word, or the next thing in the text is a symbol it may stand for.
+priv fn TextSegmentMap.symbol_belongs(m: TextSegmentMap, word: [std.text.Char]) -> bool {
+    let pos = m.raw_pos()
+    let start = pos
+    while start > 0 {
+        let c = m.tts_text[start - 1]
+        if is_alnum(c) || is_space(c) || c == '>' { break }
+        start -= 1
+    }
+    if contains(tail(m.tts_text, start), word) { return true }
+    if m.at.seg >= m.segments.len() { return false }
+    while pos < m.tts_text.len() && is_space(m.tts_text[pos]) { pos += 1 }
+    pos < m.tts_text.len() && !is_alnum(m.tts_text[pos])
+}
+
+/// How far into the user-facing text the spoken words have reached.
+pub fn TextSegmentMap.user_facing_pos(m: TextSegmentMap) -> u64 { m.at.user_facing }
+
+/// How far into the LLM's text has been attributed to a word. Ahead of `llm_spoken_pos` whenever a word
+/// swept up a mark that no event has reported yet.
+pub fn TextSegmentMap.llm_pos(m: TextSegmentMap) -> u64 { m.at.llm }
+
+/// How far into the LLM's text the provider has reported speaking.
+pub fn TextSegmentMap.llm_spoken_pos(m: TextSegmentMap) -> u64 { m.at.llm_spoken }
+
+/// How far into the TTS text the provider has spoken.
+pub fn TextSegmentMap.raw_pos(m: TextSegmentMap) -> u64 {
+    if m.at.seg < m.segments.len() { m.segments[m.at.seg].tts_start + m.at.seg_raw } else { m.tts_text.len() }
+}
+
+/// How many characters of the last word's end ran past the text. They belong to the next frame.
+pub fn TextSegmentMap.last_overflow_len(m: TextSegmentMap) -> u64 { m.at.overflow }
+
+/// How many characters of the last word's start were punctuation already spoken.
+pub fn TextSegmentMap.last_leading_duplicate(m: TextSegmentMap) -> u64 { m.at.leading_duplicate }
+
+/// Whether nothing is left to speak. Punctuation set off by a space ("ça va ?") is still pending, since it
+/// arrives as a word of its own; other punctuation and tags are not.
+pub fn TextSegmentMap.is_complete(m: TextSegmentMap) -> bool {
+    if m.at.seg >= m.segments.len() { return true }
+    let rest = tail(m.segments[m.at.seg].tts, m.at.seg_raw)
+    if has_alnum(rest) || pending_separated_punctuation(rest) { return false }
+    for i in (m.at.seg + 1)..m.segments.len() {
+        if has_alnum(m.segments[i].tts) { return false }
+    }
+    true
+}
+
+priv fn pending_separated_punctuation(rest: [std.text.Char]) -> bool {
+    let clean = strip_complete_markup(rest)
+    let at = leading_space(clean)
+    at > 0 && at < clean.len() && is_punctuation(clean[at])
+}
+
+/// Whether the cursor is partway through a rewritten segment.
+pub fn TextSegmentMap.in_transformed_segment(m: TextSegmentMap) -> bool {
+    m.at.seg < m.segments.len() && m.segments[m.at.seg].transformed && m.at.seg_raw > 0
+}
+
+/// The segment the last word finished, if any.
+pub fn TextSegmentMap.last_completed_segment(m: TextSegmentMap) -> Option<TextSegment> {
+    let .Some(i) = m.at.completed else { return .None }
+    let s = m.segments[i]
+    .Some(TextSegment {
+        original: str_of(s.original), tts: str_of(s.tts),
+        original_start: s.original_start, original_end: s.original_start + s.original.len(),
+    })
+}
+
+/// Put every cursor back to the start of the text.
+pub fn TextSegmentMap.reset(mut m: TextSegmentMap) { m.at = Cursors.default() }
