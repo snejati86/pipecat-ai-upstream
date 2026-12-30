@@ -393,7 +393,9 @@ def make():
 
 full = len(sys.argv) > 2
 out, kinds, refused = [], {}, 0
-while len(out) < (800 if full else 55):
+# What the first 55 don't have, each of which adds the next case that does.
+rare = [] if full else ["judge said no ", "judge_no_verdict"]
+while len(out) < (800 if full else 55) or rare:
     case = make()
     if sum(len(b) for b in case["bot"]) >= 60:
         continue
@@ -409,6 +411,11 @@ while len(out) < (800 if full else 55):
         continue
     finally:
         loop.close()
+    if len(out) >= 55 and not full:
+        found = [r for r in rare if r in json.dumps(case["want"])]
+        if not found:
+            continue
+        rare = [r for r in rare if r not in found]
     result = case["want"]["result"]
     for f in result["failures"]:
         kinds[f["kind"]] = kinds.get(f["kind"], 0) + 1

@@ -44,7 +44,8 @@ instant the worker finishes. The recorded scenarios avoid other ties. Over large
 | RTVI, turn tracking and tracing observers added by default | They belong to other areas; pass them with `both(..)` |
 | Worker bus: bridging, activation, children, `BusFlushProgressMessage` itself, UI messages, `llm_with_backend/` | In `pipecat.llm_workers`. `FlushProgress`, `flush_progressed`, `flush_settled`, `track_flush_probe`, `ask_stage` and `CancelRunner` are the ends it connects |
 | Job RPC (`job_context.py`, `job_decorator.py`), `runner.py` | In `pipecat.workers` |
-| `capabilities.py`, `app_resources` | They describe Python processors to other Python code; nothing here reads them |
+| `capabilities.py` | In `pipecat.rtvi`, as `BotCapabilities`. The application gives them; upstream's worker reads them off its transports |
+| `app_resources` | An object of the application's for any processor to reach. A processor here is given what it needs |
 | Deprecated arguments and aliases (`PipelineTask`, positional flush timeout) | Nothing to be compatible with. The deprecated `EndTaskFrame` family is handled |
 | `PipelineWorker.end()`, which flushes before it queues an `EndFrame` for its children too | In `pipecat.llm_workers`; `flush`, then `stop_when_done`, does it for one worker |
 | Per-service `on_usable_changed` and `on_error` handlers | Handlers are callbacks. The error frame says the same to an observer or the worker |
