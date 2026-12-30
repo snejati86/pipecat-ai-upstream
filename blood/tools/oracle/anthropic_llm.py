@@ -7,7 +7,7 @@ Needs a Python with upstream and its `anthropic` extra (the versions of upstream
 
 models.json    what upstream derives from model ids
 requests.json  settings and context in, and the HTTP request about to be sent, or the error text; part of the
-               contexts are generated
+               contexts are generated. Method, address and headers are left out where they are the first request's
 logging.json   contexts as upstream writes them to its log
 streams.json   step scripts, and the frames and warnings of upstream after each step; part of the event streams are
                generated
@@ -212,6 +212,12 @@ def scripts():
     yield "a search after a call spoils its arguments", {**calls, "steps": ask(start(), tool(0, *W), served, stop("tool_use"))}
     yield "hidden thinking", {**m, "steps": ask(start(), block(0, {"type": "redacted_thinking", "data": "x"}), text(1, "a"), stop())}
     yield "thinking without text", {**m, "steps": ask(start(), thinking(0), text(1, "a"), stop())}
+    def odd(**fields):
+        return block(0, {"type": "text", "text": ""}, fields)
+
+    yield "parts of kinds the SDK does not know", {**m, "steps": [send("context"), head(), chunk(start() + odd(type="new_delta", text="two words")), chunk(odd(text="untyped", index=1)), send("interruption")]}
+    yield "parts without text", {**m, "steps": ask(start(), odd(type="compaction_delta", content="c", encrypted_content=None), odd(type="input_json_delta", partial_json="{}"), stop())}
+    yield "a speculative reply is withdrawn", {**m, "steps": [send("context", speculation=True), head(), chunk(start() + text(0, "one two")), send("response_cancel"), *ask(start(), text(0, "b"), stop(), request=1)]}
     for reason, details in [
         ("end_turn", None), ("stop_sequence", None), ("max_tokens", None), ("model_context_window_exceeded", None), ("pause_turn", None),
         ("a_new_reason", None), (None, None), ("refusal", {"type": "refusal", "category": "cyber", "explanation": "No."}), ("refusal", {"type": "refusal", "category": None}), ("refusal", None),
@@ -351,8 +357,10 @@ def request_cases():
         ("extra headers", {"extra": {"extra_headers": {"X-Test": "1", "anthropic-beta": "mine"}, "user_profile_id": "up", "workspace_id": "ws"}}),
         ("extra query", {"extra": {"extra_query": {"a": "b c", "d": 1, "e/f": "ü&~*'"}, "timeout": 30}}),
         ("an unknown argument", {"extra": {"no_such_field": 1}}),
+        ("a query of every kind", {"extra": {"extra_query": {"n": None, "t": True, "f": False, "x": 1.0, "e": "", "l": [1, None, ["b"]], "o": {"a b": {"c": 1}, "d": [{}]}}}}),
+        ("a query with beta", {"extra": {"extra_query": {"a": 1, "beta": "false"}}}),
     ]:
-        for inference in {"extra query": (None, {"max_tokens": 30000}), "null settings": (None,)}.get(name, (None, {})):
+        for inference in {"extra query": (None, {"max_tokens": 30000}), "null settings": (None,), "an unknown argument": (None, {}, {"max_tokens": 30000})}.get(name, (None, {})):
             yield name, settings, {**HELLO, "tools": TOOLS} if name == "server tools" else HELLO, {}, inference
     yield "client options", {}, HELLO, {"base_url": "https://example.test/api/", "default_headers": {"X-A": "b", "anthropic-version": "2024-01-01"}}, None
 
@@ -388,6 +396,7 @@ def request_cases():
             {"llm": "anthropic", "message": {"type": "thought", "signature": "s2"}}, {"llm": "anthropic", "message": {"type": "thought", "text": "unsigned"}},
             {"role": "assistant", "tool_calls": [call("1")]}, {"role": "tool", "tool_call_id": "1", "content": "r"}]}),
         ("a specific system message", {"messages": [{"llm": "anthropic", "message": {"role": "system", "content": "x"}}, {"role": "user", "content": "y"}]}),
+        ("two mistakes in different messages", {"messages": [{"llm": "anthropic", "message": {"content": "x"}}, {"role": "user", "content": [b64("text/plain", "data:text/plain;base64,YQ==")]}]}),
         ("a specific message without content", {"messages": [{"llm": "anthropic", "message": {"role": "user"}}]}),
     ]:
         for settings in ({"model": "claude-haiku-4-5"}, {"enable_prompt_caching": True, "system_instruction": "Own."}):
@@ -462,6 +471,8 @@ async def main(out):
     for name, settings, context, options, inference in request_cases():
         case = {"name": name, "settings": settings, "context": context, "options": options, "inference": inference}
         case["request"] = await record_request(settings, context, options, inference)
+        first = requests[0]["request"] if requests else {}
+        case["request"] = {k: v for k, v in case["request"].items() if k == "body" or first.get(k) != v}
         requests.append({k: v for k, v in case.items() if v or k == "inference"})
         if len(logs) < 30 and "error" not in case["request"] and "seed" in name:
             logs.append({"context": context, "log": AnthropicLLMAdapter().get_messages_for_logging(h.make_context(context))})

@@ -4,8 +4,8 @@ Ported from upstream: `services/anthropic/llm.py`, `adapters/services/anthropic_
 Python SDK (1.17.0) they rely on: which arguments become body, header or query, its reading of server-sent events, error
 texts, and retries.
 
-`tools/oracle/anthropic_llm.py` records upstream's behaviour in `testdata/anthropic`: model ids, 218 requests (100 of
-generated contexts), logged contexts, and 120 step scripts (45 generated). `oracle_tests.blood` replays them and compares
+`tools/oracle/anthropic_llm.py` records upstream's behaviour in `testdata/anthropic`: model ids, 225 requests (100 of
+generated contexts), logged contexts, and 123 step scripts (45 generated). `oracle_tests.blood` replays them and compares
 every request, frame, usability flag and warning, step by step. Contents of the function call frames after
 `FunctionCallsStartedFrame`, and the seconds in metrics, are not compared; the latter have tests of their own.
 
@@ -30,7 +30,17 @@ every request, frame, usability flag and warning, step by step. Contents of the 
 
 - Settings are one flat name-to-JSON map (see `pipecat/llm/STATUS.md`); upstream's `extra` sits beside the known names.
 - Upstream logs early stops. Here they collect in `AnthropicDialect.warnings`; a summary's early stop is not noted.
-- JSON that does not parse, and a file nobody fetched, are reported in different words.
+- JSON that does not parse, a file nobody fetched, and content that is neither text nor a list are reported in different
+  words.
+- `thinking` is sent as it is given. Upstream drops fields other than `type`, `budget_tokens` and `display`, unless it comes
+  through `extra`, which here is the same place.
+- `model` and `max_tokens` in upstream's `extra` change the request alone. Here they are the settings of that name, so the
+  model also decides about prefill and thinking, and the `max_tokens` of an inference wins.
+- A streamed part, or a block of a whole response, of a kind the SDK does not know and without `text` is passed over.
+  Upstream takes it for text that is missing: it pushes a text frame without text and then fails, or finds no answer.
+- A successful answer to a summary request that is not JSON counts as empty; upstream reports what Python trips over.
+- Error texts are not searched for credentials. Upstream's `ErrorFrame` replaces them with `[REDACTED]`, for every service;
+  that belongs into the kernel's `push_error`.
 - Retries wait the full backoff, without the SDK's random shortening.
 - The SDK also refuses, for some old models, whole responses longer than a limit of the model's own. Here only its general
   limit of ten minutes applies; Anthropic answers the others with an error.
