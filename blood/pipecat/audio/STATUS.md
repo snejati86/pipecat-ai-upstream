@@ -15,6 +15,7 @@ Ports `pipecat/audio/` and `processors/audio/vad_processor.py`. Expected values 
 | `vad/vad_analyzer.py` | `vad.blood` |
 | `vad/vad_controller.py`, `processors/audio/vad_processor.py` | `vad_controller.blood` |
 | `turn/base_turn_analyzer.py`, `smart_turn/base_smart_turn.py`, `smart_turn/http_smart_turn.py` | `turn.blood` |
+| `vad/silero.py`, `smart_turn/local_smart_turn_v3.py`, `smart_turn/_whisper_features.py` | In `pipecat.onnx`, which runs the models |
 | `FrameSerializer`'s resamplers | `wire_audio.blood`: `WireAudio`, for serializers |
 
 This is the only copy of G.711, resampling and WAV code; other areas call it.
@@ -23,11 +24,10 @@ This is the only copy of G.711, resampling and WAV code; other areas call it.
 
 | Upstream | Reason |
 |---|---|
-| `vad/silero.py` | Runs an ONNX model; there is no ONNX runtime for Blood. Implement `VoiceConfidence` to add one |
 | `vad/krisp_viva_vad.py`, `turn/krisp_viva_turn.py`, `filters/krisp_viva_*.py`, `krisp_instance.py` | Proprietary Krisp SDK |
 | `vad/aic_quail_vad.py`, `filters/aic_filter.py` | Proprietary ai-coustics SDK |
 | `filters/rnnoise_filter.py`, `filters/koala_filter.py` | Native RNNoise and Koala libraries |
-| `smart_turn/local_smart_turn_v2.py`, `local_smart_turn_v3.py`, `local_coreml_smart_turn.py`, `_whisper_features.py` | Need PyTorch, ONNX or Core ML; the features only feed those models |
+| `smart_turn/local_smart_turn_v2.py`, `local_coreml_smart_turn.py` | Need PyTorch or Core ML |
 | `resamplers/soxr_*`, `resampy_resampler.py` | Deprecated upstream, and wrap native or Python libraries; use the sinc resamplers |
 | `clear_after_secs` on the stream resampler | Deprecated upstream; call `reset` or `flush` |
 | `utils.ulaw_to_pcm` and its three siblings that also resample | Deprecated upstream; use the G.711 functions, then a resampler |
@@ -39,7 +39,7 @@ This is the only copy of G.711, resampling and WAV code; other areas call it.
 ## Differences
 
 - `EnergyConfidence` is new. It detects sound above the noise floor, not speech, so it is no substitute for
-  Silero in noisy rooms.
+  `pipecat.onnx.SileroConfidence` in noisy rooms.
 - `SoundfileMixer` reads WAV only; `soundfile` also reads FLAC, Ogg and MP3. When one chunk is longer than the
   whole sound, upstream raises; here the remainder goes unmixed. What upstream logs is in `problems`.
 - `read_wav` reads the sample sizes listed in its documentation; libsndfile also takes odd ones such as 12 bits.

@@ -15,7 +15,8 @@ Complete bots, assembled from the public parts of the other areas, and the proof
 The `main`s are in the package `bots`, next to this one, because projects that depend on `pipecat` may not get programs with it
 that provide host services such as `std.tasks.PoolTasks`.
 
-`BotConfig.from_env` lists all variables: keys, models, and the address of every provider. A bot takes any number of
+`BotConfig.from_env` lists all variables: keys, models, and the address of every provider. **Set `SILERO_VAD_MODEL` to the path of
+`silero_vad.onnx`**, which is in `testdata/onnx`, for callers who are people: without it the bots take any sound for speech. A bot takes any number of
 calls at once, prints its port and then a journal of each call as JSON lines.
 
 To build one of your own, start from `cascade.blood`. `voice_stage` puts the parts in upstream's order,
@@ -100,7 +101,8 @@ not in any of this.
 | What | Why |
 |---|---|
 | A call with real providers or a real phone | No keys and no calls to providers were allowed. Everything ran over plain sockets, so TLS to providers is only as tested as `pipecat.live` has it |
-| Silero voice detection and smart-turn | No ONNX runtime in Blood; the detector goes by loudness, in both bots |
+| The scenarios with Silero | The fakes speak in tones, which are no speech, so both bots go by loudness in them. `Detector` with Silero is tested with real speech, but not in a whole call |
+| Smart-turn | `pipecat.onnx.SmartTurnV3` has it. It takes about 140 ms on the thread that all calls share |
 | Audio in noise, real speech recognition | The fakes know the lines by their tone |
 | The observers of `pipecat.observers` | They implement another trait than `PipelineWorker`'s observers do, and nothing converts between the two. The bots use a `Journal` and the `RTVIObserver` |
 | Ending the calls on SIGTERM | The programs just end. Upstream's bot leaves that to its web server |

@@ -12,9 +12,9 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 
 | | Modules | Lines of Python |
 |---|---:|---:|
-| Ported | 489 | 201141 |
+| Ported | 492 | 201794 |
 | Partly ported | 66 | 35899 |
-| Not ported | 54 | 26132 |
+| Not ported | 51 | 25479 |
 | Nothing to port | 236 | 2044 |
 | All | 845 | 265216 |
 
@@ -105,16 +105,16 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `speech_segment_buffer.py` | Ported | `audio/speech_segment.blood` |  |
 | `turn/base_turn_analyzer.py` | Ported | `audio/turn.blood` |  |
 | `turn/krisp_viva_turn.py` | Not ported |  | Proprietary Krisp SDK |
-| `turn/smart_turn/_whisper_features.py` | Not ported |  | Only feeds the local models |
+| `turn/smart_turn/_whisper_features.py` | Ported | `onnx/whisper_features.blood` |  |
 | `turn/smart_turn/base_smart_turn.py` | Ported | `audio/turn.blood` |  |
 | `turn/smart_turn/http_smart_turn.py` | Ported | `audio/turn.blood` |  |
-| `turn/smart_turn/local_coreml_smart_turn.py` | Not ported |  | Runs a model with ONNX, PyTorch or Core ML; the turns area takes any `TurnAnalyzer` |
-| `turn/smart_turn/local_smart_turn_v2.py` | Not ported |  | Runs a model with ONNX, PyTorch or Core ML; the turns area takes any `TurnAnalyzer` |
-| `turn/smart_turn/local_smart_turn_v3.py` | Not ported |  | Runs a model with ONNX, PyTorch or Core ML; the turns area takes any `TurnAnalyzer` |
+| `turn/smart_turn/local_coreml_smart_turn.py` | Not ported |  | Runs a model with PyTorch or Core ML; the turns area takes any `TurnAnalyzer` |
+| `turn/smart_turn/local_smart_turn_v2.py` | Not ported |  | Runs a model with PyTorch or Core ML; the turns area takes any `TurnAnalyzer` |
+| `turn/smart_turn/local_smart_turn_v3.py` | Ported | `onnx/smart_turn.blood` | Does not write audio to files; one thread |
 | `utils.py` | Ported | `audio/pcm.blood`, `audio/loudness.blood`, `audio/wav.blood` |  |
 | `vad/aic_quail_vad.py` | Not ported |  | Proprietary ai-coustics SDK |
 | `vad/krisp_viva_vad.py` | Not ported |  | Proprietary Krisp SDK |
-| `vad/silero.py` | Not ported |  | Runs an ONNX model; `VoiceConfidence` is where one fits, and `EnergyConfidence` detects sound, not speech |
+| `vad/silero.py` | Ported | `onnx/silero.blood` |  |
 | `vad/vad_analyzer.py` | Ported | `audio/vad.blood` |  |
 | `vad/vad_controller.py` | Ported | `audio/vad_controller.blood` |  |
 | `volume.py` | Ported | `audio/loudness.blood` |  |

@@ -21,7 +21,7 @@ takes `full` for 800 cases instead of the 55 kept here. `live_tests.blood` runs 
 
 ## Not ported
 
-- The local models: Silero, smart turn, Whisper, Moonshine and Kokoro. A program brings its own, through the traits of
+- The local models: Whisper, Moonshine and Kokoro. Silero and smart turn are in `pipecat.onnx`. A program brings its own, through the traits of
   `pipecat.audio`, `pipecat.turns`, `pipecat.stt` and `pipecat.tts`. `eval_transcriber` and `eval_voice` read the settings
   that a scenario has for them.
 - `factory:`, the dotted path of a Python function. The block comes back with the path, and the program builds the service.

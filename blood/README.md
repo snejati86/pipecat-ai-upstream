@@ -87,9 +87,8 @@ Where the port knowingly differs, the area's `STATUS.md` says so.
   connect by WebSocket, telephony WebSocket, or SIP.
 - **No gRPC**: no streaming speech recognition or synthesis of Google's, and none of NVIDIA's (Riva). Their services over HTTP
   are there.
-- **No local models**: no Silero voice detection, smart turn, Whisper, Moonshine, Kokoro or Piper in the process. The voice
-  detector that is here goes by loudness, which background noise fools. Bring your own through `pipecat.audio`'s traits, or use
-  a service that detects turns.
+- **Few local models**: Silero voice detection and Smart Turn v3 run in the process, from their files (`pipecat.onnx`). Whisper,
+  Moonshine, Kokoro and Piper do not. The bots go by loudness, which background noise fools, unless `SILERO_VAD_MODEL` names Silero's file.
 - **No proprietary SDKs**, such as Krisp's and ai-coustics', and no LangChain or Strands agents.
 - Blood is pre-alpha and calls its TLS and cryptography unaudited and not for production. Versions are not compatible with each
   other.

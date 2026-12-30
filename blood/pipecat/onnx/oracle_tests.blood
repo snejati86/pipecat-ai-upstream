@@ -1,0 +1,293 @@
+/// Comparisons with ONNX Runtime, recorded by `tools/oracle/onnx_models.py` through upstream.
+namespace pipecat.onnx
+
+priv fn recorded(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    [l.clone() for l in std.sys.Fs.read_text("testdata/onnx/$name")?.lines() if l.len() > 0]
+}
+
+/// The furthest two numbers are apart, and that in parts of the number if it is above 1. Shapes and types must be the same.
+priv fn distance(got: Tensor, want: Tensor) -> f64 fails { OnnxError } {
+    if got.dims != want.dims { fail mismatch("shape ${got.dims} instead of ${want.dims}") }
+    if (got.data is .F32(_)) != (want.data is .F32(_)) || got.bytes().len() != want.bytes().len() { fail mismatch("other types") }
+    if !(want.data is .F32(_)) { return if got.bytes() == want.bytes() { 0.0 } else { 1.0 } }
+    let (a, b) = (got.values(), want.values())
+    let most = 0.0f64
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        let d = std.f64.abs(a[i].to_f64() - b[i].to_f64()) / std.f64.max(1.0, std.f64.abs(b[i].to_f64()))
+        // Not a number is far from everything.
+        most = if d <= most { most } else { d }
+    }
+    most
+}
+
+/// How far the outputs of a case are from the recorded ones at most.
+priv fn trial(c: Case) -> f64 fails { OnnxError } {
+    let got = Model.from_bytes(c.model)?.run(c.inputs.clone())?
+    if got.len() != c.outputs.len() { fail mismatch("${got.len()} outputs") }
+    let most = 0.0f64
+    for i in 0..got.len() { most = std.f64.max(most, distance(got[i], c.outputs[i].1)?) }
+    most
+}
+
+priv fn refused(c: Case) -> bool {
+    let _ = trial(c) catch { e => { return e.trouble == .Unsupported || e.trouble == .Mismatch } }
+    false
+}
+
+test "every operator computes what ONNX Runtime does" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        let wrong: Vec<str> = []
+        for line in recorded("operators.txt")? {
+            let c = read_case(line)?
+            if c.name.starts_with("refused: ") {
+                if refused(c) { n += 1 } else { wrong.push("${c.name} is not") }
+                continue
+            }
+            let far = trial(c) catch { e => {
+                wrong.push("${c.name}: ${e.message}")
+                0.0
+            } }
+            if !(far < 1.0e-6) { wrong.push("${c.name} is $far off") }
+            n += 1
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert n == 98
+    }
+}
+
+test "Silero computes inside what ONNX Runtime does" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("testdata/onnx/silero_vad.onnx")?
+        let wrong: Vec<str> = []
+        for line in recorded("silero_inside.txt")? {
+            let c = read_case(line)?
+            let names = [c.outputs[i].0.clone() for i in 2..c.outputs.len()]
+            let m = Model.watching(bytes, names)?
+            let (out, seen) = m.run_watched(c.inputs.clone())?
+            assert distance(out[0], c.outputs[0].1)? < 1.0e-6
+            assert distance(out[1], c.outputs[1].1)? < 1.0e-5
+            assert seen.len() == 7
+            for s in seen {
+                for o in c.outputs {
+                    if o.0 == s.0 {
+                        let far = distance(s.1, o.1)?
+                        if !(far < 1.0e-5) { wrong.push("${c.name}: ${s.0} is $far off") }
+                    }
+                }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+priv fn speech(rate: u64) -> Vec<i16> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pipecat.audio.AudioError } {
+    let wav = pipecat.audio.read_wav(std.sys.Fs.read("testdata/onnx/speech_16k.wav")?)?
+    let r = pipecat.audio.SincAudioResampler.new()
+    pipecat.audio.samples_of(r.resample(wav.pcm, 16000, rate)?)
+}
+
+priv fn as_floats(xs: [i16]) -> Vec<f32> { [x.to_f32() / 32768.0 for x in xs] }
+
+test "Silero scores speech as upstream does" {
+    provide { std.sys.Host } {
+        let model = Model.load("testdata/onnx/silero_vad.onnx")?
+        let checked: u64 = 0
+        let wrong: Vec<str> = []
+        for line in recorded("silero.txt")? {
+            let parts = [p.clone() for p in line.split("\t")]
+            if parts[0] != "scores" { continue }
+            let rate = std.num.parse_u64(parts[1])?
+            let xs = as_floats(speech(rate)?)
+            let s = SileroConfidence.new(model.clone())?
+            let window = s.num_frames_required(rate)
+            let i: u64 = 0
+            for want in parts[2].split(" ") {
+                let got = s.score(xs.view_of()[i * window..(i + 1) * window], rate)?
+                if !(std.f64.abs(got.to_f64() - std.num.parse_f64(want)?) < 5.0e-6) { wrong.push("window $i at $rate Hz: $got instead of $want") }
+                i += 1
+            }
+            checked += i
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert checked == 398
+    }
+}
+
+/// The generator the oracle uses.
+priv struct Lcg { s: u64 }
+
+priv fn next_noise(mut g: Lcg, amp: i64) -> i64 {
+    g.s = (g.s * 1103515245 + 12345) & 0x7FFF_FFFF
+    ((g.s >> 8) % (2 * amp + 1).to_u64()).to_i64() - amp
+}
+
+priv fn noise(mut g: Lcg, n: u64, amp: i64) -> Vec<i64> { [next_noise(mut g, amp) for _ in 0..n] }
+
+/// Music: three held notes and a plucked one each quarter of a second.
+priv fn chord(n: u64, rate: u64, amp: f64) -> Vec<i64> {
+    let notes = [261.6f64, 392.0, 329.6, 523.3, 293.7, 440.0]
+    let turn = 2.0 * std.f64.PI
+    let out: Vec<i64> = []
+    for i in 0..n {
+        let t = i.to_f64() / rate.to_f64()
+        let held = std.f64.sin(turn * 130.8 * t) + std.f64.sin(turn * 164.8 * t) + std.f64.sin(turn * 196.0 * t)
+        let u = (i % (rate / 4)).to_f64() / rate.to_f64()
+        let f = notes[i / (rate / 4) % 6]
+        let plucked = 0.0f64
+        for h in 1..6 { plucked += std.f64.sin(turn * f * h.to_f64() * u) / h.to_f64() }
+        out.push(std.f64.round_ties_even((0.3 * held + plucked * std.f64.exp(-6.0 * u)) * amp / 2.5).to_i64())
+    }
+    out
+}
+
+/// The streams the oracle makes, also after `tests/test_silero_vad.py`: quiet speech after noise, quiet speech after music, and
+/// speech with a pause that is shorter than `stop_secs`.
+priv fn stream_audio(name: str, voice: Vec<i16>, rate: u64) -> Vec<i16> {
+    let g = Lcg { s: 7 }
+    let quiet = [std.f64.round_ties_even(x.to_f64() * 0.15).to_i64() for x in voice]
+    let parts: Vec<Vec<i64>> = []
+    if name == "noise" {
+        parts.push(noise(mut g, 12 * rate, 100))
+        parts.push([x + next_noise(mut g, 100) for x in quiet])
+    } else if name == "music" {
+        parts.push(chord(10 * rate, rate, 6000.0))
+        parts.push(noise(mut g, 5 * rate / 2, 100))
+        parts.push(move quiet)
+    } else {
+        parts.push(noise(mut g, 3 * rate, 100))
+        parts.push([x.to_i64() for x in voice])
+        parts.push(noise(mut g, rate / 10, 100))
+        parts.push([x.to_i64() for x in voice])
+        parts.push(noise(mut g, 5 * rate, 100))
+    }
+    let out: Vec<i16> = []
+    for p in parts {
+        for x in p { out.push(std.num.clamp(x, -32768, 32767).to_i16()) }
+    }
+    out
+}
+
+/// Records after which windows the model inside was reset.
+priv struct Watched { inner: SileroConfidence, windows: u64 = 0, resets: Vec<u64> = [] }
+
+impl pipecat.audio.VoiceConfidence for Watched {
+    fn num_frames_required(v: Watched, sample_rate: u64) -> u64 { v.inner.num_frames_required(sample_rate) }
+    fn voice_confidence(mut v: Watched, window: [u8], sample_rate: u64) -> f64 {
+        v.windows += 1
+        v.inner.voice_confidence(window, sample_rate)
+    }
+    fn after_window(mut v: Watched, confidence: f64, before: pipecat.audio.VADState, sample_rate: u64) {
+        let resets = v.inner.resets()
+        v.inner.after_window(confidence, before, sample_rate)
+        if v.inner.resets() > resets { v.resets.push(v.windows) }
+    }
+}
+
+test "in streams Silero hears speech and is reset when upstream does and is" {
+    provide { std.sys.Host } {
+        let model = Model.load("testdata/onnx/silero_vad.onnx")?
+        let n: u64 = 0
+        let wrong: Vec<str> = []
+        for line in recorded("silero.txt")? {
+            let parts = [p.clone() for p in line.split("\t")]
+            if parts[0] != "stream" { continue }
+            let rate = std.num.parse_u64(parts[1])?
+            let audio = pipecat.audio.pcm_of(stream_audio(parts[2], speech(rate)?, rate))
+            let a = pipecat.audio.VADAnalyzer.new(Watched { inner: SileroConfidence.new(model.clone())? }, .None, pipecat.VADParams {})
+            a.set_sample_rate(rate)
+            let runs: Vec<(str, u64)> = []
+            let at: u64 = 0
+            let frame = rate / 50 * 2
+            while at + frame <= audio.len() {
+                let state = match a.analyze_audio(audio.view_of()[at..at + frame]) {
+                    .Quiet => "QUIET",
+                    .Starting => "STARTING",
+                    .Speaking => "SPEAKING",
+                    .Stopping => "STOPPING",
+                }
+                if runs.len() == 0 || runs[runs.len() - 1].0 != state { runs.push((move state, 0)) }
+                let last = runs.len() - 1
+                runs[last].1 += 1
+                at += frame
+            }
+            if !(std.text.join([("${r.0}*${r.1}") for r in runs], " ") == parts[3]) { wrong.push("${parts[2]} at $rate Hz: $line") }
+            if !(std.text.join([("$w") for w in a.model.resets], " ") == parts[4]) { wrong.push("${parts[2]} at $rate Hz: $line") }
+            n += 1
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert n == 6
+    }
+}
+
+test "features are those upstream has, which are those of Whisper" {
+    provide { std.sys.Host } {
+        let f = WhisperFeatures.new()
+        let n: u64 = 0
+        let wrong: Vec<str> = []
+        for line in recorded("features.txt")? {
+            let parts = [p.clone() for p in line.split("\t")]
+            let xs: Vec<i64> = match parts[0] {
+                "speech" => [x.to_i64() for x in speech(16000)?],
+                "silence" => Vec.filled<i64>(128000, 0),
+                "noise" => { let g = Lcg { s: 3 }; noise(mut g, 128000, 3000) }
+                "short" => { let g = Lcg { s: 4 }; noise(mut g, 48000, 3000) }
+                "long" => {
+                    // What is over 8 seconds is dropped from the beginning.
+                    let (loud, soft) = (Lcg { s: 5 }, Lcg { s: 6 })
+                    let all = noise(mut loud, 100, 20000)
+                    for x in noise(mut soft, 128000, 400) { all.push(x) }
+                    all
+                }
+                _ => chord(128000, 16000, 9000.0),
+            }
+            let got = f.compute(last_seconds([x.to_f32() / 32768.0 for x in xs]))
+            let want = Tensor { dims: [WHISPER_MELS, 16], data: raw_data(from_base64(parts[1])?, 1)? }
+            let some: Vec<f32> = []
+            for i in 0..WHISPER_MELS * 16 { some.push(got[i * 50]) }
+            let far = distance(Tensor.floats([WHISPER_MELS, 16], some)?, want)?
+            if !(far < 1.0e-5) { wrong.push("${parts[0]} is $far off") }
+            n += 1
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert n == 6
+    }
+}
+
+test "turns are judged as upstream's analyzer judges them, at any rate" {
+    provide { std.sys.Host } {
+        let lines = recorded("turns.txt")?
+        let judge = SmartTurnV3.new(Model.from_bytes(read_case(lines[0])?.model)?)?
+        let voice = speech(16000)?
+        let wrong: Vec<str> = []
+        for line in lines.slice(1, lines.len()) {
+            let parts = [p.clone() for p in line.split("\t")]
+            let rate = std.num.parse_u64(parts[0])?
+            let xs = match parts[1] {
+                "all" => voice.clone(),
+                "start" => voice.slice(0, 16000),
+                _ => {
+                    let two = voice.clone()
+                    for x in voice { two.push(x) }
+                    two
+                }
+            }
+            let r = pipecat.audio.SincAudioResampler.new()
+            let audio = r.resample(pipecat.audio.pcm_of(xs), 16000, rate)?
+            // Through the whole analyzer, which passes the audio on as it is while it is shorter than its limit.
+            let a = judge.clone().analyzer(.None, pipecat.audio.SmartTurnParams { max_duration_secs: 60.0 })
+            a.set_sample_rate(rate)
+            let _ = a.append_audio(audio, true, 0)
+            let (state, metrics) = a.analyze_end_of_turn(0)
+            let .Some(pipecat.MetricsData { value: .Turn { is_complete, probability, .. }, .. }) = metrics else {
+                wrong.push("$line: no metrics")
+                continue
+            }
+            let done = state == .Complete
+            if done != (parts[2] == "1") || is_complete != done || !(std.f64.abs(probability - std.num.parse_f64(parts[3])?) < 2.0e-5) { wrong.push("$line: ${probability}") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert lines.len() == 13
+    }
+}

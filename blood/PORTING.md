@@ -122,6 +122,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Need | Use |
 |---|---|
 | G.711, resampling, WAV, mixing, silence, DTMF tones | `pipecat.audio`: `pcm_to_ulaw`, `SincAudioResampler.new()` for clips, `SincStreamAudioResampler.new()` for streams, `pcm_to_wav`, `mix_audio`. `AudioError.message()` is the text of upstream's exception |
+| Speech rather than loudness, and whether a speaker is done | `pipecat.onnx`: `SileroConfidence.load(path)` for a `VADAnalyzer`, `SmartTurnV3.load(path)` for a `TurnAnalyzer`. `Model` runs other ONNX files that need no more operators |
 | The audio before and during a stretch of speech | `pipecat.audio.SpeechSegmentBuffer` |
 | A wire format | Implement `pipecat.serializers.FrameSerializer`, with `serialize_all` and `deserialize_all` when one frame or message can become several. `Wire` is the message type everywhere; `pipecat.audio.WireAudio` converts the rates; events wait in a `take_events` of your own |
 | The path and query that a client asked for | `WebsocketTransport.request_target()`, `Visitor.target`, `Net.client_target`, or `FrameSerializer.connected`, which may answer with frames |
