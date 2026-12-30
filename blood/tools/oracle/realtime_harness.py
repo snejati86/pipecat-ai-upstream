@@ -52,7 +52,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, F
 from pipecat.services.llm_service import FunctionCallResultProperties
 from pipecat.utils.asyncio.task_manager import TaskManager
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
-from websockets.frames import Close
+from websockets.frames import OK_CLOSE_CODES, Close
 
 EPOCH = 1_700_000_000.0
 
@@ -162,7 +162,7 @@ class Server:
     def end(self, code, reason):
         c = self.connections[-1]
         close = Close(code, reason)
-        c.ended = (ConnectionClosedOK if code in (1000, 1001) else ConnectionClosedError)(close, close, True)
+        c.ended = (ConnectionClosedOK if code in OK_CLOSE_CODES else ConnectionClosedError)(close, close, True)
         c.queue.put_nowait(None if code in (1000, 1001) else c.ended)
 
 

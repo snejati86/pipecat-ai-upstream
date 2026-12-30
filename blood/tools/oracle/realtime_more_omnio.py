@@ -297,6 +297,8 @@ def scripted():
         "a later context": {"script": [*GO, ["say all", [{"role": "system", "content": "Other."}]], CONTEXT, frame("LLMSetToolsFrame", tools=["quick"]), frame("LLMUpdateSettingsFrame", delta={"voice": "Daniel"}), *STOP]},
         "the end times out": {"script": [*GO, END, hearing("a"), ["wait", 2900], ["wait", 200]]},
         "the server hangs up": {"script": [*GO, ["close", 1001, "bye"], frame("InputAudioRawFrame", bytes=320), frame("InputTextRawFrame", text="a"), END]},
+        "the server hangs up without a code": {"script": [*GO, ["close", 1005, ""], END]},
+        "what is told as it ends is dropped": {"script": [*GO, END, event("Late."), state("page", "home"), ENDED]},
         "the connection breaks": {"script": [*GO, ["close", 1011, "oops"], frame("InputAudioRawFrame", bytes=320), END]},
         "the connection breaks as it ends": {"script": [*GO, END, ["close", 1006, ""]]},
         "the server hangs up as it ends": {"script": [*GO, END, ["close", 1000, ""]]},

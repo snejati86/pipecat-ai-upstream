@@ -253,6 +253,7 @@ def scripted():
         "runs": {"script": [RUN, *typed(), RUN, *content(0, "a"), ["done", 0], *content(1, "b"), ["done", 1], RUN]},
         "the end waits": {"script": [*speak(1), *typed(), frame("EndFrame"), frame("LLMConfigureOutputFrame", skip_tts=True), *answer(0), ["wait", 10], *content(1, "bye"), ["done", 1]]},
         "the end is interrupted": {"script": [*speak(1), *speak(2), frame("EndFrame"), INTERRUPT]},
+        "a cancel while the end waits": {"script": [*speak(1), frame("EndFrame"), frame("CancelFrame")]},
         "a cancel": {"script": [*speak(1), *speak(2), *content(0, "<transcript>a"), frame("CancelFrame")]},
         **{f"split by {n}": {"script": [*speak(), *split(0, whole, n), ["done", 0]]} for n in (2, 7)},
         "one piece": {"script": [*speak(), *content(0, whole, "after"), ["done", 0]]},

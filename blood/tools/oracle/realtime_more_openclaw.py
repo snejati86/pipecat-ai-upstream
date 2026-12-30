@@ -252,6 +252,7 @@ def scripted():
         "a steer fails": {"script": [*started, ["steer", "b"], delta("#5", "x"), ["refuse", "#4", {"code": "busy", "message": "session is busy"}], delta("#3", "y"), ["chat", "#3", "final", {}]]},
         "a second run stops the first": {"script": [*started, delta("#3", "a"), ["send", "second"], delta("#3", "b"), stopped("#4"), ["answer", "#5", {}], delta("#3", "c"), delta("#6", "d"), ["chat", "#6", "final", {"message": "d"}]]},
         "the first run ends as it is stopped": {"script": [*started, ["send", "second"], ["chat", "#3", "aborted", {"message": "why"}], ["refuse", "#4", {"message": "x"}], ["answer", "#5", {}]]},
+        "an empty session key": {"script": [["send", "a", ""]]},
         "a run fails": {"script": [*started, ["chat", "#3", "error", {"errorMessage": "the model is unavailable"}], ["send", "b"], ["answer", "#4", None], ["chat", "#5", "error", {"message": "m"}]]},
         "a run is refused": {"script": [["send", "a"], ["refuse", "#2", {"code": 7, "message": "session is busy"}], ["send", "b"], ["refuse", "#4", {"code": "x"}], ["send", "c"], ["refuse", "#6", None], ["steer", "d"], ["abort"]]},
         "the gateway is slow": {"options": {"request_timeout": 2}, "script": [["send", "a"], ["wait", 2100], ["send", "b"], ["answer", "#4", {}], ["steer", "c"], ["wait", 2100], ["abort"], ["wait", 2100], ["send", "d"], ["wait", 2100], ["answer", "#10", {}]]},

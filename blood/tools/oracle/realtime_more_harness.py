@@ -104,7 +104,7 @@ class MoreWorld(World):
             c = self.connection
             # 1006 is no close at all.
             close = None if step[1] == 1006 else base.Close(step[1], step[2])
-            ok = step[1] in (1000, 1001)
+            ok = step[1] in base.OK_CLOSE_CODES
             c.ended = (base.ConnectionClosedOK if ok else base.ConnectionClosedError)(close, close, True if close else None)
             c.queue.put_nowait(None if ok else c.ended)
         else:

@@ -29,6 +29,10 @@ and a seed, the scripts print random ones. Those run with seeds other than the r
 The scripts replace the text of errors about bad JSON, and OpenClaw's empty timeout message, by the port's before comparing.
 OpenClaw's compares the frames down and up each in order, not between the two.
 
+A second check ran other random cases, not kept here, that mix ends, cancels, lost connections, refused requests, tool calls
+and odd values in at any point: Ultravox 1200, Omnio 1300, NVIDIA Omni 2500 and OpenClaw 1600. What still differs in them is
+listed below, or is a tie that upstream settles by the order of its tasks.
+
 ## Different by design
 
 Contexts are values here, and upstream shares one object by reference. So:
@@ -47,16 +51,21 @@ OpenClaw:
   give no command while frames wait, as those would differ.
 - What a run says is taken with `take_output`, as the kernel has no frames for it.
 - A run asked for while reconnecting waits for the connection. A timeout says "timed out", where upstream's text is empty.
-- `Cancel` does not wait for the abort's answer, and aborts without an answer at the `End` are not reported after it.
+- `Cancel` does not wait for the abort's answer, and aborts without an answer at the `End` or `Cancel` are not reported after it.
 - There is no limit on the size of a message (upstream: 25 MiB), as `WsConnect` has none.
 
 Others:
 
 - NVIDIA Omni: on an interruption, the response's end and metrics come before the cancellations of function calls. A
   completion timeout is told by its error only, not by an event.
+- NVIDIA Omni: an interruption while the `End` waits comes before the `End`. Upstream's order depends on how many turns waited.
+- NVIDIA Omni and Omnio: function results that come after a `Cancel` go nowhere, as the kernel stops the processor.
+- Omnio: a second `interaction_ready` restarts the playback clock. Upstream then runs two of them side by side. An output index
+  beyond 64 bits is taken for none, and a sample rate that isn't positive is ignored.
 - Omnio's event, state and playback frames are methods of the service instead, and the `External` turn strategies it
   recommends cannot say that they do not wait for a transcript.
-- Ultravox notices a lost connection at its next send. A change of the sample rate within a stream restarts resampling.
+- Ultravox notices a lost connection at its next send. A change of the sample rate within a stream restarts resampling,
+  where upstream drops the audio with an error.
 - Errors about invalid JSON do not have Python's wording.
 
 ## Not ported
