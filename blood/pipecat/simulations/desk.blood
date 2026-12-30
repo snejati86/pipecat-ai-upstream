@@ -8,6 +8,11 @@ pub const CONNECT_TIMEOUT_S: f64 = 5.0
 priv const CONNECT_RETRY_S: f64 = 0.25
 /// How long the bot has to say it is ready.
 pub const BOT_READY_TIMEOUT_S: f64 = 60.0
+/// How long the harness's own pipeline has to wind down before it is cancelled.
+priv const WIND_DOWN_S: f64 = 5.0
+
+/// `secs` after `now`, or as late as the clock goes.
+priv fn after(now: u64, secs: f64) -> u64 { std.u64.saturating_add(now, nanos(secs)) }
 
 /// How a run behaves. Ports the fields of `EvalSessionParams` that a text-mode simulation has a use for.
 @derive(Copy) pub struct RunOptions {
@@ -60,6 +65,8 @@ pub struct Desk<J> {
     priv held_end_call: Option<std.json.Value>,
     /// The run's failures, once it is over.
     priv over: Option<Vec<Failure>>,
+    /// When the pipeline is cancelled if the `EndFrame` hasn't come back. `.None` once the result is there.
+    priv cancel_at: Option<u64>,
     priv result: Option<SimulationResult>,
 }
 
@@ -75,7 +82,7 @@ pub fn Desk.new<J: Judge>(move scenario: Scenario, url: str, move judge: Option<
         conversation: pipecat.aggregators.Conversation.new(persona_context()), persona: Persona.new(scenario.persona, scenario.goal),
         stream: EventStream.new(false, 0), driver: Driver.new(move scenario, !judges.is_empty()), judge: move judges, judging: false,
         url: url.clone(), options, line: .Idle, started_at: 0, last_message: 0, answers: [], reply: [], replying: false,
-        held_end_call: .None, over: .None, result: .None,
+        held_end_call: .None, over: .None, cancel_at: .None, result: .None,
     }
 }
 
@@ -115,7 +122,7 @@ priv fn Desk.send<J: Judge>(mut d: Desk<J>, type: str, move data: std.json.Value
 
 priv fn Desk.dial<J: Judge>(mut d: Desk<J>, mut ctx: pipecat.Ctx) {
     let op = ctx.next_id()
-    d.line = .Dialling { op, until: ctx.now() + nanos(d.options.bot_ready_timeout_s) }
+    d.line = .Dialling { op, until: after(ctx.now(), d.options.bot_ready_timeout_s) }
     ctx.start_io(.WsConnect { op, url: connect_url(d.url, d.options.trigger_disconnect || d.driver.scenario.trigger_disconnect), headers: [], protocol: .None })
 }
 
@@ -128,7 +135,7 @@ priv fn Desk.refuse<J: Judge>(mut d: Desk<J>, event_name: str, kind: str, reason
 
 /// What to do when no connection was made: try again while there is time.
 priv fn Desk.unreachable<J: Judge>(mut d: Desk<J>, message: str, mut ctx: pipecat.Ctx) {
-    if ctx.now() + nanos(CONNECT_RETRY_S) < d.started_at + nanos(d.options.connect_timeout_s) {
+    if ctx.now() + nanos(CONNECT_RETRY_S) < after(d.started_at, d.options.connect_timeout_s) {
         d.line = .Waiting(ctx.now() + nanos(CONNECT_RETRY_S))
         return
     }
@@ -179,7 +186,7 @@ priv fn Desk.plan_answer<J: Judge>(mut d: Desk<J>, call: std.json.Value, mut ctx
     let .Some(i) = d.driver.scenario.client_functions.find_index({ f => f.name == name }) else { return }
     let f = d.driver.scenario.client_functions[i].clone()
     d.answers.push(ClientAnswer {
-        at: ctx.now() + f.delay_ms * 1_000_000, name: move name, tool_call_id: pipecat.context.python_str(or_blank(call, "tool_call_id")),
+        at: std.u64.saturating_add(ctx.now(), std.u64.saturating_mul(f.delay_ms, 1_000_000)), name: move name, tool_call_id: pipecat.context.python_str(or_blank(call, "tool_call_id")),
         arguments: or_empty(field(call, "arguments")), result: f.result.clone(),
     })
     d.answer_calls(mut ctx)
@@ -293,10 +300,11 @@ priv fn Desk.advance<J: Judge>(mut d: Desk<J>, mut ctx: pipecat.Ctx) {
 }
 
 /// End the bot's session and the pipeline. The result waits for the `EndFrame` to come back, so that a failure of the
-/// harness's own still on its way is part of it.
+/// harness's own still on its way is part of it. An LLM that is still writing holds the `EndFrame` up, but not for long.
 priv fn Desk.finish<J: Judge>(mut d: Desk<J>, move failures: Vec<Failure>, mut ctx: pipecat.Ctx) {
     if d.over.is_some() { return }
     d.over = .Some(move failures)
+    d.cancel_at = .Some(after(ctx.now(), WIND_DOWN_S))
     d.leave(mut ctx)
     ctx.push(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream)
 }
@@ -321,6 +329,7 @@ priv fn Desk.leave<J: Judge>(mut d: Desk<J>, mut ctx: pipecat.Ctx) {
 /// Assemble the result. Ports the end of `EvalSession.run` and `_drive`.
 priv fn Desk.settle<J: Judge>(mut d: Desk<J>, now: u64) {
     let .Some(failures) = std.mem.replace(mut d.over, .Some([])) else { return }
+    d.cancel_at = .None
     if failures.is_empty() && d.stream.harness_error is .Some(e) {
         d.stream.trace.log(now, "FAIL: harness: $e")
         failures = [Failure { event_name: "<harness>", reason: e.clone(), kind: "error" }]
@@ -353,7 +362,7 @@ impl<J: Judge> pipecat.Processor for Desk<J> {
                     let ends = frame.kind is .End(_)
                     d.relay(frame, mut ctx)
                     ctx.push(move frame, .Upstream)
-                    if ends && d.over.is_some() && d.result.is_none() { d.settle(now) }
+                    if ends && d.cancel_at.is_some() { d.settle(now) }
                 }
                 d.advance(mut ctx)
             }
@@ -398,8 +407,12 @@ impl<J: Judge> pipecat.Processor for Desk<J> {
             .Greeting { until, .. } => late = until <= now,
             _ => {}
         }
+        if is_due(d.cancel_at, now) {
+            ctx.push(pipecat.Frame.new(.Cancel(pipecat.CancelFrame {})), .Downstream)
+            d.settle(now)
+        }
         if late {
-            d.refuse("<bot-ready>", "handshake_timeout", "bot-ready not received within ${general(std.f64.trunc(d.options.bot_ready_timeout_s * 1000.0))}ms", mut ctx)
+            d.refuse("<bot-ready>", "handshake_timeout", "bot-ready not received within ${fixed(std.f64.trunc(d.options.bot_ready_timeout_s * 1000.0), 0)}ms", mut ctx)
         }
         if !d.judge.is_empty() && is_due(d.judge[0].deadline(), now) { d.judge[0].on_timer(mut ctx) }
         d.answer_calls(mut ctx)
@@ -415,7 +428,7 @@ impl<J: Judge> pipecat.Processor for Desk<J> {
         }
         for a in d.answers { at = pipecat.earlier(at, .Some(a.at)) }
         if !d.judge.is_empty() { at = pipecat.earlier(at, d.judge[0].deadline()) }
-        if d.over.is_some() { return at }
+        if d.over.is_some() { return pipecat.earlier(at, d.cancel_at) }
         pipecat.earlier(at, d.driver.deadline(d.stream))
     }
 }
