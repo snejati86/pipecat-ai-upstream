@@ -315,3 +315,301 @@ test "a lone word past the limit is cut, and one that fits is not" {
     std.test.assert_eq_str("cut", std.text.join(chunk_text("abcdefghij", 1), "|"), "abcd|efgh|ij")
     std.test.assert_eq_str("whole", std.text.join(chunk_text("One. Two.", MAX_CONTEXT_APPEND_TOKENS), "|"), "One. Two.")
 }
+
+// What the recorded conversations do not have: sizes that are not round, malformed input, and settings given two ways.
+// Expected values are what upstream's functions returned.
+
+const AUDIO_DELTA: str = "{\"type\": \"response.output_audio.delta\", \"event_id\": \"e\", \"response_id\": \"r\", \"item_id\": \"i\", \"output_index\": 0, \"content_index\": 0, \"delta\": \"AUDIO\"}"
+
+test "an interruption cuts the answer where upstream's arithmetic does" {
+    // `_calculate_audio_duration_ms`: 1001 ms of audio is 1000 for it.
+    let cases: [(u64, u64); 5] = [(48000, 1000), (48048, 1000), (48046, 1000), (48144, 1002), (49536, 1032)]
+    for (size, ms) in cases {
+        let l = line(realtime(.Null, RealtimeOptions {}))
+        l.open()
+        l.hear(SESSION_CREATED)
+        l.hear(SESSION_UPDATED)
+        l.hear(std.text.replace(AUDIO_DELTA, "AUDIO", std.enc.base64_str(silence(size), .Standard)))
+        l.p.advance(5_000_000_000)
+        let _ = l.sent()
+        l.p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+        let cut = of_type(l.sent(), "conversation.item.truncate")
+        assert cut.len() == 1
+        std.test.assert_eq_str("$size bytes", field(cut[0], "audio_end_ms").encode(), "$ms")
+    }
+}
+
+test "events in binary messages count, and what is not text is ignored" {
+    let l = line(realtime(.Null, RealtimeOptions {}))
+    l.open()
+    l.p.deliver(1, .WsBinary { op: l.op, data: std.bytes.of_str(SESSION_CREATED).view_of().to_vec() })
+    assert of_type(l.sent(), "session.update").len() == 1
+    l.p.deliver(1, .WsBinary { op: l.op, data: [0x7bu8, 0xffu8] })
+    assert l.p.stage.inner.take_warnings().any({ w => w.contains("not JSON") })
+    let v = line(live(LiveOptions { record_events: true })?)
+    v.open()
+    v.p.send_kind(context_frame("Hi."))
+    // With the bad byte replaced, this would be a session.
+    let bytes = std.bytes.of_str("{\"type\": \"session.started\", \"session\": {\"id\": \"?\"}}").view_of().to_vec()
+    for i in 0..bytes.len() { if bytes[i] == '?' { bytes[i] = 0xff } }
+    v.p.deliver(1, .WsBinary { op: v.op, data: move bytes })
+    assert v.p.stage.inner.take_events().len() == 0
+    v.p.deliver(1, .WsBinary { op: v.op, data: std.bytes.of_str("{\"type\": \"session.started\", \"session\": {}}").view_of().to_vec() })
+    assert v.p.stage.inner.take_events().len() == 1
+}
+
+test "audio is decoded as Python does" {
+    // `base64.b64decode` skips what is not of the alphabet.
+    let l = line(realtime(.Null, RealtimeOptions {}))
+    l.open()
+    l.hear(std.text.replace(AUDIO_DELTA, "AUDIO", "AA\\nAA*AAAA"))
+    let sizes: Vec<u64> = []
+    for f in l.p.take_down() { if f.kind is .TTSAudioRaw(a) { sizes.push(a.audio.len()) } }
+    assert sizes.len() == 1
+    assert sizes[0] == 6
+}
+
+test "session fields given directly win over session properties" {
+    let settings = json("{\"session_properties\": {\"instructions\": \"Whole.\", \"include\": [\"x\"]}, \"instructions\": \"Direct.\"}")?
+    check_json("settings", at_path(realtime_settings(OpenAIRealtime.new("key"), settings).to_json(), ["session_properties"]) ?? .Null, "{\"type\": \"realtime\", \"instructions\": \"Direct.\"}")?
+}
+
+test "turn detection without a type is of the kind that has more of its fields" {
+    let cases = [
+        ("{\"threshold\": 0.3, \"create_response\": true}", "{\"type\": \"server_vad\", \"threshold\": 0.3, \"prefix_padding_ms\": 300, \"silence_duration_ms\": 500}"),
+        ("{\"silence_duration_ms\": 5, \"idle_timeout_ms\": 6000, \"create_response\": true}", "{\"type\": \"server_vad\", \"threshold\": 0.5, \"prefix_padding_ms\": 300, \"silence_duration_ms\": 5, \"idle_timeout_ms\": 6000}"),
+        ("{\"threshold\": 0.3, \"eagerness\": \"low\", \"create_response\": true}", "{\"type\": \"semantic_vad\", \"eagerness\": \"low\", \"create_response\": true}"),
+        ("{\"type\": null, \"eagerness\": \"low\"}", "{\"eagerness\": \"low\"}"),
+        ("{\"type\": null, \"idle_timeout_ms\": 6000}", "{\"threshold\": 0.5, \"prefix_padding_ms\": 300, \"silence_duration_ms\": 500, \"idle_timeout_ms\": 6000}"),
+        ("{\"silence_duration_ms\": null, \"interrupt_response\": true}", "{\"type\": \"server_vad\", \"threshold\": 0.5, \"prefix_padding_ms\": 300}"),
+    ]
+    for (given, wanted) in cases {
+        let session = normalize_session(json("{\"audio\": {\"input\": {\"turn_detection\": $given}}}")?)
+        check_json(given, at_path(session, ["audio", "input", "turn_detection"]) ?? .Null, wanted)?
+    }
+}
+
+test "an empty list of tools leaves the built-in ones" {
+    let service = RealtimeLLMService.new(OpenAIRealtime.new("key"), Scripted {}, json("{\"session_properties\": {\"tools\": []}}")?, RealtimeOptions {})
+    service.register_function("slow", pipecat.llm.FunctionOptions { cancel_on_interruption: false, cancellable_by_llm: true })?
+    let l = line(pipecat.Pipeline.new(pipecat.Node.new(move service)))
+    l.open()
+    l.hear(SESSION_CREATED)
+    std.test.assert_eq_str("tools", tool_names(l.sent()), "cancel_slow")
+}
+
+test "a message that repeats an older one is another message" {
+    let l = line(realtime(.Null, RealtimeOptions {}))
+    l.open()
+    let messages: Vec<std.json.Value> = [json("{\"role\": \"user\", \"content\": \"Yes.\"}")?, json("{\"role\": \"user\", \"content\": \"Go on.\"}")?]
+    l.p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: [messages[0].clone()] } }))
+    l.p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: messages.clone() } }))
+    l.p.send_kind(.LLMContextRealtimeMessageWritten(pipecat.LLMContextRealtimeMessageWrittenFrame { message: messages[0].clone(), provider_item_ids: ["i1"] }))
+    assert l.p.stage.inner.sync.current_messages().len() == 3
+}
+
+/// What `parse_server_event` of `services/openai/live/events.py` makes of an event: true where it raises nothing.
+const LIVE_EVENTS: [(str, bool); 70] = [
+        ("{\"type\": \"session.closed\", \"event_id\": [{}], \"reason\": \"r\", \"session\": {\"id\": \"s\"}, \"usage\": {\"seconds\": 1}}", false),
+        ("{\"type\": \"error\", \"error\": {\"type\": {\"a\": 1}, \"code\": \"c\", \"message\": \"m\", \"param\": \"p\", \"client_event_id\": \"e\"}}", false),
+        ("{\"type\": \"session.output_audio.delta\", \"client_event_id\": [\"a\"], \"delta\": \"AAAA\"}", false),
+        ("{\"type\": \"session.output_transcript.delta\", \"delta\": 0}", false),
+        ("{\"type\": \"session.input_transcript.delta\", \"delta\": \"a\", \"start_ms\": [\"a\"], \"end_ms\": 2}", false),
+        ("{\"type\": \"session.updated\", \"session\": {\"id\": 2.5, \"input\": []}}", false),
+        ("{\"type\": 0, \"session\": {\"id\": \"s\", \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": \"i\", \"audio\": {}, \"delegation\": {}, \"input\": [{}], \"context_management\": {}}}", false),
+        ("{\"type\": 2.5, \"delegation_id\": \"d\", \"event\": {\"type\": \"x\"}}", false),
+        ("{\"type\": \"response.event\", \"delegation_id\": \"d\", \"event\": [\"a\"]}", false),
+        ("{\"type\": \"session.updated\", \"client_event_id\": {}, \"session\": {\"id\": \"s\", \"input\": []}}", false),
+        ("{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": \"c\", \"message\": -3, \"param\": \"p\", \"client_event_id\": \"e\"}}", false),
+        ("{\"type\": \"session.output_transcript.delta\", \"delta\": [\"a\"]}", false),
+        ("{\"type\": \"response.event\", \"event_id\": [{}], \"delegation_id\": \"d\", \"event\": {\"type\": \"x\"}}", false),
+        ("{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": {\"a\": 1}, \"message\": \"m\", \"param\": \"p\", \"client_event_id\": \"e\"}}", false),
+        ("{\"type\": \"session.started\", \"session\": {\"id\": \"s\", \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": \"i\", \"audio\": {}, \"delegation\": {}, \"input\": [{}], \"context_management\": true}}", false),
+        ("{\"type\": \"session.commentary.appended\", \"start_ms\": 1, \"end_ms\": [{}]}", false),
+        ("{\"type\": \"session.usage.updated\", \"event_id\": true, \"usage\": {\"seconds\": 1.5}, \"context_window\": {\"usage_ratio\": 0.5}}", false),
+        ("{\"type\": \"session.started\", \"session\": {\"id\": \"s\", \"expires_at\": \"nan\", \"status\": \"a\", \"model\": \"m\", \"instructions\": \"i\", \"audio\": {}, \"delegation\": {}, \"input\": [{}], \"context_management\": {}}}", false),
+        ("{\"type\": \"session.usage.updated\", \"usage\": true, \"context_window\": {\"usage_ratio\": 0.5}}", false),
+        ("{\"type\": \"session.started\", \"session\": {\"id\": \"s\", \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": 0, \"audio\": {}, \"delegation\": {}, \"input\": [{}], \"context_management\": {}}}", false),
+        ("{\"type\": \"session.updated\", \"session\": \"3.0\"}", false),
+        ("{\"type\": \"session.started\", \"session\": {\"id\": [], \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": \"i\", \"audio\": {}, \"delegation\": {}, \"input\": [{}], \"context_management\": {}}}", false),
+        ("{\"type\": \"session.output_audio.delta\", \"delta\": {\"a\": 1}}", false),
+        ("{\"type\": \"session.output_transcript.delta\", \"delta\": true}", false),
+        ("{\"type\": \"session.started\", \"session\": {\"id\": \"s\", \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": \"i\", \"audio\": {}, \"delegation\": {}, \"input\": 1, \"context_management\": {}}}", false),
+        ("{\"type\": \"other.thing\", \"client_event_id\": {}, \"x\": 1}", false),
+        ("{\"type\": \"session.delegation.created\", \"client_event_id\": {\"a\": 1}, \"offset_ms\": 1, \"delegation\": {\"id\": \"d\", \"type\": \"delegation\", \"target\": \"client\", \"response_id\": \"r\"}}", false),
+        ("{\"type\": {}, \"session\": {\"id\": \"s\", \"input\": []}}", false),
+        ("{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": \"c\", \"message\": true, \"param\": \"p\", \"client_event_id\": \"e\"}}", false),
+        ("{\"type\": \"session.started\", \"session\": {\"id\": \"s\", \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": \"i\", \"audio\": {}, \"delegation\": \"3.5\", \"input\": [{}], \"context_management\": {}}}", false),
+        ("{\"type\": [], \"reason\": \"r\", \"session\": {\"id\": \"s\"}, \"usage\": {\"seconds\": 1}}", false),
+        ("{\"type\": \"session.usage.updated\", \"client_event_id\": true, \"usage\": {\"seconds\": 1.5}, \"context_window\": {\"usage_ratio\": 0.5}}", false),
+        ("{\"type\": \"session.output_transcript.delta\", \"event_id\": 0, \"delta\": \"a\"}", false),
+        ("{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": 0, \"message\": \"m\", \"param\": \"p\", \"client_event_id\": \"e\"}}", false),
+        ("{\"type\": \"session.delegation.created\", \"client_event_id\": [{}], \"offset_ms\": 1, \"delegation\": {\"id\": \"d\", \"type\": \"delegation\", \"target\": \"client\", \"response_id\": \"r\"}}", false),
+        ("{\"type\": [\"a\"], \"delta\": \"AAAA\"}", false),
+        ("{\"type\": \"error\", \"error\": \"3.5\"}", false),
+        ("{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": [], \"message\": \"m\", \"param\": \"p\", \"client_event_id\": \"e\"}}", false),
+        ("{\"type\": \"session.closed\", \"reason\": \"r\", \"session\": {\"id\": \"s\"}, \"usage\": []}", false),
+        ("{\"type\": \"session.delegation.created\", \"offset_ms\": 1, \"delegation\": {\"id\": 1, \"type\": \"delegation\", \"target\": \"client\", \"response_id\": \"r\"}}", false),
+        ("{\"type\": 0, \"delta\": \"AAAA\"}", false),
+        ("{\"type\": \"session.commentary.appended\", \"event_id\": 2.0, \"start_ms\": 1, \"end_ms\": 2}", false),
+        ("{\"type\": \"response.event\", \"delegation_id\": [], \"event\": {\"type\": \"x\"}}", false),
+        ("{\"type\": 0, \"x\": 1}", false),
+        ("{\"type\": \"session.input_transcript.delta\", \"delta\": \"a\", \"start_ms\": 1, \"end_ms\": {\"a\": 1}}", false),
+        ("{\"type\": \"session.output_transcript.delta\", \"delta\": \"12\"}", true),
+        ("{\"type\": \"session.started\", \"client_event_id\": \"\", \"session\": {\"id\": \"s\", \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": \"i\", \"audio\": {}, \"delegation\": {}, \"input\": [{}], \"context_management\": {}}}", true),
+        ("{\"type\": \"session.input_transcript.delta\", \"client_event_id\": null, \"delta\": \"a\", \"start_ms\": 1, \"end_ms\": 2}", true),
+        ("{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": \"c\", \"message\": null, \"param\": \"p\", \"client_event_id\": \"e\"}}", true),
+        ("{\"type\": \"session.output_audio.delta\", \"delta\": \"x\"}", true),
+        ("{\"type\": \"session.closed\", \"reason\": \"r\", \"session\": {\"id\": \"s\"}, \"usage\": {\"seconds\": -3}}", true),
+        ("{\"type\": \"session.closed\", \"client_event_id\": \"12\", \"reason\": \"r\", \"session\": {\"id\": \"s\"}, \"usage\": {\"seconds\": 1}}", true),
+        ("{\"type\": \"session.started\", \"session\": {\"id\": \"s\", \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": null, \"audio\": {}, \"delegation\": {}, \"input\": [{}], \"context_management\": {}}}", true),
+        ("{\"type\": \"session.started\", \"session\": {\"id\": \"s\", \"expires_at\": 1, \"status\": \"a\", \"model\": \"m\", \"instructions\": \"i\", \"audio\": {}, \"delegation\": {}, \"input\": [{}], \"context_management\": {}}}", true),
+        ("{\"type\": \"session.commentary.appended\", \"client_event_id\": \"12\", \"start_ms\": 1, \"end_ms\": 2}", true),
+        ("{\"type\": \"session.output_transcript.delta\", \"delta\": \" 7 \"}", true),
+        ("{\"type\": \"session.delegation.created\", \"offset_ms\": 1, \"delegation\": {\"id\": \"3.5\", \"type\": \"delegation\", \"target\": \"client\", \"response_id\": \"r\"}}", true),
+        ("{\"type\": \"session.closed\", \"event_id\": null, \"reason\": \"r\", \"session\": {\"id\": \"s\"}, \"usage\": {\"seconds\": 1}}", true),
+        ("{\"type\": \"session.delegation.created\", \"offset_ms\": 1, \"delegation\": {\"id\": \"d\", \"type\": \"delegation\", \"target\": \"1.\", \"response_id\": \"r\"}}", true),
+        ("{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": \"c\", \"message\": \"m\", \"param\": \"p\", \"client_event_id\": \" 7 \"}}", true),
+        ("{\"type\": \"session.delegation.created\", \"client_event_id\": \" 7 \", \"offset_ms\": 1, \"delegation\": {\"id\": \"d\", \"type\": \"delegation\", \"target\": \"client\", \"response_id\": \"r\"}}", true),
+        ("{\"type\": \"session.input_transcript.delta\", \"client_event_id\": \"nan\", \"delta\": \"a\", \"start_ms\": 1, \"end_ms\": 2}", true),
+        ("{\"type\": \"error\", \"event_id\": null, \"error\": {\"type\": \"t\", \"code\": \"c\", \"message\": \"m\", \"param\": \"p\", \"client_event_id\": \"e\"}}", true),
+        ("{\"type\": \"session.usage.updated\", \"usage\": {\"seconds\": 1.5}, \"context_window\": {\"usage_ratio\": 2.0}}", true),
+        ("{\"type\": \"x\", \"start_ms\": 1, \"end_ms\": 2}", true),
+        ("{\"type\": \"response.event\", \"client_event_id\": \"3.0\", \"delegation_id\": \"d\", \"event\": {\"type\": \"x\"}}", true),
+        ("{\"type\": \"session.usage.updated\", \"usage\": {}, \"context_window\": {\"usage_ratio\": 0.5}}", true),
+        ("{\"type\": \".0\", \"delegation_id\": \"d\", \"event\": {\"type\": \"x\"}}", true),
+        ("{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": \"c\", \"param\": \"p\", \"client_event_id\": \"e\"}}", true),
+        ("{\"type\": \"session.usage.updated\", \"usage\": {\"seconds\": 1.5}, \"context_window\": null}", true),
+]
+
+test "malformed live events are told apart as upstream does" {
+    for (event, wanted) in LIVE_EVENTS { if is_live_event(json(event)?) != wanted { std.test.assert_eq_str(event, "${!wanted}", "$wanted") } }
+}
+
+test "a malformed event starts no live session" {
+    let l = line(live(LiveOptions { record_events: true })?)
+    l.open()
+    l.p.send_kind(context_frame("Hi."))
+    let _ = l.p.take_down()
+    l.hear("{\"type\": \"session.started\"}")
+    l.hear("{\"type\": \"session.output_audio.delta\"}")
+    assert l.p.stage.inner.take_events().len() == 0
+    assert l.p.take_down().len() == 0
+    assert l.p.stage.inner.take_warnings().len() >= 2
+    // So the end has nothing to wait for.
+    l.p.send_kind(.End(pipecat.EndFrame {}))
+    assert l.p.take_down().any({ f => f.kind is .End(_) })
+}
+
+test "a delegation may take forever" {
+    let l = line(live(LiveOptions { delegation: .Client { backend: "b", timeout_secs: 1.0e300 } })?)
+    l.p.set_time(1_000_000_000, 1_700_000_001_000)
+    l.open()
+    for r in l.p.stage.inner.take_backend_requests() { if r is .Attach { session, .. } { l.p.stage.inner.report_backend(session, .Attached) } }
+    l.p.send_kind(context_frame("Hi."))
+    l.hear("{\"type\": \"session.started\", \"session\": {}}")
+    l.hear("{\"type\": \"session.delegation.created\", \"delegation\": {\"id\": \"d1\", \"target\": \"client\"}}")
+    l.p.advance(1_000_000_000)
+    assert l.p.stage.inner.take_backend_requests().any({ r => r is .Send { .. } })
+}
+
+const REALTIME_EVENTS: [str; 17] = [
+    SESSION_CREATED, SESSION_UPDATED,
+    "{\"type\": \"response.created\", \"response\": {\"id\": \"r\"}}",
+    "{\"type\": \"conversation.item.added\", \"item\": {\"id\": \"i1\", \"type\": \"message\", \"role\": \"assistant\", \"content\": []}}",
+    "{\"type\": \"conversation.item.added\", \"item\": {\"id\": \"i2\", \"type\": \"function_call\", \"call_id\": \"c1\", \"name\": \"slow\", \"arguments\": \"{}\"}}",
+    "{\"type\": \"conversation.item.added\", \"item\": {\"id\": \"i3\", \"type\": \"message\", \"role\": \"user\"}}",
+    "{\"type\": \"conversation.item.done\", \"item\": {\"id\": \"i1\", \"type\": \"message\"}}",
+    "{\"type\": \"response.output_audio.delta\", \"item_id\": \"i1\", \"content_index\": 0, \"delta\": \"AAAA\"}",
+    "{\"type\": \"response.output_audio_transcript.delta\", \"item_id\": \"i1\", \"delta\": \"T.\"}",
+    "{\"type\": \"response.output_text.delta\", \"item_id\": \"i1\", \"delta\": \"T.\"}",
+    "{\"type\": \"response.function_call_arguments.done\", \"call_id\": \"c1\", \"item_id\": \"i2\", \"arguments\": \"{}\"}",
+    "{\"type\": \"conversation.item.input_audio_transcription.completed\", \"item_id\": \"i3\", \"transcript\": \"x\"}",
+    "{\"type\": \"input_audio_buffer.speech_started\", \"audio_start_ms\": 0, \"item_id\": \"i3\"}",
+    "{\"type\": \"input_audio_buffer.speech_stopped\", \"audio_end_ms\": 0, \"item_id\": \"i3\"}",
+    "{\"type\": \"response.done\", \"response\": {\"status\": \"failed\", \"status_details\": {\"error\": {\"message\": \"m\", \"code\": \"c\"}}, \"output\": [{\"id\": \"i1\"}], \"usage\": {\"total_tokens\": 3, \"input_tokens\": 1, \"output_tokens\": 2, \"input_token_details\": {\"cached_tokens\": 1}, \"output_token_details\": {\"audio_tokens\": 1}}}}",
+    "{\"type\": \"error\", \"error\": {\"type\": \"t\", \"code\": \"c\", \"message\": \"m\", \"event_id\": \"x\"}}",
+    "{\"type\": \"conversation.item.retrieved\", \"item\": {\"id\": \"i3\"}}",
+]
+
+const LIVE_REAL: [str; 9] = [
+    "{\"type\": \"session.started\", \"session\": {}}", "{\"type\": \"session.output_audio.delta\", \"delta\": \"AAAA\"}",
+    "{\"type\": \"session.input_transcript.delta\", \"delta\": \"a\", \"start_ms\": 1}", "{\"type\": \"session.output_transcript.delta\", \"delta\": \"b\"}",
+    "{\"type\": \"session.delegation.created\", \"delegation\": {\"id\": \"d1\", \"target\": \"client\"}}",
+    "{\"type\": \"response.event\", \"delegation_id\": \"d1\", \"event\": {\"type\": \"response.output_item.done\", \"item\": {\"type\": \"function_call\", \"call_id\": \"c\", \"name\": \"slow\", \"arguments\": \"[1\"}}}",
+    "{\"type\": \"response.event\", \"event\": {\"type\": \"response.completed\", \"response\": {\"usage\": {\"total_tokens\": 1, \"input_tokens\": 2}}}}",
+    "{\"type\": \"error\", \"error\": {\"code\": \"c\", \"message\": \"m\"}}", "{\"type\": \"session.closed\"}",
+]
+
+/// `v` with each value in it, at any depth, replaced by nonsense in turn.
+priv fn spoiled(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Object { keys, values } = v else { return out }
+    for i in 0..keys.len() {
+        out.push(pipecat.context.without_field(v, keys[i]))
+        for junk in [std.json.Value.Null, .Bool(true), .Str(""), .Str("\u{E9}"), std.json.Value.from_i64(-1), std.json.Value.from_u64(18_446_744_073_709_551_615), std.json.Value.from_f64(1.0e300), jl([.Null]), jl([]), pipecat.context.object_value([])] {
+            out.push(pipecat.context.with_field(v, keys[i], junk))
+        }
+        for x in spoiled(values[i]) { out.push(pipecat.context.with_field(v, keys[i], x)) }
+    }
+    out
+}
+
+/// Play an interruption, odd audio and a picture between events.
+priv fn Line.disturb<P: pipecat.Stage>(mut l: Line<P>, n: u64) {
+    // A filter for a new rate takes long to make.
+    let rate: u64 = if n % 100 == 0 { 1 } else if n % 50 == 0 { 8000 } else if n % 2 == 0 { 0 } else { 24000 }
+    if n % 2 == 0 { l.p.send_kind(.UserStartedSpeaking(pipecat.UserStartedSpeakingFrame {})) }
+    l.p.send_kind(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: silence(n % 7), sample_rate: rate, num_channels: n % 3 }))
+    l.p.send_kind(.InputImageRaw(pipecat.InputImageRawFrame { image: silence(n % 13), size: pipecat.ImageSize { width: n % 3, height: 2 } }))
+    if n % 3 == 0 { l.p.send_kind(.Interruption(pipecat.InterruptionFrame {})) }
+    if n % 2 == 1 { l.p.send_kind(.UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {})) }
+    l.p.advance(10_000_000)
+    let _ = l.sent()
+    let _ = l.p.take_down()
+    let _ = l.p.take_up()
+}
+
+test "no event stops a realtime service" {
+    let l = line(realtime(json("{\"session_properties\": {\"audio\": {\"input\": {\"turn_detection\": false}}}}")?, RealtimeOptions { record_events: true }))
+    l.p.stage.inner.register_function("slow", pipecat.llm.FunctionOptions {})?
+    l.open()
+    l.p.send_kind(context_frame("Hi."))
+    let n: u64 = 0
+    for event in REALTIME_EVENTS {
+        for bad in spoiled(json(event)?) {
+            for i in 0..REALTIME_EVENTS.len() { if i < 3 || (n + i) % 3 == 0 { l.hear(REALTIME_EVENTS[i]) } }
+            l.hear(bad.encode())
+            for i in 0..REALTIME_EVENTS.len() { if (n + i) % 4 == 0 { l.hear(REALTIME_EVENTS[i]) } }
+            n += 1
+            l.disturb(n)
+        }
+    }
+    l.p.send_kind(.End(pipecat.EndFrame {}))
+    assert l.p.take_down().any({ f => f.kind is .End(_) })
+}
+
+test "no event stops a live service" {
+    for secs in [1.0f64, 1.0e300, -5.0] {
+        let l = line(live(LiveOptions { delegation: .Client { backend: "b", timeout_secs: secs } })?)
+        l.p.stage.inner.register_function("slow", pipecat.llm.FunctionOptions {})?
+        l.open()
+        l.p.send_kind(context_frame("Hi."))
+        let n: u64 = 0
+        for event in LIVE_REAL {
+            for bad in spoiled(json(event)?) {
+                l.hear(LIVE_REAL[0])
+                l.hear(bad.encode())
+                for i in 0..LIVE_REAL.len() { if (n + i) % 4 == 0 { l.hear(LIVE_REAL[i]) } }
+                n += 1
+                for r in l.p.stage.inner.take_backend_requests() {
+                    if r is .Attach { session, .. } && n % 2 == 0 { l.p.stage.inner.report_backend(session, .Attached) }
+                }
+                l.disturb(n)
+            }
+        }
+        l.p.send_kind(.End(pipecat.EndFrame {}))
+        l.p.advance(20_000_000_000)
+        assert l.p.take_down().any({ f => f.kind is .End(_) })
+    }
+}

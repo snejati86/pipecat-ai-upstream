@@ -23,8 +23,10 @@ metrics, settings, connection, holding frames while connecting), as `LiveLLMServ
 `tools/oracle/openai_realtime.py`, `openai_live.py` and `realtime_context_sync.py` run upstream against a fake server
 on a virtual clock, and record every message and frame of written and random conversations in `testdata/openai_realtime`.
 The tests replay them step by step. Given a number of cases and a seed, the scripts print more. What was found with
-those: 697 of 700 realtime conversations, 796 of 800 live ones and over 98% of 1500 for the sync alone agree in every
-step. The rest is under "Different by design".
+those, with seeds other than the recorded ones: 1194 of 1200 realtime conversations, 1191 of 1200 live ones and all of
+5500 for the sync alone agree in every step. The rest is under "Different by design". Session properties were compared
+with upstream's models on 1500 random ones, the pieces of long text on 3000, and what the Live API's event models
+refuse on 1944 spoiled events.
 
 ## Different by design
 
@@ -33,14 +35,20 @@ step. The rest is under "Different by design".
   list `applied_realtime_patches` in the metadata of context, attach and message-written frames. Without it the sync
   takes the number that explains the copy best, which can be wrong when an edit and something else came between two
   copies. The next copy puts it right.
-- A patch finds messages by value. If a call's result changes a message that an edit removes or adds after, before the
-  context applies the edit, that part of the edit is lost. One recorded case, 11/34 of `sync.json`, shows it.
+- Messages are known by value. A patch still finds the message of a running call after the call's result was written
+  into it, but of two messages that say the same it may take the other one, and so delete the other one's item.
+- A message the application adds without telling, by changing the context, is known to the service once the next copy
+  comes. A call or an edit before that is recorded ahead of it.
 - `reset_conversation` starts from the last context a frame brought.
 - `LLMUpdateSettings` for another service passes on once. Upstream sends it on twice.
-- A server event that is not JSON is ignored with a warning. In upstream it ends the task that receives.
+- A realtime server event that is not JSON or has audio that is not base64 is ignored with a warning, and a field
+  that is missing or of the wrong kind counts as empty. In upstream either ends the task that receives. Events of the
+  Live API are checked as upstream does (`is_live_event`), and malformed ones ignored.
+- With a preroll of 0 seconds no audio is kept. Upstream's slice then keeps all of it.
 - The Live service does not wait for `session.closed` when the connection is already gone. Upstream waits ten seconds.
 - A backend's refusal of a request arrives after the call, as an event, so provider events that waited for the backend
-  to attach come first. Calls that time out at the same moment are cancelled in the order they were made.
+  to attach come first. What times out at the same moment does so in the order it was made. Nothing is reported
+  for a delegation still waiting when the pipeline has ended.
 - Azure's token provider is `AzureRealtime.set_token`. Upstream calls it for each connection.
 - Errors of invalid JSON arguments do not have Python's wording.
 - Upstream's typed events are not here: the services read the fields they use.
