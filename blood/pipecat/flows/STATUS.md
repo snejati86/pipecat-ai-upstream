@@ -16,7 +16,6 @@ A `FlowManager` holds no pipeline: it takes frames and calls in, and gives frame
 - The `transport` property. A handler has its own.
 - The checks of a node's form that the types make unnecessary, such as missing `task_messages` and a function in an
   invalid format.
-- The RTVI protocol version check before a client is told of a node.
 - Asking the model for a summary. The manager puts out `SummaryRequested`; the application sends
   `LLMService.inference_request` and gives the text to `finish_summary`.
 
@@ -26,14 +25,12 @@ A `FlowManager` holds no pipeline: it takes frames and calls in, and gives frame
 - A handler can't wait for `set_node_from_config`. `queue_node` enters the node once the handler returns, and what
   the handler returned takes effect after that. Several nodes are entered one after the other. A failure to enter it fails the handler, as upstream's exception would.
 - A node without a name is called `node-1`, `node-2` and so on. Upstream uses a UUID.
-- Upstream's `FunctionActionFrame` and `ActionFinishedFrame` are `PipelineFlushFrame`s whose origin is `pipecat.flows`,
-  so observers see that name. An interruption drops them no more than upstream's.
-- A flow moves when a call's result is in the context. Upstream learns that from the aggregator. Here
-  `FlowHooks.unsettled` asks the context; without that hook a marker that follows the result says so, and it waits
-  behind a response that another call's result has set off.
+- A `FunctionActionFrame` names its handler, which runs when the frame comes out of the pipeline.
+- A flow moves when the assistant's aggregator says, with a `FunctionCallContextUpdatedFrame`, that the result of the
+  call that moves it is in the context, and no call is running. Upstream asks the aggregator which calls are. Here a call
+  of another function is over once its result is out of the pipeline's upstream end.
 - A `tts_say` without text as the first action of all doesn't hold the node up. Upstream waits forever for an action
   that never started. The recording script lifts that wait.
-- The RTVI message is sent as an `OutputTransportMessageUrgentFrame`, when `ManagerConfig.announce_nodes` is set.
 - When there is no summary in time, only the manager's own strategy becomes `Append`. A node keeps its strategy, since
   nodes are values.
 - An empty summary prompt is refused when a node is entered. Upstream refuses it when the strategy is made.

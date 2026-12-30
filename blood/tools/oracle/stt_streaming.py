@@ -1511,8 +1511,6 @@ async def record(name, cases, build):
 
 async def main():
     logger.remove()
-    # The kernel does not mask credentials in errors yet, and upstream masks a word it takes for one.
-    frames.redact_secrets = lambda text: text
     OUT.mkdir(parents=True, exist_ok=True)
     if not sys.argv[1:] or "languages" in sys.argv:
         (OUT / "languages.json").write_text(json.dumps(languages(), indent=1) + "\n")

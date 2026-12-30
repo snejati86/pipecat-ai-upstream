@@ -5,6 +5,7 @@ usage: <python with pipecat installed> tools/gen_frames.py pipecat/frames.blood
 """
 import dataclasses, enum, inspect, re, sys
 import pipecat.frames.frames as F
+from external_frames import EXTERNAL
 
 SKIP_FIELDS = {"id", "name", "pts", "broadcast_sibling_id", "metadata", "transport_source",
                "transport_destination", "interruptible", "num_frames", "result_callback", "event",
@@ -25,6 +26,21 @@ OVERRIDE = {
     "reason": "Option<str>", "language": "Option<str>",
     "user_turn_strategies": "Option<RecommendedTurnStrategies>",
 }
+# The same for one class alone.
+OVERRIDE_IN = {
+    ("RTVIClientMessageFrame", "type"): "str", ("RTVIClientMessageFrame", "data"): "std.json.Value",
+    ("RTVIServerMessageFrame", "data"): "std.json.Value",
+    ("RTVIServerResponseFrame", "client_msg"): "RTVIClientMessageFrame",
+    ("RTVIServerResponseFrame", "data"): "std.json.Value",
+    ("RTVIFlowNodeEnteredFrame", "data"): "pipecat.rtvi.FlowNodeEntered",
+    ("RTVIUIJobGroupFrame", "data"): "Option<pipecat.rtvi.UIJobGroup>",
+    ("RTVIConfigureObserverFrame", "function_call_report_level"): "Option<Vec<(str, pipecat.rtvi.ReportLevel)>>",
+    ("LLMSearchResponseFrame", "origins"): "Vec<LLMSearchOrigin>",
+}
+# Python callables, named in a field of EXTRA_FIELDS instead.
+SKIP_IN = {("FunctionActionFrame", "function")}
+# Not an `asyncio.Event`.
+KEEP_IN = {("RTVIUIEventFrame", "event")}
 # Fields Blood adds, after upstream's own: (name, type, default, doc).
 EXTRA_FIELDS = {
     "StartFrame": [
@@ -33,6 +49,12 @@ EXTRA_FIELDS = {
     ],
     "LLMSetToolsFrame": [
         ("custom_tools", "Vec<CustomTools>", "[]", "Upstream's `tools` is a `ToolsSchema`, which holds these too."),
+    ],
+    "RTVISendTextFrame": [
+        ("wall_ms", "u64", "0", "When the text came, in Unix milliseconds. Upstream's observer reads a clock."),
+    ],
+    "FunctionActionFrame": [
+        ("handler", "str", '""', "Names the handler to run. Upstream's `function` is the handler itself."),
     ],
     "ErrorFrame": [
         ("permanent", "bool", "false",
@@ -47,11 +69,21 @@ EXTRA_FRAMES = [
      [("tool_call_id", "str", '""'), ("result", "std.json.Value", ".Null"),
       ("properties", "Option<FunctionCallResultProperties>", ".None"),
       ("error", "Option<str>", ".None")]),
+    ("FunctionCallContextUpdatedFrame", "SystemFrame",
+     "The result of a function call is in the context now. Sent upstream by the assistant's aggregator for a result whose properties set `report_context_update`. Upstream calls `on_context_updated` instead.",
+     [("function_name", "str", '""'), ("tool_call_id", "str", '""')]),
+    ("RTVIBotReadyFrame", "SystemFrame",
+     "Asks the RTVI processor to send `bot-ready`. Upstream's app calls `RTVIProcessor.set_bot_ready`. A null `about` describes this library.",
+     [("about", "std.json.Value", ".Null")]),
+    ("RTVIClientStateFrame", "SystemFrame",
+     "Tells the RTVI observer about the client's state and protocol version. Upstream's observer reads both from the processor.",
+     [("ready", "bool", "false"), ("major", "i64", "0"), ("minor", "i64", "0"), ("patch", "i64", "0")]),
 ]
 DEFAULTS = {"Option": ".None", "Vec": "[]", "std.json.Value": ".Null", "str": '""', "bool": "false",
             "i64": "0", "u64": "0", "f64": "0.0", "LLMContext": "LLMContext {}",
             "ImageSize": "ImageSize {}", "FileSourceType": ".Bytes", "VADParams": "VADParams {}",
-            "MessageTransform": ".Keep"}
+            "MessageTransform": ".Keep", "RTVIClientMessageFrame": "RTVIClientMessageFrame {}",
+            "pipecat.rtvi.FlowNodeEntered": "pipecat.rtvi.FlowNodeEntered {}"}
 UNSIGNED = {"sample_rate", "num_channels", "audio_in_sample_rate", "audio_out_sample_rate",
             "segment_id", "context_frame_id", "flush_id", "min_messages_to_keep", "target_context_tokens"}
 
@@ -59,6 +91,8 @@ def snake(n):
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", n).lower()
 
 def btype(cls, f):
+    if (cls.__name__, f.name) in OVERRIDE_IN:
+        return OVERRIDE_IN[cls.__name__, f.name]
     if f.name in OVERRIDE:
         return OVERRIDE[f.name]
     t = f.type if isinstance(f.type, str) else str(f.type)
@@ -93,6 +127,8 @@ def zero(t):
 classes = [c for _, c in inspect.getmembers(F, inspect.isclass)
            if c.__module__ == F.__name__ and issubclass(c, F.Frame)]
 classes.sort(key=lambda c: inspect.getsourcelines(c)[1])
+classes += EXTERNAL
+by_name = {c.__name__: c for c in classes}
 ABSTRACT = {"Frame", "SystemFrame", "DataFrame", "ControlFrame", "WorkerFrame", "WorkerSystemFrame",
             "TaskFrame", "TaskSystemFrame", "ServiceSwitcherFrame", "FilterControlFrame", "MixerControlFrame"}
 MIXINS = ["AudioRawFrame", "ImageRawFrame", "FileRawFrame", "InputFrame", "OutputFrame", "DTMFFrame"]
@@ -103,14 +139,14 @@ def short(c): return c.__name__[:-5] if c.__name__.endswith("Frame") else c.__na
 
 out = []
 w = out.append
-w("// Generated by tools/gen_frames.py from pipecat.frames.frames. Do not edit.")
+w("// Generated by tools/gen_frames.py from pipecat.frames.frames and tools/external_frames.py. Do not edit.")
 w("namespace pipecat\n")
 fielded = {}
 for c in concrete:
     # Fields of a mixin-only init=False kind (text defaults) are set in __post_init__.
     fs, probe = [], None
     for f in dataclasses.fields(c):
-        if f.name in SKIP_FIELDS: continue
+        if (f.name in SKIP_FIELDS or (c.__name__, f.name) in SKIP_IN) and (c.__name__, f.name) not in KEEP_IN: continue
         t = btype(c, f)
         d = None
         if f.default is not dataclasses.MISSING: d = lit(f.default, t)
@@ -165,7 +201,7 @@ w("pub fn FrameClass.is_a(c: FrameClass, base: FrameClass) -> bool {")
 w("    if c == base || base == .Any { return true }\n    match base {")
 for t in tags:
     if t == "Frame": continue
-    b = getattr(F, t)
+    b = by_name.get(t) or getattr(F, t)
     subs = [c.__name__ for c in classes if issubclass(c, b) and c is not b]
     subs += [name for name, base, *_ in EXTRA_FRAMES if issubclass(getattr(F, base), b)]
     if subs:

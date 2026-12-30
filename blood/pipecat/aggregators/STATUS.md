@@ -1,7 +1,7 @@
 # Status: aggregators
 
-Ported from upstream `7d96b51`: `processors/aggregators/llm_response_universal.py`, `llm_response.py`, and
-`format_perception`, `merge_perception` and `strip_expression_tags` of `pipecat/expressive`, which the aggregators use.
+Ported from upstream `7d96b51`: `processors/aggregators/llm_response_universal.py` and `llm_response.py`.
+Expression tags and readings of the user's speech are the work of `pipecat.expressive`.
 
 | Upstream | Here |
 | --- | --- |
@@ -40,13 +40,15 @@ half for each of that half's calls. Nothing is shared by reference, and either h
   `Conversation`, and the user half reports it right after that call. The user half's frames go out before the
   assistant half's of the same call.
 - `Pair` steps its near end first, unlike `Chain`, so that a burst of results or edits is waiting at the assistant half
-  when the first is handled, and one LLM run answers all of them, as upstream. `AssistantNode` counts what waits.
+  when the first is handled, and one LLM run answers all of them, as upstream. `AssistantNode` counts what waits. It takes a burst in only when the stages before it
+  are done, so that an interruption in the burst spares the words that came with it, as upstream.
 - A half on its own has its own `Conversation`: `Node.new(LLMUserAggregator.new(..))`, `AssistantNode.new(..)`.
 
 ## Different by design
 
-- Events are values to take, not callbacks. `FunctionCallResultProperties.on_context_updated` is
-  `FunctionResultRecorded`, and log warnings are `Warning`. One can't change a turn from a handler while it runs.
+- Events are values to take, not callbacks. Instead of
+  `FunctionCallResultProperties.on_context_updated`, `report_context_update` has a `FunctionCallContextUpdatedFrame` sent
+  upstream, and every result is a `FunctionResultRecorded` event. Log warnings are `Warning`. One can't change a turn from a handler while it runs.
 - A summary by a dedicated LLM is asked for with `SummaryRequested`. Send its `LLMContextSummaryResultFrame` into the
   pipeline.
 - Turn strategies are cloned where upstream shares the objects given to it. When a service's strategies join the
@@ -69,9 +71,9 @@ half for each of that half's calls. Nothing is shared by reference, and either h
   `auto_` ones).
 - The Silero and smart-turn models. They need an ONNX runtime; give a detector and an analyzer.
 - `tests/test_realtime_appended_messages.py` and the rest of `LLMContextRealtimePatch`'s producers: they belong to
-  the realtime LLM services. The assistant half applies the patch an edit carries (`RealtimePatch.to_json`).
+  the realtime LLM services. The assistant half applies the patch an edit carries (`RealtimePatch.to_json`),
+  and context frames tell a service that keeps the conversation itself which patches were applied (`PatchLog.metadata`).
 - `tests/test_user_turn_*.py` test the turns area and are ported there.
-- `ExpressionFormatter` and the rest of expressive conversation, but for the three functions above.
 
 ## Tests
 

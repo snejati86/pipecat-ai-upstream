@@ -1,10 +1,10 @@
-"""A second set of recordings of upstream's Google services, on what `google.py` leaves out: odd settings, tools and events,
+"""A second set of recordings of upstream's Google services, on what `google_services.py` leaves out: odd settings, tools and events,
 several events in one piece of the stream, and what interruptions do to metrics and to image generation.
 
     python -I tools/oracle/google_verify.py testdata/google
 
 It writes `verify_requests.json`, `verify_scripts.json` and `verify_images.json`, which `verify_tests.blood` replays. It needs what
-`google.py` needs. To keep the files small, a field that says nothing new is left out.
+`google_services.py` needs. To keep the files small, a field that says nothing new is left out.
 """
 
 import asyncio
@@ -16,7 +16,7 @@ import sys
 import warnings
 
 warnings.filterwarnings("ignore")
-spec = importlib.util.spec_from_file_location("google_oracle", pathlib.Path(__file__).with_name("google.py"))
+spec = importlib.util.spec_from_file_location("google_oracle", pathlib.Path(__file__).with_name("google_services.py"))
 g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 

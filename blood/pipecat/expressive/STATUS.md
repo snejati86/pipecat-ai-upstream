@@ -25,8 +25,6 @@ Upstream runs these models on the machine. Here the application gives them:
   when the processor is cleaned up. Both release the transcriptions held first.
 - `ToneTagger` labels each sentence at once, in the pipeline's turn. Upstream runs the model in a thread, and the
   sentence waits. The model also loads at once, during setup.
-- Text the user types reaches the tagger by `ToneTagger.note_typed_text`. Upstream listens for `RTVISendTextFrame`,
-  which the kernel has no frame for.
 - A `breaths_per_reply`, layout or class list of the wrong type in `config.json` keeps the tagger from loading. Upstream
   fails later, or runs with it.
 - An answer a classifier leaves out is left out of the reading. Upstream's read fails with a `KeyError`, and nothing is

@@ -8,16 +8,11 @@ namespace pipecat.flows
 pub const SUMMARY_TIMEOUT_NS: u64 = 5_000_000_000
 
 /// The `origin` of the flush probes that mark where the manager's own work is in the pipeline.
-pub const MARKER_ORIGIN: str = "pipecat.flows"
-
 pub struct ManagerConfig {
     /// For nodes that don't have one of their own.
     pub context_strategy: ContextStrategy = .Append,
     /// Offered at every node, along with the node's functions.
     pub global_functions: Vec<FlowFunction> = [],
-    /// Whether to send RTVI clients a `flow-node-entered` message for each node, as an urgent
-    /// transport message. For pipelines whose client speaks RTVI.
-    pub announce_nodes: bool = false,
 }
 
 /// What an application may have to act on.
@@ -37,16 +32,6 @@ pub struct ToolChange { pub add: Vec<FlowFunction> = [], pub remove: Vec<str> = 
 
 /// What runs an action type.
 priv enum ActionRoute { Tts, End, Inline, Named { handler: str } }
-
-/// What a probe that comes out of the pipeline means.
-priv enum Marker {
-    /// What an action queued has been through. Upstream's `ActionFinishedFrame`.
-    ActionFinished,
-    /// Now a `function` action runs. Upstream's `FunctionActionFrame`.
-    RunInline { action: FlowAction },
-    /// A call's result, or its cancellation, has reached the context.
-    CallSettled { tool_call_id: str, with_result: bool },
-}
 
 /// A list of actions being done.
 priv struct ActionRun {
@@ -141,9 +126,10 @@ pub struct FlowManager {
     priv in_progress: Vec<str> = [],
     /// Calls that led to another node.
     priv moving_calls: Vec<str> = [],
+    /// Those of them whose results are out, in order, until the context has them.
+    priv reported: Vec<str> = [],
     /// In the order upstream's coroutines would go on in: one that starts to wait goes last.
     priv tasks: Vec<Task> = [],
-    priv markers: Map<u64, Marker> = Map.new(),
     /// Nodes asked for by a handler that is running.
     priv requested: Vec<NodeConfig> = [],
     priv last_id: u64 = 0,
@@ -218,13 +204,13 @@ pub fn FlowManager.take_events(mut m: FlowManager) -> Vec<FlowEvent> { std.mem.t
 pub fn FlowManager.take_tool_change(mut m: FlowManager) -> Option<ToolChange> { m.tools.take() }
 
 /// The frames an application sends to the manager from the downstream end of the pipeline.
-pub fn downstream_classes() -> Vec<pipecat.FrameClass> { [.PipelineFlush, .BotStoppedSpeaking] }
+pub fn downstream_classes() -> Vec<pipecat.FrameClass> { [.FunctionAction, .ActionFinished, .BotStoppedSpeaking] }
 
 /// The same for the upstream end.
-pub fn upstream_classes() -> Vec<pipecat.FrameClass> { [.FunctionCallsStarted, .FunctionCallInProgress, .FunctionCallResult, .FunctionCallCancel] }
+pub fn upstream_classes() -> Vec<pipecat.FrameClass> { [.FunctionCallsStarted, .FunctionCallInProgress, .FunctionCallResult, .FunctionCallCancel, .FunctionCallContextUpdated] }
 
-/// Whether `frame` is one of the manager's own markers.
-pub fn is_marker(frame: pipecat.Frame) -> bool { frame.kind is .PipelineFlush(p) && p.origin == .Some(MARKER_ORIGIN) }
+/// Whether `frame` is one that the manager queued to learn when an action's turn has come, or is over.
+pub fn is_marker(frame: pipecat.Frame) -> bool { frame.kind is .FunctionAction(_) | .ActionFinished(_) }
 
 // What the application asks for.
 
@@ -343,13 +329,10 @@ pub fn FlowManager.on_timer<H: FlowHandler>(mut m: FlowManager, mut h: H, now: u
 /// A frame of `downstream_classes` came out of the downstream end of the pipeline.
 pub fn FlowManager.on_downstream<H: FlowHandler>(mut m: FlowManager, mut h: H, frame: pipecat.Frame) {
     match frame.kind {
-        .PipelineFlush(p) if p.origin == .Some(MARKER_ORIGIN) => {
-            match move m.markers.remove(p.flush_id) {
-                .None => {},
-                .Some(.ActionFinished) => m.action_finished(),
-                .Some(.RunInline { action }) => m.start(.Inline { action: action.clone(), started: false }),
-                .Some(.CallSettled { tool_call_id, with_result }) => m.call_settled(tool_call_id, with_result),
-            }
+        .ActionFinished(_) => m.action_finished(),
+        .FunctionAction(f) => {
+            let action = FlowAction { kind: "function", handler: .Some(f.handler.clone()), fields: pipecat.context.without_field(f.action, "type") }
+            m.start(.Inline { action: move action, started: false })
         },
         // The bot's turn is over, unless an action was what it was saying.
         .BotStoppedSpeaking(_) => if m.ongoing == 0 && !m.deferred.is_empty() {
@@ -372,11 +355,23 @@ pub fn FlowManager.on_upstream<H: FlowHandler>(mut m: FlowManager, mut h: H, fra
         } else if !m.in_progress.any({ id => id == f.tool_call_id }) { m.in_progress.push(f.tool_call_id.clone()) },
         .FunctionCallResult(f) => if !(f.properties is .Some(p) && !p.is_final) {
             m.drop_call(f.tool_call_id)
-            m.mark(.CallSettled { tool_call_id: f.tool_call_id.clone(), with_result: true })
+            // A call that moves the flow waits for the context's aggregator to have the result too.
+            if m.moving_calls.any({ id => id == f.tool_call_id }) { m.reported.push(f.tool_call_id.clone()) } else { m.call_settled(f.tool_call_id, false) }
+        },
+        .FunctionCallContextUpdated(f) => {
+            // Results get there in order, so one that is out before this one and hasn't is lost, as when its call was
+            // edited out of the context.
+            if m.reported.any({ id => id == f.tool_call_id }) {
+                while !m.reported.is_empty() && m.reported[0] != f.tool_call_id {
+                    let lost = m.reported[0].clone()
+                    m.call_settled(lost, false)
+                }
+            }
+            m.call_settled(f.tool_call_id, true)
         },
         .FunctionCallCancel(f) => {
             m.drop_call(f.tool_call_id)
-            m.mark(.CallSettled { tool_call_id: f.tool_call_id.clone(), with_result: false })
+            m.call_settled(f.tool_call_id, false)
         },
         _ => {},
     }
@@ -406,6 +401,7 @@ priv fn FlowManager.call_settled(mut m: FlowManager, tool_call_id: str, with_res
     m.in_progress.retain { id => id != tool_call_id }
     let moves = m.moving_calls.any { id => id == tool_call_id }
     m.moving_calls.retain { id => id != tool_call_id }
+    m.reported.retain { id => id != tool_call_id }
     if !with_result || !moves || !m.in_progress.is_empty() { return }
     if m.pending.take() is .Some(p) { let _ = m.start_setup(p.node.clone(), .Some(p.via.clone()), .None, false) }
 }
@@ -430,38 +426,6 @@ priv fn FlowManager.start_setup(mut m: FlowManager, move node: NodeConfig, via: 
     // What a handler asked for comes at once.
     m.tasks.insert(if parent.is_some() { 0 } else { m.tasks.len() }, move task) catch { NotFound {..} => {} }
     id
-}
-
-/// Queue a probe that comes back when everything queued before it has been through the pipeline. An
-/// interruption doesn't drop it.
-priv fn FlowManager.mark(mut m: FlowManager, move what: Marker) {
-    let id = m.next_id()
-    m.markers.insert(id, move what)
-    let frame = pipecat.Frame.new(.PipelineFlush(pipecat.PipelineFlushFrame { returning: true, origin: .Some(MARKER_ORIGIN), flush_id: id }))
-    frame.meta.interruptible = false
-    m.frames.push(move frame)
-}
-
-/// Whether there are results that the context may not have yet.
-pub fn FlowManager.awaits_context(m: FlowManager) -> bool {
-    for id in m.markers.keys_view() { if m.markers.get_view(id) is .Some(.CallSettled { .. }) { return true } }
-    false
-}
-
-/// `unsettled` are the calls that the context still waits for: go on with those it has the results of.
-pub fn FlowManager.context_waits_for<H: FlowHandler>(mut m: FlowManager, mut h: H, unsettled: Vec<str>) {
-    let settled: Vec<(u64, str, bool)> = []
-    for id in m.markers.keys_view() {
-        if m.markers.get_view(id) is .Some(.CallSettled { tool_call_id, with_result }) && !unsettled.any({ c => c == tool_call_id }) {
-            settled.push((id, tool_call_id.clone(), with_result))
-        }
-    }
-    if settled.is_empty() { return }
-    for s in settled {
-        let _ = m.markers.remove(s.0)
-        m.call_settled(s.1, s.2)
-    }
-    m.run(mut h)
 }
 
 /// The last one to finish frees every task that waits, even if the first of them starts another action.
@@ -628,7 +592,7 @@ priv fn FlowManager.judge(m: FlowManager, name: str, move outcome: FlowOutcome, 
     if f.route is .Configured { place, transition } { configured = configured_next(name, place, transition, outcome)? }
     match move outcome {
         .Result { value } => {
-            if f.is_direct { fail flow_error(.InvalidFunction, "Direct function $name expected to return a tuple (result, next_node) but got <class '${python_type(value)}'>") }
+            if f.is_direct { fail flow_error(.InvalidFunction, "Direct function $name expected to return a tuple (result, next_node) but got <class '${pipecat.context.python_type(value)}'>") }
             (value, .Stay)
         },
         .Then { result, next } => {
@@ -646,7 +610,8 @@ priv fn FlowManager.judge(m: FlowManager, name: str, move outcome: FlowOutcome, 
 }
 
 priv fn FlowManager.report(mut m: FlowManager, call: FlowCall, move result: std.json.Value, run_llm: Option<bool>) {
-    let properties: Option<pipecat.FunctionCallResultProperties> = if run_llm.is_some() { .Some(pipecat.FunctionCallResultProperties { run_llm }) } else { .None }
+    let report_context_update = m.moving_calls.any { id => id == call.tool_call_id }
+    let properties: Option<pipecat.FunctionCallResultProperties> = if run_llm.is_some() { .Some(pipecat.FunctionCallResultProperties { run_llm, report_context_update }) } else { .None }
     m.frames.push(pipecat.Frame.new(.DeferredFunctionCallResult(pipecat.DeferredFunctionCallResultFrame {
         tool_call_id: call.tool_call_id.clone(), result: move result, properties,
     })))
@@ -722,11 +687,11 @@ priv fn FlowManager.run_actions<H: FlowHandler>(mut m: FlowManager, mut h: H, mu
 }
 
 /// The action's text, if there is any. As upstream, a value that Python takes as false is none.
-priv fn action_text(a: FlowAction) -> str { if a.fields.get_view("text") is .Some(t) && pipecat.stt.is_truthy(t) { pipecat.context.python_str(t) } else { "" } }
+priv fn action_text(a: FlowAction) -> str { if a.fields.get_view("text") is .Some(t) && pipecat.context.python_truth(t) { pipecat.context.python_str(t) } else { "" } }
 
 priv fn speech(a: FlowAction) -> pipecat.Frame {
     // Null is the default, as it is for upstream's frame.
-    let append = if a.fields.get_view("append_text_to_context") is .Some(v) { v.is_null() || pipecat.stt.is_truthy(v) } else { true }
+    let append = if a.fields.get_view("append_text_to_context") is .Some(v) { v.is_null() || pipecat.context.python_truth(v) } else { true }
     pipecat.Frame.new(.TTSSpeak(pipecat.TTSSpeakFrame { text: action_text(a), append_to_context: append }))
 }
 
@@ -734,7 +699,7 @@ priv fn FlowManager.say(mut m: FlowManager, action: FlowAction) {
     if action_text(action).is_empty() { return m.warn("TTS action missing 'text' field") }
     m.ongoing += 1
     m.frames.push(speech(action))
-    m.mark(.ActionFinished)
+    m.frames.push(pipecat.Frame.new(.ActionFinished(pipecat.ActionFinishedFrame {})))
 }
 
 /// Its action stays ongoing for good: nothing queued behind an `EndFrame` comes out.
@@ -745,9 +710,10 @@ priv fn FlowManager.end_conversation(mut m: FlowManager, action: FlowAction) {
 }
 
 priv fn FlowManager.queue_inline(mut m: FlowManager, action: FlowAction) {
-    if action.handler.clone().unwrap_or("").is_empty() { return m.warn("Function action missing 'handler' field") }
+    let handler = action.handler.clone().unwrap_or("")
+    if handler.is_empty() { return m.warn("Function action missing 'handler' field") }
     m.ongoing += 1
-    m.mark(.RunInline { action: action.clone() })
+    m.frames.push(pipecat.Frame.new(.FunctionAction(pipecat.FunctionActionFrame { action: pipecat.context.with_field(action.fields, "type", .Str("function")), handler: move handler })))
 }
 
 // Entering a node.
@@ -920,7 +886,5 @@ priv fn FlowManager.announce(mut m: FlowManager, entered: NodeEntered) {
     for (what, value) in [("metadata", entered.metadata.clone()), ("function_metadata", entered.function_metadata.clone())] {
         if value is .Some(v) && !v.is_object() { m.warn("Node '${entered.node}': $what is not a JSON object, so it is left out of the RTVI message") }
     }
-    if m.config.announce_nodes {
-        m.frames.push(pipecat.Frame.new(.OutputTransportMessageUrgent(pipecat.OutputTransportMessageUrgentFrame { message: entered.rtvi_message() })))
-    }
+    m.frames.push(pipecat.Frame.new(.RTVIFlowNodeEntered(pipecat.RTVIFlowNodeEnteredFrame { data: entered.rtvi_data() })))
 }

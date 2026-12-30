@@ -1,0 +1,164 @@
+/// A child process whose input and output pass through a `Net`.
+namespace pipecat.live
+
+/// How often to look for a process's output. The standard library hands out no descriptor to wait for.
+priv const LOOK_EVERY_NS: u64 = 10_000_000
+/// How long a process has to leave after its input has ended, and again after it was asked to with a signal. The MCP
+/// SDK's `PROCESS_TERMINATION_TIMEOUT`.
+priv const LEAVE_WITHIN_NS: u64 = 2_000_000_000
+priv const SIGTERM: i32 = 15
+/// Most bytes passed on from one process before other connections get their turn.
+priv const OUTPUT_LIMIT: u64 = 65_536
+/// What a child inherits of our environment, as with the MCP SDK's `get_default_environment`. The rest may hold keys.
+priv const INHERITED: [str; 6] = ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
+
+@derive(Copy, Eq) priv enum Leaving { No, InputEnded { until: u64 }, Asked { until: u64 } }
+
+pub struct Program {
+    priv node: u64,
+    priv op: u64,
+    priv child: std.sys.IoChild,
+    /// Input that the pipe has not taken.
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv input_ends: bool = false,
+    priv output_ended: bool = false,
+    priv stage: Leaving = .No,
+    /// When to look at it next.
+    priv look_at: u64 = 0,
+}
+
+fn Program.start(node: u64, op: u64, program: str, args: Vec<str>, env: Vec<pipecat.Header>, cwd: Option<str>) -> Program
+    needs { std.sys.Env, std.sys.Process } fails { NetError } {
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    if cwd is .Some(dir) { std.sys.in_dir(mut command, dir) }
+    let vars: Vec<str> = []
+    for name in INHERITED {
+        if env.any({ h => h.name == name }) { continue }
+        // Bash exports functions this way, which a child would run.
+        if std.sys.Env.var(name) is .Some(value) && !value.starts_with("()") { vars.push("$name=$value") }
+    }
+    for h in env { vars.push("${h.name}=${h.value}") }
+    command.env = .Some(move vars)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(command, options) catch { e => fail net_error("cannot run $program: ${io_message(e)}") }
+    Program { node, op, child: move child }
+}
+
+fn Program.leaving(p: Program) -> bool { !(p.stage is .No) }
+
+fn Program.kill(move p: Program) needs { std.sys.Process } {
+    let Program { child, .. } = move p
+    child.abort()
+}
+
+fn Program.write(mut p: Program, data: [u8]) needs { std.sys.Process } {
+    if p.input_ends { return }
+    p.input.push_bytes(data)
+    p.feed()
+}
+
+/// Pass on as much input as the pipe takes. A process that has stopped reading ends by itself, or not.
+fn Program.feed(mut p: Program) needs { std.sys.Process } {
+    while p.input.len() > 0 {
+        let sent = try p.child.write_some(p.input)
+        match sent {
+            .Ok(n) => p.input.consume(n),
+            .Err(e) => {
+                if would_block(e) { return }
+                p.input.clear()
+                p.input_ends = true
+            },
+        }
+    }
+    if p.input_ends { p.child.close_stdin() }
+}
+
+/// End its input, and give it a while to leave.
+fn Program.dismiss(mut p: Program, now: u64) needs { std.sys.Process } {
+    if p.leaving() { return }
+    p.stage = .InputEnded { until: now + LEAVE_WITHIN_NS }
+    p.input_ends = true
+    p.look_at = now
+    p.feed()
+}
+
+priv fn exit_code(e: std.sys.Exit) -> Option<u64> { if e is .Code { code } { .Some(code.to_u64()) } else { .None } }
+
+// ---- in `Net` ----
+
+/// The process a processor calls `op`, unless it has been closed.
+fn Net.find_program(n: Net, node: u64, op: u64) -> Option<u64> {
+    for i in 0..n.programs.len_linear() {
+        if n.programs[i].node == node && n.programs[i].op == op && !n.programs[i].leaving() { return .Some(i) }
+    }
+    .None
+}
+
+fn Net.drop_program(mut n: Net, i: u64) needs { std.sys.Process } {
+    let p = n.programs.swap_remove(i) catch { std.NotFound {} => return }
+    p.kill()
+}
+
+/// Look at every process that is due.
+fn Net.mind_programs(mut n: Net) needs { std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    let i = n.programs.len_linear()
+    while i > 0 {
+        i -= 1
+        if n.programs[i].look_at > now { continue }
+        n.programs[i].look_at = now + LOOK_EVERY_NS
+        n.programs[i].feed()
+        if n.hear_program(i) || n.hurry_program(i, now) { n.drop_program(i) }
+    }
+}
+
+/// Pass output on. True once the process is over.
+fn Net.hear_program(mut n: Net, i: u64) -> bool needs { std.sys.Process } {
+    let (node, op, silent) = (n.programs[i].node, n.programs[i].op, n.programs[i].leaving())
+    let out = std.bytes.Bytes.new()
+    while !n.programs[i].output_ended && out.len() < OUTPUT_LIMIT {
+        let got = try n.programs[i].child.read_stdout_within(mut out, 0)
+        match got {
+            .Ok(count) => if count == 0 { n.programs[i].output_ended = true },
+            .Err(e) => {
+                if !(e.kind is .TimedOut) && !would_block(e) { n.programs[i].output_ended = true }
+                break
+            },
+        }
+    }
+    if out.len() > 0 {
+        // There may be more already.
+        n.programs[i].look_at = 0
+        if !silent { n.emit(node, .Output { op, data: out.into_vec() }) }
+    }
+    if !n.programs[i].output_ended { return false }
+    let left = try n.programs[i].child.try_wait()
+    match left {
+        .Ok(.None) => false,
+        .Ok(.Some(e)) => {
+            if !silent { n.emit(node, .Exited { op, code: exit_code(e) }) }
+            true
+        },
+        .Err(_) => {
+            if !silent { n.emit(node, .Exited { op, code: .None }) }
+            true
+        },
+    }
+}
+
+/// Ask a process that was to leave to do so, and then give up on it. True to end it by force.
+fn Net.hurry_program(mut n: Net, i: u64, now: u64) -> bool needs { std.sys.Process } {
+    match n.programs[i].stage {
+        .No => false,
+        .InputEnded { until } => {
+            if until <= now {
+                std.sys.Process.kill(n.programs[i].child.pid().to_u64(), SIGTERM) ?? {}
+                n.programs[i].stage = .Asked { until: now + LEAVE_WITHIN_NS }
+            }
+            false
+        },
+        .Asked { until } => until <= now,
+    }
+}

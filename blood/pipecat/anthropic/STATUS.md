@@ -39,8 +39,6 @@ every request, frame, usability flag and warning, step by step. Contents of the 
 - A streamed part, or a block of a whole response, of a kind the SDK does not know and without `text` is passed over.
   Upstream takes it for text that is missing: it pushes a text frame without text and then fails, or finds no answer.
 - A successful answer to a summary request that is not JSON counts as empty; upstream reports what Python trips over.
-- Error texts are not searched for credentials. Upstream's `ErrorFrame` replaces them with `[REDACTED]`, for every service;
-  that belongs into the kernel's `push_error`.
 - Retries wait the full backoff, without the SDK's random shortening.
 - The SDK also refuses, for some old models, whole responses longer than a limit of the model's own. Here only its general
   limit of ten minutes applies; Anthropic answers the others with an error.

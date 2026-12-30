@@ -46,8 +46,6 @@ and what surrounds the models of the voice and tone classifiers.
   `UnicodeDecodeError`. Here it is tried again as usual.
 - A Google `Retry-After` of infinity ends the request with upstream's `OverflowError`. A finite wait that is too long
   ends at the timeout.
-- The live driver follows redirects, and drops only `Authorization` and cookies for another host, not `x-api-key` or
-  `x-goog-api-key`. Upstream's httpx clients don't follow them.
 - Numbers in text are read in ASCII digits only. Python's `float` takes the digits of any script.
 - google-genai varies its waits at random, which would make a pipeline unrepeatable. Here they are the full backoff.
 - `User-Agent` and `x-goog-api-client` name this package, without Python's or httpx's version.

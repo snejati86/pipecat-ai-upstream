@@ -18,17 +18,13 @@ compared to 1e-12.
 
 ## Different here
 
-- **RTVI frames travel in an `InputTransportMessageFrame`** whose metadata names them, as the kernel's `FrameKind` is a
-  closed set without them. `RtviFrame.frame` and `rtvi_frame` convert. They are system frames, as upstream's are, except
-  `LLMSearchResponseFrame`, which upstream has as a data frame: it can overtake the text it belongs to.
+- **The app asks for `bot-ready`** by queuing an `RTVIBotReadyFrame`. Upstream's calls the processor's `set_bot_ready`.
 - **The observer keeps its messages** for its driver to put in at the beginning of the pipeline: `PipelineWorker` does,
   through `Observer.take_frames`, and `pump` does it for a bare `Pipeline`. Upstream's pushes from the processor at once.
-- **The observer learns the client's version from a frame**, `RtviFrame.ClientState`, that the processor sends the short
+- **The observer learns the client's version from a frame**, `RTVIClientStateFrame`, that the processor sends the short
   way out. Upstream's reads it from the processor.
 - **The sender of a transport message** is in its metadata under `PARTICIPANT_ID`. Upstream's transports subclass the frame.
-- **Content that interrupts the bot waits** until the interruption has gone before it: text for a flush of the
-  pipeline, as upstream, and files for the processor's own queue. The kernel drops frames pushed right behind an
-  interruption, which upstream's queues keep. Later messages wait too, in order.
+- **Text that interrupts the bot waits** for a flush of the pipeline, as upstream. Later messages wait too, in order.
 - **Frames queued at once are gone through one by one**, where upstream's tasks interleave. Of a `send-text` with
   something right behind it, the text and its answer come out here before the next message's `bot-ready`,
   `server-response` or `bot-interrupted`, an interruption or a disconnect; upstream often sends those first, and its
@@ -38,7 +34,7 @@ compared to 1e-12.
   still reach the end. A probe counts as back when it comes down past the processor.
 - **`RtviConfig.capabilities` says what the transport does**; upstream's worker derives it from its transports' params.
   `metrics` follows the `StartFrame`.
-- **Handlers are events** of `take_events`. With `auto_bot_ready` off, call `set_bot_ready` or push `RtviFrame.BotReady`.
+- **Handlers are events** of `take_events`. With `auto_bot_ready` off, call `set_bot_ready` or push an `RTVIBotReadyFrame`.
 - **Transforms are plain functions with a name**, and always get the segment's progress. Upstream's older form, with
   text and type only, is not accepted.
 - **`system_log` sends a log line** when `system_logs_enabled`. Upstream adds a sink to its logger.

@@ -33,14 +33,11 @@ and checks that the pipeline still ends.
 | Tracing and logging, with the warnings about settings that do nothing | There is no tracing, and the core does no I/O. |
 | Deprecated arguments (`params`, `connection_params`, `live_options` and the like) | Upstream is removing them. |
 | Reading keys and addresses from environment variables | Processors do no I/O. Pass them in the options. |
-| Masking credentials in errors (`redact_secrets`) | It belongs in the kernel's `push_error`. No message here holds a key of ours, but one can quote what a server says. |
 
 ## Differences
 
 - Soniox follows the bot's words through a `SonioxBotSpeechTap` between the TTS service and the output transport, where
   upstream's service adds an observer to the pipeline. A processor here sees only its own frames.
-- A Soniox connection given up while resuming stays open until its server closes it or the stream is over. `IoCommand` can
-  only close one in order, which would end the stream at Soniox, where upstream aborts it.
 - `language_hints` go to Soniox in the order given. Upstream sends them in the order of a Python set.
 - A Gladia session that cannot be opened is reported with the category of its HTTP status, where upstream gives none.
 - Upstream's Soniox observer also takes untimed bot words as spoken when the transport releases them without audio. The tap

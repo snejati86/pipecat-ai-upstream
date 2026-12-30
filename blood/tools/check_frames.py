@@ -18,7 +18,10 @@ import warnings
 from pathlib import Path
 
 import pipecat.frames.frames as F
+from external_frames import EXTERNAL
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frameworks.rtvi import frames as rtvi
+from pipecat.processors.frameworks.rtvi.models import FlowNodeEnteredMessageData
 
 ADDED = "Not in upstream's class."
 ADDED_CLASS = "Not an upstream class."
@@ -36,6 +39,10 @@ SET_LATER = {
     ("VADUserStartedSpeakingFrame", "timestamp"): "by `Ctx.stamp`, when pushed",
     ("VADUserStoppedSpeakingFrame", "timestamp"): "by `Ctx.stamp`, when pushed",
 }
+# The same for one class alone.
+ELSEWHERE_IN = {("FunctionActionFrame", "function"): "a callable, named by `handler`"}
+# Fields of one class that only share a name with those above.
+HERE = {("RTVIUIEventFrame", "event")}
 MIXINS = [F.AudioRawFrame, F.ImageRawFrame, F.FileRawFrame, F.InputFrame, F.OutputFrame, F.DTMFFrame]
 
 
@@ -74,6 +81,10 @@ def sample(field):
     kind = str(field.type)
     if "LLMContext" in kind:
         return LLMContext()
+    if "RTVIClientMessageFrame" in kind:
+        return rtvi.RTVIClientMessageFrame("", "")
+    if "FlowNodeEnteredMessageData" in kind:
+        return FlowNodeEnteredMessageData(node="")
     if "bytes" in kind:
         return b""
     if "list" in kind.lower():
@@ -131,7 +142,7 @@ def main():
     classes = [
         c for _, c in inspect.getmembers(F, inspect.isclass)
         if c.__module__ == F.__name__ and issubclass(c, F.Frame)
-    ]
+    ] + EXTERNAL
     # A class nobody constructs: one the port has no payload for must have subclasses.
     ours = {n for n, (doc, _) in structs.items() if ADDED_CLASS not in doc}
     added = set(structs) - ours
@@ -174,6 +185,8 @@ def main():
         if instance.interruptible is (name in kept):
             problems.append(f"{name}: interruptible is {instance.interruptible} upstream")
         theirs = {f.name for f in dataclasses.fields(cls)} - set(ELSEWHERE)
+        theirs -= {f for c, f in ELSEWHERE_IN if c == name}
+        theirs |= {f for c, f in HERE if c == name}
         own = {n for n, (_, _, doc) in fields.items() if ADDED not in doc}
         for n in sorted(theirs - own):
             problems.append(f"{name}.{n}: missing")

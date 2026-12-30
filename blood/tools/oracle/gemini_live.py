@@ -49,6 +49,7 @@ from pipecat.frames import frames as F
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.async_tool_messages import ASYNC_TOOL_INSTRUCTIONS
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.google.gemini_live.file_api import GeminiFileAPI
 from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
@@ -248,11 +249,45 @@ class Recorder:
     def __init__(self, into):
         self.into = into
         self.patches = []
+        self.calls = None
 
     async def queue_frame(self, frame, direction=DOWN, callback=None):
         if getattr(frame, "realtime_patch", None):
             self.patches.append(frame.realtime_patch)
+        if self.calls:
+            await self.calls.hear(frame)
         self.into.append(describe(frame))
+
+
+class CallsWriter:
+    """Writes function calls in the service's context as upstream's assistant aggregator does, and nothing else."""
+
+    def __init__(self, service):
+        self.sync = service._context_sync
+        self.aggregator = None
+
+    async def hear(self, frame):
+        kinds = (F.FunctionCallsStartedFrame, F.FunctionCallInProgressFrame, F.FunctionCallResultFrame, F.FunctionCallCancelFrame)
+        context = self.sync.recorded_context
+        if context is None or not isinstance(frame, kinds):
+            return
+        if self.aggregator is None:
+            self.aggregator = LLMAssistantAggregator(context)
+            self.aggregator.push_frame = self.aggregator.broadcast_frame = self.nothing
+            self.aggregator._push_context_when_its_turn = self.nothing
+        a = self.aggregator
+        a._context = context
+        if isinstance(frame, F.FunctionCallsStartedFrame):
+            await a._handle_function_calls_started(frame)
+        elif isinstance(frame, F.FunctionCallInProgressFrame):
+            await a._handle_function_call_in_progress(frame)
+        elif isinstance(frame, F.FunctionCallResultFrame):
+            await a._handle_function_call_result(frame)
+        else:
+            await a._handle_function_call_cancel(frame)
+
+    async def nothing(self, *args, **kwargs):
+        pass
 
 
 def make_tools(specs, custom=None):
@@ -419,7 +454,7 @@ async def settle(server, down, up):
 # Warnings that repeat an error frame, that come from other parts than this one, or that asyncio's tasks cause.
 ELSEWHERE = re.compile(
     "exception \\(| error: |is not emitting turn frames|ignoring attempt to cancel|currently advertised tool set"
-    "|timed out after .* seconds|Use cancel_on_interruption=True"
+    "|timed out after .* seconds|FunctionCallResultFrame tool_call_id|LLMAssistantAggregator#|Use cancel_on_interruption=True"
 )
 
 
@@ -480,6 +515,8 @@ async def run_script(script, build):
                 enable_usage_metrics=metrics,
             )
         )
+        if build is not build_stt:
+            service._next.calls = CallsWriter(service)
         await settle(server, down, up)
         await service.queue_frame(F.StartFrame())
         await settle(server, down, up)

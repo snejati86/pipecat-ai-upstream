@@ -296,7 +296,7 @@ async def call(r):
             frame = F.TTSMetadataFrame(service_name="tts", expression=expression)
         await tagger.process_frame(frame, FrameDirection.DOWNSTREAM)
         for way in ("down", "up"):
-            step[way] = "\n".join(p for p in pushed if p.startswith(way + " ") and "RTVI" not in p)
+            step[way] = "\n".join(p for p in pushed if p.startswith(way + " "))
         pushed = []
         steps.append(step)
     return {

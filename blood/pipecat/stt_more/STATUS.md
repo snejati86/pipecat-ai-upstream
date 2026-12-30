@@ -44,8 +44,6 @@ off in the recordings; `behaviour_tests.blood` checks the ones for requests.
 - Upstream calls whether the user's turn interrupts the bot `should_interrupt`. Here it is `enable_interruptions`, as
   in the turn strategies.
 - Members of a settings' `extra` are given beside the other settings.
-- A refused handshake is reported without the body of the response, which `IoEvent.WsRefused` does not have.
-  Plivo, Zoom and Sarvam say there why they refuse.
 - Where upstream uses a provider's SDK (Mistral, Sarvam, Fal), the messages, forms and queries are the SDK's, but the
   headers by which it describes itself, its language and the platform are left out. So is the
   Python version in Pipecat's own `User-Agent` for Sarvam.

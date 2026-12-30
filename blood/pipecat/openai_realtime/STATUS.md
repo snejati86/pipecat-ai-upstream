@@ -1,8 +1,8 @@
 # Status: openai_realtime
 
 Ported from upstream: `services/openai/realtime/{llm,events}.py`, `services/openai/live/{llm,events}.py`,
-`services/azure/realtime/llm.py`, `adapters/services/open_ai_realtime_adapter.py`, `open_ai_live_adapter.py`, and
-`services/realtime_context_sync.py`.
+`services/azure/realtime/llm.py`, and `adapters/services/open_ai_realtime_adapter.py` and `open_ai_live_adapter.py`.
+`services/realtime_context_sync.py`, which they use, is in `pipecat.context`.
 
 ## Using it
 
@@ -15,8 +15,8 @@ Ported from upstream: `services/openai/realtime/{llm,events}.py`, `services/open
 A provider that speaks OpenAI's protocol implements `RealtimeDialect`: only `label` and `endpoint` have no default.
 Session properties, sample rates, event names, error levels, what an interruption sends, and what the conversation can
 be made to do (`SyncOptions`) are its methods. One with a protocol of its own builds on `RealtimeBase` (functions,
-metrics, settings, connection, holding frames while connecting), as `LiveLLMService` does, and on `ContextSync` with a
-`SyncTarget`. `pipecat/llm/embed.blood` is what this needs of `pipecat.llm`.
+metrics, settings, connection, holding frames while connecting), as `LiveLLMService` does, and on
+`pipecat.context.RealtimeContextSync` with a `SyncTarget`. `pipecat/llm/embed.blood` is what this needs of `pipecat.llm`.
 
 ## How it is checked
 
@@ -31,8 +31,8 @@ refuse on 1944 spoiled events.
 ## Different by design
 
 - **Edits and copies of the context.** Upstream shares one context object. Here frames carry copies, so the sync must
-  know which edits a copy has applied. Aggregators can say so: the ids of the `realtime_patch`es they applied, as the
-  list `applied_realtime_patches` in the metadata of context, attach and message-written frames. Without it the sync
+  know which edits a copy has applied. `pipecat.aggregators` says so: the ids of the `realtime_patch`es it applied, in the
+  metadata of context, attach and message-written frames (`PatchLog.metadata`). For frames of another origin the sync
   takes the number that explains the copy best, which can be wrong when an edit and something else came between two
   copies. The next copy puts it right.
 - Messages are known by value. A patch still finds the message of a running call after the call's result was written
@@ -58,4 +58,3 @@ refuse on 1944 spoiled events.
 - `OpenAIRealtimeTTSService` of `services/openai/tts.py`, another service on the same protocol, and its test.
 - Tracing decorators, and the usage the Live API counts in seconds, which upstream only logs.
 - Handlers within a context's tools: functions are registered with the service.
-- `pipecat.extensions` has a port of `realtime_context_sync.py` too. One of the two should go.

@@ -14,6 +14,9 @@ pub trait Stage {
     fn setup(mut s: Self, setup: Setup, mut ctx: Ctx, mut edges: Edges)
     /// Whether a processor that saw the end still has work to finish, within its limit.
     fn draining(s: Self) -> bool
+    /// Have every node take in the frames that have arrived, behind what it has taken in before. The pipeline calls this
+    /// when no system frame is ready. An interruption drops what was taken in, and spares what is still arriving.
+    fn take_in(mut s: Self)
     /// Process at most one queued frame, a system frame if `system`. False when none was ready.
     fn step(mut s: Self, system: bool, mut ctx: Ctx, mut edges: Edges) -> bool
     /// Run due timers. False when none was due.
@@ -27,6 +30,8 @@ priv struct Queued { frame: Frame, dir: Direction }
 
 /// One processor with upstream's queueing rules: nothing runs before `StartFrame`, system frames go first, other
 /// frames wait while one is in progress or the node is paused, and an interruption drops queued interruptible frames.
+/// It spares those that arrive along with it, before or behind it: upstream has a queue for what arrives, from which
+/// system frames go first, and one for what waits its turn.
 pub struct Node<P> {
     pub inner: P,
     priv id: u64,
@@ -37,17 +42,22 @@ pub struct Node<P> {
     /// A frame is in progress, and whether it survives an interruption.
     priv busy: Option<bool>,
     priv paused: bool,
+    /// A pause was lifted just now, with a frame waiting it out. That frame goes on even if another pause comes at once.
+    priv lifted: bool,
     /// Set when the end or a cancellation comes through: how long unfinished work may take.
     priv drain_until: Option<u64>,
     priv system: std.VecDeque<Queued>,
+    /// Other frames that have just arrived.
+    priv arrivals: std.VecDeque<Queued>,
+    /// Those taken in.
     priv data: std.VecDeque<Queued>,
 }
 
 pub fn Node.new<P: Processor>(move inner: P) -> Node<P> {
     Node<P> {
         inner: move inner, id: 0, started: false, cancelled: false, setting_up: false,
-        busy: .None, paused: false, drain_until: .None,
-        system: std.VecDeque.new<Queued>(), data: std.VecDeque.new<Queued>(),
+        busy: .None, paused: false, lifted: false, drain_until: .None,
+        system: std.VecDeque.new<Queued>(), arrivals: std.VecDeque.new<Queued>(), data: std.VecDeque.new<Queued>(),
     }
 }
 
@@ -68,6 +78,12 @@ priv fn Node.interrupt<P: Processor>(mut n: Node<P>) {
     if n.busy == .Some(true) || waiting { return }
     n.busy = .None
     n.paused = false
+}
+
+priv fn Node.pause<P: Processor>(mut n: Node<P>, on: bool) {
+    if n.lifted { return }
+    n.lifted = n.paused && !on && n.busy.is_none() && !n.data.is_empty()
+    n.paused = on
 }
 
 /// Whether work goes on after a cancellation.
@@ -93,7 +109,7 @@ priv fn clear_requests(mut ctx: Ctx) {
 priv fn Node.leave<P: Processor>(mut n: Node<P>, keep: bool, mut ctx: Ctx, mut edges: Edges) {
     if ctx.drop { n.reset_queue() }
     if ctx.reset { n.paused = false }
-    if ctx.pause is .Some(on) { n.paused = on }
+    if ctx.pause is .Some(on) { n.pause(on) }
     match ctx.hold {
         .Some(true) => if n.busy.is_none() { n.busy = .Some(keep) },
         .Some(false) => {
@@ -128,7 +144,7 @@ priv fn Node.run<P: Processor>(mut n: Node<P>, move q: Queued, mut ctx: Ctx, mut
         .FrameProcessorResumeUrgent(v) => if v.processor == .Some(ctx.node_name.clone()) { .Some(false) } else { .None },
         _ => .None,
     }
-    if target is .Some(on) { n.paused = on }
+    if target is .Some(on) { n.pause(on) }
     if frame.kind is .Interruption(_) {
         n.interrupt()
         ctx.kept = n.busy == .Some(true)
@@ -136,6 +152,7 @@ priv fn Node.run<P: Processor>(mut n: Node<P>, move q: Queued, mut ctx: Ctx, mut
     if frame.kind is .Cancel(_) {
         n.cancelled = true
         n.data.clear()
+        n.arrivals.clear()
         n.system.clear()
     }
     if frame.kind is .End(_) | .Cancel(_) { n.drain_until = .Some(ctx.now_ns + DRAIN_LIMIT_NS) }
@@ -152,7 +169,7 @@ priv fn Node.enqueue<P: Processor>(mut n: Node<P>, move frame: Frame, dir: Direc
     } else if frame.is_system() {
         n.system.push_back(Queued { frame: move frame, dir })
     } else {
-        n.data.push_back(Queued { frame: move frame, dir })
+        n.arrivals.push_back(Queued { frame: move frame, dir })
     }
 }
 
@@ -171,6 +188,11 @@ impl<P: Processor> Stage for Node<P> {
         s.leave(true, mut ctx, mut edges)
     }
     fn draining(s: Node<P>) -> bool { s.is_draining() }
+    fn take_in(mut s: Node<P>) {
+        if !s.started || s.setting_up || !s.system.is_empty() { return }
+        s.lifted = false
+        while s.arrivals.pop_front() is .Some(q) { s.data.push_back(move q) }
+    }
     fn step(mut s: Node<P>, system: bool, mut ctx: Ctx, mut edges: Edges) -> bool {
         if !s.started || s.setting_up { return false }
         if s.system.pop_front() is .Some(q) {
@@ -253,7 +275,8 @@ priv fn Chain.route_second<A: Stage, B: Stage>(mut c: Chain<A, B>, move e: Edges
     }
 }
 
-priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+/// The earlier of two deadlines, where there may be none.
+pub fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
         (.Some(x), .None) => .Some(x),
@@ -284,6 +307,10 @@ impl<A: Stage, B: Stage> Stage for Chain<A, B> {
         s.route_second(move e2, mut ctx, mut edges)
     }
     fn draining(s: Chain<A, B>) -> bool { s.first.draining() || s.second.draining() }
+    fn take_in(mut s: Chain<A, B>) {
+        s.first.take_in()
+        s.second.take_in()
+    }
     fn step(mut s: Chain<A, B>, system: bool, mut ctx: Ctx, mut edges: Edges) -> bool {
         let e = Edges {}
         // The far end first, so frames drain out instead of piling up in the middle.

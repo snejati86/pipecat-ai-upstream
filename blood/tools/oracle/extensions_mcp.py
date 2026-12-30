@@ -10,10 +10,13 @@ the `requests` seen, the `tools` and `results`. `schemas` holds [input schema, f
 import asyncio
 import json
 import sys
+import tempfile
+from pathlib import Path
 
 sys.path.append(sys.argv[2])
 
 from aiohttp import web  # noqa: E402
+from mcp import StdioServerParameters  # noqa: E402
 from mcp.client.session_group import SseServerParameters, StreamableHttpParameters  # noqa: E402
 
 from pipecat.services.mcp_service import MCPClient  # noqa: E402
@@ -68,6 +71,11 @@ def http(name, calls, replies=None, **options):
     return {"name": name, "transport": "http", "options": options, "calls": calls, "replies": {**BASE, **(replies or {})}}
 
 
+def stdio(name, calls, replies):
+    base = {k: [[200, {}, entries[0][2]]] for k, entries in BASE.items() if k != "DELETE"}
+    return {"name": name, "transport": "stdio", "options": {}, "calls": calls, "replies": {**base, **replies}}
+
+
 SCENARIOS = [
     http("json", TWICE, {"tools/call": [[200, JSON, text("one", "two")]]}, fixed={"search": {"mode": "pro", "n": 3}}),
     http("filter", CALL, {"tools/call": [[200, JSON, text("one")]]}, filter=["bare"]),
@@ -102,6 +110,11 @@ SCENARIOS = [
         "calls": TWICE,
         "replies": {**{k: v for k, v in BASE.items() if k != "DELETE"}, "tools/call": [[200, {}, text("one")]]},
     },
+    stdio("stdio", TWICE, {"tools/call": [[200, {}, "starting up\n\n" + NOTE + "\n" + text("one", "\u00e9")]]}),
+    stdio("stdio, error reply", CALL, {"tools/call": [[200, {}, error(-32602, "Unknown tool")]]}),
+    stdio("stdio, the server asks", CALL, {"tools/call": [[200, {}, PING + "\n" + text("asked")]], "answer": [[200, {}, ""]]}),
+    stdio("stdio, the server leaves", TWICE, {"tools/call": [[0, {}, ""], [200, {}, text("ok")]]}),
+    stdio("stdio, an answer to nothing", CALL, {"tools/call": [[200, {}, '{"jsonrpc":"2.0","id":99,"result":{}}\n' + text("mine")]]}),
 ]
 
 DEEP = {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}, "v": {"type": "integer"}}}
@@ -114,6 +127,34 @@ SCHEMAS = [
     [{"properties": {"a": {"$ref": "#/$defs/A"}}}, {}],
 ]
 WANTED = ("accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "x-key")
+
+
+async def play(client, calls):
+    tools = await client.tools()
+    results = []
+
+    async def take(value):
+        results.append(value)
+
+    for name, arguments in calls:
+        await client._call_tool(name, arguments, take)
+    await client.close()
+    return [[t.name, t.description, t.properties, t.required] for t in tools.standard_tools], results
+
+
+def without_own_names(body):
+    body.pop("id", None)
+    body.get("params", {}).pop("clientInfo", None)
+    return body
+
+
+async def run_stdio(s):
+    with tempfile.TemporaryDirectory() as folder:
+        log = Path(folder, "log")
+        server = [str(Path(__file__).with_name("mcp_stdio_server.py")), json.dumps(s["replies"]), str(log)]
+        client = MCPClient(server_params=StdioServerParameters(command=sys.executable, args=server))
+        s["tools"], s["results"] = await play(client, s["calls"])
+        s["requests"] = [["STDIN", "", {}, without_own_names(json.loads(line))] for line in log.read_text().splitlines()]
 
 
 async def run(s):
@@ -167,28 +208,17 @@ async def run(s):
     client = MCPClient(
         server_params=make(url=url, headers={"X-Key": "k"}), tools_filter=options.get("filter"), tools_arguments=options.get("fixed")
     )
-    tools = await client.tools()
-    results = []
-
-    async def take(value):
-        results.append(value)
-
-    for name, arguments in s["calls"]:
-        await client._call_tool(name, arguments, take)
-    await client.close()
+    s["tools"], s["results"] = await play(client, s["calls"])
     await runner.cleanup()
     for entry in seen:
         if entry[3]:
-            entry[3].pop("id", None)
-            entry[3].get("params", {}).pop("clientInfo", None)
+            without_own_names(entry[3])
     s["requests"] = seen
-    s["tools"] = [[t.name, t.description, t.properties, t.required] for t in tools.standard_tools]
-    s["results"] = results
 
 
 async def main():
     for s in SCENARIOS:
-        await run(s)
+        await (run_stdio(s) if s["transport"] == "stdio" else run(s))
     schemas = []
     for schema, fixed in SCHEMAS:
         client = MCPClient(server_params=StreamableHttpParameters(url="http://x"), tools_arguments={"t": fixed})

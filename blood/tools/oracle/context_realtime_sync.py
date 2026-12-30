@@ -1,6 +1,6 @@
 """Record what upstream's RealtimeContextSync asks of a scripted provider.
 
-    python -I tools/oracle/extensions_realtime_sync.py testdata/extensions/realtime_sync.json
+    python -I tools/oracle/context_realtime_sync.py testdata/context/realtime_sync.json
 
 A scenario has `options`, and steps `[operation, arguments, result]`. Messages are short: `u:hi` is a user message, `a`, `d` and `s`
 the other roles, `c:1` the model's call `call_1`, `r:1` its result, `p:1` an async progress message about it. The

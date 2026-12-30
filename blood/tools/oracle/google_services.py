@@ -1,6 +1,6 @@
 """Record how upstream's Google LLM and image services behave, for the `pipecat.google` tests.
 
-    python -I tools/oracle/google.py testdata/google [number of generated scripts]
+    python -I tools/oracle/google_services.py testdata/google [number of generated scripts]
 
 Needs google-genai (3.7.0, upstream's locked version), pillow and google-auth besides upstream itself. The real
 SDK clients talk to a server in this process that a script controls, so request building, retries, SSE decoding,
