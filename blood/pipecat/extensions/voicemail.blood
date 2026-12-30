@@ -1,0 +1,210 @@
+/// Telling a person from a voicemail when a bot places a call. Ports `extensions/voicemail/voicemail_detector.py`.
+namespace pipecat.extensions
+
+/// Who picked up.
+@derive(Copy, Eq, Show) pub enum VoicemailVerdict { Conversation, Voicemail }
+
+/// The question put to the classifier. Ports `VOICEMAIL_QUESTION`.
+pub fn voicemail_question() -> ClassifierQuestion {
+    .Choice {
+        instructions: "A bot has placed an outbound phone call. This is what was heard after the call connected. Decide whether a person answered or the call went to voicemail.",
+        options: [
+            ChoiceOption {
+                name: "conversation",
+                description: .Some("a person answered: a greeting such as 'hello?', 'hi', 'yeah?' or 'John speaking'; a question to the caller such as 'who is this?' or 'can I help you?'; spontaneous speech that expects a reply"),
+            },
+            ChoiceOption {
+                name: "voicemail",
+                description: .Some("an automated greeting or carrier message: 'you've reached', 'leave a message', 'I'm not available right now', 'call me back', 'mailbox is full', 'not in service', 'all circuits are busy', 'our office is currently closed'"),
+            },
+        ],
+    }
+}
+
+/// What the application does with the verdict. Both can push frames from the detector. Ports its event handlers.
+pub trait VoicemailHandler {
+    fn conversation_detected(mut h: Self, mut ctx: pipecat.Ctx) {}
+    /// The greeting has been over for the response delay. Leave a message, for one with a `TTSSpeak` frame. Called once.
+    fn voicemail_detected(mut h: Self, mut ctx: pipecat.Ctx) {}
+}
+
+/// The wait for the caller to be really done, which every word restarts.
+@derive(Copy) priv enum Quiet { No, Until { at: u64 }, Over }
+
+/// Decides whether a person answered an outbound call or it went to voicemail. Ports `VoicemailDetector`.
+///
+/// Put it after the STT service, with a `TTSGate` after the TTS service: `voicemail_pipeline` connects them. The
+/// classifier is asked about everything said so far each time more is said. Once the caller has been quiet for
+/// `decision_timeout`, its latest answer decides. A person gets to hear what the bot said meanwhile. For a voicemail that
+/// is dropped, the pipeline is interrupted, and nothing more from the caller goes on.
+pub struct VoicemailDetector<C, H> {
+    pub classifier: C,
+    pub handler: H,
+    /// Seconds of quiet after a voicemail verdict before the handler may leave a message.
+    pub voicemail_response_delay: f64 = 2.0,
+    /// Seconds of quiet before the latest answer decides.
+    pub decision_timeout: f64 = 1.0,
+    /// Heard, but not yet put to the classifier.
+    priv segments: Vec<str> = [],
+    priv transcript: Vec<str> = [],
+    priv asking: Option<Asking> = .None,
+    priv latest: Option<VoicemailVerdict> = .None,
+    priv decision: Option<VoicemailVerdict> = .None,
+    priv user_speaking: bool = false,
+    priv quiet: Quiet = .No,
+    priv message_at: Option<u64> = .None,
+    priv message_left: bool = false,
+    /// The verdict, until the gate has been told.
+    priv for_gate: Option<VoicemailVerdict> = .None,
+}
+
+pub fn VoicemailDetector.new<C: Classifier + std.Storable, H: VoicemailHandler + std.Storable>(move classifier: C, move handler: H) -> VoicemailDetector<C, H> {
+    VoicemailDetector<C, H> { classifier: move classifier, handler: move handler }
+}
+
+pub fn VoicemailDetector.verdict<C: Classifier, H: VoicemailHandler>(v: VoicemailDetector<C, H>) -> Option<VoicemailVerdict> { v.decision }
+
+/// The verdict, once, for the `TTSGate`.
+pub fn VoicemailDetector.take_verdict<C: Classifier, H: VoicemailHandler>(mut v: VoicemailDetector<C, H>) -> Option<VoicemailVerdict> { v.for_gate.take() }
+
+/// Put everything said to the classifier, unless it still thinks about what was said before.
+priv fn VoicemailDetector.classify<C: Classifier, H: VoicemailHandler>(mut v: VoicemailDetector<C, H>, mut ctx: pipecat.Ctx) {
+    if v.asking.is_some() || v.segments.is_empty() { return }
+    v.transcript.append_move(std.mem.take(mut v.segments))
+    if v.decision.is_some() { return }
+    let questions: Vec<NamedQuestion> = [NamedQuestion { name: "voicemail", question: voicemail_question() }]
+    // A question that cannot be asked is one missed answer.
+    v.asking = try Asking.start(v.classifier, std.text.join(v.transcript, " "), move questions, mut ctx)
+}
+
+/// Act on what the classifier said, if anything, and on the caller's silence if it is all it was waiting for.
+priv fn VoicemailDetector.proceed<C: Classifier, H: VoicemailHandler>(mut v: VoicemailDetector<C, H>, move answered: Option<Answered>, mut ctx: pipecat.Ctx) {
+    if move answered is .Some(a) {
+        v.asking = .None
+        if move a is .Answers { answers, metrics } {
+            for x in answers { if x is .Choice { choice, .. } { v.latest = .Some(if choice == "voicemail" { .Voicemail } else { .Conversation }) } }
+            ctx.down(.Metrics(pipecat.MetricsFrame { data: [move metrics] }))
+        }
+        v.classify(mut ctx)
+    }
+    if !(v.quiet is .Over) || v.asking.is_some() || v.decision.is_some() { return }
+    v.quiet = .No
+    // Without an answer, assume a person: the bot must not stay silent to one.
+    v.decide(v.latest ?? .Conversation, mut ctx)
+}
+
+priv fn VoicemailDetector.decide<C: Classifier, H: VoicemailHandler>(mut v: VoicemailDetector<C, H>, verdict: VoicemailVerdict, mut ctx: pipecat.Ctx) {
+    v.decision = .Some(verdict)
+    v.for_gate = .Some(verdict)
+    if verdict == .Voicemail {
+        ctx.broadcast_interruption()
+        v.message_at = .Some(seconds_after(ctx.now(), v.voicemail_response_delay))
+    } else {
+        v.handler.conversation_detected(mut ctx)
+    }
+}
+
+impl<C: Classifier, H: VoicemailHandler> pipecat.Processor for VoicemailDetector<C, H> {
+    fn name(v: VoicemailDetector<C, H>) -> str { "VoicemailDetector" }
+
+    fn process(mut v: VoicemailDetector<C, H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Transcription(t) => {
+                let text = pipecat.text.strip(t.text).to_owned()
+                if !text.is_empty() {
+                    v.segments.push(move text)
+                    v.classify(mut ctx)
+                    // A transcription often lands after the caller has stopped.
+                    if !v.user_speaking && v.decision.is_none() { v.quiet = .Until { at: seconds_after(ctx.now(), v.decision_timeout) } }
+                }
+            },
+            .UserStartedSpeaking(_) => {
+                v.user_speaking = true
+                v.quiet = .No
+                v.message_at = .None
+            },
+            .UserStoppedSpeaking(_) => {
+                v.user_speaking = false
+                if v.decision.is_none() {
+                    v.quiet = .Until { at: seconds_after(ctx.now(), v.decision_timeout) }
+                } else if v.decision == .Some(.Voicemail) && !v.message_left {
+                    v.message_at = .Some(seconds_after(ctx.now(), v.voicemail_response_delay))
+                }
+            },
+            .End(_) | .Cancel(_) => {
+                if v.asking.take() is .Some(a) { a.close(mut ctx) }
+                v.segments.clear()
+                v.quiet = .No
+                v.message_at = .None
+            },
+            _ => {},
+        }
+        // After a voicemail verdict only what ends or controls the pipeline goes on.
+        let passes = frame.is_system() || frame.is_a(.End) || frame.is_a(.Stop) || frame.is_a(.Worker)
+        if v.decision == .Some(.Voicemail) && !passes { return }
+        ctx.push(move frame, dir)
+    }
+
+    fn on_io(mut v: VoicemailDetector<C, H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let .Some(a) = v.asking.take() else { return }
+        let answered: Option<Answered> = if a.awaits(event) { a.on_io(v.classifier, move event, mut ctx) } else { .None }
+        v.asking = .Some(move a)
+        v.proceed(move answered, mut ctx)
+    }
+
+    fn on_timer(mut v: VoicemailDetector<C, H>, mut ctx: pipecat.Ctx) {
+        let now = ctx.now()
+        if v.quiet is .Until { at } && at <= now { v.quiet = .Over }
+        let answered: Option<Answered> = .None
+        if v.asking.take() is .Some(a) {
+            if a.deadline() <= now { answered = a.on_timer(v.classifier, mut ctx) }
+            v.asking = .Some(move a)
+        }
+        v.proceed(move answered, mut ctx)
+        if v.message_at is .Some(at) && at <= now {
+            v.message_at = .None
+            v.message_left = true
+            v.handler.voicemail_detected(mut ctx)
+        }
+    }
+
+    fn deadline(v: VoicemailDetector<C, H>) -> Option<u64> {
+        let at: Option<u64> = if v.quiet is .Until { at } { .Some(at) } else { .None }
+        at = pipecat.earlier(at, v.message_at)
+        if v.asking is .Some(a) { at = pipecat.earlier(at, .Some(a.deadline())) }
+        at
+    }
+}
+
+/// Holds the bot's speech until the verdict is in: a person gets to hear it, a voicemail does not. Everything else passes.
+pub struct TTSGate {
+    priv held: Vec<(pipecat.Frame, pipecat.Direction)> = [],
+    priv verdict: Option<VoicemailVerdict> = .None,
+    priv open: bool = false,
+}
+
+/// Tell the gate the verdict. It acts when its pipeline next runs timers, which it does at once.
+pub fn TTSGate.receive(mut g: TTSGate, verdict: VoicemailVerdict) { if !g.open { g.verdict = .Some(verdict) } }
+
+impl pipecat.Processor for TTSGate {
+    fn name(g: TTSGate) -> str { "TTSGate" }
+    fn process(mut g: TTSGate, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let speech = frame.is_a(.TTSStarted) || frame.is_a(.TTSStopped) || frame.is_a(.TTSText) || frame.is_a(.TTSAudioRaw)
+        if speech && !g.open { g.held.push((move frame, dir)) } else { ctx.push(move frame, dir) }
+    }
+    fn on_io(mut g: TTSGate, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut g: TTSGate, mut ctx: pipecat.Ctx) {
+        let .Some(verdict) = g.verdict.take() else { return }
+        g.open = true
+        for (frame, dir) in move std.mem.take(mut g.held) { if verdict == .Conversation { ctx.push(move frame, dir) } }
+    }
+    fn deadline(g: TTSGate) -> Option<u64> { if g.verdict.is_some() { .Some(0) } else { .None } }
+}
+
+/// The part of a pipeline from the detector to the gate, with `between` in the middle: usually the user context
+/// aggregator, the LLM and the TTS service.
+pub fn voicemail_pipeline<C: Classifier, H: VoicemailHandler, S: pipecat.Stage>(move detector: VoicemailDetector<C, H>, move between: S)
+    -> pipecat.processors.Linked<pipecat.Chain<pipecat.Node<VoicemailDetector<C, H>>, pipecat.Chain<S, pipecat.Node<TTSGate>>>> {
+    let stage = pipecat.chain(pipecat.Node.new(move detector), pipecat.chain(move between, pipecat.Node.new(TTSGate {})))
+    pipecat.processors.linked(move stage, { mut s => if s.first.inner.take_verdict() is .Some(verdict) { s.second.second.inner.receive(verdict) } })
+}

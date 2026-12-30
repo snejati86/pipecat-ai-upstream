@@ -116,6 +116,7 @@ async def read_head(reader):
 # ---- HTTP server ----
 
 aborted = 0
+endings = []
 connections = 0
 visits = {}
 
@@ -180,6 +181,12 @@ async def http_conn(reader, writer, other_port):
                     break
             elif path == "/redirect-away":
                 reply(302, b"moved", f"Location: http://127.0.0.1:{other_port}/echo\r\n")
+            elif path in ("/redirect-far", "/redirect-near"):
+                reply(302, b"moved", f"Location: http://127.0.0.1:{other_port}/names\r\n" if path.endswith("far") else "Location: /names\r\n")
+            elif path == "/names":
+                reply(200, " ".join(sorted(set(lower) - {"host", "accept", "user-agent"})).encode())
+            elif path == "/endings":
+                reply(200, ", ".join(endings).encode())
             elif path == "/redirect-loop":
                 reply(302, b"moved", "Location: redirect-loop\r\n")
             elif path == "/cut":
@@ -270,6 +277,24 @@ async def raw_ws(reader, writer):
             writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno")
             await writer.drain()
             return
+        if path.startswith("/reject-"):
+            how, text = path[8:], b'{"message": "no such key"}'
+            sized = b"HTTP/1.1 403 Forbidden\r\nContent-Length: %d\r\n\r\n" % len(text)
+            for part in {
+                "sized": [sized[:20], sized[20:], text[:5], text[5:]],
+                "chunked": [b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n", text[:5] + b"\r\n", b"%x\r\n" % (len(text) - 5) + text[5:] + b"\r\n0\r\n\r\n"],
+                "until-close": [b"HTTP/1.1 403 Forbidden\r\n\r\n" + text[:5], text[5:]],
+                "cut": [sized + text[:6]],
+                "empty": [b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"],
+                "silent": [sized],
+                "huge": [b"HTTP/1.1 500 Oops\r\n\r\n" + b"x" * 3_000_000],
+            }[how]:
+                writer.write(part)
+                await writer.drain()
+                await asyncio.sleep(0.01)
+            if how in ("sized", "chunked", "empty", "silent"):
+                await reader.read()  # Stays open: only the framing says where the answer ends.
+            return
         if path == "/hang":
             await reader.read()
             return
@@ -291,6 +316,9 @@ async def raw_ws(reader, writer):
                 await asyncio.sleep(0.001)
         else:
             writer.write(head)
+        if path == "/note-end":
+            endings.append("close frame" if await reader.read(100) else "cut")
+            return
         if path == "/vanish":
             await ws.send("going")
             writer.close()

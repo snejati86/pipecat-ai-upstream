@@ -1,0 +1,402 @@
+/// What the recordings do not reach: languages, limits, timeouts and reconnects.
+namespace pipecat.stt_streaming
+
+priv fn provider_code(provider: str, code: str) -> str {
+    match provider {
+        "assemblyai" => assemblyai_language(code),
+        "elevenlabs" => elevenlabs_language(code),
+        "gladia" => gladia_language(code),
+        "soniox" => soniox_language(code),
+        _ => speechmatics_language(code),
+    }
+}
+
+test "languages convert as upstream" {
+    let data = provide { std.sys.Host } { recorded("languages")? }
+    let codes = std.text.split(pipecat.stt.query_text(member(data, "codes")), " ")
+    assert codes.len() > 300
+    for name in ["assemblyai", "elevenlabs", "gladia", "soniox", "speechmatics"] {
+        let other = member(data, name)
+        for code in codes {
+            let want = pipecat.stt.member_text(other, code) ?? std.text.split(code, "-")[0].clone()
+            assert "$name $code ${provider_code(name, code)}" == "$name $code $want"
+        }
+    }
+}
+
+test "the models that take the U3 Pro settings" {
+    for name in ["u3-rt-pro", "u3-rt-pro-beta-1", "universal-3-5-pro", "universal-3-6-pro", "assemblyai-stt-3-7-realtime-agent"] {
+        assert is_u3_pro_model(name)
+    }
+    for name in ["assemblyai-stt-3-7-realtime", "assemblyai-stt-3-7", "universal-streaming-english", "universal-streaming-multilingual", ""] {
+        assert !is_u3_pro_model(name)
+    }
+}
+
+/// Start `p` with its first connection open.
+priv fn begin<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, rate: u64) {
+    p.set_time(SEC, 1_700_000_000_000)
+    p.setup(setup_of(rate))
+    p.deliver(1, .WsOpen { op: 1 })
+    p.send_kind(.Start(setup_of(rate).start_frame()))
+}
+
+priv fn errors<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) -> Vec<str> { [l.clone() for l in frame_lines(p.take_up()) if std.text.starts_with(l, "error|")] }
+
+/// The frames of interest that went on, but for the metadata.
+priv fn heard<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>) -> Vec<str> { [l.clone() for l in frame_lines(p.take_down()) if !std.text.starts_with(l, "metadata|")] }
+
+// Cartesia
+
+priv fn keyterms_sent(terms: Vec<str>) -> Vec<str> {
+    let settings = pipecat.stt.json_object([("model", .Str("ink-2")), ("keyterm", pipecat.stt.json_strs(terms))])
+    let p = cartesia_stt(CartesiaOptions { api_key: "k", settings: move settings })
+    cartesia_keyterms(p.session.core)
+}
+
+test "Cartesia takes 100 key terms of 1200 characters in all" {
+    assert keyterms_sent(["term $i" for i in 0..150u64]).len() == 100
+    let long = std.text.join(["a" for _ in 0..400u64], "")
+    assert keyterms_sent(["$long" for _ in 0..5u64]).len() == 3
+    assert keyterms_sent([" one ", "", "two"]) == ["one", "two"]
+}
+
+priv fn turns(connection_timeout: f64) -> pipecat.Pipeline<pipecat.Node<pipecat.stt.SttStream<CartesiaTurnsDialect>>> fails { ConfigError } {
+    let link = pipecat.stt.WsLinkOptions { jitter: .Some(0.0) }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(cartesia_turns_stt(
+        CartesiaTurnsOptions { api_key: "k", connection_timeout }, pipecat.stt.SttOptions {}, move link,
+    )?))
+    p
+}
+
+priv fn message<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, op: u64, text: str) { p.deliver(1, .WsText { op, text: text.clone() }) }
+
+priv fn connects(requests: Vec<pipecat.IoRequest>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in requests { if r.command is .WsConnect { op, .. } { out.push(op) } }
+    out
+}
+
+test "a turn cut short by a drop ends with its transcript so far" {
+    let p = turns(10.0)?
+    begin(mut p, 16000)
+    message(mut p, 1, "{\"type\":\"connected\"}")
+    p.send_kind(input_audio(320, 16000))
+    message(mut p, 1, "{\"type\":\"turn.start\",\"transcript\":\"hello\"}")
+    message(mut p, 1, "{\"type\":\"turn.update\",\"transcript\":\"hello there\"}")
+    let _ = (p.take_down(), p.take_io())
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    assert heard(mut p) == ["usage|0.020000", "final|hello there||-|False|-", "ProposedUserStoppedSpeakingFrame"]
+    // What the user says next is a new turn on a new connection.
+    let again = connects(p.take_io())
+    assert again == [2]
+    p.deliver(1, .WsOpen { op: 2 })
+    message(mut p, 2, "{\"type\":\"connected\"}")
+    message(mut p, 2, "{\"type\":\"turn.start\",\"transcript\":\"how are you\"}")
+    message(mut p, 2, "{\"type\":\"turn.end\",\"transcript\":\"how are you\"}")
+    assert heard(mut p) == ["ProposedUserStartedSpeakingFrame", "final|how are you||-|True|-", "ProposedUserStoppedSpeakingFrame"]
+}
+
+test "a stop in the middle of a turn lets Cartesia end it" {
+    let p = turns(10.0)?
+    begin(mut p, 16000)
+    message(mut p, 1, "{\"type\":\"connected\"}")
+    message(mut p, 1, "{\"type\":\"turn.start\",\"transcript\":\"hello\"}")
+    let _ = (p.take_down(), p.take_io())
+    p.send_kind(ended())
+    assert io_lines(p.take_io()) == ["text {\"type\":\"close\"}"]
+    assert p.draining()
+    message(mut p, 1, "{\"type\":\"turn.end\",\"transcript\":\"hello there\"}")
+    p.deliver(1, .WsClosed { op: 1, code: 1000, reason: "" })
+    assert heard(mut p) == ["final|hello there||-|True|-", "ProposedUserStoppedSpeakingFrame", "EndFrame"]
+}
+
+test "a stop does not wait for Cartesia for long" {
+    let p = turns(10.0)?
+    begin(mut p, 16000)
+    message(mut p, 1, "{\"type\":\"connected\"}")
+    let _ = (p.take_down(), p.take_io())
+    p.send_kind(ended())
+    p.advance(1900 * MS)
+    assert heard(mut p).is_empty()
+    p.advance(100 * MS)
+    assert heard(mut p) == ["EndFrame"]
+    let left = connects(p.take_io())
+    assert left.is_empty()
+}
+
+test "connections Cartesia never confirms are given up after three" {
+    let p = turns(6.0)?
+    begin(mut p, 16000)
+    let dials = connects(p.take_io()).len()
+    for _ in 0..8u64 {
+        p.advance(6 * SEC)
+        for op in connects(p.take_io()) {
+            dials += 1
+            p.deliver(1, .WsOpen { op })
+        }
+    }
+    assert dials == 3
+    let reported = errors(mut p)
+    assert std.text.contains(reported[reported.len() - 1], "connection failed 3 times immediately after connecting")
+}
+
+test "silence stands in for audio that stops during a turn" {
+    let p = turns(10.0)?
+    begin(mut p, 16000)
+    message(mut p, 1, "{\"type\":\"connected\"}")
+    p.send_kind(input_audio(320, 16000))
+    // Outside a turn nothing does.
+    p.advance(5 * SEC)
+    assert [l.clone() for l in io_lines(p.take_io()) if std.text.starts_with(l, "binary")] == ["binary 640"]
+    p.send_kind(input_audio(320, 16000))
+    message(mut p, 1, "{\"type\":\"turn.start\",\"transcript\":\"hello\"}")
+    p.advance(500 * MS)
+    // As long as the half second that was missed.
+    assert io_lines(p.take_io()) == ["binary 640", "binary 16000"]
+    message(mut p, 1, "{\"type\":\"turn.end\",\"transcript\":\"hello\"}")
+    p.advance(5 * SEC)
+    assert io_lines(p.take_io()).is_empty()
+}
+
+// ElevenLabs
+
+test "audio at a rate ElevenLabs does not take is sent at 16 kHz" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(elevenlabs_realtime_stt(ElevenLabsRealtimeOptions { api_key: "k" })))
+    begin(mut p, 32000)
+    let first = io_lines(p.take_io())
+    assert std.text.contains(first[0], "audio_format=pcm_16000")
+    for _ in 0..10u64 { p.send_kind(input_audio(640, 32000)) }
+    let samples = 0u64
+    for r in p.take_io() {
+        if r.command is .WsSendText { text, .. } {
+            let v = parse(text)
+            assert member(v, "sample_rate").as_u64() == .Some(16000)
+            let encoded = pipecat.stt.member_text(v, "audio_base_64") ?? ""
+            samples += encoded.len() * 3 / 4 / 2
+        }
+    }
+    // Half of what came in, but for what the resampler still holds.
+    assert samples > 2000 && samples <= 3210
+}
+
+// Gladia
+
+priv fn gladia_failure(url: str, status: u64, body: str) -> Vec<str> {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(gladia_stt(GladiaOptions { api_key: "k", url: url.clone() })))
+    p.set_time(SEC, 1_700_000_000_000)
+    p.setup(setup_of(16000))
+    let op = 0u64
+    for r in p.take_io() { if r.command is .Http { op: o, .. } { op = o } }
+    if status == 0 {
+        p.deliver(1, .Failed { op, message: body.clone() })
+    } else {
+        p.deliver(1, .HttpHead { op, status, headers: [] })
+        p.deliver(1, .HttpChunk { op, data: std.slice.to_vec(std.bytes.of_str(body)) })
+        p.deliver(1, .HttpDone { op })
+    }
+    p.send_kind(.Start(setup_of(16000).start_frame()))
+    // The pipeline starts all the same, without a connection.
+    let left = p.take_io()
+    assert left.is_empty()
+    let passed = 0u64
+    for f in p.take_down() { if f.kind is .Start(_) { passed += 1 } }
+    assert passed == 1
+    errors(mut p)
+}
+
+test "a session Gladia does not open is reported" {
+    let failed = "error|Error setting up processor: GladiaSTTService [None] Failed to initialize Gladia session: "
+    let classic = "a Gladia Classic key needs url='https://api.gladia.io/v2/live' and model='solaria-1'"
+    assert gladia_failure("", 401, "no") == [
+        "${failed}401 - no (a US Gladia Connect key needs url='https://us.api.gladia.io/v2/live'; $classic)|authentication",
+    ]
+    assert gladia_failure(GLADIA_US_URL, 401, "no") == [
+        "${failed}401 - no (an EU Gladia Connect key needs url='https://eu.api.gladia.io/v2/live'; $classic)|authentication",
+    ]
+    assert gladia_failure(GLADIA_CLASSIC_URL, 401, "no") == [
+        "${failed}401 - no (a Gladia Connect key needs its region's address: url='https://eu.api.gladia.io/v2/live' or url='https://us.api.gladia.io/v2/live')|authentication",
+    ]
+    assert gladia_failure("https://proxy.test", 401, "no") == ["${failed}401 - no|authentication"]
+    assert gladia_failure("", 500, "down") == ["${failed}500 - down|server"]
+    assert gladia_failure("", 201, "not json") == ["${failed}the response has no url|unknown"]
+    assert gladia_failure("", 0, "unreachable") == ["${failed}unreachable|connectivity"]
+}
+
+test "Gladia's oldest audio goes when too much is unacknowledged" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(gladia_stt(
+        GladiaOptions { api_key: "k", max_buffer_size: 1000 }, pipecat.stt.SttOptions {}, pipecat.stt.WsLinkOptions { jitter: .Some(0.0) },
+    )))
+    p.set_time(SEC, 1_700_000_000_000)
+    p.setup(setup_of(16000))
+    let op = 0u64
+    for r in p.take_io() { if r.command is .Http { op: o, .. } { op = o } }
+    p.deliver(1, .HttpHead { op, status: 201, headers: [] })
+    p.deliver(1, .HttpChunk { op, data: std.slice.to_vec(std.bytes.of_str("{\"url\":\"wss://g.test\",\"id\":\"s\"}")) })
+    p.deliver(1, .HttpDone { op })
+    p.deliver(1, .WsOpen { op: 1 })
+    p.send_kind(.Start(setup_of(16000).start_frame()))
+    for _ in 0..4u64 { p.send_kind(input_audio(200, 16000)) }
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    let _ = p.take_io()
+    p.deliver(1, .WsOpen { op: 2 })
+    assert io_lines(p.take_io()) == ["binary 1000"]
+}
+
+// AssemblyAI
+
+priv fn assemblyai_running(move options: AssemblyAIOptions) -> pipecat.Pipeline<pipecat.Node<pipecat.stt.SttStream<AssemblyAIDialect>>> fails { ConfigError } {
+    options.api_key = "k"
+    let p = pipecat.Pipeline.new(pipecat.Node.new(assemblyai_stt(move options)?))
+    begin(mut p, 16000)
+    let _ = (p.take_io(), p.take_down(), p.take_up())
+    p
+}
+
+test "a stop waits five seconds for AssemblyAI's termination" {
+    let p = assemblyai_running(AssemblyAIOptions {})?
+    p.send_kind(ended())
+    assert io_lines(p.take_io()) == ["text {\"type\":\"Terminate\"}"]
+    p.advance(4900 * MS)
+    assert heard(mut p).is_empty()
+    p.advance(100 * MS)
+    assert heard(mut p) == ["EndFrame"]
+}
+
+test "the last audio is padded to what AssemblyAI takes" {
+    for (encoding, silence) in [("pcm_s16le", 0u8), ("pcm_mulaw", 0xffu8)] {
+        let p = assemblyai_running(AssemblyAIOptions { encoding: encoding.clone() })?
+        p.send_kind(input_audio(50, 16000))
+        p.send_kind(ended())
+        let sent: Vec<Vec<u8>> = []
+        for r in p.take_io() { if r.command is .WsSendBinary { data, .. } { sent.push(data.clone()) } }
+        assert sent.len() == 1
+        assert sent[0].len() >= 320
+        assert sent[0][99] == 0
+        assert sent[0][100] == silence
+    }
+}
+
+test "AssemblyAI messages that lack something are reported" {
+    let p = assemblyai_running(AssemblyAIOptions {})?
+    for text in ["{\"type\":\"Turn\"}", "{\"type\":\"Mystery\"}", "{}"] { message(mut p, 1, text) }
+    let reported = errors(mut p)
+    assert reported.len() == 3
+    for line in reported { assert std.text.starts_with(line, "error|Unknown error occurred: ") }
+    // The connection stays.
+    let left = p.take_io()
+    assert left.is_empty()
+}
+
+test "a failed warm-up of AssemblyAI Sync goes unnoticed" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(assemblyai_sync_stt(AssemblyAISyncOptions { api_key: "k" })))
+    p.set_time(SEC, 1_700_000_000_000)
+    p.setup(setup_of(16000))
+    p.send_kind(.Start(setup_of(16000).start_frame()))
+    let _ = (p.take_io(), p.take_up())
+    p.send_kind(started())
+    let requests = p.take_io()
+    let lines = io_lines(requests)
+    assert lines.len() == 1
+    assert std.text.starts_with(lines[0], "get https://sync.assemblyai.com/v1/warm | X-AAI-Model: ")
+    let op = 0u64
+    for r in requests { if r.command is .Http { op: o, .. } { op = o } }
+    p.deliver(1, .Failed { op, message: "unreachable" })
+    let reported = errors(mut p)
+    assert reported.is_empty()
+}
+
+// Speechmatics
+
+priv fn speechmatics_running() -> pipecat.Pipeline<pipecat.Node<SpeechmaticsStt>> fails { ConfigError } {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(speechmatics_stt(SpeechmaticsOptions { api_key: "k" })?))
+    begin(mut p, 16000)
+    message(mut p, 1, "{\"message\":\"RecognitionStarted\",\"id\":\"s\"}")
+    let _ = (p.take_io(), p.take_down(), p.take_up())
+    p
+}
+
+test "Speechmatics has five seconds to answer a goodbye, and transcripts that late are ignored" {
+    let p = speechmatics_running()?
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    assert p.draining()
+    message(mut p, 1, "{\"message\":\"AddSegment\",\"segment\":{\"transcript\":\"late\"}}")
+    p.advance(4900 * MS)
+    assert heard(mut p).is_empty()
+    p.advance(100 * MS)
+    assert heard(mut p) == ["CancelFrame"]
+    assert !p.draining()
+}
+
+test "a settings change ends a wait to reconnect" {
+    let p = speechmatics_running()?
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    p.send_kind(input_audio(160, 16000))
+    let first = connects(p.take_io())
+    assert first == [2]
+    p.deliver(1, .Failed { op: 2, message: "unreachable" })
+    p.send_kind(update("{\"language\":\"es\"}"))
+    let next = connects(p.take_io())
+    assert next == [3]
+    p.deliver(1, .WsOpen { op: 3 })
+    let lines = io_lines(p.take_io())
+    assert std.text.contains(lines[0], "\"language\":\"es\"")
+    let reported = errors(mut p)
+    assert reported.is_empty()
+}
+
+test "a stop while Speechmatics is away ends at once" {
+    let p = speechmatics_running()?
+    p.deliver(1, .WsClosed { op: 1, code: 1006, reason: "" })
+    p.send_kind(input_audio(160, 16000))
+    p.deliver(1, .Failed { op: 2, message: "unreachable" })
+    let _ = p.take_io()
+    p.send_kind(ended())
+    let after = p.take_down()
+    assert after[after.len() - 1].kind is .End(_)
+    p.advance(20 * SEC)
+    let left = p.take_io()
+    assert left.is_empty()
+}
+
+priv fn refusal(move options: SpeechmaticsOptions) -> str {
+    let _ = speechmatics_stt(move options) catch { ConfigError.Bad { message } => return message.clone() }
+    ""
+}
+
+test "Speechmatics needs a key" {
+    assert refusal(SpeechmaticsOptions {}) == "Missing Speechmatics API key"
+    assert refusal(SpeechmaticsOptions { api_key: "k" }) == ""
+}
+
+test "Python escapes the delete character in JSON" { assert python_list(["a\u{7f}é"]) == "[\"a\\u007f\\u00e9\"]" }
+
+test "a Speechmatics address without a scheme" {
+    let names = "sm-app=pipecat%2F$CLIENT_VERSION&sm-sdk=python-agent-stt-sdk-v0.3.0"
+    assert session_url("sm") == "sm/agent?$names"
+    assert session_url("") == "/agent?$names"
+    assert session_url("é?u=http://é/y") == "é/agent?u=http%3A%2F%2F%C3%A9%2Fy&$names"
+}
+
+test "text that cannot be quoted plainly" {
+    assert quote("a b/é&") == "a%20b%2F%C3%A9%26"
+    assert python_repr("it's") == "\"it's\""
+    assert python_repr("a\n'\"") == "'a\\n\\'\"'"
+    assert python_list(["é", "𝄞"]) == "[\"\\u00e9\", \"\\ud834\\udd1e\"]"
+    assert last_chars("héllo", 4) == "éllo"
+    assert char_count("héllo") == 5
+}
+
+test "a message for Speechmatics needs a session" {
+    let ask = parse("{\"message\":\"GetSpeakers\"}")
+    let p = speechmatics_running()?
+    let ctx = pipecat.Ctx.new()
+    p.stage.inner.send_message(ask, mut ctx)?
+    assert io_lines(ctx.take_io()) == ["text {\"message\":\"GetSpeakers\"}"]
+    message(mut p, 1, "{\"message\":\"SpeakersResult\",\"speakers\":[]}")
+    assert p.stage.inner.speakers_result.is_some()
+    p.deliver(1, .WsClosed { op: 1, code: 1000, reason: "" })
+    let refused = false
+    p.stage.inner.send_message(ask, mut ctx) catch { SpeechmaticsError.NotConnected => refused = true }
+    assert refused
+}

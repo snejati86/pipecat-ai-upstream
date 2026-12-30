@@ -1,0 +1,189 @@
+/// Connects a flow to a running pipeline.
+namespace pipecat.flows
+
+/// The functions of a flow for a `pipecat.llm.LLMService`, along with the application's others in `inner`.
+///
+/// The service only starts a flow's calls. The manager sees them come out of the pipeline, has the
+/// `FlowHandler` do the work, and sends the results in.
+pub struct FlowTools<T> { pub inner: T, priv names: Set<str> }
+
+pub fn FlowTools.new<T: pipecat.llm.ToolHandler>(move inner: T) -> FlowTools<T> { FlowTools<T> { inner: move inner, names: Set.new<str>() } }
+
+impl<T: pipecat.llm.ToolHandler> pipecat.llm.ToolHandler for FlowTools<T> {
+    fn call(mut h: FlowTools<T>, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> pipecat.llm.ToolOutcome {
+        if h.names.contains(call.function_name) { .Pending } else { h.inner.call(call, context) }
+    }
+    fn client_result(mut h: FlowTools<T>, call: pipecat.FunctionCall, result: std.json.Value) -> pipecat.llm.ToolOutcome { h.inner.client_result(call, result) }
+    fn cancelled(mut h: FlowTools<T>, call: pipecat.FunctionCall) { if !h.names.contains(call.function_name) { h.inner.cancelled(call) } }
+}
+
+/// Register a node's functions with the service that runs its model, and forget those it no longer has.
+/// Calls that are running go on.
+pub fn apply_tool_change<D: pipecat.llm.Dialect, T: pipecat.llm.ToolHandler>(mut llm: pipecat.llm.LLMService<D, FlowTools<T>>, change: ToolChange) fails { pipecat.llm.RegisterError } {
+    for name in change.remove { llm.unregister_function(name) }
+    for f in change.add {
+        llm.register_function(f.schema.name, f.options())?
+        // The name stays when the function goes: a call may still end.
+        let _ = llm.handler.names.insert(f.schema.name.clone())
+    }
+}
+
+/// How a runner reaches into the stages. `S` is the pipeline's type.
+pub struct FlowHooks<S> {
+    /// Register the change's functions with the LLM service, such as with `apply_tool_change`.
+    pub register: fn(mut S, move ToolChange) -> (),
+    /// The messages of the conversation's context, where the pipeline keeps it.
+    pub context: fn(S) -> Option<Vec<std.json.Value>>,
+}
+
+/// What a runner reports.
+pub enum RunnerEvent {
+    Worker { event: pipecat.flow_control.WorkerEvent },
+    Flow { event: FlowEvent },
+}
+
+/// A pipeline, the flow that directs it, and the application's handler.
+///
+/// Drive it as a `PipelineWorker`. Use the runner's own `advance`, `deliver` and `queue_frame`, so that
+/// the flow sees what happens as it happens.
+pub struct FlowRunner<S, O, H> {
+    pub worker: pipecat.flow_control.PipelineWorker<S, O>,
+    pub manager: FlowManager,
+    pub handler: H,
+    priv hooks: FlowHooks<S>,
+    priv events: Vec<RunnerEvent>,
+}
+
+pub fn FlowRunner.new<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(
+    move worker: pipecat.flow_control.PipelineWorker<S, O>, move manager: FlowManager, move handler: H, move hooks: FlowHooks<S>,
+) -> FlowRunner<S, O, H> {
+    let r = FlowRunner<S, O, H> { worker: move worker, manager: move manager, handler: move handler, hooks: move hooks, events: [] }
+    r.worker.add_reached_downstream_filter(downstream_classes())
+    r.worker.add_reached_upstream_filter(upstream_classes())
+    r
+}
+
+/// Start the flow. See `FlowManager.initialize`.
+pub fn FlowRunner.initialize<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>, move node: Option<NodeConfig>) -> bool fails { FlowError } {
+    r.prepare()
+    let result = try r.manager.initialize(mut r.handler, move node)
+    r.pump()
+    match result {
+        .Ok(is_set) => is_set,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Move the flow. See `FlowManager.set_node`.
+pub fn FlowRunner.set_node<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>, move node: NodeConfig) -> bool fails { FlowError } {
+    r.prepare()
+    let result = try r.manager.set_node(mut r.handler, move node)
+    r.pump()
+    match result {
+        .Ok(is_set) => is_set,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Start the pipeline.
+pub fn FlowRunner.run<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>) {
+    r.worker.run()
+    r.pump()
+}
+
+pub fn FlowRunner.queue_frame<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>, move frame: pipecat.Frame, dir: pipecat.Direction) {
+    r.worker.queue_frame(move frame, dir)
+    r.pump()
+}
+
+/// Hand an I/O event to the processor that asked for it.
+pub fn FlowRunner.deliver<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>, node: u64, move event: pipecat.IoEvent) {
+    r.worker.deliver(node, move event)
+    r.pump()
+}
+
+/// End a call that the handler left pending. See `FlowManager.finish_call`.
+pub fn FlowRunner.finish_call<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>, tool_call_id: str, move outcome: FlowOutcome) {
+    r.prepare()
+    r.manager.finish_call(mut r.handler, tool_call_id, move outcome)
+    r.pump()
+}
+
+/// End an action that the handler left pending. See `FlowManager.finish_action`.
+pub fn FlowRunner.finish_action<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>, id: u64, failure: Option<str>) {
+    r.prepare()
+    r.manager.finish_action(mut r.handler, id, failure)
+    r.pump()
+}
+
+/// Answer a `SummaryRequested` event. See `FlowManager.finish_summary`.
+pub fn FlowRunner.finish_summary<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>, id: u64, summary: Option<str>) {
+    r.prepare()
+    r.manager.finish_summary(mut r.handler, id, summary)
+    r.pump()
+}
+
+/// What happened, without the manager's own probes.
+pub fn FlowRunner.take_events<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>) -> Vec<RunnerEvent> { std.mem.take(mut r.events) }
+
+pub fn FlowRunner.take_io<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>) -> Vec<pipecat.IoRequest> { r.worker.take_io() }
+
+/// When time next matters to the pipeline or the flow.
+pub fn FlowRunner.deadline<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(r: FlowRunner<S, O, H>) -> Option<u64> {
+    match (r.worker.deadline(), r.manager.deadline()) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, b) => b,
+    }
+}
+
+/// Move time forward by `ns`, stopping wherever something is due.
+pub fn FlowRunner.advance<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>, ns: u64) {
+    let end = r.worker.now() + ns
+    loop {
+        let now = r.worker.now()
+        let next = std.num.max(now, std.num.min(end, r.deadline().unwrap_or(end)))
+        r.worker.advance(next - now)
+        r.prepare()
+        r.manager.on_timer(mut r.handler, next)
+        r.pump()
+        // What is due now may have set off more that is due now.
+        if next == end && r.deadline().unwrap_or(std.u64.MAX) > end { return }
+    }
+}
+
+/// Bring what the manager knows up to date.
+priv fn FlowRunner.prepare<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>) {
+    let context = r.hooks.context
+    r.manager.set_context(context(r.worker.stage()).clone())
+}
+
+/// Carry news between the pipeline and the flow until neither has more.
+priv fn FlowRunner.pump<S: pipecat.Stage, O: pipecat.flow_control.Observer, H: FlowHandler>(mut r: FlowRunner<S, O, H>) {
+    loop {
+        for e in move r.manager.take_events() { r.events.push(.Flow(move e)) }
+        if r.manager.take_tool_change() is .Some(change) {
+            let register = r.hooks.register
+            r.worker.apply_to_stage(register, change.clone())
+        }
+        let frames = r.manager.take_frames()
+        if !frames.is_empty() { r.worker.queue_frames(move frames, .Downstream) }
+        let events = r.worker.take_events()
+        if events.is_empty() { return }
+        for e in move events {
+            match e {
+                .ReachedDownstream { frame } if is_marker(frame) || frame.kind is .BotStoppedSpeaking(_) => {
+                    r.prepare()
+                    r.manager.on_downstream(mut r.handler, frame)
+                },
+                .ReachedUpstream { frame } => {
+                    r.prepare()
+                    r.manager.on_upstream(mut r.handler, frame)
+                },
+                _ => {},
+            }
+            if e is .ReachedDownstream { frame } && is_marker(frame) { continue }
+            r.events.push(.Worker(move e))
+        }
+    }
+}

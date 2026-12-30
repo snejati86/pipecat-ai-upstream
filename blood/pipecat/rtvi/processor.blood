@@ -21,7 +21,7 @@ pub enum RtviEvent {
 pub struct RtviConfig {
     pub name: str = "RTVIProcessor",
     /// Send `bot-ready` as soon as the client is ready, as upstream's `PipelineWorker` does. Otherwise call
-    /// `set_bot_ready`, or push `RtviFrame.BotReady`.
+    /// `set_bot_ready`, or push an `RTVIBotReadyFrame`.
     pub auto_bot_ready: bool = true,
     /// What the bot does, for `bot-ready`: media as the transport is set up. `metrics` follows `StartFrame` unless
     /// it is given here.
@@ -39,16 +39,8 @@ pub struct RtviConfig {
 /// What waits to be handled, in order.
 priv enum Incoming { Message { message: Message, user_id: Option<str> }, Disconnected { client_id: Option<str> } }
 
-/// Content that interrupts the bot, and goes in once the interruption has gone before it.
-priv enum Content {
-    Text { text: SendText, msg_id: str, user_id: Option<str> },
-    /// The frame for a file, and whether its response is to be spoken.
-    File { frame: pipecat.Frame, audio_response: bool },
-}
-
-/// Content to push once probe `id` is back, or at `until`. The probe goes through the pipeline, or only through this
-/// processor's own queue (`local`).
-priv struct Flushing { id: u64, until: u64, local: bool, content: Content }
+/// Text to push once probe `id` has been through the pipeline and is back, or at `until`.
+priv struct Flushing { id: u64, until: u64, text: SendText, msg_id: str, user_id: Option<str> }
 
 /// Handles the client's RTVI messages. It belongs at the very beginning of the pipeline, so that what it pushes
 /// reaches the input transport and everything after it. Ports `RTVIProcessor`.
@@ -142,7 +134,7 @@ pub fn RTVIProcessor.handle_message(mut p: RTVIProcessor, move message: Message,
 /// Upstream's observer reads the client's version from the processor. Here it is told, by a frame going the short
 /// way out of the pipeline.
 priv fn RTVIProcessor.tell_observer(p: RTVIProcessor, mut ctx: pipecat.Ctx) {
-    ctx.push(RtviFrame.frame(.ClientState { ready: p.client_ready, version: p.client_version }), .Upstream)
+    ctx.push(pipecat.Frame.new(.RTVIClientState(pipecat.RTVIClientStateFrame { ready: p.client_ready, major: p.client_version[0], minor: p.client_version[1], patch: p.client_version[2] })), .Upstream)
 }
 
 /// Handle what waits, unless a flush is in the way.
@@ -188,22 +180,22 @@ priv fn RTVIProcessor.handle(mut p: RTVIProcessor, m: Message, user_id: Option<s
         "disconnect-bot" => ctx.down(.EndWorker(pipecat.EndWorkerFrame {})),
         "client-message" => {
             let (type, data) = read_client_message(m.data)?
-            ctx.push(RtviFrame.frame(.ClientMessage { msg_id: msg_id.clone(), type: type.clone(), data: data.clone() }), .Downstream)
+            ctx.down(.RTVIClientMessage(pipecat.RTVIClientMessageFrame { msg_id: msg_id.clone(), type: type.clone(), data: data.clone() }))
             p.events.push(.ClientMessage { msg_id, type, data })
         },
         "ui-event" => {
             let (event, payload) = read_ui_event(if m.data.is_null() { nothing } else { m.data })?
-            ctx.push(RtviFrame.frame(.UIEvent { msg_id: msg_id.clone(), event: event.clone(), payload: payload.clone() }), .Downstream)
+            ctx.down(.RTVIUIEvent(pipecat.RTVIUIEventFrame { msg_id: msg_id.clone(), event: event.clone(), payload: payload.clone() }))
             p.events.push(.UIEvent { msg_id, event, payload })
         },
         "ui-snapshot" => {
             let tree = read_ui_snapshot(if m.data.is_null() { nothing } else { m.data })?
-            ctx.push(RtviFrame.frame(.UISnapshot { msg_id: msg_id.clone(), tree: tree.clone() }), .Downstream)
+            ctx.down(.RTVIUISnapshot(pipecat.RTVIUISnapshotFrame { msg_id: msg_id.clone(), tree: tree.clone() }))
             p.events.push(.UISnapshot { msg_id, tree })
         },
         "ui-cancel-job-group" => {
             let (job_id, reason) = read_ui_cancel(if m.data.is_null() { nothing } else { m.data })?
-            ctx.push(RtviFrame.frame(.UICancelJobGroup { msg_id: msg_id.clone(), job_id: job_id.clone(), reason: reason.clone() }), .Downstream)
+            ctx.down(.RTVIUICancelJobGroup(pipecat.RTVIUICancelJobGroupFrame { msg_id: msg_id.clone(), job_id: job_id.clone(), reason: reason.clone() }))
             p.events.push(.UICancelJobGroup { msg_id, job_id, reason })
         },
         "llm-function-call-result" => {
@@ -281,24 +273,19 @@ priv fn push_audio(audio: RawAudio, mut ctx: pipecat.Ctx) -> () fails { Refusal 
 /// Ports `_handle_send_text`, up to its wait for the flush.
 priv fn RTVIProcessor.on_send_text(mut p: RTVIProcessor, move text: SendText, msg_id: str, user_id: Option<str>, mut ctx: pipecat.Ctx) {
     if text.run_immediately {
-        p.interrupt_with(.Text { text: move text, msg_id: msg_id.clone(), user_id: user_id.clone() }, !p.config.flush, mut ctx)
-    } else {
-        p.add_text(text, msg_id, user_id, mut ctx)
+        p.interrupt_bot(mut ctx)
+        if p.config.flush { return p.flush_then(move text, msg_id, user_id, mut ctx) }
     }
+    p.add_text(text, msg_id, user_id, mut ctx)
 }
 
-/// Interrupt the bot, and push the content once that is through the pipeline. An interruption drops what waits in the
-/// next processor's queue, even what was pushed after it, so content pushed right behind it would be lost. A `local`
-/// probe is enough against that: it waits in this processor's queue, and nothing leaves a queue while an interruption
-/// is under way anywhere.
-priv fn RTVIProcessor.interrupt_with(mut p: RTVIProcessor, move content: Content, local: bool, mut ctx: pipecat.Ctx) {
-    p.interrupt_bot(mut ctx)
+/// Push the text once all that is in the pipeline is through it, so that what the bot had said is in the context first.
+priv fn RTVIProcessor.flush_then(mut p: RTVIProcessor, move text: SendText, msg_id: str, user_id: Option<str>, mut ctx: pipecat.Ctx) {
     p.last_flush_id += 1
     let id = p.last_flush_id
     let wait = (p.config.flush_timeout_secs * 1_000_000_000.0).to_u64()
-    p.flushing = .Some(Flushing { id, until: ctx.now().saturating_add(wait), local, content: move content })
-    let probe = pipecat.PipelineFlushFrame { origin: .Some(p.config.name.clone()), flush_id: id, returning: local }
-    if local { ctx.queue_frame(pipecat.Frame.new(.PipelineFlush(move probe)), .Downstream) } else { ctx.down(.PipelineFlush(move probe)) }
+    p.flushing = .Some(Flushing { id, until: ctx.now().saturating_add(wait), text: move text, msg_id: msg_id.clone(), user_id: user_id.clone() })
+    ctx.down(.PipelineFlush(pipecat.PipelineFlushFrame { origin: .Some(p.config.name.clone()), flush_id: id }))
 }
 
 /// The rest of `_handle_send_text`.
@@ -306,7 +293,7 @@ priv fn RTVIProcessor.add_text(p: RTVIProcessor, text: SendText, msg_id: str, us
     let message = pipecat.context.text_message("user", text.content)
     let toggled = p.toggle_tts(text.audio_response, mut ctx)
     ctx.down(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [move message], run_llm: .Some(text.run_immediately) }))
-    ctx.push(RtviFrame.frame(.SendText { msg_id: msg_id.clone(), text: text.content.clone(), user_id: user_id.clone(), wall_ms: ctx.wall_time_ms() }), .Downstream)
+    ctx.down(.RTVISendText(pipecat.RTVISendTextFrame { msg_id: msg_id.clone(), text: text.content.clone(), user_id: user_id.clone(), wall_ms: ctx.wall_time_ms() }))
     if toggled { p.restore_tts(mut ctx) }
 }
 
@@ -347,8 +334,8 @@ priv fn RTVIProcessor.on_send_file(mut p: RTVIProcessor, f: SendFile, mut ctx: p
         file: move file, type, filename: f.name.clone(), format: f.format.clone(), text: f.content.clone(),
         append_to_context: .Some(true), custom_options: f.custom_options.clone(), run_llm,
     }))
-    if f.run_immediately { p.interrupt_with(.File { frame: move frame, audio_response: f.audio_response }, true, mut ctx) }
-    else { p.add_file(move frame, f.audio_response, mut ctx) }
+    if f.run_immediately { p.interrupt_bot(mut ctx) }
+    p.add_file(move frame, f.audio_response, mut ctx)
 }
 
 priv fn RTVIProcessor.add_file(p: RTVIProcessor, move frame: pipecat.Frame, audio_response: bool, mut ctx: pipecat.Ctx) {
@@ -357,13 +344,10 @@ priv fn RTVIProcessor.add_file(p: RTVIProcessor, move frame: pipecat.Frame, audi
     if toggled { p.restore_tts(mut ctx) }
 }
 
-/// The probe is back, or has taken too long: go on with the content it was for, and what came after.
+/// The probe is back, or has taken too long: go on with the text it was for, and what came after.
 priv fn RTVIProcessor.flushed(mut p: RTVIProcessor, mut ctx: pipecat.Ctx) {
     let .Some(f) = p.flushing.take() else { return }
-    match move f.content {
-        .Text { text, msg_id, user_id } => p.add_text(text, msg_id, user_id, mut ctx),
-        .File { frame, audio_response } => p.add_file(move frame, audio_response, mut ctx),
-    }
+    p.add_text(f.text, f.msg_id, f.user_id, mut ctx)
     p.work(mut ctx)
 }
 
@@ -377,14 +361,6 @@ priv fn RTVIProcessor.stop(mut p: RTVIProcessor) {
 impl pipecat.Processor for RTVIProcessor {
     fn name(p: RTVIProcessor) -> str { p.config.name.clone() }
     fn process(mut p: RTVIProcessor, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
-        if rtvi_class(frame) is .Some(class) {
-            if class == "RTVIBotReadyFrame" {
-                if rtvi_frame(frame) is .Some(f) && f is .BotReady(about) { p.set_bot_ready(about, mut ctx) }
-                return
-            }
-            ctx.push(move frame, dir)
-            return
-        }
         let returned = false
         match frame.kind {
             .Start(f) => {
@@ -395,6 +371,10 @@ impl pipecat.Processor for RTVIProcessor {
             .Cancel(_) | .End(_) => p.stop(),
             .Error(f) => p.send(.Error { error: f.error.clone(), fatal: f.fatal }, mut ctx),
             .FatalError(f) => p.send(.Error { error: f.error.clone(), fatal: f.fatal }, mut ctx),
+            .RTVIBotReady(f) => {
+                p.set_bot_ready(f.about, mut ctx)
+                return
+            },
             .InputTransportMessage(f) => {
                 p.transport_message(frame, f.message, mut ctx)
                 return
@@ -409,8 +389,7 @@ impl pipecat.Processor for RTVIProcessor {
                 && p.flushing is .Some(own) && own.id == f.flush_id,
             _ => {}
         }
-        let local = returned && p.flushing is .Some(own) && own.local
-        if !local { ctx.push(move frame, dir) }
+        ctx.push(move frame, dir)
         if returned { p.flushed(mut ctx) }
     }
     fn on_io(mut p: RTVIProcessor, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}

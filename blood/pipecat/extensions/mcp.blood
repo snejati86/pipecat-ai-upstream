@@ -1,0 +1,811 @@
+/// A client for a Model Context Protocol server's tools. Ports `services/mcp_service.py`, with the streamable HTTP, SSE
+/// and stdio transports of the MCP SDK under it.
+namespace pipecat.extensions
+
+/// A server to run, which reads messages from its input and writes them to its output, one a line. It inherits only a few
+/// harmless environment variables: what else it needs belongs in `env`. Ports `StdioServerParameters`.
+pub struct MCPProgram { pub command: str, pub args: Vec<str> = [], pub env: Vec<pipecat.Header> = [], pub cwd: Option<str> = .None }
+
+pub enum MCPTransport {
+    /// Every message is a request of its own, answered with JSON or a stream of events.
+    StreamableHttp,
+    /// The older transport: one stream carries what the server says, and names where to send the rest.
+    Sse,
+    /// A child process. `url` and `headers` are not used.
+    Stdio { program: MCPProgram },
+}
+
+/// Where a server is. Ports `StreamableHttpParameters` and `SseServerParameters`; see `MCPServer.stdio` for a child process.
+pub struct MCPServer {
+    pub url: str = "",
+    pub headers: Vec<pipecat.Header> = [],
+    pub transport: MCPTransport = .StreamableHttp,
+    /// Seconds of silence after which the connection counts as lost.
+    pub sse_read_timeout_secs: f64 = 300.0,
+    /// Tell a streamable HTTP server when the session is over.
+    pub terminate_on_close: bool = true,
+}
+
+pub fn MCPServer.stdio(move program: MCPProgram) -> MCPServer { MCPServer { transport: .Stdio(move program) } }
+
+/// What to call the server in messages.
+pub fn MCPServer.label(s: MCPServer) -> str { if s.transport is .Stdio { program } { program.command.clone() } else { s.url.clone() } }
+
+/// What a filter makes of a tool's text: nothing else, something else for the model to read, or a failure.
+pub enum MCPOutput { AsIs, Value { value: std.json.Value }, Failed }
+
+/// Reworks what tools return before the model reads it. Ports `tools_output_filters`.
+pub trait MCPOutputFilter {
+    /// `text` is the text of a call that went well, and may be empty.
+    fn filter(mut f: Self, tool: str, text: str) -> MCPOutput { .AsIs }
+}
+
+/// The model reads what tools return.
+@derive(Copy) pub struct NoOutputFilter {}
+
+impl MCPOutputFilter for NoOutputFilter {}
+
+/// Arguments given with every call of a tool, over the model's own. The model does not see them.
+pub struct MCPFixedArguments { pub tool: str, pub arguments: std.json.Value }
+
+/// What came of `open` or `call`.
+@derive(Eq) pub enum MCPEvent {
+    /// The server's tools have been listed: see `MCPClient.tools`.
+    Listed,
+    /// The connection or the list failed. A later `open` or call tries again.
+    Unavailable { message: str },
+    /// A call ended with the text parts of its result.
+    Returned { id: str, tool: str, text: str },
+    /// A call failed. `message` is for the model.
+    CallFailed { id: str, tool: str, message: str },
+}
+
+/// The client was not opened, or has been closed.
+@derive(Copy, Eq, Show) pub struct MCPNotConnected {}
+
+pub fn MCPNotConnected.message(e: MCPNotConnected) -> str { "MCPClient is not connected. Open it before calling its tools." }
+
+const STOCK_ERROR: str = "Sorry, could not call the MCP tool"
+const MAX_ERROR_DETAIL: u64 = 200
+const MAX_INLINED_SCHEMA_NODES: u64 = 100_000
+/// Definitions within definitions. Upstream's limit is Python's recursion limit, which this many reach.
+const MAX_INLINED_DEPTH: u64 = 490
+const CONNECTION_CLOSED: str = "Connection closed"
+const CONNECTION_CLOSED_CODE: i32 = -32000
+/// Milliseconds before a stream that broke off is resumed, unless the server says otherwise.
+const DEFAULT_RECONNECTION_DELAY_MS: u64 = 1000
+const MAX_RECONNECTION_ATTEMPTS: u64 = 2
+/// Longest line of a child process, as for an event of a stream.
+const MAX_LINE: u64 = 16_777_216
+
+/// One HTTP request, and the call it carries. Or a child process.
+priv struct MCPStream {
+    /// 0 while waiting to resume.
+    op: u64,
+    call: Option<mcp.client.CallId> = .None,
+    /// It carries what an SSE server or a child process says, for as long as the session lasts.
+    listens: bool = false,
+    status: u64 = 0,
+    content_type: str = "",
+    parser: pipecat.llm.SseParser = pipecat.llm.SseParser.new(),
+    body: Vec<u8> = [],
+    silent_at: u64 = 0,
+    last_event_id: Option<str> = .None,
+    retry_ms: Option<u64> = .None,
+    resume_at: Option<u64> = .None,
+    attempts: u64 = 0,
+    resumed: bool = false,
+}
+
+priv struct MCPSession {
+    core: mcp.client.Client,
+    streams: Vec<MCPStream> = [],
+    session_id: Option<str> = .None,
+    /// Where an SSE server takes messages.
+    endpoint: Option<str> = .None,
+    initializing: Option<mcp.client.CallId> = .None,
+    listing: Option<mcp.client.CallId> = .None,
+    ready: bool = false,
+}
+
+priv struct MCPCall { id: str, name: str, arguments: std.json.Value, sent: Option<mcp.client.CallId> = .None }
+
+/// Holds a connection to a server, from `open` to `close`, and runs its tools. It needs an owner that forwards I/O events
+/// and timers: `MCPTools` for an LLM service. A call that finds the connection gone fails, and the next one connects again.
+pub struct MCPClient {
+    pub server: MCPServer,
+    /// The tools to offer. All when empty.
+    pub tools_filter: Vec<str> = [],
+    pub tools_arguments: Vec<MCPFixedArguments> = [],
+    priv session: Option<MCPSession> = .None,
+    priv open: bool = false,
+    priv wants_list: bool = false,
+    priv calls: Vec<MCPCall> = [],
+    priv schemas: Vec<pipecat.ToolSchema> = [],
+    priv events: Vec<MCPEvent> = [],
+    /// Calls to cancel when timers next run.
+    priv forgotten: Vec<str> = [],
+}
+
+pub fn MCPClient.new(move server: MCPServer) -> MCPClient { MCPClient { server: move server } }
+
+/// The tools last listed, without the fixed arguments.
+pub fn MCPClient.tools(c: MCPClient) -> view Vec<pipecat.ToolSchema> { c.schemas }
+
+pub fn MCPClient.is_connected(c: MCPClient) -> bool { c.session is .Some(s) && s.ready }
+
+/// What happened since the last call.
+pub fn MCPClient.take_events(mut c: MCPClient) -> Vec<MCPEvent> { std.mem.take(mut c.events) }
+
+/// Connect if need be, and list the server's tools. Ports `tools`.
+pub fn MCPClient.open(mut c: MCPClient, mut ctx: pipecat.Ctx) {
+    c.open = true
+    c.wants_list = true
+    c.advance(mut ctx)
+}
+
+/// End the session. Calls under way fail, and later ones are refused until `open`.
+pub fn MCPClient.close(mut c: MCPClient, mut ctx: pipecat.Ctx) {
+    c.open = false
+    c.wants_list = false
+    c.drop_session(CONNECTION_CLOSED, mut ctx)
+}
+
+/// Run a tool. A `Returned` or `CallFailed` event tells what came of it.
+pub fn MCPClient.call(mut c: MCPClient, id: str, name: str, arguments: std.json.Value, mut ctx: pipecat.Ctx) fails { MCPNotConnected } {
+    if !c.open { fail MCPNotConnected {} }
+    let all = if arguments.is_object() { arguments.clone() } else { pipecat.context.object_value([]) }
+    for fixed in c.tools_arguments { if fixed.tool == name { all = merged(all, fixed.arguments) } }
+    c.calls.push(MCPCall { id: id.clone(), name: name.clone(), arguments: move all })
+    c.advance(mut ctx)
+}
+
+/// Give up on a call. No result comes.
+pub fn MCPClient.cancel(mut c: MCPClient, id: str, mut ctx: pipecat.Ctx) {
+    let .Some(at) = c.calls.find_index({ x => x.id == id }) else { return }
+    let sent = c.calls[at].sent
+    c.calls.retain { x => x.id != id }
+    let .Some(s) = c.session.take() else { return }
+    if sent is .Some(call) && s.core.cancel(call, .None) {
+        for stream in s.streams { if stream.call == .Some(call) && stream.op != 0 { ctx.start_io(.Close(stream.op)) } }
+        s.streams.retain { stream => stream.call != .Some(call) }
+        s.send(c.server, mut ctx)
+    }
+    c.session = .Some(move s)
+}
+
+/// `cancel` from where there is no `Ctx`. It happens when timers next run, which is at once.
+pub fn MCPClient.forget(mut c: MCPClient, id: str) { c.forgotten.push(id.clone()) }
+
+/// `{**a, **b}`
+priv fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let out = a.clone()
+    if b is .Object { keys, values } { for i in 0..keys.len() { out = pipecat.context.with_field(out, keys[i], values[i]) } }
+    out
+}
+
+/// Send what can be sent now, connecting first if there is something to send.
+priv fn MCPClient.advance(mut c: MCPClient, mut ctx: pipecat.Ctx) {
+    if c.session.is_none() {
+        if !c.open || (!c.wants_list && c.calls.is_empty()) { return }
+        let config = mcp.client.Client.Config.new("pipecat", "0.1.0")
+        config.mode = .Legacy
+        // Upstream has no limit.
+        config.max_in_flight = std.u64.MAX
+        let core = mcp.client.Client.new(move config) catch { e => return c.fail_connection(e.message, mut ctx) }
+        let s = MCPSession { core: move core }
+        if c.server.transport is .Sse {
+            let headers = c.server.headers.clone()
+            headers.push(pipecat.Header { name: "Accept", value: "text/event-stream" })
+            headers.push(pipecat.Header { name: "Cache-Control", value: "no-store" })
+            let op = ctx.next_id()
+            ctx.start_io(.Http { op, request: pipecat.HttpRequest { method: "GET", url: c.server.url.clone(), headers } })
+            s.streams.push(MCPStream { op, listens: true, silent_at: seconds_after(ctx.now(), c.server.sse_read_timeout_secs) })
+        } else {
+            if c.server.transport is .Stdio { program } {
+                let op = ctx.next_id()
+                ctx.start_io(.Spawn { op, program: program.command.clone(), args: program.args.clone(), env: program.env.clone(), cwd: program.cwd.clone() })
+                s.streams.push(MCPStream { op, listens: true, silent_at: std.u64.MAX })
+            }
+            let started = s.core.start() catch { e => return c.fail_connection(e.message, mut ctx) }
+            s.initializing = started
+            s.send(c.server, mut ctx)
+        }
+        c.session = .Some(move s)
+        return
+    }
+    let .Some(s) = c.session.take() else { return }
+    if s.ready {
+        if c.wants_list && s.listing.is_none() {
+            c.wants_list = false
+            let listing: Option<mcp.client.CallId> = try s.core.list_tools_page()
+            s.listing = listing
+        }
+        let refused: Vec<(str, str, str)> = []
+        for i in 0..c.calls.len() {
+            if c.calls[i].sent.is_some() { continue }
+            let arguments = mcp.JsonObject.from_value(c.calls[i].arguments) catch {
+                e => {
+                    refused.push((c.calls[i].id.clone(), c.calls[i].name.clone(), e.message.clone()))
+                    continue
+                },
+            }
+            let sent = s.core.call_tool(c.calls[i].name, .Some(arguments)) catch {
+                e => {
+                    refused.push((c.calls[i].id.clone(), c.calls[i].name.clone(), e.message.clone()))
+                    continue
+                },
+            }
+            c.calls[i].sent = .Some(sent)
+        }
+        for (id, name, message) in refused {
+            c.calls.retain { x => x.id != id }
+            c.events.push(.CallFailed { id: id.clone(), tool: name.clone(), message: call_error(name, message) })
+        }
+        s.send(c.server, mut ctx)
+    }
+    c.session = .Some(move s)
+}
+
+/// The headers every streamable HTTP request has. Ports `_prepare_headers`.
+priv fn MCPSession.headers(s: MCPSession, server: MCPServer, version: Option<str>) -> Vec<pipecat.Header> {
+    let out = server.headers.clone()
+    out.push(pipecat.Header { name: "Accept", value: "application/json, text/event-stream" })
+    out.push(pipecat.Header { name: "Content-Type", value: "application/json" })
+    if s.session_id is .Some(id) { out.push(pipecat.Header { name: "mcp-session-id", value: id.clone() }) }
+    if version is .Some(v) { out.push(pipecat.Header { name: "mcp-protocol-version", value: v.clone() }) }
+    out
+}
+
+/// Post what the protocol has to say.
+priv fn MCPSession.send(mut s: MCPSession, server: MCPServer, mut ctx: pipecat.Ctx) {
+    for out in move s.core.take_outbound() {
+        if server.transport is .Stdio { .. } {
+            let line = out.bytes
+            line.push('\n')
+            ctx.start_io(.WriteInput { op: s.streams[0].op, data: move line })
+            continue
+        }
+        let request = pipecat.HttpRequest { url: server.url.clone(), headers: [], body: out.bytes }
+        if s.endpoint is .Some(url) {
+            request.url = url.clone()
+            request.headers = server.headers.clone()
+            request.headers.push(pipecat.Header { name: "Content-Type", value: "application/json" })
+        } else {
+            // The version is what the handshake settles, so the handshake does not name one.
+            let handshake = out.context.method == .Some("initialize")
+            request.headers = s.headers(server, if handshake { .None } else { out.context.protocol_version })
+        }
+        let op = ctx.next_id()
+        ctx.start_io(.Http { op, request: move request })
+        // Only a request is answered. The others need no attention once sent.
+        let call: Option<mcp.client.CallId> = if out.context.method == .Some("notifications/cancelled") { .None } else { out.context.call }
+        s.streams.push(MCPStream { op, call, silent_at: seconds_after(ctx.now(), server.sse_read_timeout_secs) })
+    }
+}
+
+priv fn MCPSession.take_stream(mut s: MCPSession, op: u64) -> Option<MCPStream> {
+    let at = s.streams.find_index({ x => x.op == op })?
+    let x: Option<MCPStream> = try s.streams.remove(at)
+    x
+}
+
+/// End the session: every call under way fails with `message`. A later call or `open` connects again.
+priv fn MCPClient.drop_session(mut c: MCPClient, message: str, mut ctx: pipecat.Ctx) {
+    if c.session.take() is .Some(s) {
+        for stream in s.streams { if stream.op != 0 { ctx.start_io(.Close(stream.op)) } }
+        if c.server.terminate_on_close && c.server.transport is .StreamableHttp && s.session_id.is_some() {
+            let headers = s.headers(c.server, s.core.protocol_version())
+            ctx.start_io(.Http { op: ctx.next_id(), request: pipecat.HttpRequest { method: "DELETE", url: c.server.url.clone(), headers } })
+        }
+        if s.listing.is_some() { c.events.push(.Unavailable(message.clone())) }
+    }
+    for call in move std.mem.take(mut c.calls) { c.events.push(.CallFailed { id: call.id, message: call_error(call.name, message), tool: call.name }) }
+}
+
+/// The session never came to be.
+priv fn MCPClient.fail_connection(mut c: MCPClient, message: str, mut ctx: pipecat.Ctx) {
+    if c.wants_list { c.events.push(.Unavailable(message.clone())) }
+    c.wants_list = false
+    c.drop_session(message, mut ctx)
+}
+
+/// The transport is gone, for the reason `cause`.
+priv fn MCPClient.lose(mut c: MCPClient, cause: str, mut ctx: pipecat.Ctx) {
+    if c.is_connected() { c.drop_session(CONNECTION_CLOSED, mut ctx) } else { c.fail_connection(cause, mut ctx) }
+}
+
+/// A call's stream is over without an answer. The session goes with it, as upstream takes this for a lost connection.
+priv fn MCPClient.lose_call(mut c: MCPClient, call: Option<mcp.client.CallId>, message: str, mut ctx: pipecat.Ctx) {
+    if c.is_connected() { c.settle(call, .None, message) }
+    c.lose(message, mut ctx)
+}
+
+/// Report what came of a call: its text, or the reason it failed.
+priv fn MCPClient.settle(mut c: MCPClient, call: Option<mcp.client.CallId>, move text: Option<str>, reason: str) {
+    let .Some(at) = c.calls.find_index({ x => call.is_some() && x.sent == call }) else { return }
+    let id = c.calls[at].id.clone()
+    let tool = c.calls[at].name.clone()
+    c.calls.retain { x => x.sent != call }
+    if move text is .Some(t) { return c.events.push(.Returned { id: move id, tool: move tool, text: move t }) }
+    let message = call_error(tool, reason)
+    c.events.push(.CallFailed { id: move id, tool: move tool, message: move message })
+}
+
+/// The line the model reads when a call failed. Ports `_error_detail`.
+priv fn call_error(name: str, detail: str) -> str {
+    let short = if pipecat.context.char_len(detail) > MAX_ERROR_DETAIL { "${first_chars(detail, MAX_ERROR_DETAIL)}..." } else { detail.clone() }
+    "Error calling MCP tool $name: $short"
+}
+
+priv fn first_chars(text: str, n: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count == n { break }
+        out.push_char(ch)
+        count += 1
+    }
+    out
+}
+
+/// Follow the connection. True if the event was the client's.
+pub fn MCPClient.on_io(mut c: MCPClient, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> bool {
+    let op = event.op()
+    let .Some(s) = c.session.take() else { return false }
+    let .Some(at) = s.streams.find_index({ x => x.op == op }) else {
+        c.session = .Some(move s)
+        return false
+    }
+    s.streams[at].silent_at = seconds_after(ctx.now(), c.server.sse_read_timeout_secs)
+    let call = s.streams[at].call
+    let texts: Vec<str> = []
+    let fault: Option<str> = .None
+    match event {
+        .HttpHead { status, headers, .. } => {
+            s.streams[at].status = status
+            for h in headers {
+                let name = std.text.ascii_lower_str(h.name)
+                if name == "content-type" { s.streams[at].content_type = std.text.ascii_lower_str(h.value) }
+                if name == "mcp-session-id" && call.is_some() && call == s.initializing && status < 300 && !h.value.is_empty() { s.session_id = .Some(h.value.clone()) }
+            }
+        },
+        .HttpChunk { data, .. } => {
+            if !s.streams[at].is_events() {
+                s.streams[at].body.append_cloned(data)
+            } else {
+                for e in move s.streams[at].parser.feed(data) {
+                    if e.id is .Some(id) && !id.is_empty() { s.streams[at].last_event_id = .Some(id.clone()) }
+                    if e.retry is .Some(ms) { s.streams[at].retry_ms = .Some(ms) }
+                    let name = e.event ?? "message"
+                    if name == "message" && !e.data.is_empty() { texts.push(e.data) } else if name == "endpoint" && s.streams[at].listens && s.endpoint.is_none() {
+                        let url = joined_url(c.server.url, e.data)
+                        if url_origin(url) != url_origin(c.server.url) {
+                            fault = .Some("Endpoint origin does not match connection origin: $url")
+                        } else {
+                            s.endpoint = .Some(url)
+                            let started: Option<Option<mcp.client.CallId>> = try s.core.start()
+                            s.initializing = started ?? .None
+                            s.send(c.server, mut ctx)
+                        }
+                    }
+                }
+            }
+        },
+        .Output { data, .. } => {
+            let from: u64 = 0
+            for i in 0..data.len() {
+                if data[i] != '\n' { continue }
+                s.streams[at].body.append_copy(data[from..i].to_vec())
+                texts.push(std.text.from_utf8_lossy(s.streams[at].body))
+                s.streams[at].body = []
+                from = i + 1
+            }
+            s.streams[at].body.append_copy(data[from..data.len()].to_vec())
+            if s.streams[at].body.len() > MAX_LINE { fault = .Some("The server wrote a line of more than $MAX_LINE bytes") }
+        },
+        _ => {},
+    }
+    c.session = .Some(move s)
+    if fault is .Some(message) {
+        c.lose(message, mut ctx)
+        return true
+    }
+    for text in texts { c.receive(text, call, true, mut ctx) }
+    if event is .HttpDone { .. } { c.on_end(op, mut ctx) }
+    if event is .Exited { .. } { c.lose(CONNECTION_CLOSED, mut ctx) }
+    if event is .Failed { message, .. } { c.on_failure(op, message, mut ctx) }
+    c.advance(mut ctx)
+    true
+}
+
+priv fn MCPStream.is_events(x: MCPStream) -> bool { x.status < 300 && x.content_type.starts_with("text/event-stream") }
+
+/// Take in one message. Those on the stream of a call answer that call, whatever id they carry.
+priv fn MCPClient.receive(mut c: MCPClient, text: str, call: Option<mcp.client.CallId>, streamed: bool, mut ctx: pipecat.Ctx) {
+    let .Some(s) = c.session.take() else { return }
+    let message = text.clone()
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            c.session = .Some(move s)
+            if call is .Some(id) { c.fail_call(id, unreadable(streamed), mut ctx) }
+            return
+        },
+    }
+    let answers = v.get_view("method").is_none()
+    if answers && call is .Some(id) {
+        let own = std.json.Value.from_i64(id.wire_id())
+        if !pipecat.context.values_equal(v.get("id") ?? .Null, own) { message = pipecat.context.with_field(v, "id", own).encode() }
+    }
+    let event = s.core.feed(std.bytes.of_str(message))
+    let settled = event is .Some(e) && (e is .Response { .. } || e is .Failed { .. } || e is .Ready { .. })
+    if answers && call.is_some() {
+        // The rest of the stream does not matter.
+        for x in s.streams { if x.call == call && x.op != 0 && streamed { ctx.start_io(.Close(x.op)) } }
+        s.streams.retain { x => x.call != call }
+    }
+    s.send(c.server, mut ctx)
+    c.session = .Some(move s)
+    if move event is .Some(e) { c.on_event(move e, mut ctx) }
+    // Nothing else will answer the call.
+    if call is .Some(id) && !settled && (answers || !streamed) { c.fail_call(id, unreadable(streamed), mut ctx) }
+}
+
+priv fn unreadable(streamed: bool) -> str { if streamed { "Failed to parse SSE message" } else { "Failed to parse JSON response" } }
+
+/// Fail one call, or the connection if it was the handshake.
+priv fn MCPClient.fail_call(mut c: MCPClient, call: mcp.client.CallId, message: str, mut ctx: pipecat.Ctx) {
+    let .Some(s) = c.session.take() else { return }
+    for x in s.streams { if x.call == .Some(call) && x.op != 0 { ctx.start_io(.Close(x.op)) } }
+    s.streams.retain { x => x.call != .Some(call) }
+    let event = s.core.fail_call(call, mcp.client.Error { kind: .InvalidMessage, execution: .MayHaveRun, message: message.clone() })
+    c.session = .Some(move s)
+    if move event is .Some(e) { c.on_event(move e, mut ctx) }
+}
+
+priv fn MCPClient.on_event(mut c: MCPClient, move event: mcp.client.Event, mut ctx: pipecat.Ctx) {
+    match move event {
+        .Ready { .. } => {
+            if c.session.take() is .Some(s) {
+                s.ready = true
+                s.initializing = .None
+                c.session = .Some(move s)
+            }
+        },
+        .Failed { call, error } => {
+            let .Some(s) = c.session.take() else { return }
+            let handshake = s.initializing == .Some(call)
+            let list = s.listing == .Some(call)
+            if list { s.listing = .None }
+            c.session = .Some(move s)
+            if handshake { return c.fail_connection(error.message, mut ctx) }
+            if list { return c.events.push(.Unavailable(error.message)) }
+            c.settle(.Some(call), .None, error.message)
+            // Upstream knows a lost connection by this code, and servers use it for errors of their own.
+            if error.kind is .Protocol { code, .. } && code == CONNECTION_CLOSED_CODE { c.lose(error.message, mut ctx) }
+        },
+        .Response { call, response } => match move response {
+            .Tools { page } => {
+                if c.session.take() is .Some(s) {
+                    s.listing = .None
+                    c.session = .Some(move s)
+                }
+                c.schemas = []
+                for t in page.tools {
+                    if !c.tools_filter.is_empty() && !c.tools_filter.contains(t.name) { continue }
+                    let input = std.json.Value.parse(t.input_schema.as_str()) catch { std.json.Bad { .. } => continue }
+                    // A tool that cannot be described is left out.
+                    let schema: Option<pipecat.ToolSchema> = try tool_schema(t.name, t.description ?? "", input, c.fixed_names(t.name))
+                    if move schema is .Some(x) { c.schemas.push(move x) }
+                }
+                c.events.push(.Listed)
+            },
+            .CallTool { outcome } => {
+                let text = ""
+                if outcome is .Complete { result } { for part in result.content { if part is .Text { text: words } { text.push(words) } } }
+                c.settle(.Some(call), .Some(text), "")
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+}
+
+priv fn MCPClient.fixed_names(c: MCPClient, tool: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in c.tools_arguments { if f.tool == tool && f.arguments is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } } }
+    out
+}
+
+/// What the model reads of a call that went well. A filter owns it, whatever it makes of it. Ports `_tool_output`.
+pub fn mcp_tool_output<F: MCPOutputFilter>(mut filter: F, tool: str, text: str) -> std.json.Value {
+    match filter.filter(tool, text) {
+        .AsIs => .Str(if text.is_empty() { STOCK_ERROR.clone() } else { text.clone() }),
+        .Value { value } => value.clone(),
+        .Failed => .Str(STOCK_ERROR),
+    }
+}
+
+/// A response is complete. Ports the rest of `_handle_post_request`.
+priv fn MCPClient.on_end(mut c: MCPClient, op: u64, mut ctx: pipecat.Ctx) {
+    let .Some(s) = c.session.take() else { return }
+    let .Some(x) = s.take_stream(op) else {
+        c.session = .Some(move s)
+        return
+    }
+    let has_session = s.session_id.is_some()
+    let sse = s.endpoint.is_some()
+    let status = x.status
+    if !x.listens && !sse && x.call.is_some() && x.is_events() && x.last_event_id.is_some() {
+        // The stream broke off, but can be taken up where it did.
+        x.op = 0
+        x.attempts = 0
+        x.resume_at = .Some(millis_after(ctx.now(), x.retry_ms ?? DEFAULT_RECONNECTION_DELAY_MS))
+        s.streams.push(move x)
+        c.session = .Some(move s)
+        return
+    }
+    c.session = .Some(move s)
+    if x.listens { return c.lose(if status >= 300 { "The server answered with status $status" } else { CONNECTION_CLOSED }, mut ctx) }
+    let .Some(call) = x.call else { return }
+    if sse {
+        // The answer comes on the other stream.
+        if status >= 300 { c.lose_call(.Some(call), "The server answered with status $status", mut ctx) }
+        return
+    }
+    if x.resumed && !x.is_events() { return c.resume_again(move x, mut ctx) }
+    if status == 202 { return c.fail_call(call, "server answered a request with 202 Accepted", mut ctx) }
+    let json = x.content_type.starts_with("application/json")
+    let body = std.text.from_utf8_lossy(x.body)
+    if status >= 400 {
+        let v: std.json.Value = std.json.Value.parse(body) catch { std.json.Bad { .. } => .Null }
+        if json && v.get_view("error") is .Some(e) && e.is_object() { return c.receive(body, .Some(call), false, mut ctx) }
+        let message = if status != 404 { "Server returned an error response" } else if has_session { "Session terminated" } else { "Not Found" }
+        return c.fail_call(call, message, mut ctx)
+    }
+    if status >= 300 { return c.fail_call(call, "Redirect not followed; use the URL it leads to as the endpoint if it is the intended server", mut ctx) }
+    if x.is_events() { return c.lose_call(.Some(call), "SSE stream ended without a response", mut ctx) }
+    if json { return c.receive(body, .Some(call), false, mut ctx) }
+    c.fail_call(call, "Unexpected content type: ${x.content_type}", mut ctx)
+}
+
+/// A request came to nothing.
+priv fn MCPClient.on_failure(mut c: MCPClient, op: u64, message: str, mut ctx: pipecat.Ctx) {
+    let .Some(s) = c.session.take() else { return }
+    let .Some(x) = s.take_stream(op) else {
+        c.session = .Some(move s)
+        return
+    }
+    c.session = .Some(move s)
+    if x.call.is_some() && !x.listens && (x.resumed || x.last_event_id.is_some()) { return c.resume_again(move x, mut ctx) }
+    if x.is_events() && x.call.is_some() { return c.lose_call(x.call, "SSE stream ended without a response", mut ctx) }
+    c.lose(message, mut ctx)
+}
+
+/// `ms` can be anything, as a server says it.
+priv fn millis_after(now: u64, ms: u64) -> u64 {
+    if ms > (std.u64.MAX - now) / 1_000_000 { std.u64.MAX } else { now + ms * 1_000_000 }
+}
+
+/// Wait to take up a stream, unless that failed too often. Ports `_handle_reconnection`.
+priv fn MCPClient.resume_again(mut c: MCPClient, move x: MCPStream, mut ctx: pipecat.Ctx) {
+    if x.resumed { x.attempts += 1 }
+    if x.attempts >= MAX_RECONNECTION_ATTEMPTS { return c.lose_call(x.call, "SSE stream ended and reconnection attempts were exhausted", mut ctx) }
+    x.op = 0
+    x.resume_at = .Some(millis_after(ctx.now(), x.retry_ms ?? DEFAULT_RECONNECTION_DELAY_MS))
+    let .Some(s) = c.session.take() else { return }
+    s.streams.push(move x)
+    c.session = .Some(move s)
+}
+
+pub fn MCPClient.on_timer(mut c: MCPClient, mut ctx: pipecat.Ctx) {
+    for id in move std.mem.take(mut c.forgotten) { c.cancel(id, mut ctx) }
+    let .Some(s) = c.session.take() else { return }
+    let now = ctx.now()
+    let silent = false
+    for i in 0..s.streams.len() {
+        if s.streams[i].op != 0 && s.streams[i].silent_at <= now { silent = true }
+        if !(s.streams[i].resume_at is .Some(at) && at <= now) { continue }
+        let headers = s.headers(c.server, s.core.protocol_version())
+        headers.push(pipecat.Header { name: "last-event-id", value: s.streams[i].last_event_id.clone() ?? "" })
+        let op = ctx.next_id()
+        ctx.start_io(.Http { op, request: pipecat.HttpRequest { method: "GET", url: c.server.url.clone(), headers } })
+        s.streams[i].op = op
+        s.streams[i].resume_at = .None
+        s.streams[i].resumed = true
+        s.streams[i].status = 0
+        s.streams[i].parser = pipecat.llm.SseParser.new()
+        s.streams[i].silent_at = seconds_after(now, c.server.sse_read_timeout_secs)
+    }
+    c.session = .Some(move s)
+    if silent { c.lose("The server did not answer in time", mut ctx) }
+}
+
+pub fn MCPClient.deadline(c: MCPClient) -> Option<u64> {
+    let at: Option<u64> = if c.forgotten.is_empty() { .None } else { .Some(0) }
+    if c.session is .Some(s) { for x in s.streams { at = pipecat.earlier(at, if x.op != 0 { .Some(x.silent_at) } else { x.resume_at }) } }
+    at
+}
+
+/// The scheme, host and port of a URL.
+priv fn url_origin(url: str) -> str {
+    let at = url.find("://") catch { NotFound { .. } => return "" }
+    let end = url.len()
+    for i in at + 3..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    url[0..end].clone()
+}
+
+/// What a reference on a page at `url` leads to. Ports `urljoin`.
+fn joined_url(url: str, reference: str) -> str {
+    let r = pipecat.text.strip(reference).to_owned()
+    if r.is_empty() { return url.clone() }
+    let origin = url_origin(url)
+    let scheme = url[0..url.find(":") ?? 0]
+    if (try r.find(":")) is .Ok(i) && is_scheme(r[0..i]) {
+        if pipecat.text.lower(r[0..i]) != pipecat.text.lower(scheme) { return r }
+        r = r[i + 1..r.len()].clone()
+    }
+    if r.starts_with("//") {
+        r = r[2..r.len()].clone()
+        if tail_start(r) > 0 && !r.starts_with("/") { return "$scheme://${without_empty_tail(r)}" }
+    }
+    r = without_empty_tail(r)
+    let base = url[origin.len()..url.len()].clone()
+    let base_end = tail_start(base)
+    let cut = tail_start(r)
+    if cut == 0 {
+        // A reference without a query keeps the page's, but not its fragment.
+        let kept = if r.starts_with("?") { base_end } else { base.find("#") ?? base.len() }
+        return "$origin${base[0..kept]}$r"
+    }
+    let segments: Vec<str> = []
+    let absolute = r.starts_with("/")
+    if !absolute {
+        segments = std.text.split(base[0..base_end].clone(), "/")
+        // The page itself is not part of the path.
+        let _ = segments.pop() ?? ""
+        if segments.is_empty() { segments.push("") }
+    }
+    segments.append_move(std.text.split(r[0..cut].clone(), "/"))
+    let out: Vec<str> = []
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        let last = i + 1 == segments.len()
+        if segment == ".." {
+            let _ = out.pop() ?? ""
+        } else if segment != "." && (absolute || !segment.is_empty() || i == 0 || last) {
+            out.push(segment.clone())
+        }
+        if last && (segment == "." || segment == "..") { out.push("") }
+    }
+    let path = std.text.join(out, "/")
+    "$origin${if path.starts_with("/") { "" } else { "/" }}$path${r[cut..r.len()]}"
+}
+
+/// A reference without a `?` or `#` that nothing follows.
+priv fn without_empty_tail(r: str) -> str {
+    let hash = r.find("#") ?? r.len()
+    let fragment = if hash + 1 < r.len() { r[hash..r.len()].clone() } else { "" }
+    let head = if tail_start(r) + 1 == hash { r[0..hash - 1].clone() } else { r[0..hash].clone() }
+    "$head$fragment"
+}
+
+/// Where the query or fragment of a path starts, or its end.
+priv fn tail_start(path: str) -> u64 { std.num.min(path.find("?") ?? path.len(), path.find("#") ?? path.len()) }
+
+/// The schema would grow beyond any use.
+@derive(Copy, Eq, Show) struct SchemaTooLarge {}
+
+/// Describe a tool to the model, without the arguments that are `fixed`. Ports `_convert_mcp_schema_to_pipecat`.
+fn tool_schema(name: str, description: str, input: std.json.Value, fixed: Vec<str>) -> pipecat.ToolSchema fails { SchemaTooLarge } {
+    let given = input.get("properties") ?? pipecat.context.object_value([])
+    for key in fixed { given = pipecat.context.without_field(given, key) }
+    let list = input.get("required") ?? .Null
+    let required: Vec<str> = []
+    for i in 0..list.len() { if text_item(list, i) is .Some(r) && !fixed.contains(r) { required.push(r) } }
+    if input.get_view("$$defs") is .Some(defs) && defs.len() > 0 {
+        let nodes: u64 = 0
+        given = inline_defs(given, defs, [], mut nodes)?
+    }
+    pipecat.ToolSchema { name: name.clone(), description: description.clone(), properties: move given, required }
+}
+
+priv fn text_item(list: std.json.Value, i: u64) -> Option<str> { if list.at_view(i) is .Some(v) { v.as_str() } else { .None } }
+
+/// Put each definition in place of the references to it, as only properties reach the model. A reference from within its own
+/// definition keeps only what stands beside it, and so accepts any value. Ports `_inline_defs`.
+priv fn inline_defs(node: std.json.Value, defs: std.json.Value, expanding: Vec<str>, mut nodes: u64) -> std.json.Value fails { SchemaTooLarge } {
+    match node {
+        .List { items } => {
+            nodes += 1
+            if nodes > MAX_INLINED_SCHEMA_NODES { fail SchemaTooLarge {} }
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(inline_defs(items[i], defs, expanding, mut nodes)?) }
+            pipecat.context.list_value(out)
+        },
+        .Object { keys, values } => {
+            nodes += 1
+            if nodes > MAX_INLINED_SCHEMA_NODES { fail SchemaTooLarge {} }
+            let name: Option<str> = .None
+            if pipecat.context.str_field(node, "$$ref") is .Some(r) && r.starts_with("#/$$defs/") { name = .Some(r["#/$$defs/".len()..r.len()].clone()) }
+            let fields: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                if name.is_some() && keys[i] == "$$ref" { continue }
+                fields.push((keys[i].clone(), inline_defs(values[i], defs, expanding, mut nodes)?))
+            }
+            let siblings = pipecat.context.object_value(move fields)
+            let .Some(key) = name else { return siblings }
+            if expanding.contains(key) { return siblings }
+            let target = defs.get(key) ?? .Null
+            if !target.is_object() {
+                // It leads nowhere, and stays as it is.
+                let kept: Vec<(str, std.json.Value)> = []
+                for i in 0..keys.len() { kept.push((keys[i].clone(), siblings.get(keys[i]) ?? values[i].clone())) }
+                return pipecat.context.object_value(move kept)
+            }
+            if expanding.len() >= MAX_INLINED_DEPTH { fail SchemaTooLarge {} }
+            let within = expanding.clone()
+            within.push(key)
+            merged(inline_defs(target, defs, within, mut nodes)?, siblings)
+        },
+        _ => node.clone(),
+    }
+}
+
+/// Gives an LLM service a server's tools. Opened when the pipeline starts and closed when it ends. The model is offered the
+/// tools from the first inference after the list arrives; upstream's caller waits for the list before it starts the pipeline.
+pub struct MCPTools<F> { pub client: MCPClient, pub filter: F }
+
+impl<F: MCPOutputFilter> LLMExtension for MCPTools<F> {
+    fn kind(e: MCPTools<F>) -> str { "mcp ${e.client.server.label()}" }
+
+    fn builtin_tools(e: MCPTools<F>, registered: Vec<str>) -> Vec<pipecat.llm.ExtensionTool> {
+        [pipecat.llm.ExtensionTool { schema: t.clone(), announce_call_start: true } for t in e.client.schemas]
+    }
+
+    fn call_tool(mut e: MCPTools<F>, call: pipecat.FunctionCall, context: pipecat.LLMContext, mut host: ExtensionHost, mut ctx: pipecat.Ctx) -> pipecat.llm.ToolOutcome {
+        e.client.call(call.tool_call_id, call.function_name, call.arguments, mut ctx) catch { x => return .Failed(x.message()) }
+        .Pending
+    }
+
+    fn tool_cancelled(mut e: MCPTools<F>, call: pipecat.FunctionCall) { e.client.forget(call.tool_call_id) }
+
+    fn process_frame(mut e: MCPTools<F>, frame: pipecat.Frame, dir: pipecat.Direction, mut host: ExtensionHost, mut ctx: pipecat.Ctx) {
+        if frame.is_a(.Start) { e.client.open(mut ctx) }
+        if frame.is_a(.End) || frame.is_a(.Cancel) {
+            e.client.close(mut ctx)
+            // Nobody waits for the calls under way any more.
+            let _ = e.client.take_events()
+        }
+        e.report(mut host, mut ctx)
+    }
+
+    fn on_io(mut e: MCPTools<F>, event: pipecat.IoEvent, mut host: ExtensionHost, mut ctx: pipecat.Ctx) {
+        let _ = e.client.on_io(event, mut ctx)
+        e.report(mut host, mut ctx)
+    }
+
+    fn on_timer(mut e: MCPTools<F>, mut host: ExtensionHost, mut ctx: pipecat.Ctx) {
+        e.client.on_timer(mut ctx)
+        e.report(mut host, mut ctx)
+    }
+
+    fn deadline(e: MCPTools<F>) -> Option<u64> { e.client.deadline() }
+}
+
+priv fn MCPTools.report<F: MCPOutputFilter>(mut e: MCPTools<F>, mut host: ExtensionHost, mut ctx: pipecat.Ctx) {
+    for x in move e.client.take_events() {
+        match move x {
+            .Listed => {},
+            .Unavailable { message } => ctx.push_error("MCP server ${e.client.server.label()} is not available: $message", .Connectivity),
+            .Returned { id, tool, text } => host.settle_call(id, .Result(mcp_tool_output(mut e.filter, tool, text))),
+            .CallFailed { id, message, .. } => host.settle_call(id, .Result(.Str(message))),
+        }
+    }
+}

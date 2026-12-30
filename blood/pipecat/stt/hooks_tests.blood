@@ -1,0 +1,221 @@
+/// The hooks of `SttDialect` and `SegmentDialect` for providers that do more than connect and listen.
+namespace pipecat.stt
+
+/// Asks for its address first, waits for "done" when closing, and keeps "secret" events and settings.
+priv struct Polite { url: str = "", wait: f64 = 2.0, limit: Option<u64> = .None, unsent: u64 = 0 }
+
+impl SttDialect for Polite {
+    fn label(d: Polite) -> str { "PoliteSTT" }
+    fn prepare(mut d: Polite, core: SttCore) -> Option<pipecat.HttpRequest> {
+        if d.url != "" { return .None }
+        .Some(pipecat.HttpRequest { method: "POST", url: "http://polite/session" })
+    }
+    fn prepared(mut d: Polite, response: Result<HttpReply, str>, core: SttCore) -> Option<(str, pipecat.ErrorCategory)> {
+        match response {
+            .Ok(r) => if r.status == 200 { d.url = r.body.clone() } else { return .Some(("no session: ${r.status}", .Server)) },
+            .Err(why) => return .Some((why.clone(), .Connectivity)),
+        }
+        .None
+    }
+    fn connect(mut d: Polite, core: SttCore) -> WsEndpoint { WsEndpoint { url: d.url.clone() } }
+    fn on_message(mut d: Polite, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        if text == "done" {
+            s.finish_closing()
+        } else {
+            s.core.push_transcript(pipecat.TranscriptionFrame { text: text.clone() }, mut ctx)
+        }
+        .None
+    }
+    fn on_end(mut d: Polite, mut s: SttSession, mut ctx: pipecat.Ctx) { let _ = s.link.send_text("end", mut ctx) }
+    fn on_closing(mut d: Polite, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<f64> {
+        let _ = s.link.send_text("bye", mut ctx)
+        .Some(d.wait)
+    }
+    fn keeps_audio(d: Polite) -> bool { true }
+    fn send_audio(mut d: Polite, move pcm: Vec<u8>, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        if !s.link.is_open() {
+            d.unsent += pcm.len()
+        } else {
+            let _ = s.link.send_binary(move pcm, mut ctx)
+        }
+    }
+    fn on_io(mut d: Polite, move event: pipecat.IoEvent, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<pipecat.IoEvent> {
+        if event is .WsText { text, .. } {
+            if text == "secret" { return .None }
+            if text == "broken" {
+                s.drop_connection("it broke")
+                return .None
+            }
+        }
+        .Some(move event)
+    }
+    fn on_frame(mut d: Polite, frame: pipecat.Frame, dir: pipecat.Direction, mut s: SttSession, mut ctx: pipecat.Ctx) -> bool {
+        frame.kind is .TTSText(_)
+    }
+    fn revise(mut d: Polite, delta: std.json.Value, mut s: SttSession, mut ctx: pipecat.Ctx) -> std.json.Value {
+        if delta.get_view("secret").is_some() { std.json.Value.Null } else { delta.clone() }
+    }
+    fn on_settings(mut d: Polite, changes: Vec<Change>, mut s: SttSession, mut ctx: pipecat.Ctx) { s.core.request_immediate_reconnect() }
+    fn deadline(d: Polite, s: SttSession) -> Option<u64> { d.limit }
+    fn on_timer(mut d: Polite, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        d.limit = .None
+        s.drop_connection("time is up")
+    }
+}
+
+priv fn polite(move d: Polite) -> pipecat.Pipeline<pipecat.Node<SttStream<Polite>>> {
+    let settings = SttSettings.new([("model", .Str("m")), ("language", .Str("en")), ("secret", .Null)])
+    let p = pipecat.Pipeline.new(pipecat.Node.new(SttStream.new(move d, SttOptions {}, move settings, WsLinkOptions { jitter: .Some(0.0) }, 0.8)))
+    p.set_time(0, 1_000_000)
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p
+}
+
+/// Answer the request for an address.
+priv fn reply<S: pipecat.Stage>(mut p: pipecat.Pipeline<S>, op: u64, status: u64, body: str) {
+    p.deliver(1, .HttpHead { op, status, headers: [] })
+    p.deliver(1, .HttpChunk { op, data: std.slice.to_vec(std.bytes.of_str(body)) })
+    p.deliver(1, .HttpDone { op })
+}
+
+priv fn request_op(requests: Vec<pipecat.IoRequest>) -> u64 {
+    for r in requests { if r.command is .Http { op, .. } { return op } }
+    0
+}
+
+/// One connected at `ws://polite`.
+priv fn connected(move d: Polite) -> pipecat.Pipeline<pipecat.Node<SttStream<Polite>>> {
+    d.url = "ws://polite"
+    let p = polite(move d)
+    p.deliver(1, .WsOpen { op: 1 })
+    let _ = (p.take_io(), p.take_down(), p.take_up())
+    p
+}
+
+test "a dialect can ask for the address first" {
+    let p = polite(Polite {})
+    let op = request_op(p.take_io())
+    assert op != 0
+    p.send_kind(input_audio(silence(160)))
+    reply(mut p, op, 200, "ws://polite/1")
+    assert io_lines(p.take_io()) == ["connect 1 ws://polite/1"]
+    assert p.stage.inner.dialect.unsent == 320
+}
+
+test "without an address there is no connection" {
+    let p = polite(Polite {})
+    let first = request_op(p.take_io())
+    reply(mut p, first, 500, "")
+    assert error_lines(p.take_up()) == ["no session: 500"]
+    let q = polite(Polite {})
+    let second = request_op(q.take_io())
+    q.deliver(1, .Failed { op: second, message: "down" })
+    assert error_lines(q.take_up()) == ["down"]
+    q.advance(60 * SEC)
+    assert q.take_io().is_empty()
+}
+
+test "a stop gives up the request for an address" {
+    let p = polite(Polite {})
+    let op = request_op(p.take_io())
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert io_lines(p.take_io()) == ["close $op"]
+    reply(mut p, op, 200, "ws://late")
+    assert p.take_io().is_empty()
+}
+
+test "a closing dialect can wait for the server" {
+    let p = connected(Polite {})
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert io_lines(p.take_io()) == ["text 1 end", "text 1 bye"]
+    assert p.draining()
+    p.deliver(1, .WsText { op: 1, text: "last words" })
+    assert pipecat.class_names(p.take_down()) == "TranscriptionFrame"
+    p.deliver(1, .WsText { op: 1, text: "done" })
+    assert pipecat.class_names(p.take_down()) == "EndFrame"
+    assert io_lines(p.take_io()) == ["close 1"]
+    assert !p.draining()
+    assert p.deadline().is_none()
+}
+
+test "a server that never answers a goodbye is left after the wait" {
+    let p = connected(Polite {})
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    // Only the end of the audio is worth saying.
+    assert io_lines(p.take_io()) == ["text 1 bye"]
+    p.advance(1900 * MS)
+    assert p.take_down().is_empty()
+    p.advance(100 * MS)
+    assert pipecat.class_names(p.take_down()) == "CancelFrame"
+}
+
+test "a reconnect says goodbye too, and a stop then takes over" {
+    let p = connected(Polite {})
+    p.send_kind(started())
+    // At once, though the user speaks.
+    p.send_kind(delta("{\"language\":\"es\"}"))
+    assert io_lines(p.take_io()) == ["text 1 bye"]
+    p.send_kind(input_audio(silence(160)))
+    p.deliver(1, .WsClosed { op: 1, code: 1000, reason: "" })
+    assert io_lines(p.take_io()) == ["connect 2 ws://polite"]
+    p.deliver(1, .WsOpen { op: 2 })
+    assert io_lines(p.take_io()) == ["binary 2 320"]
+
+    p.send_kind(delta("{\"language\":\"de\"}"))
+    let _ = (p.take_io(), p.take_down())
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    p.deliver(1, .WsText { op: 2, text: "done" })
+    assert io_lines(p.take_io()) == ["close 2"]
+    assert pipecat.class_names(p.take_down()) == "CancelFrame"
+}
+
+test "a dialect sees events, frames and settings first" {
+    let p = connected(Polite {})
+    p.deliver(1, .WsText { op: 1, text: "secret" })
+    p.send_kind(.TTSText(pipecat.TTSTextFrame { text: "x" }))
+    p.send_kind(delta("{\"secret\":\"x\",\"language\":\"es\"}"))
+    assert p.take_down().is_empty()
+    assert p.take_io().is_empty()
+    assert p.stage.inner.session.core.settings.text("language") == .Some("en")
+}
+
+test "a hook can give up the connection" {
+    let p = connected(Polite {})
+    p.deliver(1, .WsText { op: 1, text: "broken" })
+    assert io_lines(p.take_io()) == ["close 1", "connect 2 ws://polite"]
+    let q = connected(Polite { limit: .Some(3 * SEC) })
+    q.advance(3 * SEC)
+    assert io_lines(q.take_io()) == ["close 1", "connect 2 ws://polite"]
+}
+
+/// Warms its connection, and remembers what the assistant said.
+priv struct Warm { said: str = "" }
+
+impl SegmentDialect for Warm {
+    fn label(d: Warm) -> str { "WarmSTT" }
+    fn on_start(mut d: Warm) { d.said = "started" }
+    fn warm(mut d: Warm, core: SttCore) -> Option<pipecat.HttpRequest> { .Some(pipecat.HttpRequest { method: "GET", url: "http://warm" }) }
+    fn on_assistant_turn(mut d: Warm, text: str, core: SttCore) { d.said = text.clone() }
+    fn request(mut d: Warm, audio: Vec<u8>, nonce: u64, core: SttCore) -> pipecat.HttpRequest { pipecat.HttpRequest { method: "POST", url: "http://segment" } }
+    fn parse(mut d: Warm, body: str, language: Option<str>, core: SttCore) -> SegmentOutcome { .Empty }
+}
+
+test "a segmented dialect warms its connection when speech starts" {
+    let settings = SttSettings.new([("model", .Str("m")), ("language", .Null)])
+    let p = pipecat.Pipeline.new(pipecat.Node.new(SegmentedStt.new(Warm {}, SttOptions {}, move settings, 0.8)))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    assert p.stage.inner.dialect.said == "started"
+    p.send_kind(.LLMContextAssistantTurn(pipecat.LLMContextAssistantTurnFrame { text: "hello" }))
+    assert p.stage.inner.dialect.said == "hello"
+    p.send_kind(started())
+    assert io_lines(p.take_io()) == ["http 1 http://warm"]
+    // One at a time.
+    p.send_kind(started())
+    assert p.take_io().is_empty()
+    p.deliver(1, .Failed { op: 1, message: "down" })
+    assert error_lines(p.take_up()).is_empty()
+    p.send_kind(started())
+    assert io_lines(p.take_io()) == ["http 2 http://warm"]
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    assert io_lines(p.take_io()) == ["close 2"]
+}

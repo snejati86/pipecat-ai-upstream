@@ -1,0 +1,389 @@
+/// OpenAI's Responses API over HTTP, and Perplexity's Agent API, which speaks the same protocol.
+/// Ports `_BaseOpenAIResponsesLLMService` and `OpenAIResponsesHttpLLMService` of `services/openai/responses/llm.py`,
+/// and `PerplexityAgentHttpLLMService` of `services/perplexity/llm.py`.
+namespace pipecat.llm_providers
+
+/// The model upstream's Responses services start with.
+pub const RESPONSES_DEFAULT_MODEL: str = "gpt-4.1"
+
+/// The model upstream's `PerplexityAgentHttpLLMService` starts with.
+pub const PERPLEXITY_AGENT_DEFAULT_MODEL: str = "openai/gpt-5.6-luna"
+
+const MODEL_OR_PRESET_REQUIRED: str = "PerplexityAgentHttpLLMService needs a `model`, a `preset`, or both."
+
+/// A function call, from its announcement on.
+priv struct AnnouncedCall { item_id: str, name: str, call_id: str, arguments: str = "" }
+
+/// What a response has brought so far.
+@derive(Default) priv struct ResponseProgress {
+    calls: Vec<AnnouncedCall> = [],
+    is_thinking: bool = false,
+    has_text: bool = false,
+    /// The response ended in an error.
+    is_broken: bool = false,
+    /// Announcements of Perplexity's that wait for their item to complete, by its place in the output.
+    held: Vec<(u64, std.json.Value)> = [],
+}
+
+/// The Responses API as a dialect of `pipecat.llm.LLMService`.
+///
+/// Beside the usual settings it reads `max_completion_tokens` and `reasoning`, an object with `effort`, `summary` and
+/// `mode`. Any other setting becomes a field of the request.
+pub struct ResponsesDialect {
+    /// Where requests go, and with which key and headers.
+    pub base: pipecat.llm.OpenAIDialect,
+    pub adapter: ResponsesAdapter,
+    /// Speak to Perplexity's Agent API, which has settings of its own: `preset`, `web_search`, `max_steps` and
+    /// `language_preference`.
+    priv is_agent: bool,
+    /// Events come over a WebSocket, which ends a response with its last event.
+    priv is_socket: bool,
+    priv progress: ResponseProgress,
+}
+
+priv fn responses_dialect(options: ProviderOptions, base_url: str, is_agent: bool, is_socket: bool) -> ResponsesDialect {
+    let base = pipecat.llm.OpenAIDialect {
+        api_key: options.api_key.clone(), base_url: options.base_url.clone() ?? base_url.clone(), organization: options.organization.clone(),
+        project: options.project.clone(), default_headers: options.default_headers.clone(), service_tier: options.service_tier.clone(),
+        path: "/responses",
+    }
+    ResponsesDialect { base: move base, adapter: ResponsesAdapter {}, is_agent, is_socket, progress: ResponseProgress {} }
+}
+
+priv fn starting_settings(model: str, settings: pipecat.llm.LLMSettings) -> pipecat.llm.LLMSettings {
+    let own = pipecat.llm.openai_settings(model)
+    let _ = own.apply_update(settings)
+    own
+}
+
+/// A service for OpenAI's Responses API that opens a request for every response. Ports `OpenAIResponsesHttpLLMService`.
+pub fn responses_http_service<H: pipecat.llm.ToolHandler>(
+    options: ProviderOptions, settings: pipecat.llm.LLMSettings, move handler: H, move service: pipecat.llm.ServiceOptions,
+) -> pipecat.llm.LLMService<ResponsesDialect, H> {
+    let dialect = responses_dialect(options, "https://api.openai.com/v1", false, false)
+    pipecat.llm.LLMService.new(move dialect, move handler, starting_settings(RESPONSES_DEFAULT_MODEL, settings), move service)
+}
+
+/// A service for Perplexity's Agent API, whose models search the web. Fails when the settings leave neither a model nor
+/// a preset. Ports `PerplexityAgentHttpLLMService`.
+pub fn perplexity_agent_service<H: pipecat.llm.ToolHandler>(
+    options: ProviderOptions, settings: pipecat.llm.LLMSettings, move handler: H, move service: pipecat.llm.ServiceOptions,
+) -> pipecat.llm.LLMService<ResponsesDialect, H> fails { ConfigError } {
+    let own = starting_settings(PERPLEXITY_AGENT_DEFAULT_MODEL, settings)
+    if !has_model_or_preset(own) { fail ConfigError { message: MODEL_OR_PRESET_REQUIRED.clone() } }
+    let dialect = responses_dialect(options, "https://api.perplexity.ai/v1", true, false)
+    pipecat.llm.LLMService.new(move dialect, move handler, move own, move service)
+}
+
+priv fn has_model_or_preset(settings: pipecat.llm.LLMSettings) -> bool {
+    !settings.model().is_empty() || (settings.get("preset") is .Some(p) && pipecat.context.python_truth(p))
+}
+
+/// The lowest reasoning effort OpenAI documents for `model`, dated or not. It is sent when none is configured, since
+/// reasoning delays the first word. Ports `_THINKING_DEFAULTS`.
+pub fn default_effort(model: str) -> Option<view str> {
+    let name = undated(std.text.lower(model))
+    match name {
+        "gpt-5.1" | "gpt-5.2" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" | "gpt-5.5" | "gpt-5.6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra"
+        | "gpt-6-luna" | "gpt-6-luna-healthcare" | "gpt-6-sol" | "gpt-6.1-terra" | "gpt-6.1-terra-healthcare" => .Some("none"),
+        "gpt-5.2-pro" | "gpt-5.4-pro" | "gpt-5.5-pro" => .Some("medium"),
+        "gpt-6-astra" | "gpt-6-astra-healthcare" | "gpt-6.1-sol" | "gpt-6.1-sol-healthcare" | "gpt-6.2-astra" | "gpt-6.2-astra-healthcare"
+        | "gpt-6.2-sol" | "gpt-6.2-sol-healthcare" | "gpt-6.3-astra" | "gpt-6.3-astra-healthcare" => .Some("low"),
+        _ => .None,
+    }
+}
+
+/// A model's name without the `-2026-03-05` of a snapshot.
+priv fn undated(name: str) -> str {
+    if name.len() < 11 { return name.clone() }
+    let at = name.len() - 11
+    for i in 0..11 {
+        let b = name.byte(at + i)
+        let fits = if i == 0 || i == 5 || i == 8 { b == '-' } else { b >= '0' && b <= '9' }
+        if !fits { return name.clone() }
+    }
+    name[0..at].clone()
+}
+
+/// Settings that become no field of the same name.
+priv fn ResponsesDialect.is_own_setting(d: ResponsesDialect, name: str) -> bool {
+    match name {
+        "max_completion_tokens" | "reasoning" => true,
+        "preset" | "web_search" | "max_steps" | "language_preference" => d.is_agent,
+        _ => false,
+    }
+}
+
+/// The fields of a streaming request. Ports `_build_response_params`.
+fn ResponsesDialect.params(
+    d: ResponsesDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings,
+) -> std.OrderedMap<str, std.json.Value> fails { pipecat.llm.ConversionError } {
+    let own = d.adapter.invocation_params(context, tools, settings.text("system_instruction"))?
+    let params = std.OrderedMap.new<str, std.json.Value>()
+    params.insert("model", if settings.get("model") is .Some(m) { m.to_owned() } else { .Null })
+    params.insert("stream", .Bool(true))
+    // OpenAI would otherwise keep the conversation for 30 days.
+    params.insert("store", .Bool(false))
+    params.insert("input", pipecat.context.list_value(own.input))
+    if own.instructions is .Some(i) { params.insert("instructions", str_at(i)) }
+    for name in ["temperature", "top_p"] {
+        if settings.get(name) is .Some(v) && (v is .Number(_) || v is .Bool(_)) { params.insert(name.clone(), v.to_owned()) }
+    }
+    if settings.get("max_completion_tokens") is .Some(n) && is_int(n) { params.insert("max_output_tokens", n.to_owned()) }
+    if d.base.service_tier is .Some(t) { params.insert("service_tier", str_at(t)) }
+    if own.tools is .Some(all) { params.insert("tools", pipecat.context.list_value(all)) }
+    if settings.get("reasoning") is .Some(r) {
+        let chosen = only_fields(r, ["effort", "summary", "mode"])
+        if chosen.len() > 0 {
+            params.insert("reasoning", move chosen)
+            // Encrypted reasoning comes back with later requests, so that the model can build on it.
+            params.insert("include", pipecat.context.list_value([str_at("reasoning.encrypted_content")]))
+        }
+    }
+    for e in settings.extra() {
+        if !d.is_own_setting(e.0) { params.insert(e.0.clone(), e.1.clone()) }
+    }
+    let leaves_default = settings.get("use_provider_thinking_default") is .Some(u) && pipecat.context.python_truth(u)
+    if d.is_agent {
+        d.agent_params(mut params, settings, leaves_default)
+    } else if !leaves_default && !params.contains("reasoning") && default_effort(settings.model()) is .Some(effort) {
+        params.insert("reasoning", pipecat.context.object_value([("effort", str_at(effort))]))
+    }
+    params
+}
+
+/// Make a request one for Perplexity's Agent API. Ports its `_build_response_params` and thinking default.
+priv fn ResponsesDialect.agent_params(
+    d: ResponsesDialect, mut params: std.OrderedMap<str, std.json.Value>, settings: pipecat.llm.LLMSettings, leaves_default: bool,
+) {
+    let has_preset = settings.get("preset") is .Some(p) && pipecat.context.python_truth(p)
+    // The preset with the least delay, which keeps reasoning low for every provider's models.
+    if !has_preset && !leaves_default && !params.contains("reasoning") { merge_extra(mut params, "preset", .Some(str_at("fast"))) }
+    // Without a model the preset chooses one.
+    if params.get_view("model") is .Some(m) && !pipecat.context.python_truth(m) { let _ = params.remove("model") }
+    let searches = if settings.get("web_search") is .Some(w) { pipecat.context.python_truth(w) } else { true }
+    if searches {
+        let tools: Vec<std.json.Value> = if params.get_view("tools") is .Some(t) && t is .List { items } { [i.clone() for i in items.view_of()] } else { [] }
+        if !tools.any({ t => pipecat.context.field_is(t, "type", "web_search") }) {
+            tools.push(pipecat.context.object_value([("type", str_at("web_search"))]))
+        }
+        params.insert("tools", pipecat.context.list_value(tools))
+    }
+    let body = params.get("extra_body") ?? std.json.object().finish()
+    for name in ["preset", "max_steps", "language_preference"] {
+        if name == "preset" && !has_preset { continue }
+        if settings.get(name) is .Some(v) && !v.is_null() { body = pipecat.context.with_field(body, name, v.to_owned()) }
+    }
+    if body.len() > 0 { params.insert("extra_body", move body) }
+}
+
+impl pipecat.llm.Dialect for ResponsesDialect {
+    fn stream_request(d: ResponsesDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        d.base.request(d.params(context, tools, settings)?)
+    }
+    fn begin_response(mut d: ResponsesDialect) { d.progress = ResponseProgress {} }
+    fn map_event(mut d: ResponsesDialect, event: pipecat.llm.SseEvent) -> Vec<pipecat.llm.LlmDelta> {
+        if event.data.starts_with("[DONE]") { return [.Done] }
+        let e = std.json.Value.parse(event.data) catch { std.json.Bad {..} => return [.Failed("The response stream holds an event that is not JSON")] }
+        // OpenAI's client raises for these before the service sees them.
+        if !d.is_socket && present(e, "error") is .Some(cause) && pipecat.context.python_truth(cause) {
+            let text = text_of(cause, "message")
+            return [.Failed(if text.is_empty() { "An error occurred during streaming" } else { move text })]
+        }
+        if !d.is_agent { return d.read(e) }
+        // Perplexity announces its own searches as calls, and completes them as something else.
+        let place = count_of(e, "output_index") ?? 0
+        let kind = text_of(e, "type")
+        if kind == "response.output_item.added" && is_call(e) {
+            d.progress.held.retain { h => h.0 != place }
+            d.progress.held.push((place, move e))
+            return []
+        }
+        let out: Vec<pipecat.llm.LlmDelta> = []
+        if kind == "response.output_item.done" {
+            let found: Option<std.json.Value> = .None
+            for h in d.progress.held {
+                if h.0 == place { found = .Some(h.1.clone()) }
+            }
+            d.progress.held.retain { h => h.0 != place }
+            if found is .Some(added) && is_call(e) { out.append_move(d.read(added)) }
+        }
+        out.append_move(d.read(e))
+        out
+    }
+    fn inference_request(d: ResponsesDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, options: pipecat.llm.InferenceOptions) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let own = settings.clone()
+        if options.system_instruction is .Some(i) && !i.is_empty() { own.set("system_instruction", str_at(i)) }
+        let params = d.params(context, context.tools, own)?
+        params.insert("stream", .Bool(false))
+        if options.max_tokens is .Some(n) { params.insert("max_output_tokens", std.json.Value.from_u64(n)) }
+        if !options.response_schema.is_null() && pipecat.llm.openai_enforces_schema(own.model()) {
+            let format = pipecat.context.object_value([
+                ("type", str_at("json_schema")), ("name", str_at("response")), ("schema", options.response_schema.clone()), ("strict", .Bool(true)),
+            ])
+            params.insert("text", pipecat.context.object_value([("format", move format)]))
+        }
+        d.base.request(move params)
+    }
+    fn inference_text(d: ResponsesDialect, body: std.json.Value) -> Option<str> {
+        let out = ""
+        for item in items_of(body, "output") {
+            if !pipecat.context.field_is(item, "type", "message") { continue }
+            for part in items_of(item, "content") {
+                if pipecat.context.field_is(part, "type", "output_text") { out.push(text_of(part, "text")) }
+            }
+        }
+        .Some(move out)
+    }
+    fn classify(d: ResponsesDialect, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> {
+        if status == 400 && pipecat.context.field_is(body.get("error") ?? body.clone(), "code", "content_filter") { return .Some(.ContentFiltered) }
+        .Some(pipecat.stt.classify_http_status(status))
+    }
+    fn end_response(mut d: ResponsesDialect, completed: bool) -> Vec<pipecat.llm.LlmDelta> {
+        let progress = std.mem.take(mut d.progress)
+        if !completed { return [] }
+        let out: Vec<pipecat.llm.LlmDelta> = []
+        for c in progress.calls {
+            // An error may have cut off a call before its arguments were there. Only over HTTP does upstream mind.
+            if progress.is_broken && !d.is_socket && c.arguments.is_empty() { continue }
+            let arguments = pipecat.llm.parse_json(if c.arguments.is_empty() { "{}" } else { c.arguments }) catch { std.json.Bad {..} => std.json.object().finish() }
+            out.push(.Call(pipecat.FunctionCall { function_name: c.name.clone(), tool_call_id: c.call_id.clone(), arguments: move arguments }))
+        }
+        out
+    }
+    fn check_settings(d: ResponsesDialect, settings: pipecat.llm.LLMSettings) -> Option<str> {
+        if d.is_agent && !has_model_or_preset(settings) { .Some(MODEL_OR_PRESET_REQUIRED.clone()) } else { .None }
+    }
+    fn error_prefix(d: ResponsesDialect) -> str { "Error during inference: " }
+    fn conversion_message(d: ResponsesDialect, e: pipecat.llm.ConversionError) -> str { if e.refused { e.text() } else { "${d.error_prefix()}${e.text()}" } }
+    fn policy(d: ResponsesDialect) -> pipecat.llm.ClientPolicy { pipecat.llm.ClientPolicy { clocks: .FirstByteAfterConversion } }
+}
+
+priv fn is_call(event: std.json.Value) -> bool {
+    event.get_view("item") is .Some(item) && pipecat.context.field_is(item, "type", "function_call")
+}
+
+/// Take one event. Ports the loop bodies of `_process_context` and `_receive_response_events`.
+priv fn ResponsesDialect.read(mut d: ResponsesDialect, e: std.json.Value) -> Vec<pipecat.llm.LlmDelta> {
+    match text_of(e, "type") {
+        "response.output_text.delta" => {
+            let text = text_of(e, "delta")
+            if !pipecat.context.python_strip(text).is_empty() { d.progress.has_text = true }
+            [.Output, .Text(move text)]
+        },
+        "response.reasoning_summary_text.delta" => {
+            let out: Vec<pipecat.llm.LlmDelta> = [.Output]
+            if !std.mem.replace(mut d.progress.is_thinking, true) { out.push(.Frame(.LLMThoughtStart(pipecat.LLMThoughtStartFrame {}))) }
+            out.push(.Frame(.LLMThoughtText(pipecat.LLMThoughtTextFrame { text: text_of(e, "delta") })))
+            out
+        },
+        "response.output_item.added" => {
+            if !is_call(e) { return [.Output] }
+            let item = e.get("item") ?? .Null
+            let id = text_of(item, "id")
+            let call = AnnouncedCall { item_id: id.clone(), name: text_of(item, "name"), call_id: text_of(item, "call_id") }
+            for c in mut d.progress.calls {
+                if c.item_id == id {
+                    c = move call
+                    return [.Output, .Answer]
+                }
+            }
+            d.progress.calls.push(move call)
+            [.Output, .Answer]
+        },
+        "response.function_call_arguments.done" => {
+            let id = text_of(e, "item_id")
+            for c in mut d.progress.calls {
+                if c.item_id == id { c.arguments = text_of(e, "arguments") }
+            }
+            []
+        },
+        "response.output_item.done" => d.finish_item(e.get("item") ?? .Null),
+        "response.completed" => {
+            let response = e.get("response") ?? .Null
+            let out = d.usage_of(response)
+            if !d.progress.has_text && d.progress.calls.is_empty() {
+                let id = if pipecat.context.str_field(response, "id") is .Some(s) { s.to_owned() } else { "None" }
+                out.push(.Error { message: "LLM response $id completed with no text or function call", category: .Unknown })
+            }
+            if d.is_socket { out.push(.Done) }
+            out
+        },
+        "response.failed" => d.break_off(e, "Response failed"),
+        "response.incomplete" => d.break_off(e, "Response incomplete"),
+        "error" => {
+            d.progress.is_broken = true
+            let message = if d.is_socket {
+                let cause = e.get("error") ?? .Null
+                "WebSocket API error: ${if cause.get_view("message").is_some() { text_of(cause, "message") } else { "Unknown error" }}"
+            } else {
+                "Responses API error: ${if pipecat.context.str_field(e, "message") is .Some(m) { m.to_owned() } else { "None" }}"
+            }
+            [.Error { message: move message, category: .Unknown }, .Done]
+        },
+        kind if d.is_socket && kind == SOCKET_FAILED => {
+            // Whatever this response brought is void.
+            d.progress = ResponseProgress {}
+            let category = if e.get_view("connectivity").is_some() { pipecat.ErrorCategory.Connectivity } else { pipecat.ErrorCategory.Unknown }
+            [.Error { message: "Error during inference: ${text_of(e, "message")}", category }, .Done]
+        },
+        _ => [],
+    }
+}
+
+/// The provider ended a response early. It still bills the tokens.
+priv fn ResponsesDialect.break_off(mut d: ResponsesDialect, e: std.json.Value, otherwise: str) -> Vec<pipecat.llm.LlmDelta> {
+    d.progress.is_broken = true
+    let response = e.get("response") ?? .Null
+    let out = d.usage_of(response)
+    // Over a WebSocket upstream looks for either reason, whichever way the response ended.
+    let is_failure = pipecat.context.field_is(e, "type", "response.failed")
+    let cause = if is_failure || d.is_socket { text_of(response.get("error") ?? .Null, "message") } else { "" }
+    if cause.is_empty() && (!is_failure || d.is_socket) { cause = text_of(response.get("incomplete_details") ?? .Null, "reason") }
+    out.push(.Error { message: "LLM response error: ${if cause.is_empty() { otherwise } else { cause }}", category: .Unknown })
+    out.push(.Done)
+    out
+}
+
+/// A part of the output is complete.
+priv fn ResponsesDialect.finish_item(mut d: ResponsesDialect, item: std.json.Value) -> Vec<pipecat.llm.LlmDelta> {
+    let out: Vec<pipecat.llm.LlmDelta> = []
+    if pipecat.context.field_is(item, "type", "function_call") {
+        let id = text_of(item, "id")
+        for c in mut d.progress.calls {
+            if c.item_id != id { continue }
+            c.name = text_of(item, "name")
+            c.call_id = text_of(item, "call_id")
+            c.arguments = text_of(item, "arguments")
+        }
+    }
+    if !pipecat.context.field_is(item, "type", "reasoning") { return out }
+    if std.mem.replace(mut d.progress.is_thinking, false) { out.push(.Frame(.LLMThoughtEnd(pipecat.LLMThoughtEndFrame {}))) }
+    let .Some(encrypted) = item.get_view("encrypted_content") else { return out }
+    if !pipecat.context.python_truth(encrypted) { return out }
+    // The context keeps it, and `own_item` sends it back.
+    let summary = [pipecat.context.object_value([("type", str_at("summary_text")), ("text", str_at(text_of(s, "text")))]) for s in items_of(item, "summary")]
+    let message = pipecat.context.object_value([
+        ("type", str_at("reasoning")), ("id", item.get("id") ?? .Null), ("summary", pipecat.context.list_value(summary)),
+        ("encrypted_content", encrypted.to_owned()),
+    ])
+    out.push(.Frame(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: [pipecat.context.specific_message(RESPONSES_MESSAGE_ID, message)] })))
+    out
+}
+
+/// The token counts of a response, if it has any. A server may leave some out, and those count as zero.
+priv fn ResponsesDialect.usage_of(d: ResponsesDialect, response: std.json.Value) -> Vec<pipecat.llm.LlmDelta> {
+    let .Some(u) = present(response, "usage") else { return [] }
+    // Upstream sees no usage in an empty object, but over HTTP the SDK has made one of it that is never empty.
+    if !pipecat.context.python_truth(u) && (d.is_socket || !u.is_object()) { return [] }
+    let input = u.get("input_tokens_details") ?? .Null
+    let output = u.get("output_tokens_details") ?? .Null
+    let written = count_of(input, "cache_write_tokens") ?? 0
+    // Perplexity has its own name for these.
+    if d.is_agent && count_of(input, "cache_creation_input_tokens") is .Some(n) && n > 0 { written = n }
+    [.Billed(pipecat.TokenUsage {
+        prompt_tokens: count_of(u, "input_tokens") ?? 0, completion_tokens: count_of(u, "output_tokens") ?? 0,
+        total_tokens: count_of(u, "total_tokens") ?? 0, cache_read_input_tokens: .Some(count_of(input, "cached_tokens") ?? 0),
+        cache_creation_input_tokens: .Some(written), reasoning_tokens: .Some(count_of(output, "reasoning_tokens") ?? 0),
+    })]
+}

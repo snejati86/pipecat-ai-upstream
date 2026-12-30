@@ -1,0 +1,257 @@
+/// Speech to text over the Live API. Ports `services/google/gemini_live/stt.py`.
+namespace pipecat.gemini_live
+
+pub const DEFAULT_STT_MODEL: str = "gemini-transcribe-live-1"
+/// The measured latency of the service's transcripts, in seconds. Ports `GEMINI_TTFS_P99`.
+pub const STT_TTFS_P99: f64 = 0.60
+
+/// Audio that came while the service was reconnecting.
+priv struct KeptAudio { audio: Vec<u8>, sample_rate: u64, user_id: str }
+
+/// Transcribes with a Live API session.
+///
+/// It connects during pipeline setup, and `StartFrame` waits until that has worked or the service gave up. A changed
+/// setting takes a new session, which waits for the end of the user's turn.
+pub struct GeminiStt {
+    pub core: pipecat.stt.SttCore,
+    priv endpoint: Endpoint,
+    priv link: LiveLink = LiveLink {},
+    priv warnings: Vec<str> = [],
+    /// `setup` ran, ahead of `StartFrame`.
+    priv early: bool = false,
+    /// Holds the frames behind the one being handled until there is a session.
+    priv holding: bool = false,
+    /// A requested reconnect is under way, so audio is kept.
+    priv reconnecting: bool = false,
+    priv kept: Vec<KeptAudio> = [],
+    priv last_audio: u64 = 0,
+    priv keepalive_at: Option<u64> = .None,
+    priv stopped: bool = false,
+}
+
+/// Settings to change with `SttSettings.apply`: `model`, `language`, `languages` (the languages to expect, instead of
+/// `language`), `language_auto` (false to turn detection off), `adaptation_phrases`, `mode` (`SMART` or `VERBATIM`) and
+/// `custom_vocabulary`. Ports the defaults of `GeminiSTTSettings`.
+pub fn gemini_stt_settings() -> pipecat.stt.SttSettings {
+    pipecat.stt.SttSettings.new([
+        ("model", text_value(DEFAULT_STT_MODEL)), ("language", .Null), ("languages", list([])), ("language_auto", .Null),
+        ("adaptation_phrases", .Null), ("mode", .Null), ("custom_vocabulary", .Null),
+    ])
+}
+
+/// `settings` changes the defaults of `gemini_stt_settings`.
+pub fn GeminiStt.new(move endpoint: Endpoint, move name: str, move options: pipecat.stt.SttOptions, settings: std.json.Value) -> GeminiStt {
+    let core = pipecat.stt.SttCore.new(move name, move options, gemini_stt_settings(), STT_TTFS_P99)
+    let _ = core.update(settings, stt_language_in(settings))
+    GeminiStt { core: move core, endpoint: move endpoint }
+}
+
+/// Google's code for the language in a settings delta, when it is a known one.
+fn stt_language_in(delta: std.json.Value) -> Option<str> {
+    if pipecat.stt.frame_language(value_of(delta, "language").as_str()) is .Some(l) { .Some(google_stt_language(l)) } else { .None }
+}
+
+fn value_of(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+pub fn GeminiStt.is_connected(p: GeminiStt) -> bool { p.link.is_open() }
+
+/// Text for the log since the last call.
+pub fn GeminiStt.take_warnings(mut p: GeminiStt) -> Vec<str> { std.mem.take(mut p.warnings) }
+
+/// The first message of a session. Ports `_build_live_config`.
+fn GeminiStt.setup_message(mut p: GeminiStt) -> std.json.Value {
+    let s = p.core.settings
+    let languages = s.items("languages")
+    if languages.is_empty() && s.text("language") is .Some(l) && !l.is_empty() { languages.push(text_value(l)) }
+    let transcription: Vec<(str, std.json.Value)> = []
+    if !languages.is_empty() {
+        if s.flag("language_auto") { p.warnings.push("${p.core.name}: language_auto and language hints are mutually exclusive; using language hints") }
+        transcription.push(("language_hints", object([("language_codes", list(languages))])))
+    } else if s.value("language_auto").as_bool() != .Some(false) {
+        transcription.push(("language_auto", empty_object()))
+    }
+    for name in ["custom_vocabulary", "adaptation_phrases", "mode"] {
+        let v = s.value(name)
+        if pipecat.context.python_truth(v) { transcription.push((name.clone(), v)) }
+    }
+    object([("setup", object([
+        ("model", .Str(p.endpoint.model_path(s.text("model") ?? ""))), ("generationConfig", object([("responseModalities", list([text_value("TEXT")]))])),
+        ("inputAudioTranscription", object(move transcription)),
+    ]))])
+}
+
+fn GeminiStt.connect(mut p: GeminiStt, mut ctx: pipecat.Ctx) { p.link.open(p.endpoint, p.setup_message(), mut ctx) }
+
+/// Make the frames behind this one wait until there is a session.
+fn GeminiStt.hold(mut p: GeminiStt, mut ctx: pipecat.Ctx) {
+    if p.holding { return }
+    p.holding = true
+    ctx.hold_frames()
+}
+
+/// There is a session, or there will be none: go on, starting with the audio kept.
+fn GeminiStt.go_on(mut p: GeminiStt, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut p.holding, false) { ctx.release_frames() }
+    p.reconnecting = false
+    for k in move std.mem.take(mut p.kept) { p.hear(k.audio, k.sample_rate, k.user_id, mut ctx) }
+}
+
+/// Start a new session, once the user's turn is over. Ports `_do_reconnect`.
+fn GeminiStt.reconnect_if_asked(mut p: GeminiStt, hold: bool, mut ctx: pipecat.Ctx) {
+    if p.stopped || !p.core.reconnect_now() { return }
+    if hold { p.hold(mut ctx) }
+    p.reconnecting = true
+    p.connect(mut ctx)
+}
+
+fn GeminiStt.hear(mut p: GeminiStt, audio: Vec<u8>, sample_rate: u64, user_id: str, mut ctx: pipecat.Ctx) {
+    if p.reconnecting {
+        p.kept.push(KeptAudio { audio: audio.clone(), sample_rate, user_id: user_id.clone() })
+        return
+    }
+    let .Some(pcm) = p.core.take_audio(audio, sample_rate, user_id) else { return }
+    p.last_audio = ctx.now()
+    if audio.is_empty() {
+        p.warnings.push("Empty audio frame received for STT service: ${p.core.name} 0")
+        return
+    }
+    p.link.send(audio_input(pcm, p.core.send_rate), mut ctx)
+}
+
+/// Reopen at once, up to a number of failures. Ports the handling in `_receive_handler`.
+fn GeminiStt.connection_lost(mut p: GeminiStt, failure: LinkFailure, mut ctx: pipecat.Ctx) {
+    if p.link.count_failure() {
+        p.core.error("Max consecutive connection failures ($MAX_CONSECUTIVE_FAILURES) reached: ${failure.message}", failure.category, true, mut ctx)
+        return p.go_on(mut ctx)
+    }
+    p.warnings.push("${p.core.name}: connection lost, will retry (${p.link.failures}/$MAX_CONSECUTIVE_FAILURES): ${failure.message}")
+    p.core.error("connection error: ${failure.message}", failure.category, false, mut ctx)
+    p.connect(mut ctx)
+}
+
+fn GeminiStt.on_message(mut p: GeminiStt, message: std.json.Value, mut ctx: pipecat.Ctx) {
+    let content = value_of(message, "serverContent")
+    if given(content, "interimInputTranscription") is .Some(t) {
+        let text = text_under(t, "text")
+        if !text.is_empty() { p.core.push_interim(move text, pipecat.stt.frame_language(.Some(text_under(t, "languageCode"))), message.clone(), mut ctx) }
+    }
+    if given(content, "inputTranscription") is .Some(t) {
+        let text = text_under(t, "text")
+        if text.is_empty() { return }
+        p.core.push_transcript(pipecat.TranscriptionFrame {
+            text: move text, user_id: p.core.user_id.clone(), timestamp: pipecat.stt.iso_time(ctx),
+            language: pipecat.stt.frame_language(.Some(text_under(t, "languageCode"))), result: message.clone(), finalized: true,
+        }, mut ctx)
+        p.core.stop_processing(mut ctx)
+    }
+}
+
+fn GeminiStt.on_link(mut p: GeminiStt, move event: LinkEvent, mut ctx: pipecat.Ctx) {
+    match move event {
+        .Nothing => {},
+        .Ready => {
+            p.last_audio = ctx.now()
+            if p.core.options.keepalive_timeout.is_some() && p.keepalive_at.is_none() { p.next_keepalive(ctx) }
+            p.go_on(mut ctx)
+        },
+        .Message { value } => p.on_message(value, mut ctx),
+        .Lost { failure } => p.connection_lost(failure, mut ctx),
+    }
+}
+
+fn GeminiStt.next_keepalive(mut p: GeminiStt, ctx: pipecat.Ctx) {
+    p.keepalive_at = .Some(ctx.now() + pipecat.stt.nanos(std.f64.max(p.core.options.keepalive_interval, 0.001)))
+}
+
+/// Send silence when the session has heard nothing for a while.
+fn GeminiStt.keep_alive(mut p: GeminiStt, mut ctx: pipecat.Ctx) {
+    if !is_due(p.keepalive_at, ctx.now()) { return }
+    p.next_keepalive(ctx)
+    let idle = pipecat.stt.seconds(ctx.now() - p.last_audio)
+    if !p.link.is_open() || idle < (p.core.options.keepalive_timeout ?? 0.0) { return }
+    let samples = (p.core.send_rate.to_f64() * pipecat.stt.KEEPALIVE_SILENCE).to_u64()
+    p.link.send(audio_input([0u8 for _ in 0..samples * 2], p.core.send_rate), mut ctx)
+    p.last_audio = ctx.now()
+}
+
+impl pipecat.Processor for GeminiStt {
+    fn name(p: GeminiStt) -> str { p.core.name.clone() }
+
+    fn setup(mut p: GeminiStt, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        p.early = true
+        p.core.start(setup.start_frame())
+        p.hold(mut ctx)
+        p.connect(mut ctx)
+    }
+
+    fn process(mut p: GeminiStt, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(f) => {
+                if !p.early { p.core.start(f) }
+                ctx.push(move frame, dir)
+                p.core.push_metadata(mut ctx)
+                if !p.early { p.connect(mut ctx) }
+                return
+            },
+            .InputAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, "", mut ctx)
+                if !p.core.options.audio_passthrough { return }
+            },
+            .UserAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, f.user_id, mut ctx)
+                if !p.core.options.audio_passthrough { return }
+            },
+            .VADUserStartedSpeaking(_) => {
+                p.core.speech_started()
+                ctx.push(move frame, dir)
+                return p.core.start_processing(ctx)
+            },
+            .VADUserStoppedSpeaking(f) => {
+                p.core.speech_stopped(f, ctx)
+                ctx.push(move frame, dir)
+                // Makes the API finish the transcript of what it has.
+                return p.link.send(audio_stream_end(), mut ctx)
+            },
+            .UserStoppedSpeaking(_) => {
+                if p.core.turn_ended() { p.core.request_reconnect() }
+                p.reconnect_if_asked(false, mut ctx)
+            },
+            .STTUpdateSettings(f) => {
+                if p.core.delta_of(f) is .Some(delta) {
+                    if !p.core.update(delta, stt_language_in(delta)).is_empty() {
+                        p.core.request_reconnect()
+                        p.reconnect_if_asked(true, mut ctx)
+                    }
+                    return
+                }
+            },
+            .STTMute(f) => return p.core.mute(f.mute),
+            .Interruption(_) => p.core.interrupted(mut ctx),
+            .ServiceSwitcherRequestMetadata(_) => p.core.push_metadata(mut ctx),
+            .End(_) | .Cancel(_) => {
+                p.stopped = true
+                p.core.emit_usage(mut ctx)
+                p.link.close(mut ctx)
+                p.core.cancel_ttfb()
+                p.reconnecting = false
+                p.holding = false
+                p.kept = []
+            },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+
+    fn on_io(mut p: GeminiStt, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) { p.on_link(p.link.on_event(move event, mut ctx), mut ctx) }
+
+    fn on_timer(mut p: GeminiStt, mut ctx: pipecat.Ctx) {
+        p.core.on_timer(mut ctx)
+        p.on_link(p.link.on_timer(mut ctx), mut ctx)
+        p.keep_alive(mut ctx)
+    }
+
+    fn deadline(p: GeminiStt) -> Option<u64> {
+        if p.stopped { return .None }
+        pipecat.earlier(p.core.ttfb_due, pipecat.earlier(p.link.give_up_at, p.keepalive_at))
+    }
+}

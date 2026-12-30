@@ -1,0 +1,331 @@
+/// Resuming a Soniox stream after its connection drops. Ports `stream_reconnect.py`.
+///
+/// Soniox offers a token with which another connection can take the stream over, for a while. The
+/// messages it had not received by then are sent again. `SonioxReconnectTracker` keeps the account of
+/// both directions, and `SonioxResume` drives the connections.
+namespace pipecat.stt_streaming
+
+/// Seconds after a drop during which Soniox keeps the stream.
+pub const SONIOX_RECONNECT_WINDOW: f64 = 20.0
+/// Seconds between pings, which find out what Soniox has received and whether it still answers.
+pub const SONIOX_PING_INTERVAL: f64 = 5.0
+/// Seconds for an attempt to take the stream over, and for a pong.
+pub const SONIOX_RECONNECT_TIMEOUT: f64 = 5.0
+/// Seconds between attempts.
+pub const SONIOX_RETRY_DELAY: f64 = 1.0
+
+/// A message to Soniox.
+pub enum ClientMessage { Text { text: str }, Binary { data: Vec<u8> } }
+
+/// A message sent, by its number in the stream.
+pub struct NumberedMessage { pub number: u64, pub message: ClientMessage }
+
+@derive(Copy) priv struct SentPing { id: u64, sent: u64, at: u64 }
+
+/// What came of a reply to a reconnect request.
+@derive(Eq, Show) pub enum ReconnectReply {
+    /// The stream goes on. Soniox had received this many messages.
+    Resumed { received: u64 },
+    /// Soniox no longer has the stream.
+    Refused { message: str },
+    /// It did not work this time.
+    Failed { message: str },
+}
+
+/// The account of what each side has received. `now` is in nanoseconds.
+pub struct SonioxReconnectTracker {
+    pub window: f64 = 20.0,
+    priv url: str = "",
+    priv token: Option<str> = .None,
+    priv last_seq: std.json.Value = .Null,
+    priv sent: u64 = 0,
+    priv unacknowledged: std.VecDeque<NumberedMessage>,
+    priv pings: Vec<SentPing> = [],
+    priv ping_count: u64 = 0,
+    priv disconnected_at: Option<u64> = .None,
+    priv disabled: bool = false,
+}
+
+pub fn SonioxReconnectTracker.new() -> SonioxReconnectTracker {
+    SonioxReconnectTracker { unacknowledged: std.VecDeque.new<NumberedMessage>() }
+}
+
+/// The address to take the stream over at. Empty until Soniox offers one.
+pub fn SonioxReconnectTracker.reconnect_url(t: SonioxReconnectTracker) -> str { t.url.clone() }
+
+/// Whether another connection could take the stream over.
+pub fn SonioxReconnectTracker.can_reconnect(mut t: SonioxReconnectTracker, now: u64) -> bool {
+    t.expire(now)
+    !t.disabled && t.token.is_some()
+}
+
+/// Number a message and keep it until Soniox is known to have it.
+pub fn SonioxReconnectTracker.track_sent(mut t: SonioxReconnectTracker, move message: ClientMessage, now: u64) {
+    t.expire(now)
+    if t.disabled { return }
+    t.sent += 1
+    t.unacknowledged.push_back(NumberedMessage { number: t.sent, message: move message })
+}
+
+/// The messages kept whose number is above `count`.
+pub fn SonioxReconnectTracker.unacknowledged_after(t: SonioxReconnectTracker, count: u64) -> Vec<NumberedMessage> {
+    let out: Vec<NumberedMessage> = []
+    for i in 0..t.unacknowledged.len() {
+        if t.unacknowledged.get(i) is .Some(m) && m.number > count { out.push(m.to_owned()) }
+    }
+    out
+}
+
+/// Take a message from Soniox. True if it is about reconnecting, and so not for the caller.
+pub fn SonioxReconnectTracker.handle_server_message(mut t: SonioxReconnectTracker, content: std.json.Value) -> bool {
+    match pipecat.stt.member_text(content, "type") ?? "" {
+        "reconnect" => {
+            t.url = pipecat.stt.member_text(content, "reconnect_url") ?? ""
+            t.token = pipecat.stt.member_text(content, "reconnect_token")
+            return true
+        }
+        "pong" => {
+            if member(content, "id").as_u64() is .Some(id) { t.pong(id) }
+            return true
+        }
+        _ => {}
+    }
+    if pipecat.stt.member_flag(content, "error_code") || pipecat.stt.member_flag(content, "finished") {
+        t.disable()
+    } else if t.token.is_none() {
+        // The offer comes before any response, so this server makes none.
+        t.disable()
+    } else if !member(content, "seq").is_null() {
+        t.last_seq = member(content, "seq")
+    }
+    false
+}
+
+/// A ping, which counts what was sent before it.
+pub fn SonioxReconnectTracker.create_ping(mut t: SonioxReconnectTracker, now: u64) -> str {
+    t.ping_count += 1
+    t.pings.push(SentPing { id: t.ping_count, sent: t.sent, at: now })
+    "{\"type\": \"ping\", \"id\": ${t.ping_count}}"
+}
+
+/// Whether a ping has waited `timeout` seconds or more for its pong.
+pub fn SonioxReconnectTracker.is_pong_overdue(t: SonioxReconnectTracker, timeout: f64, now: u64) -> bool {
+    for p in t.pings { if now - p.at >= pipecat.stt.nanos(timeout) { return true } }
+    false
+}
+
+/// The connection is lost. The window counts from the first call since the stream last had one.
+pub fn SonioxReconnectTracker.mark_disconnected(mut t: SonioxReconnectTracker, now: u64) {
+    if t.disconnected_at.is_none() { t.disconnected_at = .Some(now) }
+}
+
+pub fn SonioxReconnectTracker.mark_reconnected(mut t: SonioxReconnectTracker) { t.disconnected_at = .None }
+
+/// The first message of a connection that takes the stream over.
+pub fn SonioxReconnectTracker.create_reconnect_request(t: SonioxReconnectTracker) -> str {
+    let token = if t.token is .Some(x) { std.json.Value.Str(x.clone()) } else { std.json.Value.Null }
+    let seq = if t.last_seq.is_null() { std.json.Value.from_u64(0) } else { t.last_seq.clone() }
+    pipecat.stt.json_object([("type", .Str("reconnect")), ("reconnect_token", move token), ("last_seq", move seq)]).encode()
+}
+
+/// Take the reply to that message.
+pub fn SonioxReconnectTracker.handle_reconnect_reply(mut t: SonioxReconnectTracker, reply: std.json.Value) -> ReconnectReply {
+    if pipecat.stt.member_text(reply, "type") != .Some("reconnected") {
+        let kind = python_text(member(reply, "error_type"))
+        let error = "$kind: ${python_text(member(reply, "error_message"))}"
+        if kind == "reconnect_failed" {
+            t.disable()
+            return .Refused(move error)
+        }
+        return .Failed("Soniox reconnect failed ($error)")
+    }
+    let token = pipecat.stt.member_text(reply, "reconnect_token")
+    if token.is_none() { return .Failed("'reconnect_token'") }
+    t.token = move token
+    t.pings = []
+    // Without it there is no telling what to send again.
+    let .Some(received) = member(reply, "last_request").as_u64() else { return .Failed("'last_request'") }
+    t.acknowledge(received)
+    .Resumed(received)
+}
+
+priv fn SonioxReconnectTracker.pong(mut t: SonioxReconnectTracker, id: u64) {
+    let found: Option<SentPing> = .None
+    for p in t.pings { if p.id == id { found = .Some(p) } }
+    let .Some(ping) = found else { return }
+    // It answers the earlier ones too.
+    t.pings = [p for p in t.pings if p.at > ping.at]
+    t.acknowledge(ping.sent)
+}
+
+priv fn SonioxReconnectTracker.acknowledge(mut t: SonioxReconnectTracker, count: u64) {
+    while !t.unacknowledged.is_empty() {
+        if t.unacknowledged.front() is .Some(first) && first.number > count { return }
+        let _ = t.unacknowledged.pop_front()
+    }
+}
+
+priv fn SonioxReconnectTracker.expire(mut t: SonioxReconnectTracker, now: u64) {
+    if t.disconnected_at is .Some(at) && now - at > pipecat.stt.nanos(t.window) { t.disable() }
+}
+
+priv fn SonioxReconnectTracker.disable(mut t: SonioxReconnectTracker) {
+    t.disabled = true
+    t.unacknowledged = std.VecDeque.new<NumberedMessage>()
+    t.pings = []
+}
+
+@derive(Copy) priv enum ResumePhase {
+    /// The stream has a connection.
+    Connected,
+    /// An attempt is under way, until this time.
+    Attempt { until: u64 },
+    /// The next attempt starts at this time.
+    Retry { at: u64 },
+}
+
+/// One stream over the connections that carry it. The link stays open throughout.
+pub struct SonioxResume {
+    /// Whether there is a stream to resume.
+    active: bool,
+    pub tracker: SonioxReconnectTracker,
+    priv headers: Vec<pipecat.Header>,
+    priv phase: ResumePhase = .Connected,
+    priv ping_at: u64,
+}
+
+/// The stream of a connection just opened. `headers` go on every handshake.
+fn SonioxResume.new(active: bool, headers: Vec<pipecat.Header>, now: u64) -> SonioxResume {
+    SonioxResume {
+        active, tracker: SonioxReconnectTracker.new(), headers: headers.clone(), ping_at: now + pipecat.stt.nanos(SONIOX_PING_INTERVAL),
+    }
+}
+
+priv fn transmit(message: ClientMessage, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let _ = match message {
+        .Text(text) => s.link.send_text(text.clone(), mut ctx),
+        .Binary(data) => s.link.send_binary(data.clone(), mut ctx),
+    }
+}
+
+/// Abort the connection rather than close it: closing one in order ends the stream at Soniox.
+priv fn give_up(s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) { ctx.start_io(.Abort(s.link.op())) }
+
+/// Send a message, or keep it for when the stream has a connection again.
+fn SonioxResume.send(mut r: SonioxResume, message: ClientMessage, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    r.tracker.track_sent(message.clone(), ctx.now())
+    if r.phase is .Connected { transmit(message, mut s, mut ctx) }
+}
+
+/// Take the stream over on a new connection.
+priv fn SonioxResume.attempt(mut r: SonioxResume, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let op = s.link.replace_socket()
+    r.phase = .Attempt(ctx.now() + pipecat.stt.nanos(SONIOX_RECONNECT_TIMEOUT))
+    ctx.start_io(.WsConnect { op, url: r.tracker.reconnect_url(), headers: r.headers.clone(), protocol: .None })
+}
+
+/// The connection is gone. False if the stream went with it.
+priv fn SonioxResume.disconnected(mut r: SonioxResume, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> bool {
+    if !r.tracker.can_reconnect(ctx.now()) { return false }
+    r.tracker.mark_disconnected(ctx.now())
+    r.attempt(mut s, mut ctx)
+    true
+}
+
+/// An attempt failed: try again shortly, while there is still time.
+priv fn SonioxResume.failed(mut r: SonioxResume, why: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if r.tracker.can_reconnect(ctx.now()) {
+        r.phase = .Retry(ctx.now() + pipecat.stt.nanos(SONIOX_RETRY_DELAY))
+    } else {
+        s.drop_connection(why)
+    }
+}
+
+/// Take a reply to the reconnect request.
+priv fn SonioxResume.replied(mut r: SonioxResume, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    let reply = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            give_up(s, mut ctx)
+            r.failed("Soniox answered a reconnect with text that is not JSON", mut s, mut ctx)
+            return
+        }
+    }
+    match r.tracker.handle_reconnect_reply(reply) {
+        .Resumed(received) => {
+            r.phase = .Connected
+            r.ping_at = ctx.now() + pipecat.stt.nanos(SONIOX_PING_INTERVAL)
+            for m in r.tracker.unacknowledged_after(received) { transmit(m.message, mut s, mut ctx) }
+            r.tracker.mark_reconnected()
+        }
+        .Refused(message) => {
+            give_up(s, mut ctx)
+            s.drop_connection(message)
+        }
+        .Failed(message) => {
+            give_up(s, mut ctx)
+            r.failed(message, mut s, mut ctx)
+        }
+    }
+}
+
+/// See an event before the link does. What it does not concern comes back.
+fn SonioxResume.on_io(mut r: SonioxResume, move event: pipecat.IoEvent, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<pipecat.IoEvent> {
+    if !s.link.is_open() { return .Some(move event) }
+    let current = s.link.op()
+    let connected = r.phase is .Connected
+    // Between attempts, the last one's connection is already given up.
+    let waiting = r.phase is .Retry { .. }
+    match event {
+        .WsText { op, text } => {
+            if op != current || waiting { return .None }
+            if !connected {
+                r.replied(text, mut s, mut ctx)
+                return .None
+            }
+            let content = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Some(move event) }
+            // Said on the old connection once another took the stream over.
+            if pipecat.stt.member_text(content, "error_type") == .Some("connection_replaced") { return .None }
+            if r.tracker.handle_server_message(content) { return .None }
+        }
+        .WsOpen { op, .. } => {
+            if op == current && !connected && !waiting { let _ = s.link.send_text(r.tracker.create_reconnect_request(), mut ctx) }
+            return .None
+        }
+        .WsClosed { op, .. } | .Failed { op, .. } | .WsRefused { op, .. } => {
+            if op != current || waiting { return .None }
+            if !connected {
+                r.failed("Soniox reconnect failed", mut s, mut ctx)
+                return .None
+            }
+            if r.disconnected(mut s, mut ctx) { return .None }
+        }
+        _ => {}
+    }
+    .Some(move event)
+}
+
+fn SonioxResume.deadline(r: SonioxResume) -> u64 {
+    match r.phase { .Connected => r.ping_at, .Attempt(until) => until, .Retry(at) => at }
+}
+
+fn SonioxResume.on_timer(mut r: SonioxResume, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if r.deadline() > ctx.now() { return }
+    match r.phase {
+        .Connected => {
+            r.ping_at = ctx.now() + pipecat.stt.nanos(SONIOX_PING_INTERVAL)
+            if !r.tracker.can_reconnect(ctx.now()) { return }
+            if r.tracker.is_pong_overdue(SONIOX_RECONNECT_TIMEOUT, ctx.now()) {
+                // It looks open, and nobody answers.
+                give_up(s, mut ctx)
+                let _ = r.disconnected(mut s, mut ctx)
+                return
+            }
+            let _ = s.link.send_text(r.tracker.create_ping(ctx.now()), mut ctx)
+        }
+        .Attempt { .. } => {
+            give_up(s, mut ctx)
+            r.failed("timed out resuming the Soniox stream", mut s, mut ctx)
+        }
+        .Retry { .. } => r.attempt(mut s, mut ctx),
+    }
+}

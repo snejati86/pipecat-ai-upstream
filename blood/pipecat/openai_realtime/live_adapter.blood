@@ -1,0 +1,197 @@
+/// Contexts, messages and tools as the Live API takes them, and long text in pieces it accepts.
+/// Ports `adapters/llm/services/open_ai_live_adapter.py` and the chunking of `services/openai/live/llm.py`.
+namespace pipecat.openai_realtime
+
+/// The most messages a session starts with.
+pub const MAX_LIVE_INPUT_ITEMS: u64 = 128
+/// The most tokens in one piece of appended context. The API's own limit is 500.
+pub const MAX_CONTEXT_APPEND_TOKENS: u64 = 450
+
+/// Ports `OpenAILiveLLMAdapter`.
+pub struct LiveAdapter { pub base: pipecat.context.AdapterState = pipecat.context.AdapterState.new(), priv warned_truncated: bool = false }
+
+/// What a session needs of a context. Ports `OpenAILiveLLMInvocationParams`.
+pub struct LiveParams { pub instructions: Option<str>, pub input: Vec<std.json.Value>, pub tools: Vec<std.json.Value>, pub tool_choice: std.json.Value }
+
+impl pipecat.context.LLMAdapter for LiveAdapter {
+    fn state(a: LiveAdapter) -> view pipecat.context.AdapterState { a.base }
+    fn specific_id(a: LiveAdapter) -> str { "openai-live" }
+    /// The Responses API's format, without the `strict` that the Live API refuses.
+    fn to_provider_tools(a: LiveAdapter, tools: pipecat.context.ToolsSchema) -> Vec<std.json.Value> {
+        let out: Vec<std.json.Value> = [realtime_function(t) for t in tools.standard]
+        for t in tools.custom_for(.OpenAI) {
+            out.push(if pipecat.context.field_is(t, "type", "function") { pipecat.context.without_field(t, "strict") } else { t.clone() })
+        }
+        out
+    }
+    fn supports_file_url(a: LiveAdapter, url: str, mime_type: str) -> bool { false }
+    fn prefers_raw_file_bytes(a: LiveAdapter) -> bool { false }
+}
+
+/// The text parts of a message, with spaces between.
+priv fn live_text(message: std.json.Value) -> str {
+    match message.get_view("content") {
+        .Some(.Str(t)) => t.clone(),
+        .Some(.List { items }) => {
+            let parts: Vec<str> = []
+            for p in items.view_of() {
+                if pipecat.context.field_is(p, "type", "text") && pipecat.context.str_field(p, "text") is .Some(t) && !t.is_empty() { parts.push(t.to_owned()) }
+            }
+            std.text.join(parts, " ")
+        },
+        _ => "",
+    }
+}
+
+/// A message of the session's history, in the API's format. `.None` for what it can't have, such as calls.
+priv fn live_item(message: std.json.Value) -> Option<std.json.Value> {
+    let text = live_text(message)
+    if text.is_empty() { return .None }
+    let role = text_of(message, "role")
+    let (own, kind) = match role {
+        "system" | "developer" => ("developer", "input_text"),
+        "user" => ("user", "input_text"),
+        "assistant" => {
+            let calls = message.get("tool_calls") ?? .Null
+            if !calls.is_null() && !(calls is .List { items } && items.len() == 0) { return .None }
+            ("assistant", "output_text")
+        },
+        _ => return .None,
+    }
+    let part = pipecat.context.object_value([("type", .Str(kind)), ("text", .Str(move text))])
+    .Some(pipecat.context.object_value([("type", .Str("message")), ("role", .Str(own)), ("content", pipecat.context.list_value([part]))]))
+}
+
+/// Read a context for the Live API. `own` is the service's prompt, which wins over the context's.
+/// Ports `get_llm_invocation_params`.
+pub fn LiveAdapter.params(mut a: LiveAdapter, context: pipecat.LLMContext, own: Option<str>) -> LiveParams {
+    let messages = [m.clone() for m in context.messages if !pipecat.context.is_specific(m)]
+    let system: Option<str> = .None
+    let first: u64 = 0
+    if messages.len() > 0 && pipecat.context.field_is(messages[0], "role", "system") {
+        system = .Some(live_text(messages[0]))
+        first = 1
+    }
+    let input: Vec<std.json.Value> = []
+    for i in first..messages.len() { if live_item(messages[i]) is .Some(x) { input.push(x) } }
+    if input.len() > MAX_LIVE_INPUT_ITEMS {
+        if !a.warned_truncated {
+            a.warned_truncated = true
+            a.base.warnings.push("Context has ${input.len()} text messages but the OpenAI Live API accepts at most $MAX_LIVE_INPUT_ITEMS startup messages; keeping the most recent.")
+        }
+        input = input.slice(input.len() - MAX_LIVE_INPUT_ITEMS, input.len())
+    }
+    LiveParams {
+        instructions: a.base.resolve_system_instruction(system, own, true), input: move input,
+        tools: pipecat.context.provider_tools(a, pipecat.context.ToolsSchema { standard: context.tools.clone(), custom: context.custom_tools.clone() }) ?? [],
+        tool_choice: live_tool_choice(context.tool_choice),
+    }
+}
+
+/// A choice of one function, flattened.
+priv fn live_tool_choice(choice: std.json.Value) -> std.json.Value {
+    if at_path(choice, ["function"]) is .Some(f) && f.is_object() {
+        return pipecat.context.object_value([("type", .Str("function")), ("name", f.get("name") ?? .Null)])
+    }
+    choice.clone()
+}
+
+/// The developer text a history ends with, which the model should act on at once.
+priv fn trailing_developer_text(items: Vec<std.json.Value>) -> Option<str> {
+    if items.is_empty() || !pipecat.context.field_is(items[items.len() - 1], "role", "developer") { return .None }
+    let .Some(.List { items: parts }) = items[items.len() - 1].get_view("content") else { return .None }
+    let text = pipecat.context.python_strip(std.text.join([text_of(p, "text") for p in parts.view_of()], "\n"))
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+// Chunks
+
+priv fn is_cjk_end(c: str) -> bool { c == "\u{3002}" || c == "\u{FF01}" || c == "\u{FF1F}" }
+priv fn is_blank(c: str) -> bool { pipecat.context.python_strip(c).is_empty() }
+
+/// What a character counts for, in quarters of a token. Upstream errs on the high side for all but ASCII.
+priv fn quarters(c: str) -> u64 { if c.len() == 1 { 1 } else { 4 } }
+
+/// About how many tokens `text` is.
+pub fn estimated_tokens(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c < 0x80 { 1 } else { 4 } }
+    (n + 3) / 4
+}
+
+/// `text` as its characters.
+priv fn characters(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in text.chars() {
+        let one = ""
+        std.text.push_char(mut one, c)
+        out.push(move one)
+    }
+    out
+}
+
+/// The sentences and lines of `text`, stripped. Some may be empty.
+priv fn sentences(text: str) -> Vec<str> {
+    let chars = characters(text)
+    let out: Vec<str> = []
+    let piece = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        let before = if i > 0 { chars[i - 1].clone() } else { "" }
+        let ends = (before == "." || before == "!" || before == "?") && is_blank(chars[i])
+        if ends || is_cjk_end(before) || chars[i] == "\n" {
+            while i < chars.len() && is_blank(chars[i]) && (ends || is_cjk_end(before) || chars[i] == "\n") { i += 1 }
+            out.push(pipecat.context.python_strip(piece))
+            piece = ""
+            if i == chars.len() { break }
+        }
+        piece = "$piece${chars[i]}"
+        i += 1
+    }
+    out.push(pipecat.context.python_strip(piece))
+    out
+}
+
+/// Take what fits off the front of `text`, up to a space if it has one.
+priv fn split_at_limit(text: str, limit: u64) -> (str, str) {
+    let chars = characters(text)
+    let end = chars.len()
+    let cost: u64 = 0
+    for i in 0..chars.len() {
+        cost += quarters(chars[i])
+        if cost > limit * 4 {
+            end = std.num.max(i, 1)
+            break
+        }
+    }
+    let at = end
+    while at > 0 && chars[at - 1] != " " { at -= 1 }
+    if at > 1 { end = at - 1 }
+    (pipecat.context.python_strip(std.text.join(chars.slice(0, end), "")), pipecat.context.python_strip(std.text.join(chars.slice(end, chars.len()), "")))
+}
+
+/// Split `text` into pieces of at most `limit` tokens, between sentences where that works. Ports `_chunk_text`.
+pub fn chunk_text(text: str, limit: u64) -> Vec<str> {
+    let whole = pipecat.context.python_strip(text)
+    if whole.is_empty() { return [] }
+    if estimated_tokens(whole) <= limit { return [whole] }
+    let chunks: Vec<str> = []
+    let current = ""
+    for sentence in sentences(whole) {
+        let piece = sentence.clone()
+        while estimated_tokens(piece) > limit {
+            let (head, rest) = split_at_limit(piece, limit)
+            if !current.is_empty() { chunks.push(std.mem.replace(mut current, "")) }
+            chunks.push(move head)
+            piece = move rest
+        }
+        if piece.is_empty() { continue }
+        let gap = if ends_in_cjk(current) { "" } else { " " }
+        if !current.is_empty() && estimated_tokens("$current$gap$piece") > limit { chunks.push(std.mem.replace(mut current, "")) }
+        current = pipecat.context.python_strip("$current$gap$piece")
+    }
+    if !current.is_empty() { chunks.push(move current) }
+    chunks
+}
+
+priv fn ends_in_cjk(text: str) -> bool { text.ends_with("\u{3002}") || text.ends_with("\u{FF01}") || text.ends_with("\u{FF1F}") }

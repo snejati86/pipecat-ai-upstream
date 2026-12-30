@@ -1,0 +1,890 @@
+/// Runs a conversation from node to node. Ports `pipecat.flows.manager` and `pipecat.flows.actions`.
+///
+/// A manager stands outside the pipeline. It is told what happens there, and hands back the frames to
+/// queue. `FlowRunner` connects one to a `PipelineWorker`.
+namespace pipecat.flows
+
+/// How long the model has to write a summary: 5 seconds.
+pub const SUMMARY_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// The `origin` of the flush probes that mark where the manager's own work is in the pipeline.
+pub struct ManagerConfig {
+    /// For nodes that don't have one of their own.
+    pub context_strategy: ContextStrategy = .Append,
+    /// Offered at every node, along with the node's functions.
+    pub global_functions: Vec<FlowFunction> = [],
+}
+
+/// What an application may have to act on.
+pub enum FlowEvent {
+    /// Ask the model for a summary, with `prompt` as its system instruction, and pass what it says to
+    /// `finish_summary` with `id`.
+    SummaryRequested { id: u64, messages: Vec<std.json.Value>, prompt: str },
+    /// The flow could not do something it was asked to earlier, and stays as it was.
+    Failed { error: FlowError },
+    /// Something was left out, or done another way.
+    Warning { message: str },
+}
+
+/// Functions the model's service has to know from now on, and those it can forget. Upstream's service
+/// takes them from the tools a node advertises.
+pub struct ToolChange { pub add: Vec<FlowFunction> = [], pub remove: Vec<str> = [] }
+
+/// What runs an action type.
+priv enum ActionRoute { Tts, End, Inline, Named { handler: str } }
+
+/// A list of actions being done.
+priv struct ActionRun {
+    actions: Vec<FlowAction>,
+    at: u64 = 0,
+    previous: str = "",
+    /// The wait before the action at `at`, or after the last one, is over or has begun.
+    waited: bool = false,
+    /// The handler of the action at `at` has been called.
+    invoked: bool = false,
+    /// `ongoing` when the action at `at` came up.
+    before: Option<u64> = .None,
+}
+
+priv enum SetupStage { Begin, PreActions { run: ActionRun }, Context, Entered, PostActions { run: ActionRun } }
+
+/// A node being entered.
+priv struct Setup {
+    node: NodeConfig,
+    name: str,
+    via: Option<str>,
+    previous_node: Option<str> = .None,
+    /// The post-actions the previous node still had to do.
+    previous_post_actions: Vec<FlowAction> = [],
+    took_over: bool = false,
+    stage: SetupStage = .Begin,
+    summary: Option<str> = .None,
+    /// Set once a summary was asked for and isn't coming.
+    summary_failed: bool = false,
+    strategy: ContextStrategy = .Append,
+    entered: Option<NodeEntered> = .None,
+    is_first: bool = false,
+}
+
+priv enum Work {
+    Setup { setup: Setup },
+    /// A node's deferred post-actions.
+    Actions { run: ActionRun },
+    Call { call: FlowCall, outcome: Option<FlowOutcome> },
+    /// A `function` action that has come out of the pipeline.
+    Inline { action: FlowAction, started: bool },
+}
+
+/// What a task waits for.
+priv struct Waits {
+    /// A node its handler asked for, to be set.
+    node: bool = false,
+    /// The application, to finish what a handler started.
+    handler: bool = false,
+    /// Every ongoing action.
+    ongoing: bool = false,
+    summary: Option<u64> = .None,
+}
+
+/// Something under way. Where upstream has a coroutine, this keeps where it is.
+priv struct Task {
+    id: u64,
+    /// The task whose handler asked for this node.
+    parent: Option<u64> = .None,
+    work: Work,
+    waits: Waits = Waits {},
+    /// What went wrong while the task waited.
+    failure: Option<str> = .None,
+    /// Nodes its handler asked for that come after the one being set.
+    queued: Vec<NodeConfig> = [],
+}
+
+priv struct PendingTransition { node: NodeConfig, via: str }
+
+/// A conversation's place in its flow. Ports `FlowManager` and `ActionManager`.
+///
+/// Every method that takes a handler does all it can before it returns, which leaves frames to queue
+/// in `take_frames`, functions to register in `take_tool_change`, and events in `take_events`.
+pub struct FlowManager {
+    /// What the application keeps from node to node: a JSON object. Placeholders read it.
+    pub state: std.json.Value = no_fields(),
+    priv config: ManagerConfig = ManagerConfig {},
+    priv flow: Option<Flow> = .None,
+    priv initialized: bool = false,
+    priv current_node: Option<str> = .None,
+    /// The functions of the current node, and the global ones.
+    priv current_functions: Vec<str> = [],
+    priv function_metadata: Map<str, std.json.Value> = Map.new(),
+    /// Every function a node has had, as a call can outlast its node.
+    priv functions: Map<str, FlowFunction> = Map.new(),
+    priv action_routes: Map<str, ActionRoute> = Map.new(),
+    /// Actions that have started and not finished.
+    priv ongoing: u64 = 0,
+    priv deferred: Vec<FlowAction> = [],
+    priv pending: Option<PendingTransition> = .None,
+    /// Calls whose results are not in the context yet.
+    priv in_progress: Vec<str> = [],
+    /// Calls that led to another node.
+    priv moving_calls: Vec<str> = [],
+    /// Those of them whose results are out, in order, until the context has them.
+    priv reported: Vec<str> = [],
+    /// In the order upstream's coroutines would go on in: one that starts to wait goes last.
+    priv tasks: Vec<Task> = [],
+    /// Nodes asked for by a handler that is running.
+    priv requested: Vec<NodeConfig> = [],
+    priv last_id: u64 = 0,
+    priv unnamed: u64 = 0,
+    priv messages: Option<Vec<std.json.Value>> = .None,
+    priv now: u64 = 0,
+    priv frames: Vec<pipecat.Frame> = [],
+    priv events: Vec<FlowEvent> = [],
+    priv tools: Option<ToolChange> = .None,
+    /// The task a method is waiting to hear about, and what became of it.
+    priv watched: Option<u64> = .None,
+    priv watched_failure: Option<FlowError> = .None,
+}
+
+pub fn FlowManager.new(move config: ManagerConfig) -> FlowManager {
+    let m = FlowManager { config: move config }
+    m.action_routes.insert("tts_say", .Tts)
+    m.action_routes.insert("end_conversation", .End)
+    m.action_routes.insert("function", .Inline)
+    m
+}
+
+/// A manager for a flow built from a config, whose global functions join those of `config`.
+pub fn FlowManager.for_flow(move flow: Flow, move config: ManagerConfig) -> FlowManager {
+    for f in flow.globals { config.global_functions.push(f.clone()) }
+    let m = FlowManager.new(move config)
+    m.flow = .Some(move flow)
+    m
+}
+
+pub fn FlowManager.flow(m: FlowManager) -> Option<view Flow> { if m.flow is .Some(f) { .Some(f) } else { .None } }
+
+/// The node the conversation is at. `.None` before the first.
+pub fn FlowManager.current_node(m: FlowManager) -> Option<str> { m.current_node.clone() }
+
+/// The names of the functions the model can call now.
+pub fn FlowManager.current_functions(m: FlowManager) -> Vec<str> { m.current_functions.clone() }
+
+pub fn FlowManager.is_initialized(m: FlowManager) -> bool { m.initialized }
+
+/// Whether anything is under way: a node being set, or a call or an action being done.
+pub fn FlowManager.is_busy(m: FlowManager) -> bool { !m.tasks.is_empty() }
+
+/// Keep `value` in the state under `key`.
+pub fn FlowManager.set_state(mut m: FlowManager, key: str, value: std.json.Value) { m.state = pipecat.context.with_field(m.state, key, value) }
+
+/// The state's value under `key`.
+pub fn FlowManager.state_value(m: FlowManager, key: str) -> Option<std.json.Value> { if m.state.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None } }
+
+/// Tell the manager what the conversation's context holds, before anything that may read it. `.None`
+/// when there is no context.
+pub fn FlowManager.set_context(mut m: FlowManager, move messages: Option<Vec<std.json.Value>>) { m.messages = move messages }
+
+/// The messages last given to `set_context`.
+pub fn FlowManager.current_context(m: FlowManager) -> Vec<std.json.Value> fails { FlowError } {
+    let .Some(messages) = m.messages else { fail FlowError { message: "No context aggregator available" } }
+    messages.clone()
+}
+
+/// Have `handler` run actions of type `kind`, in place of whatever did.
+pub fn FlowManager.register_action(mut m: FlowManager, kind: str, handler: str) { m.action_routes.insert(kind.clone(), .Named(handler.clone())) }
+
+/// Queue a frame at the start of the pipeline.
+pub fn FlowManager.queue_frame(mut m: FlowManager, move frame: pipecat.Frame) { m.frames.push(move frame) }
+
+/// Move to `node` once the running handler returns, or when a method that takes a handler is called next.
+pub fn FlowManager.queue_node(mut m: FlowManager, move node: NodeConfig) { m.requested.push(move node) }
+
+pub fn FlowManager.take_frames(mut m: FlowManager) -> Vec<pipecat.Frame> { std.mem.take(mut m.frames) }
+pub fn FlowManager.take_events(mut m: FlowManager) -> Vec<FlowEvent> { std.mem.take(mut m.events) }
+/// The functions to register before queueing the frames of `take_frames`.
+pub fn FlowManager.take_tool_change(mut m: FlowManager) -> Option<ToolChange> { m.tools.take() }
+
+/// The frames an application sends to the manager from the downstream end of the pipeline.
+pub fn downstream_classes() -> Vec<pipecat.FrameClass> { [.FunctionAction, .ActionFinished, .BotStoppedSpeaking] }
+
+/// The same for the upstream end.
+pub fn upstream_classes() -> Vec<pipecat.FrameClass> { [.FunctionCallsStarted, .FunctionCallInProgress, .FunctionCallResult, .FunctionCallCancel, .FunctionCallContextUpdated] }
+
+/// Whether `frame` is one that the manager queued to learn when an action's turn has come, or is over.
+pub fn is_marker(frame: pipecat.Frame) -> bool { frame.kind is .FunctionAction(_) | .ActionFinished(_) }
+
+// What the application asks for.
+
+/// Start the flow, at `node` if there is one. Fails when the node cannot be set. False when it is
+/// still being set: its pre-actions, or a summary, take time. A failure then is an event.
+pub fn FlowManager.initialize<H: FlowHandler>(mut m: FlowManager, mut h: H, move node: Option<NodeConfig>) -> bool fails { FlowError } {
+    if m.initialized {
+        m.warn("FlowManager already initialized")
+        return true
+    }
+    m.initialized = true
+    let .Some(first) = node.take() else {
+        m.run(mut h)
+        return true
+    }
+    m.enter(mut h, move first, true)?
+}
+
+/// Move the conversation to `node`. Fails when it cannot be set, which leaves the flow where it was.
+/// False when it is still being set. Ports `set_node_from_config`.
+pub fn FlowManager.set_node<H: FlowHandler>(mut m: FlowManager, mut h: H, move node: NodeConfig) -> bool fails { FlowError } {
+    m.enter(mut h, move node, false)?
+}
+
+priv fn uninitialized() -> FlowError { flow_error(.Transition, "FlowManager must be initialized first") }
+
+priv fn FlowManager.enter<H: FlowHandler>(mut m: FlowManager, mut h: H, move node: NodeConfig, is_first: bool) -> bool fails { FlowError } {
+    let id = m.start_setup(move node, .None, .None, is_first)
+    m.watched = .Some(id)
+    m.run(mut h)
+    m.watched = .None
+    if m.watched_failure.take() is .Some(e) { fail e.clone() }
+    !m.tasks.any({ t => t.id == id })
+}
+
+/// The model called a function. `on_upstream` does this for calls that a pipeline's service makes.
+pub fn FlowManager.start_call<H: FlowHandler>(mut m: FlowManager, mut h: H, call: pipecat.FunctionCall) {
+    m.begin_call(call)
+    m.run(mut h)
+}
+
+priv fn FlowManager.begin_call(mut m: FlowManager, call: pipecat.FunctionCall) {
+    if !m.in_progress.any({ id => id == call.tool_call_id }) { m.in_progress.push(call.tool_call_id.clone()) }
+    let handler = if m.functions.get_view(call.function_name) is .Some(f) { f.handler_name() } else { call.function_name.clone() }
+    m.start(.Call {
+        call: FlowCall { name: call.function_name.clone(), handler: move handler, tool_call_id: call.tool_call_id.clone(), arguments: call.arguments.clone() },
+        outcome: .None,
+    })
+}
+
+/// End a call whose handler returned `.Pending`. One that is over, such as a cancelled one, is ignored.
+pub fn FlowManager.finish_call<H: FlowHandler>(mut m: FlowManager, mut h: H, tool_call_id: str, move result: FlowOutcome) {
+    for t in mut m.tasks {
+        if !t.waits.handler { continue }
+        if t.work is .Call { call, .. } && call.tool_call_id == tool_call_id {
+            let owned = call.clone()
+            t.waits.handler = false
+            t.work = .Call { call: move owned, outcome: .Some(move result) }
+            break
+        }
+    }
+    m.run(mut h)
+}
+
+/// End an action whose handler returned `.Pending`, with what went wrong if anything did.
+pub fn FlowManager.finish_action<H: FlowHandler>(mut m: FlowManager, mut h: H, id: u64, failure: Option<str>) {
+    for t in mut m.tasks {
+        if t.id != id || !t.waits.handler || t.work is .Call { .. } { continue }
+        t.waits.handler = false
+        if failure.is_some() { t.failure = failure.clone() }
+    }
+    m.run(mut h)
+}
+
+/// The summary asked for by a `SummaryRequested` event, or `.None` when there isn't one. Too late, it is ignored.
+pub fn FlowManager.finish_summary<H: FlowHandler>(mut m: FlowManager, mut h: H, id: u64, summary: Option<str>) {
+    let useful: Option<str> = if summary is .Some(s) && !s.is_empty() { summary.clone() } else { .None }
+    m.end_summary(id, useful, "Failed to generate summary, falling back to APPEND strategy")
+    m.run(mut h)
+}
+
+priv fn FlowManager.end_summary(mut m: FlowManager, id: u64, summary: Option<str>, otherwise: str) {
+    let failed = false
+    for t in mut m.tasks {
+        if t.id != id || t.waits.summary.is_none() { continue }
+        t.waits.summary = .None
+        if t.work is .Setup { .. } {
+            let setup = std.mem.replace(mut t.work, .Actions(ActionRun { actions: [] }))
+            if move setup is .Setup(s) {
+                let next = Setup { summary: summary.clone(), summary_failed: summary.is_none(), ..s.clone() }
+                t.work = .Setup(move next)
+            }
+        }
+        failed = summary.is_none()
+    }
+    if failed { m.warn(otherwise) }
+}
+
+/// When `on_timer` is next due.
+pub fn FlowManager.deadline(m: FlowManager) -> Option<u64> {
+    let at: Option<u64> = .None
+    for t in m.tasks {
+        if t.waits.summary is .Some(x) && at.unwrap_or(std.u64.MAX) > x { at = .Some(x) }
+    }
+    at
+}
+
+/// Tell the manager the time, on the clock the pipeline has. It starts at 0.
+pub fn FlowManager.on_timer<H: FlowHandler>(mut m: FlowManager, mut h: H, now: u64) {
+    m.now = std.num.max(m.now, now)
+    let late = [t.id for t in m.tasks if t.waits.summary is .Some(x) && x <= now]
+    for id in late { m.end_summary(id, .None, "Summary generation timed out, falling back to APPEND strategy") }
+    if !late.is_empty() { m.run(mut h) }
+}
+
+/// A frame of `downstream_classes` came out of the downstream end of the pipeline.
+pub fn FlowManager.on_downstream<H: FlowHandler>(mut m: FlowManager, mut h: H, frame: pipecat.Frame) {
+    match frame.kind {
+        .ActionFinished(_) => m.action_finished(),
+        .FunctionAction(f) => {
+            let action = FlowAction { kind: "function", handler: .Some(f.handler.clone()), fields: pipecat.context.without_field(f.action, "type") }
+            m.start(.Inline { action: move action, started: false })
+        },
+        // The bot's turn is over, unless an action was what it was saying.
+        .BotStoppedSpeaking(_) => if m.ongoing == 0 && !m.deferred.is_empty() {
+            let actions = std.mem.take(mut m.deferred)
+            m.start(.Actions(ActionRun { actions: move actions }))
+        },
+        _ => {},
+    }
+    m.run(mut h)
+}
+
+/// A frame of `upstream_classes` came out of the upstream end of the pipeline.
+pub fn FlowManager.on_upstream<H: FlowHandler>(mut m: FlowManager, mut h: H, frame: pipecat.Frame) {
+    match frame.kind {
+        .FunctionCallsStarted(f) => for c in f.function_calls {
+            if !m.in_progress.any({ id => id == c.tool_call_id }) { m.in_progress.push(c.tool_call_id.clone()) }
+        },
+        .FunctionCallInProgress(f) => if !f.client_function && m.functions.contains(f.function_name) && !m.tasks.any({ t => t.is_call(f.tool_call_id) }) {
+            m.begin_call(pipecat.FunctionCall { function_name: f.function_name.clone(), tool_call_id: f.tool_call_id.clone(), arguments: f.arguments.clone() })
+        } else if !m.in_progress.any({ id => id == f.tool_call_id }) { m.in_progress.push(f.tool_call_id.clone()) },
+        .FunctionCallResult(f) => if !(f.properties is .Some(p) && !p.is_final) {
+            m.drop_call(f.tool_call_id)
+            // A call that moves the flow waits for the context's aggregator to have the result too.
+            if m.moving_calls.any({ id => id == f.tool_call_id }) { m.reported.push(f.tool_call_id.clone()) } else { m.call_settled(f.tool_call_id, false) }
+        },
+        .FunctionCallContextUpdated(f) => {
+            // Results get there in order, so one that is out before this one and hasn't is lost, as when its call was
+            // edited out of the context.
+            if m.reported.any({ id => id == f.tool_call_id }) {
+                while !m.reported.is_empty() && m.reported[0] != f.tool_call_id {
+                    let lost = m.reported[0].clone()
+                    m.call_settled(lost, false)
+                }
+            }
+            m.call_settled(f.tool_call_id, true)
+        },
+        .FunctionCallCancel(f) => {
+            m.drop_call(f.tool_call_id)
+            m.call_settled(f.tool_call_id, false)
+        },
+        _ => {},
+    }
+    m.run(mut h)
+}
+
+/// The context now has the result of this call. For an application that does not use `on_upstream`.
+pub fn FlowManager.context_updated<H: FlowHandler>(mut m: FlowManager, mut h: H, tool_call_id: str) {
+    m.call_settled(tool_call_id, true)
+    m.run(mut h)
+}
+
+/// This call was cancelled, and leads nowhere. For an application that does not use `on_upstream`.
+pub fn FlowManager.call_cancelled<H: FlowHandler>(mut m: FlowManager, mut h: H, tool_call_id: str) {
+    m.drop_call(tool_call_id)
+    m.call_settled(tool_call_id, false)
+    m.run(mut h)
+}
+
+/// Forget what a handler was doing for a call that is over, such as one the service gave up on.
+priv fn FlowManager.drop_call(mut m: FlowManager, tool_call_id: str) { m.tasks.retain { t => !t.is_call(tool_call_id) } }
+
+priv fn Task.is_call(t: Task, tool_call_id: str) -> bool { if t.work is .Call { call, .. } { call.tool_call_id == tool_call_id } else { false } }
+
+/// Ports `_check_and_execute_transition`: move once every call has its result in the context.
+priv fn FlowManager.call_settled(mut m: FlowManager, tool_call_id: str, with_result: bool) {
+    m.in_progress.retain { id => id != tool_call_id }
+    let moves = m.moving_calls.any { id => id == tool_call_id }
+    m.moving_calls.retain { id => id != tool_call_id }
+    m.reported.retain { id => id != tool_call_id }
+    if !with_result || !moves || !m.in_progress.is_empty() { return }
+    if m.pending.take() is .Some(p) { let _ = m.start_setup(p.node.clone(), .Some(p.via.clone()), .None, false) }
+}
+
+priv fn FlowManager.warn(mut m: FlowManager, message: str) { m.events.push(.Warning(message.clone())) }
+
+priv fn FlowManager.next_id(mut m: FlowManager) -> u64 {
+    m.last_id += 1
+    m.last_id
+}
+
+priv fn FlowManager.start(mut m: FlowManager, move work: Work) {
+    let id = m.next_id()
+    m.tasks.push(Task { id, work: move work })
+}
+
+priv fn FlowManager.start_setup(mut m: FlowManager, move node: NodeConfig, via: Option<str>, parent: Option<u64>, is_first: bool) -> u64 {
+    if node.name.is_none() { m.unnamed += 1 }
+    let name = if node.name is .Some(n) { n.clone() } else { "node-${m.unnamed}" }
+    let id = m.next_id()
+    let task = Task { id, parent, work: .Setup(Setup { node: move node, name: move name, via: via.clone(), is_first }) }
+    // What a handler asked for comes at once.
+    m.tasks.insert(if parent.is_some() { 0 } else { m.tasks.len() }, move task) catch { NotFound {..} => {} }
+    id
+}
+
+/// The last one to finish frees every task that waits, even if the first of them starts another action.
+priv fn FlowManager.action_finished(mut m: FlowManager) {
+    if m.ongoing > 0 { m.ongoing -= 1 }
+    if m.ongoing == 0 { for t in mut m.tasks { t.waits.ongoing = false } }
+}
+
+// Running tasks.
+
+/// How far a task got.
+priv enum Progress { Waiting, Done, Failed { error: FlowError } }
+
+priv fn Task.is_ready(t: Task) -> bool {
+    !t.waits.node && !t.waits.handler && t.waits.summary.is_none() && !t.waits.ongoing
+}
+
+/// Do everything that can be done now.
+priv fn FlowManager.run<H: FlowHandler>(mut m: FlowManager, mut h: H) {
+    while true {
+        // Asked for outside a handler.
+        for node in move std.mem.take(mut m.requested) {
+            let _ = m.start_setup(move node, .None, .None, false)
+        }
+        let next: Option<u64> = .None
+        for i in 0..m.tasks.len() {
+            if m.tasks[i].is_ready() {
+                next = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = next else { return }
+        let task = m.tasks.remove(at) catch { NotFound {..} => return }
+        match m.step(mut h, mut task) {
+            .Waiting => m.tasks.push(move task),
+            .Done => m.settle(task, .None),
+            .Failed { error } => m.settle(task, .Some(error.clone())),
+        }
+    }
+}
+
+/// A task is over.
+priv fn FlowManager.settle(mut m: FlowManager, task: Task, error: Option<FlowError>) {
+    if task.work is .Inline { .. } { m.action_finished() }
+    if error is .Some(e) && task.work is .Setup(s) && s.is_first { m.initialized = false }
+    if task.parent is .Some(parent) {
+        let found: Option<u64> = .None
+        for i in 0..m.tasks.len() { if m.tasks[i].id == parent { found = .Some(i) } }
+        let .Some(at) = found else { return }
+        // It goes on at once, or with the next node it asked for.
+        let t = m.tasks.remove(at) catch { NotFound {..} => return }
+        t.waits.node = false
+        if error is .Some(e) {
+            if t.failure.is_none() { t.failure = .Some(e.message.clone()) }
+            t.queued = []
+        }
+        let next: Option<NodeConfig> = if t.queued.is_empty() { .None } else { (try t.queued.remove(0)).ok() }
+        t.waits.node = next.is_some()
+        m.tasks.insert(0, move t) catch { NotFound {..} => {} }
+        if move next is .Some(node) { let _ = m.start_setup(node.clone(), .None, .Some(parent), false) }
+        return
+    }
+    let .Some(e) = error else { return }
+    if m.watched == .Some(task.id) { m.watched_failure = .Some(e.clone()) } else { m.events.push(.Failed(e.clone())) }
+}
+
+/// After a handler ran: whether the task has to wait for nodes the handler asked for.
+priv fn FlowManager.adopt(mut m: FlowManager, mut task: Task) -> bool {
+    let asked = std.mem.take(mut m.requested)
+    if asked.is_empty() { return false }
+    let first = asked.remove(0) catch { NotFound {..} => return false }
+    task.queued = move asked
+    task.waits.node = true
+    let _ = m.start_setup(move first, .None, .Some(task.id), false)
+    true
+}
+
+priv fn FlowManager.step<H: FlowHandler>(mut m: FlowManager, mut h: H, mut task: Task) -> Progress {
+    let work = std.mem.replace(mut task.work, .Actions(ActionRun { actions: [] }))
+    match move work {
+        .Setup { setup } => {
+            let s = move setup
+            let p = m.step_setup(mut h, mut task, mut s)
+            task.work = .Setup(move s)
+            p
+        },
+        .Actions { run } => {
+            let r = move run
+            let p = m.run_actions(mut h, mut task, mut r)
+            task.work = .Actions(move r)
+            p
+        },
+        .Inline { action, started } => {
+            let a = move action
+            if !started && m.invoke(mut h, mut task, a.handler.clone().unwrap_or(""), a) {
+                task.work = .Inline { action: move a, started: true }
+                return .Waiting
+            }
+            task.work = .Inline { action: move a, started: true }
+            if task.failure is .Some(f) { .Failed(FlowError { message: f.clone() }) } else { .Done }
+        },
+        .Call { call, outcome } => {
+            let c = move call
+            let o = move outcome
+            if o.is_none() {
+                o = .Some(m.answer(mut h, c))
+                let waits = m.adopt(mut task)
+                if o is .Some(.Pending) { task.waits.handler = true }
+                if waits || task.waits.handler {
+                    task.work = .Call { call: move c, outcome: move o }
+                    return .Waiting
+                }
+            }
+            m.conclude(c, o.take().unwrap_or(.Pending), task.failure)
+            task.work = .Call { call: move c, outcome: .None }
+            .Done
+        },
+    }
+}
+
+/// Have the handler answer a call.
+priv fn FlowManager.answer<H: FlowHandler>(mut m: FlowManager, mut h: H, call: FlowCall) -> FlowOutcome {
+    let target: Option<str> = .None
+    match m.functions.get_view(call.name) {
+        .None => return .Failed("The function `${call.name}` is not one of the flow's."),
+        .Some(f) => if f.route is .TransitionOnly { node } { target = .Some(node.clone()) },
+    }
+    let .Some(name) = target else { return h.call(call, mut m) }
+    let node = m.built_node(name) catch { FlowError { message, .. } => return .Failed(message.clone()) }
+    .Then { result: .None, next: .Node(move node) }
+}
+
+/// The node a config's transition names.
+priv fn FlowManager.built_node(m: FlowManager, name: str) -> NodeConfig fails { FlowError } {
+    let .Some(flow) = m.flow else { fail FlowError { message: "this manager has no flow to find node '$name' in: make it with FlowManager.for_flow" } }
+    flow.node(name)?
+}
+
+/// Report what became of a call. Ports the function `_create_transition_func` makes.
+priv fn FlowManager.conclude(mut m: FlowManager, call: FlowCall, move outcome: FlowOutcome, failure: Option<str>) {
+    let (result, next) = m.judge(call.name, move outcome, failure) catch {
+        FlowError { message, .. } => {
+            m.report(call, pipecat.context.object_value([("status", .Str("error")), ("error", .Str(message.clone()))]), .None)
+            return
+        }
+    }
+    match move next {
+        .Node { node } => {
+            m.pending = .Some(PendingTransition { node: move node, via: call.name.clone() })
+            m.moving_calls.push(call.tool_call_id.clone())
+            m.report(call, move result, .Some(false))
+        },
+        .NoResponse => m.report(call, move result, .Some(false)),
+        .Stay | .InConfig => m.report(call, move result, .Some(true)),
+    }
+}
+
+/// The result for the model, and where the flow goes.
+priv fn FlowManager.judge(m: FlowManager, name: str, move outcome: FlowOutcome, failure: Option<str>) -> (std.json.Value, Next) fails { FlowError } {
+    if failure is .Some(message) { fail FlowError { message: message.clone() } }
+    if outcome is .Failed { message } { fail FlowError { message: message.clone() } }
+    let .Some(f) = m.functions.get_view(name) else { fail flow_error(.InvalidFunction, "The function `$name` is not one of the flow's.") }
+    let configured: Option<str> = .None
+    if f.route is .Configured { place, transition } { configured = configured_next(name, place, transition, outcome)? }
+    match move outcome {
+        .Result { value } => {
+            if f.is_direct { fail flow_error(.InvalidFunction, "Direct function $name expected to return a tuple (result, next_node) but got <class '${pipecat.context.python_type(value)}'>") }
+            (value, .Stay)
+        },
+        .Then { result, next } => {
+            let said = result.take().unwrap_or(.Null)
+            if said.is_null() { said = pipecat.context.object_value([("status", .Str("acknowledged"))]) }
+            if configured is .Some(target) { return (move said, .Node(m.built_node(target)?)) }
+            if next is .InConfig {
+                if f.route is .Configured { .. } { return (move said, .Stay) }
+                fail flow_error(.InvalidFunction, "Function $name returned TRANSITION_IN_YAML, but this node was not built from a flow config, so nothing can decide the transition; return a NodeConfig or None")
+            }
+            (move said, move next)
+        },
+        .Pending | .Failed { .. } => fail FlowError { message: "Function $name has no result" },
+    }
+}
+
+priv fn FlowManager.report(mut m: FlowManager, call: FlowCall, move result: std.json.Value, run_llm: Option<bool>) {
+    let report_context_update = m.moving_calls.any { id => id == call.tool_call_id }
+    let properties: Option<pipecat.FunctionCallResultProperties> = if run_llm.is_some() { .Some(pipecat.FunctionCallResultProperties { run_llm, report_context_update }) } else { .None }
+    m.frames.push(pipecat.Frame.new(.DeferredFunctionCallResult(pipecat.DeferredFunctionCallResultFrame {
+        tool_call_id: call.tool_call_id.clone(), result: move result, properties,
+    })))
+}
+
+// Actions.
+
+/// Call an action's handler. Whether the task has to wait before the action is done.
+priv fn FlowManager.invoke<H: FlowHandler>(mut m: FlowManager, mut h: H, mut task: Task, handler: str, action: FlowAction) -> bool {
+    let outcome = h.action(ActionCall { id: task.id, handler: handler.clone(), action: action.clone() }, mut m)
+    let waits = m.adopt(mut task)
+    match outcome {
+        .Done => {},
+        .Pending => task.waits.handler = true,
+        .Failed { message } => if task.failure.is_none() { task.failure = .Some(message.clone()) },
+    }
+    waits || task.waits.handler
+}
+
+/// Whether what `previous` queued must be over before `next` starts, `""` standing for no more actions.
+/// Ports `_maybe_wait_for_ongoing_actions_to_finish`.
+priv fn waits_between(previous: str, next: str) -> bool {
+    match previous {
+        // The next one takes effect at the same place in the pipeline or later, or else can't be told.
+        "tts_say" => !(next is "tts_say" | "end_conversation" | "function"),
+        // The pipeline goes on while the handler runs.
+        "function" => true,
+        _ => false,
+    }
+}
+
+/// Ports `execute_actions`.
+priv fn FlowManager.run_actions<H: FlowHandler>(mut m: FlowManager, mut h: H, mut task: Task, mut run: ActionRun) -> Progress {
+    while run.at < run.actions.len() {
+        let action = run.actions[run.at].clone()
+        let kind = action.kind.clone()
+        if !run.invoked {
+            if kind.is_empty() { return .Failed(flow_error(.Action, "Action missing required 'type' field")) }
+            let .Some(route) = m.action_routes.lookup(kind) else { return .Failed(flow_error(.Action, "No handler registered for action type: $kind")) }
+            if run.before.is_none() { run.before = .Some(m.ongoing) }
+            if waits_between(run.previous, kind) && m.ongoing > 0 && !run.waited {
+                run.waited = true
+                task.waits.ongoing = true
+                return .Waiting
+            }
+            run.invoked = true
+            match route {
+                .Tts => m.say(action),
+                .End => m.end_conversation(action),
+                .Inline => m.queue_inline(action),
+                .Named { handler } => if m.invoke(mut h, mut task, handler, action) { return .Waiting },
+            }
+        }
+        if task.failure.take() is .Some(message) {
+            // Undo what the action counted for.
+            if m.ongoing > run.before.unwrap_or(m.ongoing) { m.action_finished() }
+            return .Failed(flow_error(.Action, "Failed to execute action $kind: $message"))
+        }
+        run.invoked = false
+        run.waited = false
+        run.before = .None
+        run.previous = kind.clone()
+        run.at += 1
+        // Nothing queued from here on would come out of the pipeline.
+        if kind == "end_conversation" { return .Done }
+    }
+    if waits_between(run.previous, "") && m.ongoing > 0 && !run.waited {
+        run.waited = true
+        task.waits.ongoing = true
+        return .Waiting
+    }
+    .Done
+}
+
+/// The action's text, if there is any. As upstream, a value that Python takes as false is none.
+priv fn action_text(a: FlowAction) -> str { if a.fields.get_view("text") is .Some(t) && pipecat.context.python_truth(t) { pipecat.context.python_str(t) } else { "" } }
+
+priv fn speech(a: FlowAction) -> pipecat.Frame {
+    // Null is the default, as it is for upstream's frame.
+    let append = if a.fields.get_view("append_text_to_context") is .Some(v) { v.is_null() || pipecat.context.python_truth(v) } else { true }
+    pipecat.Frame.new(.TTSSpeak(pipecat.TTSSpeakFrame { text: action_text(a), append_to_context: append }))
+}
+
+priv fn FlowManager.say(mut m: FlowManager, action: FlowAction) {
+    if action_text(action).is_empty() { return m.warn("TTS action missing 'text' field") }
+    m.ongoing += 1
+    m.frames.push(speech(action))
+    m.frames.push(pipecat.Frame.new(.ActionFinished(pipecat.ActionFinishedFrame {})))
+}
+
+/// Its action stays ongoing for good: nothing queued behind an `EndFrame` comes out.
+priv fn FlowManager.end_conversation(mut m: FlowManager, action: FlowAction) {
+    m.ongoing += 1
+    if !action_text(action).is_empty() { m.frames.push(speech(action)) }
+    m.frames.push(pipecat.Frame.new(.End(pipecat.EndFrame {})))
+}
+
+priv fn FlowManager.queue_inline(mut m: FlowManager, action: FlowAction) {
+    let handler = action.handler.clone().unwrap_or("")
+    if handler.is_empty() { return m.warn("Function action missing 'handler' field") }
+    m.ongoing += 1
+    m.frames.push(pipecat.Frame.new(.FunctionAction(pipecat.FunctionActionFrame { action: pipecat.context.with_field(action.fields, "type", .Str("function")), handler: move handler })))
+}
+
+// Entering a node.
+
+/// The node for one entry, with its placeholders filled. Ports `_prepare_node`.
+priv fn FlowManager.prepare(m: FlowManager, name: str, node: NodeConfig) -> NodeConfig fails { FlowError } {
+    let out = node.clone()
+    if !node.render_placeholders { return out }
+    if node.role_message is .Some(r) { out.role_message = .Some(render_placeholders(r, m.state, name)?) }
+    out.task_messages = []
+    for message in node.task_messages {
+        out.task_messages.push(if pipecat.context.str_field(message, "content") is .Some(c) {
+            pipecat.context.with_field(message, "content", .Str(render_placeholders(c.to_owned(), m.state, name)?))
+        } else { message.clone() })
+    }
+    out.pre_actions = []
+    for a in node.pre_actions { out.pre_actions.push(m.prepare_action(name, a)?) }
+    out.post_actions = []
+    for a in node.post_actions { out.post_actions.push(m.prepare_action(name, a)?) }
+    out
+}
+
+priv fn FlowManager.prepare_action(m: FlowManager, name: str, action: FlowAction) -> FlowAction fails { FlowError } {
+    if action.kind != "tts_say" { return action.clone() }
+    let .Some(text) = pipecat.context.str_field(action.fields, "text") else { return action.clone() }
+    action.with("text", .Str(render_placeholders(text.to_owned(), m.state, name)?))
+}
+
+/// See that each action's type has a handler. The first handler a type gets stays its handler.
+priv fn FlowManager.adopt_actions(mut m: FlowManager, actions: Vec<FlowAction>) fails { FlowError } {
+    for a in actions {
+        if a.kind.is_empty() || m.action_routes.contains(a.kind) { continue }
+        let .Some(handler) = a.handler else {
+            fail flow_error(.Action, "Action '${a.kind}' not registered. Provide handler in action config or register manually.")
+        }
+        m.register_action(a.kind, handler)
+    }
+}
+
+/// Ports `_set_node`.
+priv fn FlowManager.step_setup<H: FlowHandler>(mut m: FlowManager, mut h: H, mut task: Task, mut s: Setup) -> Progress {
+    if s.stage is .Begin && !m.initialized { return .Failed(uninitialized()) }
+    let progress = m.advance_setup(mut h, mut task, mut s) catch { e => .Failed(e.clone()) }
+    let .Failed { error } = progress else { return progress }
+    // A pre-action may have moved the flow itself, which leaves the previous node's actions behind.
+    if !s.took_over && m.current_node == s.previous_node && !s.previous_post_actions.is_empty() { m.deferred = std.mem.take(mut s.previous_post_actions) }
+    let message = "Failed to set node ${s.name}: ${error.message}"
+    .Failed(if s.is_first { flow_error(.Initialization, "Failed to initialize flow: $message") } else { FlowError { message: move message } })
+}
+
+priv fn FlowManager.advance_setup<H: FlowHandler>(mut m: FlowManager, mut h: H, mut task: Task, mut s: Setup) -> Progress fails { FlowError } {
+    loop {
+        if s.stage is .Begin {
+            s.previous_node = m.current_node.clone()
+            m.pending = .None
+            let prepared = m.prepare(s.name, s.node)?
+            s.node = move prepared
+            // Set aside, so they don't run while this node is set up.
+            s.previous_post_actions = std.mem.take(mut m.deferred)
+            m.adopt_actions(s.node.pre_actions)?
+            m.adopt_actions(s.node.post_actions)?
+            s.stage = .PreActions(ActionRun { actions: s.node.pre_actions.clone() })
+        } else if s.stage is .PreActions { run } {
+            let r = run.clone()
+            let p = m.run_actions(mut h, mut task, mut r)
+            s.stage = .PreActions(move r)
+            if !(p is .Done) { return p }
+            s.strategy = s.node.context_strategy.clone().unwrap_or(m.config.context_strategy.clone())
+            s.stage = .Context
+        } else if s.stage is .Context {
+            if s.strategy is .ResetWithSummary { prompt } && s.summary.is_none() && !s.summary_failed {
+                if prompt.is_empty() { fail FlowError { message: "Context update failed: summary_prompt is required when using RESET_WITH_SUMMARY strategy" } }
+                if m.messages is .Some(messages) {
+                    let history = pipecat.context.text_message("developer", "Conversation history: ${pipecat.context.python_str(pipecat.context.list_value(messages))}")
+                    m.events.push(.SummaryRequested { id: task.id, messages: [move history], prompt: prompt.clone() })
+                    task.waits.summary = .Some(m.now + SUMMARY_TIMEOUT_NS)
+                    return .Waiting
+                }
+            }
+            if s.summary_failed {
+                s.strategy = .Append
+                // As upstream, the manager's own strategy stays this way.
+                if s.node.context_strategy.is_none() { m.config.context_strategy = .Append }
+            }
+            m.update_context(s)
+            let entered = m.arrive(s)
+            h.on_node_entered(entered, mut m)
+            s.entered = .Some(move entered)
+            s.took_over = true
+            s.stage = .Entered
+            if m.adopt(mut task) { return .Waiting }
+        } else if s.stage is .Entered {
+            // Upstream only logs what goes wrong in an event handler.
+            if task.failure.take() is .Some(message) { m.warn("Error in on_node_entered: $message") }
+            if s.entered.take() is .Some(e) { m.announce(e) }
+            let now = s.node.respond_immediately
+            if now { m.frames.push(pipecat.Frame.new(.LLMRun(pipecat.LLMRunFrame {}))) }
+            let actions = s.node.post_actions.clone()
+            if !now {
+                if !actions.is_empty() { m.deferred = move actions }
+                return .Done
+            }
+            s.stage = .PostActions(ActionRun { actions: move actions })
+        } else if s.stage is .PostActions { run } {
+            let r = run.clone()
+            let p = m.run_actions(mut h, mut task, mut r)
+            s.stage = .PostActions(move r)
+            return p
+        }
+    }
+}
+
+/// Queue the frames that give the model the node's instruction, messages and tools. Ports `_update_llm_context`.
+priv fn FlowManager.update_context(mut m: FlowManager, s: Setup) {
+    let role = s.node.role_message.clone().unwrap_or("")
+    if !role.is_empty() {
+        let delta = pipecat.context.object_value([("system_instruction", .Str(role.clone()))])
+        m.frames.push(pipecat.Frame.new(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: move delta })))
+        if !s.node.role_messages.is_empty() { m.warn("Both 'role_message' and 'role_messages' specified; using 'role_message'") }
+    }
+    let messages: Vec<std.json.Value> = if role.is_empty() { s.node.role_messages.clone() } else { [] }
+    if s.summary is .Some(text) { messages.push(summary_message(text)) }
+    for x in s.node.task_messages { messages.push(x.clone()) }
+    // An interruption must not leave the model with the previous node's context or tools.
+    m.keep(if s.strategy is .Append { .LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: move messages }) } else { .LLMMessagesUpdate(pipecat.LLMMessagesUpdateFrame { messages: move messages }) })
+
+    let functions = m.config.global_functions.clone()
+    for f in s.node.functions { functions.push(f.clone()) }
+    m.keep(.LLMSetTools(pipecat.LLMSetToolsFrame { tools: [f.schema.clone() for f in functions] }))
+    let names = [f.schema.name.clone() for f in functions]
+    // A change that nobody took is still to be made.
+    let gone = if m.tools.take() is .Some(earlier) { earlier.remove.clone() } else { [] }
+    for old in m.current_functions { gone.push(old.clone()) }
+    m.tools = .Some(ToolChange { add: functions.clone(), remove: [n.clone() for n in gone if !names.any({ x => x == n })] })
+    for f in functions { m.functions.insert(f.schema.name.clone(), f.clone()) }
+}
+
+/// A summary as a message. Ports `LLMAdapter.format_summary_message`.
+pub fn summary_message(summary: str) -> std.json.Value { pipecat.context.text_message("developer", "Here's a summary of the conversation:\n$summary") }
+
+/// Queue a frame that an interruption doesn't drop.
+priv fn FlowManager.keep(mut m: FlowManager, move kind: pipecat.FrameKind) {
+    let frame = pipecat.Frame.new(move kind)
+    frame.meta.interruptible = false
+    m.frames.push(move frame)
+}
+
+/// The node is now the current one.
+priv fn FlowManager.arrive(mut m: FlowManager, s: Setup) -> NodeEntered {
+    // `via` is a function of the node being left, so its metadata is looked up first.
+    let from: Option<std.json.Value> = if s.via is .Some(f) { m.function_metadata.lookup(f) } else { .None }
+    let entered = NodeEntered {
+        node: s.name.clone(), previous_node: m.current_node.clone(), function: s.via.clone(),
+        metadata: s.node.metadata.clone(), function_metadata: move from, parent: s.node.parent.clone(),
+    }
+    m.current_node = .Some(s.name.clone())
+    m.current_functions = []
+    m.function_metadata = Map.new()
+    let functions = m.config.global_functions.clone()
+    for f in s.node.functions { functions.push(f.clone()) }
+    for f in functions {
+        if !m.current_functions.any({ n => n == f.schema.name }) { m.current_functions.push(f.schema.name.clone()) }
+        if f.metadata is .Some(x) { m.function_metadata.insert(f.schema.name.clone(), x.clone()) }
+    }
+    entered
+}
+
+/// Tell an RTVI client where the flow is.
+priv fn FlowManager.announce(mut m: FlowManager, entered: NodeEntered) {
+    for (what, value) in [("metadata", entered.metadata.clone()), ("function_metadata", entered.function_metadata.clone())] {
+        if value is .Some(v) && !v.is_object() { m.warn("Node '${entered.node}': $what is not a JSON object, so it is left out of the RTVI message") }
+    }
+    m.frames.push(pipecat.Frame.new(.RTVIFlowNodeEntered(pipecat.RTVIFlowNodeEnteredFrame { data: entered.rtvi_data() })))
+}

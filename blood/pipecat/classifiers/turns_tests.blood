@@ -1,0 +1,188 @@
+/// A classifier decides turns inside a pipeline: alone, in a branch of a parallel pipeline, and under a worker.
+namespace pipecat.classifiers
+
+/// Never decides anything itself.
+@derive(Copy) priv struct NoAnalyzer {}
+
+impl pipecat.turns.TurnAnalyzer for NoAnalyzer {
+    fn set_sample_rate(mut a: NoAnalyzer, sample_rate: u64) {}
+    fn params(a: NoAnalyzer) -> std.json.Value { .Null }
+    fn append_audio(mut a: NoAnalyzer, audio: [u8], is_speech: bool) -> pipecat.turns.EndOfTurnState { .Incomplete }
+    fn analyze_end_of_turn(mut a: NoAnalyzer) -> (pipecat.turns.EndOfTurnState, Option<pipecat.MetricsData>) { (.Incomplete, .None) }
+    fn update_vad_start_secs(mut a: NoAnalyzer, secs: f64) {}
+    fn clear(mut a: NoAnalyzer) {}
+}
+
+priv fn turn_taker<B: Backend>(move c: Classifier<B>) -> pipecat.Node<pipecat.turns.UserTurnProcessor<pipecat.turns.StartKind, pipecat.turns.StopKind<NoAnalyzer>, ClassifierTurns<B>>> {
+    let s: pipecat.turns.UserTurnStrategies<NoAnalyzer> = pipecat.turns.UserTurnStrategies.new([], [.Classifier(pipecat.turns.ClassifierStop {})], { => NoAnalyzer {} })
+    let turns = s.into_controller(pipecat.turns.UserTurnStrategiesParams {}, 5.0)
+    let judge = ClassifierTurns.new(move c)
+    judge.messages = [object_json([("role", str_json("assistant")), ("content", str_json("Where to?"))])]
+    let p = pipecat.turns.UserTurnProcessor.new(move turns, pipecat.turns.UserIdleController {}, move judge)
+    p.record_events = true
+    pipecat.Node.new(move p)
+}
+
+/// Makes a request of the pipeline, by number and where it came from.
+priv struct Sent { node: u64 = 0, op: u64 = 0, url: str = "", body: str = "", closed: u64 = 0 }
+
+priv fn sent_by(requests: Vec<pipecat.IoRequest>) -> Sent {
+    let out = Sent {}
+    for r in requests {
+        match r.command {
+            .Http { op, request } => out = Sent { node: r.node, op, url: request.url.clone(), body: std.text.from_utf8_lossy(request.body), closed: out.closed },
+            .Close(op) => { out.closed = op },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn response(op: u64, status: u64, body: str) -> Vec<pipecat.IoEvent> {
+    [.HttpHead { op, status, headers: [] }, .HttpChunk { op, data: std.bytes.of_str(body).clone() }, .HttpDone(op)]
+}
+
+priv fn turn_reply(choice: str) -> str { "{\"answers\":{\"turn\":{\"choice\":\"$choice\",\"confidence\":0.9,\"probabilities\":{\"$choice\":0.9}}},\"usage\":{\"input_tokens\":5}}" }
+
+priv fn user_says(text: str) -> Vec<pipecat.FrameKind> {
+    [.VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame {}), .Transcription(pipecat.TranscriptionFrame { text: text.clone(), finalized: true }), .VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: 0.2 })]
+}
+
+priv fn nemotron() -> Classifier<DecisionClient<NemotronDecision>> fails { ClassifierError } { NemotronDecision { api_key: "k" }.classifier()? }
+
+/// The downstream frames of these classes, in order.
+priv fn only(frames: Vec<pipecat.Frame>) -> str {
+    let out: Vec<pipecat.Frame> = []
+    for f in frames {
+        if f.is_a(.Start) || f.is_a(.Metrics) || f.is_a(.UserStoppedSpeaking) || f.is_a(.UserStartedSpeaking) || f.is_a(.End) { out.push(f.clone()) }
+    }
+    pipecat.class_names(out)
+}
+
+test "the turn question is upstream's, and fits a provider's format" {
+    let q = turn_question()
+    let .Choice(c) = q else { fail ClassifierError { message: "not a choice" } }
+    assert option_names(c) == ["complete", "short", "long"]
+    assert c.instructions is .Str(s) && !s.is_empty()
+    for o in c.options { assert o.1.is_some() }
+}
+
+test "a classifier that finds the turn complete ends it at once, and its metrics go downstream" {
+    let p = pipecat.Pipeline.new(turn_taker(nemotron()?))
+    p.setup(pipecat.Setup {})
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let hello = sent_by(p.take_io())
+    assert hello.url.ends_with("/models") && only(p.take_down()) == ""
+    for e in move response(hello.op, 200, "{}") { p.deliver(hello.node, move e) }
+    assert only(p.take_down()) == "StartFrame"
+    for k in move user_says("Paris, please.") { p.send_kind(move k) }
+    assert only(p.take_down()) == "UserStartedSpeakingFrame"
+    let asked = sent_by(p.take_io())
+    assert asked.body.contains("Where to?") && asked.body.contains("Paris, please.") && asked.body.contains("\"turn\"")
+    for e in move response(asked.op, 200, turn_reply("complete")) { p.deliver(asked.node, move e) }
+    assert only(p.take_down()) == "MetricsFrame UserStoppedSpeakingFrame"
+    assert p.stage.inner.classifier.classifier.backend.usage.prompt_tokens == 5
+}
+
+test "a turn that may go on is held open for the short or the long wait" {
+    for want in [("short", 5_000u64), ("long", 10_000u64)] {
+        let p = pipecat.Pipeline.new(turn_taker(nemotron()?))
+        p.stage.inner.turns.user_turn_stop_timeout = 60.0
+        p.send_kind(.Start(pipecat.StartFrame {}))
+        let hello = sent_by(p.take_io())
+        for e in move response(hello.op, 200, "{}") { p.deliver(hello.node, move e) }
+        for k in move user_says("I want to go to") { p.send_kind(move k) }
+        let asked = sent_by(p.take_io())
+        for e in move response(asked.op, 200, turn_reply(want.0)) { p.deliver(asked.node, move e) }
+        let _ = p.take_down()
+        p.advance((want.1 - 1) * 1_000_000)
+        assert only(p.take_down()) == ""
+        p.advance(1_000_000)
+        assert only(p.take_down()) == "UserStoppedSpeakingFrame"
+    }
+}
+
+test "without an answer the turn is left to the others" {
+    let p = pipecat.Pipeline.new(turn_taker(nemotron()?))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let hello = sent_by(p.take_io())
+    // The classifier can't be reached, which only warns.
+    p.deliver(hello.node, .Failed { op: hello.op, message: "refused", why: .NotOpened })
+    assert only(p.take_down()) == "StartFrame"
+    for k in move user_says("Go.") { p.send_kind(move k) }
+    let asked = sent_by(p.take_io())
+    for e in move response(asked.op, 400, "{\"message\":\"no\"}") { p.deliver(asked.node, move e) }
+    assert only(p.take_down()) == "UserStartedSpeakingFrame UserStoppedSpeakingFrame"
+    let warnings: Vec<str> = []
+    for e in move p.stage.inner.take_events() { if e is .Warning(w) { warnings.push(w.clone()) } }
+    std.test.assert_eq_str("warnings", std.text.join(warnings, "\n"), std.text.join([
+        "NemotronDecisionClassifier: could not connect to Nemotron Decision: ConnectError('refused')",
+        "NemotronDecisionClassifier: no answer about the turn: Nemotron Decision rejected the request: HTTP 400: no",
+        "ClassifierUserTurnStopStrategy: no classification, leaving the turn to the others",
+    ], "\n"))
+    // Nor does one that takes longer than the strategy waits, and its request is given up.
+    for k in move user_says("Again.") { p.send_kind(move k) }
+    let slow = sent_by(p.take_io())
+    let _ = p.take_down()
+    p.advance(1_000_000_000)
+    assert only(p.take_down()) == "UserStoppedSpeakingFrame"
+    assert sent_by(p.take_io()).closed == slow.op
+}
+
+test "more words replace the question about fewer" {
+    let p = pipecat.Pipeline.new(turn_taker(nemotron()?))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let hello = sent_by(p.take_io())
+    for e in move response(hello.op, 200, "{}") { p.deliver(hello.node, move e) }
+    for k in move user_says("I want") { p.send_kind(move k) }
+    let first = sent_by(p.take_io())
+    p.send_kind(.Transcription(pipecat.TranscriptionFrame { text: "tea" }))
+    let second = sent_by(p.take_io())
+    assert second.closed == first.op && second.op != first.op && second.body.contains("I want tea")
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert sent_by(p.take_io()).closed == second.op
+}
+
+test "a session cancelled before the classifier connected ends all the same" {
+    let p = pipecat.Pipeline.new(turn_taker(nemotron()?))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let hello = sent_by(p.take_io())
+    p.send_kind(.Cancel(pipecat.CancelFrame {}))
+    assert sent_by(p.take_io()).closed == hello.op
+    assert pipecat.class_names(p.take_down()) == "CancelFrame"
+}
+
+/// Passes everything on.
+@derive(Copy) priv struct Pass {}
+
+impl pipecat.Processor for Pass {
+    fn name(p: Pass) -> str { "Pass" }
+    fn process(mut p: Pass, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) { ctx.push(move frame, dir) }
+    fn on_io(mut p: Pass, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Pass, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: Pass) -> Option<u64> { .None }
+}
+
+test "a classifier in a branch of a parallel pipeline gets its replies and timers" {
+    let first = pipecat.flow_control.branch(turn_taker(nemotron()?))
+    let second = pipecat.flow_control.branch(turn_taker(Jev { api_key: "k" }.classifier()?))
+    let both = pipecat.flow_control.fork(move first, move second)
+    let p = pipecat.Pipeline.new(pipecat.chain(pipecat.Node.new(Pass {}), pipecat.flow_control.parallel(move both)))
+    p.setup(pipecat.Setup {})
+    let opened = p.take_io()
+    assert opened.len() == 2 && opened[0].node != opened[1].node
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    assert only(p.take_down()) == ""
+    for r in opened { if r.command is .Http { op, .. } { for e in move response(op, 200, "{}") { p.deliver(r.node, move e) } } }
+    assert only(p.take_down()) == "StartFrame"
+    for k in move user_says("Yes.") { p.send_kind(move k) }
+    let _ = p.take_down()
+    let asked = p.take_io()
+    assert asked.len() == 2
+    // One answers, and the other runs out of the strategy's time.
+    if asked[0].command is .Http { op, .. } { for e in move response(op, 200, turn_reply("complete")) { p.deliver(asked[0].node, move e) } }
+    assert only(p.take_down()) == "MetricsFrame UserStoppedSpeakingFrame"
+    p.advance(1_000_000_000)
+    assert only(p.take_down()) == "UserStoppedSpeakingFrame"
+    assert sent_by(p.take_io()).closed > 0
+}

@@ -1,0 +1,317 @@
+/// Contexts and tools in the format of Anthropic's Messages API. Ports `adapters/llm/services/anthropic_adapter.py`.
+namespace pipecat.anthropic
+
+/// Ports `AnthropicLLMAdapter`. Anthropic fetches image and PDF URLs itself; put any other file in `base.files` first,
+/// as `pipecat.context.pending_files` asks.
+pub struct AnthropicAdapter { pub base: pipecat.context.AdapterState = with_files(pipecat.context.FileCache.new()) }
+
+priv fn with_files(move files: pipecat.context.FileCache) -> pipecat.context.AdapterState {
+    let s = pipecat.context.AdapterState.new()
+    s.files = .Some(move files)
+    s
+}
+
+impl pipecat.context.LLMAdapter for AnthropicAdapter {
+    fn state(a: AnthropicAdapter) -> view pipecat.context.AdapterState { a.base }
+    fn specific_id(a: AnthropicAdapter) -> str { "anthropic" }
+    /// Custom tools have no Anthropic kind upstream. Send server tools as the extra setting `tools`.
+    fn to_provider_tools(a: AnthropicAdapter, tools: pipecat.context.ToolsSchema) -> Vec<std.json.Value> {
+        [object([
+            ("name", text(t.name)), ("description", text(t.description)), ("input_schema", object([
+                ("type", text("object")),
+                ("properties", if t.properties.is_null() { object([]) } else { t.properties.clone() }),
+                ("required", list([text(r) for r in t.required])),
+            ])),
+        ]) for t in tools.standard]
+    }
+    fn supports_file_url(a: AnthropicAdapter, url: str, mime_type: str) -> bool {
+        (url.starts_with("http://") || url.starts_with("https://")) && (mime_type.starts_with("image/") || mime_type == "application/pdf")
+    }
+    fn prefers_raw_file_bytes(a: AnthropicAdapter) -> bool { false }
+}
+
+/// How to convert a context.
+pub struct AnthropicOptions {
+    pub system_instruction: Option<str> = .None,
+    pub enable_prompt_caching: bool = false,
+    /// How long the system prompt stays cached, "5m" or "1h". `.None` for Anthropic's default of 5 minutes.
+    pub system_prompt_cache_ttl: Option<str> = .None,
+    /// Follow a last message of the assistant's with a minimal one of the user's, for a model without prefill.
+    pub ensure_last_message_is_user: bool = false,
+}
+
+/// Ports `AnthropicLLMInvocationParams`.
+pub struct AnthropicParams {
+    /// A string, one cacheable text block, or null to leave it out.
+    pub system: std.json.Value = .Null,
+    pub messages: Vec<std.json.Value> = [],
+    /// Sent even when empty.
+    pub tools: Vec<std.json.Value> = [],
+}
+
+/// The context's part of a request. Ports `get_llm_invocation_params`.
+pub fn AnthropicAdapter.invocation_params(mut a: AnthropicAdapter, context: pipecat.LLMContext, options: AnthropicOptions) -> AnthropicParams fails { pipecat.llm.ConversionError } {
+    let (messages, from_context) = a.convert(context, options.system_instruction)?
+    if options.ensure_last_message_is_user && !messages.is_empty() && pipecat.context.field_is(messages[messages.len() - 1], "role", "assistant") {
+        // Upstream's language-neutral turn that says nothing.
+        messages.push(object([("role", text("user")), ("content", list([text_block(".")]))]))
+    }
+    let system: std.json.Value = .Null
+    if a.base.resolve_system_instruction(from_context, options.system_instruction, true) is .Some(s) {
+        system = if options.enable_prompt_caching {
+            let control = object([("type", text("ephemeral"))])
+            if options.system_prompt_cache_ttl is .Some(ttl) { control = pipecat.context.with_field(control, "ttl", text(ttl)) }
+            list([pipecat.context.with_field(text_block(s), "cache_control", control)])
+        } else { text(s) }
+    }
+    if options.enable_prompt_caching { mark_for_caching(mut messages) }
+    let tools = pipecat.context.ToolsSchema { standard: context.tools.clone(), custom: context.custom_tools.clone() }
+    AnthropicParams { system: move system, messages: move messages, tools: pipecat.context.provider_tools(a, tools) ?? [] }
+}
+
+/// The messages as Anthropic gets them, without file contents and signatures. Ports `get_messages_for_logging`.
+pub fn AnthropicAdapter.messages_for_logging(mut a: AnthropicAdapter, context: pipecat.LLMContext) -> Vec<std.json.Value> fails { pipecat.llm.ConversionError } {
+    let hidden = text("...")
+    let out: Vec<std.json.Value> = []
+    for m in a.convert(context, .None)?.0 {
+        let .Some(content) = m.get_view("content") else { continue }
+        let .List { items } = content else {
+            out.push(m.clone())
+            continue
+        }
+        let parts: Vec<std.json.Value> = []
+        for item in items.view_of() {
+            let part = item.clone()
+            let is_image = pipecat.context.field_is(item, "type", "image")
+            if (is_image || pipecat.context.field_is(item, "type", "document")) && item.get_view("source") is .Some(source) && source.is_object() {
+                // An image from a URL gets the field too, as upstream has it.
+                if is_image || source.get_view("data").is_some() {
+                    part = pipecat.context.with_field(part, "source", pipecat.context.with_field(source, "data", hidden))
+                }
+            }
+            if pipecat.context.field_is(item, "type", "thinking") && item.get_view("signature") is .Some(s) && !is_empty_value(s) {
+                part = pipecat.context.with_field(part, "signature", hidden)
+            }
+            parts.push(move part)
+        }
+        out.push(pipecat.context.with_field(m, "content", list(move parts)))
+    }
+    out
+}
+
+/// The converted messages and the initial system message. Ports `_from_universal_context_messages`.
+priv fn AnthropicAdapter.convert(mut a: AnthropicAdapter, context: pipecat.LLMContext, system_instruction: Option<str>) -> (Vec<std.json.Value>, Option<str>) fails { pipecat.llm.ConversionError } {
+    let own = pipecat.context.messages_for(context, "anthropic").0
+    let system = a.base.extract_initial_system(mut own, system_instruction)
+    // First every message by itself: what is wrong with one is a conversion error, whatever is wrong between them.
+    let all: Vec<std.json.Value> = []
+    for m in own {
+        if pipecat.context.is_specific(m) {
+            if specific_message(m.get("message") ?? .Null) is .Some(c) { all.push(move c) }
+        } else {
+            all.push(a.standard_message(m)?)
+        }
+    }
+    let turns: Vec<Turn> = []
+    for converted in move all {
+        let role = if converted.get_view("role") is .Some(r) { pipecat.context.python_str(r) } else { fail oversight("'role'") }
+        if role == "system" || role == "developer" {
+            role = "user"
+            converted = pipecat.context.with_field(converted, "role", text(role))
+        }
+        if !turns.is_empty() && turns[turns.len() - 1].role == role {
+            let at = turns.len() - 1
+            turns[at].join(converted)?
+        } else {
+            turns.push(Turn { role: move role, message: move converted })
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for t in turns { out.push(t.finish()?) }
+    (move out, move system)
+}
+
+/// A message, with the content of those after it in the same role.
+priv struct Turn { role: str, message: std.json.Value, parts: Option<Vec<std.json.Value>> = .None }
+
+/// Merge the content of `next`.
+priv fn Turn.join(mut t: Turn, next: std.json.Value) fails { pipecat.llm.ConversionError } {
+    let parts = t.parts.take() ?? content_parts(t.message)?
+    parts.append_move(content_parts(next)?)
+    t.parts = .Some(move parts)
+}
+
+/// The message with its content, which Anthropic does not accept empty.
+priv fn Turn.finish(t: Turn) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    let content = if t.parts is .Some(parts) { list(parts.clone()) } else {
+        t.message.get("content") catch { NotFound { .. } => fail oversight("'content'") }
+    }
+    match content {
+        .Str(s) if s.is_empty() => { content = text("(empty)") },
+        .List { items } if items.len() == 0 => { content = list([text_block("(empty)")]) },
+        _ => {},
+    }
+    pipecat.context.with_field(t.message, "content", content)
+}
+
+/// The content as a list of parts, to be merged with another.
+priv fn content_parts(message: std.json.Value) -> Vec<std.json.Value> fails { pipecat.llm.ConversionError } {
+    let .Some(content) = message.get_view("content") else { fail oversight("'content'") }
+    match content {
+        .Str(s) => [text_block(s)],
+        .List { items } => [x.clone() for x in items.view_of()],
+        _ => fail oversight("Message content is neither text nor a list"),
+    }
+}
+
+/// An error upstream did not foresee, reported with its cause alone.
+priv fn oversight(cause: str) -> pipecat.llm.ConversionError { pipecat.llm.ConversionError { cause: cause.clone(), missing: true } }
+
+priv fn invalid(cause: str) -> pipecat.llm.ConversionError { pipecat.llm.ConversionError { cause: cause.clone() } }
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    v.get(key) catch { NotFound { .. } => fail invalid("'$key'") }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str fails { pipecat.llm.ConversionError } { pipecat.context.python_str(field(v, key)?) }
+
+/// A message kept for Anthropic alone: a thought, or one in its own format already. `.None` for a thought without a
+/// signature, which the API would not take back. Ports `_from_anthropic_specific_message`.
+priv fn specific_message(message: std.json.Value) -> Option<std.json.Value> {
+    if !pipecat.context.field_is(message, "type", "thought") { return .Some(message.clone()) }
+    let signature = message.get("signature") ?? .Null
+    if is_empty_value(signature) { return .None }
+    // A model that omits its thoughts from the response sends blocks with a signature and no text.
+    let thought = message.get("text") ?? .Null
+    if is_empty_value(thought) { thought = text("") }
+    let block = object([("type", text("thinking")), ("thinking", move thought), ("signature", move signature)])
+    .Some(object([("role", text("assistant")), ("content", list([move block]))]))
+}
+
+/// Ports `_from_standard_message`.
+priv fn AnthropicAdapter.standard_message(a: AnthropicAdapter, message: std.json.Value) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    if text_of(message, "role")? == "tool" {
+        let result = object([("type", text("tool_result")), ("tool_use_id", field(message, "tool_call_id")?), ("content", field(message, "content")?)])
+        return object([("role", text("user")), ("content", list([move result]))])
+    }
+    if message.get_view("tool_calls") is .Some(calls) && !is_empty_value(calls) {
+        let uses: Vec<std.json.Value> = []
+        for i in 0..calls.len() {
+            let call = calls.at(i) ?? .Null
+            let function = field(call, "function")?
+            let source = text_of(function, "arguments")?
+            let arguments = pipecat.llm.parse_json(source) catch {
+                std.json.Bad {..} => fail invalid("The arguments of a tool call are not JSON"),
+            }
+            uses.push(object([("type", text("tool_use")), ("id", field(call, "id")?), ("name", field(function, "name")?), ("input", move arguments)]))
+        }
+        return object([("role", text("assistant")), ("content", list(move uses))])
+    }
+    let .Some(content) = message.get_view("content") else { return message.clone() }
+    let .List { items } = content else { return message.clone() }
+    let parts: Vec<std.json.Value> = []
+    for item in items.view_of() {
+        if a.convert_part(item)? is .Some(p) { parts.push(move p) }
+    }
+    // Anthropic advises to put a lone image or document before the text.
+    let media = [i for i in 0..parts.len() if is_media(parts[i])]
+    let first_text = parts.find_index { p => pipecat.context.field_is(p, "type", "text") }
+    if media.len() == 1 && first_text is .Some(at) && media[0] > at {
+        let own = parts[media[0]].clone()
+        for i in 0..media[0] - at { parts[media[0] - i] = parts[media[0] - i - 1].clone() }
+        parts[at] = move own
+    }
+    pipecat.context.with_field(message, "content", list(move parts))
+}
+
+priv fn is_media(part: std.json.Value) -> bool { pipecat.context.field_is(part, "type", "image") || pipecat.context.field_is(part, "type", "document") }
+
+/// One content item, or `.None` for an image at an address nobody can fetch.
+priv fn AnthropicAdapter.convert_part(a: AnthropicAdapter, item: std.json.Value) -> Option<std.json.Value> fails { pipecat.llm.ConversionError } {
+    match text_of(item, "type")? {
+        "text" => {
+            if text_of(item, "text")?.is_empty() { return .Some(pipecat.context.with_field(item, "text", text("(empty)"))) }
+            .Some(item.clone())
+        },
+        "image_url" => {
+            let url = text_of(field(item, "image_url")?, "url")?
+            if url.starts_with("data:") {
+                let mime = url.split(":")[1].split(";")[0].clone()
+                return .Some(media_part(item, "image_url", "image", base64_source(mime, url)?))
+            }
+            if url.starts_with("http") { return .Some(media_part(item, "image_url", "image", url_source(url))) }
+            .None
+        },
+        "file_url" => {
+            let file = field(item, "file")?
+            let url = text_of(file, "url")?
+            let mime = text_of(file, "mime_type")?
+            let inlined = pipecat.context.inlined_file_url(a, url, mime) catch { e => fail invalid(e.cause) }
+            if inlined is .Some(data) { return .Some(file_part(object([]), mime, data)?) }
+            .Some(media_part(item, "file", if mime.starts_with("image/") { "image" } else { "document" }, url_source(url)))
+        },
+        "file_base64" => {
+            let file = field(item, "file")?
+            .Some(file_part(item, text_of(file, "mime_type")?, text_of(file, "file_data")?)?)
+        },
+        _ => .Some(item.clone()),
+    }
+}
+
+/// `item`, an inline file, as an image or a document.
+priv fn file_part(item: std.json.Value, mime: str, data_url: str) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    let kind = if mime.starts_with("image/") { "image" } else if mime == "application/pdf" { "document" } else {
+        fail invalid("Unsupported 'file' MIME type: $mime")
+    }
+    media_part(item, "file", kind, base64_source(mime, data_url)?)
+}
+
+/// `item` with `source` in the place of its field `old`, keeping whatever else it holds, such as a cache marker.
+priv fn media_part(item: std.json.Value, old: str, kind: str, source: std.json.Value) -> std.json.Value {
+    let typed = pipecat.context.with_field(pipecat.context.without_field(item, old), "type", text(kind))
+    pipecat.context.with_field(typed, "source", source)
+}
+
+priv fn url_source(url: str) -> std.json.Value { object([("type", text("url")), ("url", text(url))]) }
+
+priv fn base64_source(mime: str, data_url: str) -> std.json.Value fails { pipecat.llm.ConversionError } {
+    let pieces = data_url.split(",")
+    if pieces.len() < 2 { fail invalid("list index out of range") }
+    object([("type", text("base64")), ("media_type", text(mime)), ("data", text(pieces[1]))])
+}
+
+/// Mark the last two messages of the user's: the last one so that the prompt is cached up to there, and the one before
+/// so that what the previous turn cached is found. Ports `_with_cache_control_markers`.
+priv fn mark_for_caching(mut messages: Vec<std.json.Value>) {
+    let left: u64 = 2
+    let i = messages.len()
+    while i > 0 && left > 0 {
+        i -= 1
+        if !pipecat.context.field_is(messages[i], "role", "user") { continue }
+        left -= 1
+        let parts = content_parts(messages[i]) catch { pipecat.llm.ConversionError {..} => return }
+        let last = parts.len() - 1
+        if !parts[last].is_object() { return }
+        parts[last] = pipecat.context.with_field(parts[last], "cache_control", object([("type", text("ephemeral"))]))
+        messages[i] = pipecat.context.with_field(messages[i], "content", list(move parts))
+    }
+}
+
+priv fn text(s: str) -> std.json.Value { pipecat.context.str_value(s) }
+
+priv fn list(move items: Vec<std.json.Value>) -> std.json.Value { pipecat.context.list_value(items) }
+
+priv fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value { pipecat.context.object_value(move fields) }
+
+priv fn text_block(s: str) -> std.json.Value { object([("type", text("text")), ("text", text(s))]) }
+
+/// Whether Python takes `v` for false.
+priv fn is_empty_value(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        .Bool(b) => !b,
+        .Number(_) => v.as_f64() == .Some(0.0),
+        .Str(s) => s.is_empty(),
+        .List { .. } | .Object { .. } => v.len() == 0,
+    }
+}

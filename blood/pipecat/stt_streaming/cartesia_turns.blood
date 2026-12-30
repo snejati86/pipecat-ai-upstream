@@ -1,0 +1,264 @@
+/// Cartesia Ink-2 turns (`/stt/turns/websocket`), which finds turns as well as words. Ports
+/// `CartesiaTurnsSTTService`.
+///
+/// Ink-2 reports where turns start and end, and the service passes that on as proposals for the
+/// pipeline's turn strategies.
+namespace pipecat.stt_streaming
+
+priv const MAX_LANGUAGE_HINTS: u64 = 6
+/// Seconds the server has to end an open turn and close, once told to.
+priv const TURNS_CLOSE_TIMEOUT: f64 = 2.0
+/// Seconds between upstream's checks for missing audio.
+priv const TURNS_WATCHDOG_POLL: f64 = 0.1
+priv const TURNS_FIELDS: [str; 4] = ["turn_start_threshold", "turn_eager_end_threshold", "turn_end_threshold", "turn_end_timeout_ms"]
+priv const TOO_MANY_HINTS: str = "language_hints accepts at most 6 distinct base codes"
+
+pub struct CartesiaTurnsOptions {
+    pub api_key: str = "",
+    pub url: str = "wss://api.cartesia.ai/stt/turns/websocket",
+    /// `should_interrupt`.
+    pub enable_interruptions: bool = true,
+    /// Seconds without audio during a turn after which silence is sent, at the least.
+    pub watchdog_min_timeout: f64 = 0.5,
+    /// Whether to pass on predictions that a turn has ended.
+    pub enable_eager_end_of_turn: bool = false,
+    /// Seconds Cartesia has to confirm a connection.
+    pub connection_timeout: f64 = 10.0,
+    pub extra_headers: Vec<pipecat.Header> = [],
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct CartesiaTurnsDialect {
+    pub options: CartesiaTurnsOptions,
+    priv in_turn: bool = false,
+    priv turn_text: str = "",
+    /// Whether a predicted end of turn awaits its outcome.
+    priv eager_pending: bool = false,
+    /// When audio last went out, and how long it was.
+    priv last_audio: Option<u64> = .None,
+    priv last_chunk: f64 = 0.0,
+}
+
+/// A Cartesia Ink-2 service that ends turns.
+pub fn cartesia_turns_stt(
+    move options: CartesiaTurnsOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+) -> pipecat.stt.SttStream<CartesiaTurnsDialect> fails { ConfigError } {
+    let settings = configured([
+        ("model", .Str("ink-2")), ("language", .Null), ("keyterm", .Null), ("language_hints", .Null), ("turn_start_threshold", .Null),
+        ("turn_eager_end_threshold", .Null), ("turn_end_threshold", .Null), ("turn_end_timeout_ms", .Null),
+    ], options.settings)
+    if unknown_hint(settings.items("language_hints")) is .Some(why) { fail .Bad(why) }
+    if turns_hints(settings.items("language_hints")).len() > MAX_LANGUAGE_HINTS { fail .Bad(TOO_MANY_HINTS) }
+    // There is no end of speech to measure from.
+    stt.ttfs_p99 = .Some(0.0)
+    link.confirm_timeout = .Some(options.connection_timeout)
+    let enable_interruptions = options.enable_interruptions
+    let eager = options.enable_eager_end_of_turn
+    let service = pipecat.stt.SttStream.new(CartesiaTurnsDialect { options: move options }, move stt, move settings, move link, 0.0)
+    service.session.core.turn_strategies = .Some(if eager {
+        .Eager { match_policy: .NormalizedMatch, speculation_timeout: 5.0, enable_interruptions }
+    } else {
+        .External { enable_interruptions }
+    })
+    service
+}
+
+/// The base codes of the hints, each once. Ports `_prepare_language_hints`.
+priv fn turns_hints(hints: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for hint in hints {
+        let code = std.text.split(pipecat.stt.query_text(hint), "-")[0].clone()
+        if !out.contains(code) { out.push(move code) }
+    }
+    out
+}
+
+/// The query of a connection with the current settings.
+pub fn CartesiaTurnsDialect.query(d: CartesiaTurnsDialect, core: pipecat.stt.SttCore) -> str {
+    let query = ""
+    add_quoted(mut query, "model", core.settings.value("model"))
+    add_quoted(mut query, "encoding", .Str("pcm_s16le"))
+    add_quoted(mut query, "sample_rate", std.json.Value.from_u64(core.sample_rate))
+    for name in TURNS_FIELDS { add_quoted(mut query, name, core.settings.value(name)) }
+    add_quoted(mut query, "keyterm", pipecat.stt.json_strs(cartesia_keyterms(core)))
+    add_quoted(mut query, "language_hint", pipecat.stt.json_strs(turns_hints(core.settings.items("language_hints"))))
+    query
+}
+
+/// The error if one of the hints is no language: they are converted to `Language` upstream.
+priv fn unknown_hint(hints: Vec<std.json.Value>) -> Option<str> {
+    for h in hints { if !pipecat.stt.is_language(pipecat.stt.query_text(h)) { return .Some("${python_repr(pipecat.stt.query_text(h))} is not a valid Language") } }
+    .None
+}
+
+/// What is wrong with a list of languages that upstream cannot read.
+priv fn languages_fault(data: std.json.Value) -> Option<str> {
+    let given = member(data, "languages")
+    if !pipecat.context.python_truth(given) { return .None }
+    if !given.is_array() { return .Some("languages is not a list") }
+    let first = pipecat.stt.json_items(given)[0].clone()
+    if first.is_object() { .None } else { .Some(lacks(first, "get")) }
+}
+
+/// Report a message that ends the connection. Another one is made.
+priv fn broken(why: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+    s.core.error("Unknown error occurred: $why", .Unknown, false, mut ctx)
+    .Some(why.clone())
+}
+
+/// The language Ink-2 heard first.
+priv fn turns_language(data: std.json.Value) -> Option<str> {
+    let .Some(first) = pipecat.stt.first_member(data, "languages") else { return .None }
+    pipecat.stt.frame_language(pipecat.stt.member_text(first, "language"))
+}
+
+/// End a turn whose connection closed first. What was heard so far is its transcript, not final as
+/// Ink-2 never committed it. Ports `_end_turn_cut_short`.
+priv fn CartesiaTurnsDialect.cut_short(mut d: CartesiaTurnsDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+    if !std.mem.replace(mut d.in_turn, false) { return }
+    d.eager_pending = false
+    let text = std.mem.take(mut d.turn_text)
+    if text != "" {
+        s.core.emit_usage(mut ctx)
+        s.core.push_transcript(transcript(s.core, move text, .None, .Null, false, ctx), mut ctx)
+    }
+    propose_stop(mut ctx)
+}
+
+impl pipecat.stt.SttDialect for CartesiaTurnsDialect {
+    fn label(d: CartesiaTurnsDialect) -> str { "CartesiaTurnsSTTService" }
+
+    fn connect(mut d: CartesiaTurnsDialect, core: pipecat.stt.SttCore) -> pipecat.stt.WsEndpoint {
+        d.in_turn = false
+        d.last_audio = .None
+        pipecat.stt.WsEndpoint {
+            url: "${d.options.url}?${d.query(core)}",
+            headers: cartesia_headers([
+                pipecat.Header { name: "X-API-Key", value: d.options.api_key.clone() },
+                pipecat.Header { name: "Cartesia-Version", value: CARTESIA_VERSION },
+            ], d.options.extra_headers),
+        }
+    }
+
+    fn describe(d: CartesiaTurnsDialect, error: pipecat.stt.ConnectError) -> str { "Unknown error occurred: ${error.message}" }
+
+    fn send_audio(mut d: CartesiaTurnsDialect, move pcm: Vec<u8>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.last_audio = .Some(ctx.now())
+        d.last_chunk = pcm.len().to_f64() / (s.core.sample_rate * 2).to_f64()
+        let _ = s.link.send_binary(move pcm, mut ctx)
+    }
+
+    fn on_message(mut d: CartesiaTurnsDialect, text: str, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        // Upstream logs a message that is not JSON and moves on.
+        let data = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+        let heard = pipecat.stt.member_text(data, "transcript") ?? ""
+        match pipecat.stt.member_text(data, "type") ?? "" {
+            "connected" => s.link.confirm(),
+            "turn.start" => {
+                d.in_turn = true
+                d.turn_text = move heard
+                propose_start(mut ctx)
+            }
+            "turn.update" => if heard != "" {
+                d.turn_text = heard.clone()
+                s.core.push_interim(move heard, .None, data.clone(), mut ctx)
+            },
+            "turn.eager_end" => if d.options.enable_eager_end_of_turn {
+                if languages_fault(data) is .Some(why) { return broken(why, mut s, mut ctx) }
+                d.eager_pending = true
+                s.core.push_eager(move heard, turns_language(data), data.clone(), mut ctx)
+            },
+            // The user went on speaking, so the predicted end is withdrawn.
+            "turn.resume" => if std.mem.replace(mut d.eager_pending, false) {
+                ctx.down(.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {}))
+            },
+            "turn.end" => {
+                d.in_turn = false
+                d.turn_text = ""
+                d.eager_pending = false
+                if heard != "" {
+                    if languages_fault(data) is .Some(why) { return broken(why, mut s, mut ctx) }
+                    s.core.emit_usage(mut ctx)
+                    s.core.push_transcript(transcript(s.core, move heard, turns_language(data), data.clone(), true, ctx), mut ctx)
+                }
+                propose_stop(mut ctx)
+            }
+            "error" => {
+                let code = if data.get_view("error_code").is_some() { python_text(member(data, "error_code")) } else { "unknown" }
+                let said = if data.get_view("message").is_some() { python_text(member(data, "message")) } else { "Unknown error" }
+                let why = "Cartesia Ink-2 ASR error [$code]: $said"
+                if !s.link.is_unconfirmed() {
+                    s.core.error(why, .Unknown, false, mut ctx)
+                    return .None
+                }
+                // The connection's settings were refused.
+                let category: pipecat.ErrorCategory = if member(data, "status_code").as_u64() is .Some(status) {
+                    pipecat.stt.classify_http_status(status)
+                } else {
+                    .Unknown
+                }
+                s.core.error("Unknown error occurred: $why", category, false, mut ctx)
+                return .Some(move why)
+            }
+            _ => {}
+        }
+        .None
+    }
+
+    fn on_drop(mut d: CartesiaTurnsDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.cut_short(mut s, mut ctx)
+        s.core.stop_all_metrics(mut ctx)
+    }
+
+    /// Let the server end an open turn before it closes.
+    fn on_closing(mut d: CartesiaTurnsDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> Option<f64> {
+        let _ = s.link.send_text("{\"type\": \"close\"}", mut ctx)
+        .Some(TURNS_CLOSE_TIMEOUT)
+    }
+
+    fn on_close(mut d: CartesiaTurnsDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        d.in_turn = false
+        d.last_audio = .None
+        s.core.stop_all_metrics(mut ctx)
+    }
+
+    /// An update with too many hints, or an unknown one, is refused as a whole.
+    fn revise(mut d: CartesiaTurnsDialect, delta: std.json.Value, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) -> std.json.Value {
+        let hints = pipecat.stt.json_items(member(delta, "language_hints"))
+        let why = unknown_hint(hints) ?? (if turns_hints(hints).len() > MAX_LANGUAGE_HINTS { TOO_MANY_HINTS } else { "" })
+        if why != "" {
+            s.core.error("Error processing frame: $why", .Unknown, false, mut ctx)
+            return .Null
+        }
+        delta.clone()
+    }
+
+    fn on_settings(mut d: CartesiaTurnsDialect, changes: Vec<pipecat.stt.Change>, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let reconnect = pipecat.stt.changed(changes, "keyterm")
+        for name in TURNS_FIELDS { if pipecat.stt.changed(changes, name) { reconnect = true } }
+        if reconnect {
+            s.core.request_reconnect()
+        } else if pipecat.stt.changed(changes, "language_hints") {
+            let hints = pipecat.stt.json_strs(turns_hints(s.core.settings.items("language_hints")))
+            let _ = s.link.send_text(pipecat.stt.json_object([("type", .Str("config")), ("language_hints", move hints)]).encode(), mut ctx)
+        }
+    }
+
+    /// Ink-2 ends a turn only while audio comes in, so when it stops mid-turn, silence takes over.
+    fn deadline(d: CartesiaTurnsDialect, s: pipecat.stt.SttSession) -> Option<u64> {
+        if !d.in_turn || !s.link.is_open() { return .None }
+        let wait = std.f64.max(std.f64.max(d.last_chunk * 2.0, d.options.watchdog_min_timeout), TURNS_WATCHDOG_POLL)
+        if d.last_audio is .Some(at) { .Some(at + pipecat.stt.nanos(wait)) } else { .None }
+    }
+
+    /// Send as much silence as the time that has passed without audio.
+    fn on_timer(mut d: CartesiaTurnsDialect, mut s: pipecat.stt.SttSession, mut ctx: pipecat.Ctx) {
+        let elapsed = pipecat.stt.seconds(ctx.now() - (d.last_audio ?? ctx.now()))
+        let samples = (s.core.sample_rate.to_f64() * elapsed).to_u64()
+        let _ = s.link.send_binary(Vec.filled(samples * 2, 0u8), mut ctx)
+        s.core.record_usage(samples * 2)
+        d.last_audio = .Some(ctx.now())
+    }
+}

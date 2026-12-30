@@ -16,9 +16,19 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 - Functions run in a `ToolHandler`. A call that returns `.Pending` is finished with `LLMService.resolve_call` or
   `fail_call` followed by `Pipeline.advance(0)`, or with a `DeferredFunctionCallResult` frame carrying its id: a system
   frame, so it does not wait while a response streams. An id the service does not know passes on.
+- A dialect whose service differs from OpenAI's in error texts, retry limits or the order of reports says so in
+  `Dialect.policy`, and may override `error_prefix`, `error_message`, `final_usage` and `settings_frame`.
+  `pipecat.anthropic` does all of it.
 - A dialect outside this namespace builds on `SseParser.new()`, and a service that is no `LLMService` on `Output.new`,
   `Calls.new` and `SpeculationGate.new`.
-- `inference_request` and `inference_text` are the two halves of upstream's `run_inference`.
+- A provider with its own stream format, retries or time limits overrides `Dialect`'s `policy`, `read`, `read_end` and
+  `end_stream`; `StreamEnd.Continue` sends another request within the same response. `pipecat.google` is the example.
+  `start_exchange` makes a single request with the same retries.
+- The providers compatible with OpenAI, and OpenAI's Responses API, are in `pipecat.llm_providers`. `Dialect` has defaulted
+  methods for what they need: `end_response`, `keeps_call`, `check_settings`, `conversion_message`, and `send` with `abandon`
+  for a request that does not go over HTTP.
+- `inference_request` and `inference_text` are the two halves of upstream's `run_inference`. `Inference` carries the
+  request between them, with its retries and timeouts, for a processor other than the service.
 
 ## Different by design
 
@@ -30,7 +40,7 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 - After `[DONE]` the response is left to run dry, and later events are ignored.
 - An update addressed to another service is forwarded once. Upstream pushes it twice.
 - The `transcript` of audio output becomes text. Upstream means to do this, but the installed SDK's object has no `get`,
-  so it raises instead.
+  so it raises instead. As in upstream's code, it does not end the time to the first answer token.
 - A failed call's `error` is the handler's message; upstream puts the exception's class name in front.
 - Group ids are derived from the service's name and a frame id instead of a UUID.
 - An event that is not JSON, not an object or not UTF-8 ends the response as upstream, but is reported in different words.
@@ -48,11 +58,10 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 
 | Upstream | Reason |
 |---|---|
-| `BaseLLMExtension` in general, turn completion, expressive conversation | Separate features built on the service; the async tool extension is built in |
+| Expressive conversation | A separate feature. `BaseLLMExtension` and turn completion are in `pipecat.extensions`, on the hooks in `hosting.blood`; the async tool extension is built in |
 | Handlers carried by `FunctionSchema` and direct functions, with their automatic registration, tool cleanup and `@tool_options` | The kernel's `ToolSchema` has no handler, and Blood cannot inspect a function |
 | Downloading `file_url` attachments and checking hosts | Needs I/O while building a request; the context area lists what to fetch. An image URL passes through, and data URLs work |
 | Removing a rejected attachment from the shared context | A context travels by value. The error's category (`Application`) tells the owner to do it |
 | Event handlers such as `on_function_calls_started` and `on_completion_timeout` | The frames and errors carry the same facts |
-| `WebsocketLLMService` | For providers over WebSockets, none of which is in this area |
-| Subclasses for individual compatible providers | `OpenAIDialect` has the switches they set |
+| `WebsocketLLMService` | `pipecat.llm_providers.ResponsesService` is the one that is ported, over `Dialect.send` and `pipecat.stt.WsLink` |
 | Deprecated constructor parameters and flags, log lines, tracing | |

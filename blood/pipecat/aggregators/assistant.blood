@@ -130,15 +130,15 @@ priv fn LLMAssistantAggregator.write_text(mut a: LLMAssistantAggregator, mut ctx
     let item_ids = std.mem.take(mut a.item_ids)
     a.reset()
     if a.expressive && a.tagged_after_llm {
-        text = strip_expression_tags(text)
+        text = pipecat.expressive.strip_expression_tags(text)
         if text.is_empty() { return "" }
     }
     let message = pipecat.context.text_message("assistant", text)
     a.conversation.context.messages.push(message.clone())
     if !item_ids.is_empty() {
-        ctx.up(.LLMContextRealtimeMessageWritten(pipecat.LLMContextRealtimeMessageWrittenFrame {
+        ctx.push(a.conversation.frame_of(.LLMContextRealtimeMessageWritten(pipecat.LLMContextRealtimeMessageWrittenFrame {
             message: move message, provider_item_ids: move item_ids,
-        }))
+        })), .Upstream)
     }
     text
 }
@@ -214,7 +214,7 @@ priv fn LLMAssistantAggregator.stop_turn(mut a: LLMAssistantAggregator, interrup
         text = a.without_markers(text)
     }
     // The context keeps the expression tags the LLM wrote; the transcript is the words.
-    if a.expressive { text = strip_expression_tags(text) }
+    if a.expressive { text = pipecat.expressive.strip_expression_tags(text) }
     let timestamp = std.mem.take(mut a.turn_started_at)
     a.record(.TurnStopped { content: text.clone(), interrupted: cut, timestamp: timestamp.clone() })
     if !text.is_empty() {
@@ -440,6 +440,9 @@ priv fn LLMAssistantAggregator.on_result(mut a: LLMAssistantAggregator, f: pipec
         }
     }
     a.run_when_due(run_llm, mut ctx)
+    if properties.report_context_update {
+        ctx.up(.FunctionCallContextUpdated(pipecat.FunctionCallContextUpdatedFrame { function_name: f.function_name.clone(), tool_call_id: id.clone() }))
+    }
     a.record(.FunctionResultRecorded { function_name: f.function_name.clone(), tool_call_id: move id })
 }
 
@@ -634,6 +637,7 @@ priv fn LLMAssistantAggregator.handle(mut a: LLMAssistantAggregator, frame: pipe
             let kind = LLMServiceKind.parse(f.kind)
             if a.realtime_mode.is_none() && kind != .Cascade {
                 a.kind = kind
+                a.conversation.kept_by_service = kind.keeps_own_conversation_history()
                 if a.lacks_user_half(mut ctx) { return .None }
             }
             return .Some(true)
@@ -679,45 +683,28 @@ priv fn makes_owed_run(f: pipecat.Frame) -> bool {
     f.kind is .FunctionCallResult(_) | .LLMMessagesAppend(_) | .LLMMessagesUpdate(_) | .LLMMessagesTransform(_)
 }
 
-/// A frame that has come to a half and isn't in its node's queue yet.
-struct Arrival { frame: pipecat.Frame, dir: pipecat.Direction }
-
 /// The assistant half with its queue, which it looks into: results and edits already waiting share one LLM run.
-///
-/// Upstream's interruption drops the frames a processor has taken in, not those still arriving. This half never waits
-/// unless it is paused, so what has come and isn't handled is still arriving. An interruption that comes with it goes
-/// ahead and drops none of it: the user has heard the words. So frames wait here, out of the interruption's reach, and
-/// go into the node's queue one at a time, or all of them during a pause.
-pub struct AssistantNode { node: pipecat.Node<LLMAssistantAggregator>, priv arrivals: std.VecDeque<Arrival> }
+pub struct AssistantNode { node: pipecat.Node<LLMAssistantAggregator> }
 
 pub fn AssistantNode.new(move aggregator: LLMAssistantAggregator) -> AssistantNode {
     aggregator.has_node = true
-    AssistantNode { node: pipecat.Node.new(move aggregator), arrivals: std.VecDeque.new<Arrival>() }
-}
-
-/// Move what is next into the node's queue.
-priv fn AssistantNode.take_in(mut s: AssistantNode) {
-    if s.node.cancelled { s.arrivals.clear() }
-    while s.node.paused || s.node.data.is_empty() {
-        let .Some(a) = s.arrivals.pop_front() else { return }
-        let Arrival { frame, dir } = move a
-        s.node.feed(move frame, dir)
-    }
+    AssistantNode { node: pipecat.Node.new(move aggregator) }
 }
 
 impl pipecat.Stage for AssistantNode {
     fn assign(mut s: AssistantNode, next: u64) -> u64 { s.node.assign(next) }
     fn entry(s: AssistantNode, dir: pipecat.Direction) -> str { s.node.entry(dir) }
-    fn feed(mut s: AssistantNode, move frame: pipecat.Frame, dir: pipecat.Direction) {
-        if frame.is_system() { s.node.feed(move frame, dir) } else { s.arrivals.push_back(Arrival { frame: move frame, dir }) }
-    }
+    fn feed(mut s: AssistantNode, move frame: pipecat.Frame, dir: pipecat.Direction) { s.node.feed(move frame, dir) }
     fn setup(mut s: AssistantNode, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) { s.node.setup(setup, mut ctx, mut edges) }
     fn draining(s: AssistantNode) -> bool { s.node.draining() }
+    /// Left to `step`, which comes once the stages before this one are done: upstream they hand over a burst in one go,
+    /// interruption and all, so that it finds what came with it still arriving.
+    fn take_in(mut s: AssistantNode) {}
     fn step(mut s: AssistantNode, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        // Not when the interruption comes: words that are on their way here with it still belong to the turn.
         if !system && s.node.system.is_empty() {
-            // Not when the interruption comes: words that are on their way here with it still belong to the turn.
-            if std.mem.replace(mut s.node.inner.close_due, false) { s.arrivals.push_back(Arrival { frame: closing_frame(), dir: .Downstream }) }
-            s.take_in()
+            if std.mem.replace(mut s.node.inner.close_due, false) { s.node.feed(closing_frame(), .Downstream) }
+            s.node.take_in()
         }
         let count: u64 = 0
         // The first frame, if this step takes it, is no longer waiting.
@@ -725,7 +712,7 @@ impl pipecat.Stage for AssistantNode {
         for i in taken..s.node.data.len() {
             if s.node.data.get(i) is .Some(q) && makes_owed_run(q.frame) { count += 1 }
         }
-        for i in 0..s.arrivals.len() { if s.arrivals.get(i) is .Some(q) && makes_owed_run(q.frame) { count += 1 } }
+        for i in 0..s.node.arrivals.len() { if s.node.arrivals.get(i) is .Some(q) && makes_owed_run(q.frame) { count += 1 } }
         s.node.inner.queued_edits = count
         s.node.step(system, mut ctx, mut edges)
     }

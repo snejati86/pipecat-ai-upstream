@@ -1,0 +1,456 @@
+/// The Interactions API of the Gemini API and Vertex AI. Ports `services/google/interactions/llm.py`, and the stream and its
+/// automatic continuation of the google-genai SDK (`_interactions_continuation.py`).
+namespace pipecat.google
+
+/// `GoogleInteractionsLLMService` and `GoogleInteractionsVertexLLMService`, as the dialect of an `LLMService`.
+///
+/// It takes the settings that `GeminiDialect` does. The API has no `top_k`, penalties or thinking budget, so those are not
+/// sent. An extra `generation_config` adds to the one made from the settings.
+pub struct InteractionsDialect {
+    pub client: GoogleClient = GoogleClient {},
+    /// Built-in tools, as `{"google_search": {}}` or `{"type": "google_search"}`, for contexts without tools.
+    pub tools: Vec<std.json.Value> = [],
+    /// How the model may use tools: a `function_calling_config` as generateContent has it, or a `tool_choice`.
+    pub tool_config: std.json.Value = .Null,
+    /// The files behind `file_url` items that Google does not fetch itself. The application downloads them first.
+    pub files: pipecat.context.FileCache = pipecat.context.FileCache.new(),
+    /// `.None` waits forever.
+    pub stream_idle_timeout_secs: Option<f64> = .Some(STREAM_IDLE_TIMEOUT),
+    priv events: EventDecoder = EventDecoder.new(),
+    priv continuation: InteractionContinuation = InteractionContinuation.new(),
+    priv response: ResponseState = ResponseState.new(),
+}
+
+pub fn InteractionsDialect.new(move client: GoogleClient) -> InteractionsDialect { InteractionsDialect { client: move client } }
+
+/// One event of the stream, or why it cannot be read.
+priv enum Event { Json { value: std.json.Value }, Other, End, NotUtf8 }
+
+/// Decodes the stream: events end at a blank line, and the last may do without.
+struct EventDecoder {
+    priv lines: LineSplitter = LineSplitter.new(false),
+    priv data: Vec<str> = [],
+    priv started: bool = false,
+}
+
+fn EventDecoder.new() -> EventDecoder { EventDecoder {} }
+
+fn EventDecoder.feed(mut d: EventDecoder, chunk: Vec<u8>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for line in move d.lines.feed(chunk) { d.add_line(move line, mut out) }
+    out
+}
+
+fn EventDecoder.finish(mut d: EventDecoder) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let last = d.lines.rest()
+    if !last.is_empty() { d.add_line(move last, mut out) }
+    d.end_event(mut out)
+    out
+}
+
+priv fn EventDecoder.add_line(mut d: EventDecoder, move bytes: Vec<u8>, mut out: Vec<Event>) {
+    if !d.started && bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { bytes.consume(3) }
+    d.started = true
+    let line = std.text.from_utf8(bytes) catch {
+        std.Malformed {..} => {
+            out.push(.NotUtf8)
+            return
+        },
+    }
+    if line.is_empty() { return d.end_event(mut out) }
+    if line == "data" { d.data.push("") }
+    if !line.starts_with("data:") { return }
+    let from: u64 = if line.starts_with("data: ") { 6 } else { 5 }
+    d.data.push(line[from..line.len()].clone())
+}
+
+priv fn EventDecoder.end_event(mut d: EventDecoder, mut out: Vec<Event>) {
+    if d.data.is_empty() { return }
+    let data = std.text.join(std.mem.take(mut d.data), "\n")
+    if data == "[DONE]" { return out.push(.End) }
+    let value = pipecat.llm.parse_json(data) catch {
+        std.json.Bad {..} => {
+            out.push(.Other)
+            return
+        },
+    }
+    if !value.is_object() { return out.push(.Other) }
+    // To the SDK an event that does not say what it is is an error.
+    if value.get_view("event_type").is_none() { value = pipecat.context.with_field(value, "event_type", pipecat.context.str_value("error")) }
+    out.push(.Json(move value))
+}
+
+/// Follows a response over several requests. Ports `StreamContinuation`.
+struct InteractionContinuation {
+    /// The token this request started from, or "".
+    priv start: str = "",
+    priv token: str = "",
+    priv status: str = "",
+    /// Output came after the token, so going on from it would repeat that.
+    priv is_past_checkpoint: bool = false,
+    priv reconnects: u64 = 0,
+    priv last_error: Option<pipecat.llm.HttpFailure> = .None,
+}
+
+fn InteractionContinuation.new() -> InteractionContinuation { InteractionContinuation {} }
+
+fn InteractionContinuation.observe(mut c: InteractionContinuation, event: std.json.Value) {
+    let kind = text(event, "event_type")
+    let is_completed = kind == "interaction.completed"
+    let direct_token = text(event, "continuation_token")
+    if kind == "error" {
+        c.status = "error"
+        c.token = ""
+    } else {
+        if field(event, "interaction") is .Some(i) {
+            let status = text(i, "status")
+            let token = text(i, "continuation_token")
+            if !status.is_empty() { c.status = status }
+            if is_completed || !token.is_empty() { c.token = token }
+        }
+        let status = text(event, "status")
+        if !status.is_empty() { c.status = status }
+        if !direct_token.is_empty() { c.token = direct_token.clone() }
+    }
+    if is_completed || (kind == "interaction.status_update" && !direct_token.is_empty()) {
+        c.is_past_checkpoint = false
+    } else if kind != "interaction.status_update" && kind != "interaction.created" {
+        c.is_past_checkpoint = true
+    }
+}
+
+priv fn InteractionContinuation.has_resumable_token(c: InteractionContinuation) -> bool {
+    !c.token.is_empty() && (c.status.is_empty() || c.status == "in_progress" || c.status == "requires_continuation")
+}
+
+/// The failure as the SDK reports it: one that a token could have continued says so.
+priv fn InteractionContinuation.wrap(c: InteractionContinuation, failure: pipecat.llm.HttpFailure) -> pipecat.llm.HttpFailure {
+    if !c.has_resumable_token() { return failure.clone() }
+    let words = "Automatic continuation of the stream was interrupted: ${interactions_error_text(failure)}. The continuation_token can be used to resume (output yielded after a mid-hop checkpoint is re-generated)."
+    pipecat.llm.HttpFailure { message: words.clone(), detail: move words, in_stream: true }
+}
+
+/// What follows the end of a request: the token to go on from, or the end. Ports `end_hop`.
+fn InteractionContinuation.end_request(mut c: InteractionContinuation, move failure: Option<pipecat.llm.HttpFailure>) -> std.Result<Option<str>, pipecat.llm.HttpFailure> {
+    let is_refusal = failure is .Some(f) && f.status.is_some()
+    let is_stuck = c.status == "requires_continuation" && c.token == c.start
+    if is_refusal || c.is_past_checkpoint || !c.has_resumable_token() || is_stuck {
+        if failure is .Some(f) { return .Err(c.wrap(f)) }
+        return .Ok(.None)
+    }
+    if c.status == "requires_continuation" || c.token != c.start {
+        c.reconnects = 0
+        c.last_error = .None
+    } else {
+        c.reconnects += 1
+    }
+    if failure is .Some(f) { c.last_error = .Some(f.clone()) }
+    if c.reconnects > MAX_RECONNECTS {
+        if c.last_error is .Some(f) { return .Err(c.wrap(f)) }
+        return .Ok(.None)
+    }
+    c.start = c.token.clone()
+    c.status = ""
+    .Ok(.Some(c.token.clone()))
+}
+
+/// What the events of a response have said so far. Ports `_ResponseState`.
+struct ResponseState {
+    priv steps: Map<u64, str> = Map.new(),
+    priv calls: Map<u64, OpenCall> = Map.new(),
+    priv words: Map<u64, str> = Map.new(),
+    priv has_call: bool = false,
+    priv has_words: bool = false,
+    /// A signature whose step has not come yet.
+    priv signature: str = "",
+    /// The step that the signature belongs to, once it is known to be text.
+    priv signed_text: Option<u64> = .None,
+}
+
+/// A call whose arguments are still coming.
+struct OpenCall { id: str, name: str, arguments: str, initial: std.json.Value }
+
+fn ResponseState.new() -> ResponseState { ResponseState {} }
+
+/// The text of the SDK's exception.
+fn interactions_error_text(failure: pipecat.llm.HttpFailure) -> str {
+    let .Some(status) = failure.status else { return failure.detail.clone() }
+    if failure.detail == "null" { return "Error code: $status" }
+    if !failure.body.is_null() { return "Error code: $status - ${pipecat.context.python_str(failure.body)}" }
+    if failure.detail.is_empty() { "Error code: $status" } else { pipecat.context.python_strip(failure.detail) }
+}
+
+impl pipecat.llm.Dialect for InteractionsDialect {
+    fn stream_request(d: InteractionsDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let own = pipecat.LLMContext { messages: context.messages.clone(), tools: tools.clone(), tool_choice: context.tool_choice.clone(), custom_tools: context.custom_tools.clone() }
+        let body = d.body(own, settings, .None)?
+        body.insert("stream", .Bool(true))
+        d.client.post(d.client.url("interactions"), "text/event-stream", pipecat.context.object_value(body.entries()))
+    }
+    fn begin_response(mut d: InteractionsDialect) {
+        d.events = EventDecoder.new()
+        d.continuation = InteractionContinuation.new()
+        d.response = ResponseState.new()
+    }
+    fn map_event(mut d: InteractionsDialect, event: pipecat.llm.SseEvent) -> Vec<pipecat.llm.LlmDelta> {
+        let value = pipecat.llm.parse_json(event.data) catch { std.json.Bad {..} => return d.deltas([.Other]) }
+        d.deltas([.Json(move value)])
+    }
+    fn read(mut d: InteractionsDialect, mut parser: pipecat.llm.SseParser, chunk: Vec<u8>) -> Vec<pipecat.llm.LlmDelta> {
+        d.deltas(d.events.feed(chunk))
+    }
+    fn read_end(mut d: InteractionsDialect) -> Vec<pipecat.llm.LlmDelta> { d.deltas(d.events.finish()) }
+    fn end_stream(mut d: InteractionsDialect, request: pipecat.HttpRequest, move failure: Option<pipecat.llm.HttpFailure>) -> pipecat.llm.StreamEnd {
+        match move d.continuation.end_request(move failure) {
+            .Err(f) => .Failed(f),
+            .Ok(.None) => .Done,
+            .Ok(.Some(token)) => {
+                d.events = EventDecoder.new()
+                .Continue(with_body_field(request, "continuation_token", token))
+            },
+        }
+    }
+    fn inference_request(d: InteractionsDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, options: pipecat.llm.InferenceOptions) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let body = d.body(context, settings, options.system_instruction)?
+        if options.max_tokens is .Some(n) {
+            let own = pipecat.context.with_field(body.get_cloned("generation_config") ?? empty_object(), "max_output_tokens", std.json.Value.from_u64(n))
+            body.insert("generation_config", move own)
+        }
+        if !options.response_schema.is_null() {
+            body.insert("response_format", pipecat.context.object_value([
+                ("type", pipecat.context.str_value("text")), ("mime_type", pipecat.context.str_value("application/json")), ("schema", options.response_schema.clone()),
+            ]))
+        }
+        d.client.post(d.client.url("interactions"), "application/json", pipecat.context.object_value(body.entries()))
+    }
+    fn inference_text(d: InteractionsDialect, body: std.json.Value) -> Option<str> {
+        let out = ""
+        for s in items(body, "steps") {
+            if !pipecat.context.field_is(s, "type", "model_output") { continue }
+            for x in items(s, "content") { out.push(text(x, "text")) }
+        }
+        if out.is_empty() { .None } else { .Some(move out) }
+    }
+    fn classify(d: InteractionsDialect, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> { .None }
+    fn policy(d: InteractionsDialect) -> pipecat.llm.ClientPolicy {
+        pipecat.llm.ClientPolicy {
+            max_retries: 4, retries_lost_connections: false, max_retry_after_secs: .None, reads_should_retry: false, read_timeout_secs: .None,
+            only_200: true, only_event_streams: true, clocks: .AfterConversion,
+            limits: .EventsFromHead(d.stream_idle_timeout_secs),
+            usage_time: .BeforeEnd, measures_processing: false,
+        }
+    }
+    fn final_usage(d: InteractionsDialect, seen: Option<pipecat.TokenUsage>, cut: bool) -> Option<pipecat.TokenUsage> { .Some(seen ?? pipecat.TokenUsage {}) }
+    fn error_message(d: InteractionsDialect, failure: pipecat.llm.HttpFailure) -> str { interactions_error_text(failure) }
+    fn error_prefix(d: InteractionsDialect) -> str { ERROR_PREFIX }
+    fn category(d: InteractionsDialect, failure: pipecat.llm.HttpFailure, context: pipecat.LLMContext) -> pipecat.ErrorCategory {
+        let .Some(code) = failure.status else { return .Unknown }
+        if code == 400 && pipecat.llm.has_unaccepted_file(context) { .Application } else { pipecat.llm.category_of_status(code) }
+    }
+}
+
+/// The fields that the SDK takes for a request.
+priv const BODY_FIELDS: [str; 21] = [
+    "agent", "agent_config", "background", "cached_content", "continuation_token", "environment", "generation_config", "input", "labels",
+    "model", "previous_interaction_id", "response_format", "response_mime_type", "response_modalities", "safety_settings", "service_tier",
+    "store", "stream", "system_instruction", "tools", "webhook_config",
+]
+
+/// Ports `_build_request`.
+priv fn InteractionsDialect.body(
+    d: InteractionsDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, instruction: Option<str>,
+) -> std.OrderedMap<str, std.json.Value> fails { pipecat.llm.ConversionError } {
+    let model = settings.model()
+    let system: Option<str> = if instruction is .Some(i) && !i.is_empty() { .Some(i.clone()) } else if settings.text("system_instruction") is .Some(i) { .Some(i.to_owned()) } else { .None }
+    let adapter = InteractionsAdapter.new(d.client.is_vertex(), d.files)
+    let params = adapter.invocation_params(context, system) catch { e => fail pipecat.llm.ConversionError { cause: e.cause } }
+    let out = std.OrderedMap.new<str, std.json.Value>()
+    out.insert("model", pipecat.context.str_value(model))
+    out.insert("input", pipecat.context.list_value(params.input))
+    out.insert("store", .Bool(false))
+    if params.system_instruction is .Some(i) { out.insert("system_instruction", pipecat.context.str_value(i)) }
+    if params.tools is .Some(own) && !own.is_empty() {
+        out.insert("tools", pipecat.context.list_value(own))
+    } else if !d.tools.is_empty() {
+        out.insert("tools", pipecat.context.list_value(interactions_tools(d.tools)))
+    }
+    let config = empty_object()
+    for (from, to) in [("temperature", "temperature"), ("top_p", "top_p"), ("max_tokens", "max_output_tokens"), ("seed", "seed")] {
+        if settings.get(from) is .Some(v) && !v.is_null() { config = pipecat.context.with_field(config, to, v.to_owned()) }
+    }
+    if settings.get("thinking") is .Some(t) {
+        if field(t, "thinking_level") is .Some(level) { config = pipecat.context.with_field(config, "thinking_level", level.to_owned()) }
+        if field(t, "include_thoughts") is .Some(own) {
+            config = pipecat.context.with_field(config, "thinking_summaries", pipecat.context.str_value(if pipecat.context.python_truth(own) { "auto" } else { "none" }))
+        }
+    }
+    if pipecat.context.python_truth(d.tool_config) { config = pipecat.context.with_field(config, "tool_choice", tool_choice(d.tool_config)) }
+    if settings.get("safety_settings") is .Some(s) && pipecat.context.python_truth(s) && s is .List { items: list } {
+        let own = [safety_setting(x) for x in list.view_of()]
+        out.insert("safety_settings", pipecat.context.list_value(own))
+    }
+    for e in settings.extra() {
+        if e.0 == "thinking" || e.0 == "safety_settings" { continue }
+        if !is_among(BODY_FIELDS, e.0) {
+            fail refused("create() got unexpected keyword argument(s): ${e.0}. Use extra_body=... to send additional request body fields.")
+        }
+        if e.1.is_null() { continue }
+        if e.0 == "generation_config" && e.1.is_object() { config = without_nulls(merged(config, e.1)) } else { out.insert(e.0.clone(), e.1.clone()) }
+    }
+    let wants_default = settings.get("use_provider_thinking_default") is .Some(own) && pipecat.context.python_truth(own)
+    if config.get_view("thinking_level").is_none() && !wants_default { config = merged(config, thinking_default(model, true)) }
+    if pipecat.context.python_truth(config) { out.insert("generation_config", move config) }
+    if out.contains("generation_config") && out.contains("agent_config") { fail refused("Cannot supply both 'generation_config' and 'agent_config'.") }
+    for step in params.input {
+        let is_call = pipecat.context.field_is(step, "type", "function_call")
+        if is_call && step.get_view("arguments") is .Some(a) && !a.is_object() { fail refused(NOT_AN_OBJECT) }
+    }
+    out
+}
+
+/// How the model may use tools, from generateContent's configuration of it. Ports `_tool_choice`.
+priv fn tool_choice(tool_config: std.json.Value) -> std.json.Value {
+    let .Some(config) = tool_config.get_view("function_calling_config") else { return tool_config.clone() }
+    if !config.is_object() { return tool_config.clone() }
+    let named = text(config, "mode")
+    let mode = pipecat.context.str_value(if named.is_empty() { "auto" } else { std.text.ascii_lower_str(named) })
+    let names = items(config, "allowed_function_names")
+    if names.is_empty() { return mode }
+    let own = pipecat.context.object_value([("mode", move mode), ("tools", pipecat.context.list_value(names))])
+    pipecat.context.object_value([("allowed_tools", move own)])
+}
+
+/// Ports `_safety_setting`. One in the API's own format is sent as it is.
+priv fn safety_setting(s: std.json.Value) -> std.json.Value {
+    if s.get_view("category").is_none() { return s.clone() }
+    let category = std.text.ascii_lower_str(text(s, "category"))
+    if category.starts_with("harm_category_") { category = category[14..category.len()].clone() }
+    let out = std.json.object()
+    out.push("type", pipecat.context.str_value(category))
+    out.push("threshold", pipecat.context.str_value(std.text.ascii_lower_str(text(s, "threshold"))))
+    let method = text(s, "method")
+    if !method.is_empty() { out.push("method", pipecat.context.str_value(std.text.ascii_lower_str(method))) }
+    out.finish()
+}
+
+priv fn InteractionsDialect.deltas(mut d: InteractionsDialect, events: Vec<Event>) -> Vec<pipecat.llm.LlmDelta> {
+    let out: Vec<pipecat.llm.LlmDelta> = []
+    for e in events {
+        match e {
+            .NotUtf8 => {
+                let words = "The response stream holds bytes that are not UTF-8"
+                out.push(.Broken(pipecat.llm.HttpFailure { message: words.clone(), detail: words.clone(), in_stream: true }))
+                break
+            },
+            .End => {
+                out.push(.Done)
+                break
+            },
+            .Other => {
+                out.push(.Alive)
+                d.continuation.is_past_checkpoint = true
+            },
+            .Json(value) => {
+                out.push(.Alive)
+                d.continuation.observe(value)
+                d.event_deltas(value, mut out)
+            },
+        }
+    }
+    out
+}
+
+/// Ports `_handle_event`.
+priv fn InteractionsDialect.event_deltas(mut d: InteractionsDialect, event: std.json.Value, mut out: Vec<pipecat.llm.LlmDelta>) {
+    let index = count(event, "index")
+    match text(event, "event_type") {
+        "step.start" => {
+            let .Some(step) = field(event, "step") else { return }
+            let kind = text(step, "type")
+            out.push(.Output)
+            d.response.steps.insert(index, kind.clone())
+            if kind == "function_call" {
+                out.push(.Answer)
+                let initial = if field(step, "arguments") is .Some(a) { a.to_owned() } else { empty_object() }
+                d.response.calls.insert(index, OpenCall { id: text(step, "id"), name: text(step, "name"), arguments: "", initial: move initial })
+            }
+            // A signature comes before the step it belongs to.
+            if d.response.signature.is_empty() { return }
+            if kind == "function_call" {
+                d.response.store_signature("function_call", text(step, "id"), mut out)
+            } else if kind == "model_output" {
+                d.response.signed_text = .Some(index)
+            }
+        },
+        "step.delta" => {
+            let .Some(delta) = field(event, "delta") else { return }
+            match text(delta, "type") {
+                "text" => {
+                    let words = text(delta, "text")
+                    if !pipecat.context.python_strip(words).is_empty() { d.response.has_words = true }
+                    d.response.words.insert(index, "${d.response.words.get_cloned(index) ?? ""}$words")
+                    out.push(.Text(move words))
+                },
+                "arguments_delta" => {
+                    if d.response.calls.get_cloned(index) is .Some(call) {
+                        call.arguments.push(text(delta, "arguments"))
+                        d.response.calls.insert(index, move call)
+                    }
+                },
+                "thought_summary" => {
+                    let thought = if field(delta, "content") is .Some(c) { text(c, "text") } else { "" }
+                    if !thought.is_empty() { out.append_move(thought_frames(thought)) }
+                },
+                "thought_signature" => {
+                    let signature = text(delta, "signature")
+                    if !signature.is_empty() { d.response.signature = move signature }
+                },
+                _ => {},
+            }
+        },
+        "step.stop" => {
+            if d.response.calls.remove(index) is .Some(call) {
+                d.response.has_call = true
+                let arguments = if call.arguments.is_empty() { call.initial.clone() } else {
+                    pipecat.llm.parse_json(call.arguments) catch { std.json.Bad {..} => call.initial.clone() }
+                }
+                out.push(.Call(pipecat.FunctionCall { function_name: call.name.clone(), tool_call_id: call.id.clone(), arguments: move arguments }))
+            } else if d.response.signed_text == .Some(index) {
+                d.response.store_signature("text", d.response.words.get_cloned(index) ?? "", mut out)
+            }
+        },
+        "interaction.completed" => {
+            let .Some(i) = field(event, "interaction") else { return }
+            let status = text(i, "status")
+            if (status == "completed" || status == "requires_action") && !d.response.has_call && !d.response.has_words {
+                out.push(.Error { message: "LLM response completed with no text or function call", category: .Unknown })
+            }
+            if field(i, "usage") is .Some(u) { out.push(.Usage(interaction_usage(u))) }
+        },
+        "error" => {
+            let words = if field(event, "error") is .Some(e) { text(e, "message") } else { "" }
+            out.push(.Error { message: "LLM response error: ${if words.is_empty() { "Interactions API error" } else { words }}", category: .Unknown })
+        },
+        _ => {},
+    }
+}
+
+/// Put the signature into the context, with what it belongs to. Ports `_store_signature`.
+priv fn ResponseState.store_signature(mut r: ResponseState, kind: str, value: str, mut out: Vec<pipecat.llm.LlmDelta>) {
+    let signature = std.mem.take(mut r.signature)
+    r.signed_text = .None
+    if signature.is_empty() || value.is_empty() { return }
+    out.push(signature_frame(signature, pipecat.context.object_value([(kind.clone(), pipecat.context.str_value(value))])))
+}
+
+/// Ports `_token_usage`.
+priv fn interaction_usage(u: std.json.Value) -> pipecat.TokenUsage {
+    let thoughts = count(u, "total_thought_tokens")
+    let prompt = std.u64.saturating_add(count(u, "total_input_tokens"), count(u, "total_tool_use_tokens"))
+    let completion = std.u64.saturating_add(count(u, "total_output_tokens"), thoughts)
+    pipecat.TokenUsage {
+        prompt_tokens: prompt, completion_tokens: completion, total_tokens: std.u64.saturating_add(prompt, completion),
+        cache_read_input_tokens: .Some(count(u, "total_cached_tokens")), reasoning_tokens: .Some(thoughts),
+    }
+}

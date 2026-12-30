@@ -10,8 +10,11 @@ import dataclasses
 import re
 import sys
 import warnings
+from pathlib import Path
 
 from loguru import logger
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 logger.remove()
 warnings.simplefilter("ignore")
@@ -20,7 +23,9 @@ import pipecat.bus.messages as M
 import pipecat.bus.ui.messages as U
 import pipecat.frames.frames as F
 import pipecat.metrics.metrics as X
+from external_frames import EXTERNAL
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from external_frames import EXTERNAL
 from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.vad.vad_analyzer import VADParams
@@ -29,7 +34,11 @@ from pipecat.expressive.perception import PerceptionCapabilities, PerceptionSign
 from pipecat.pipeline.job_context import JobStatus
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frameworks.rtvi import frames as rtvi
+from pipecat.processors.frameworks.rtvi import models
+from pipecat.processors.frameworks.rtvi.observer import RTVIFunctionCallReportLevel
 from pipecat.registry.types import WorkerRegistryEntry
+from pipecat.services.google.frames import LLMSearchOrigin, LLMSearchResult
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import EagerUserTurnStrategies, ExternalUserTurnStrategies
 from pipecat.utils.errors import ErrorCategory
@@ -106,8 +115,37 @@ SKIP = {
 }
 
 
+def client_message():
+    frame = rtvi.RTVIClientMessageFrame("m1", "ask", DICT)
+    frame.id = 0
+    frame.name = "RTVIClientMessageFrame#0"
+    return frame
+
+
+# The same for one class alone.
+SPECIAL_IN = {
+    ("RTVIClientMessageFrame", "type"): "ask", ("RTVIClientMessageFrame", "data"): DICT,
+    ("RTVIServerMessageFrame", "data"): DICT, ("RTVIServerResponseFrame", "data"): DICT,
+    ("RTVIFlowNodeEnteredFrame", "data"): models.FlowNodeEnteredMessageData(
+        node="n", previous_node=None, function="f", metadata=DICT, function_metadata=None, parent="p"),
+    ("RTVIUIJobGroupFrame", "data"): models.UIJobGroupStartedData(
+        kind="group_started", job_id="j", workers=["w"], label=None, cancellable=False, at=17),
+    ("RTVIConfigureObserverFrame", "function_call_report_level"): {
+        "*": RTVIFunctionCallReportLevel.NONE, "f": RTVIFunctionCallReportLevel.FULL},
+    ("RTVIUICommandFrame", "payload"): DICT, ("RTVIUIEventFrame", "payload"): DICT,
+    ("RTVIUIEventFrame", "event"): "click", ("RTVIUISnapshotFrame", "tree"): DICT,
+    ("LLMSearchResponseFrame", "origins"): [
+        LLMSearchOrigin("https://a", "A", [LLMSearchResult("x", [0.5, 1.0])]), LLMSearchOrigin()],
+    ("FunctionActionFrame", "action"): DICT, ("FunctionActionFrame", "function"): print,
+}
+
+
 def filled(cls, f):
     n, t = f.name, str(f.type)
+    if n == "client_msg":
+        return client_message()
+    if (cls.__name__, n) in SPECIAL_IN:
+        return SPECIAL_IN[cls.__name__, n]
     if n == "function_calls":
         if cls.__name__.startswith("External"):
             return [F.ExternalFunctionCall("f", "c1")]
@@ -157,7 +195,7 @@ def build(cls, full):
         if f.name == "transform":
             kwargs[f.name] = list
             continue
-        if f.name in SKIP:
+        if f.name in SKIP and (cls.__name__, f.name) not in SPECIAL_IN:
             if required(f):
                 kwargs[f.name] = None
             continue
@@ -183,7 +221,7 @@ def emit(message):
 frames = [
     c for c in vars(F).values()
     if isinstance(c, type) and issubclass(c, F.Frame) and c.__module__ == F.__name__
-]
+] + EXTERNAL
 text = open("pipecat/frames.blood").read()
 frames = [c for c in frames if re.search(rf"pub struct {c.__name__} ", text)]
 for cls in frames:
@@ -221,6 +259,13 @@ for text_type in TextType:
 frame_message(F.LLMContextFrame(LLMContext()))
 frame_message(F.LLMSetToolsFrame(tools=ToolsSchema(standard_tools=[])))
 frame_message(F.STTMetadataFrame("s", 0.5, user_turn_strategies=EagerUserTurnStrategies()))
+
+for data in (
+    models.UIJobUpdateData(kind="job_update", job_id="j", worker_name="w", data=DICT, at=1),
+    models.UIJobCompletedData(kind="job_completed", job_id="j", worker_name="w", status="failed", response=None, at=2),
+    models.UIJobGroupCompletedData(kind="group_completed", job_id="j", at=3),
+):
+    frame_message(rtvi.RTVIUIJobGroupFrame(data=data))
 
 ENTRY = [WorkerRegistryEntry("w", None, True, False, 12.0), WorkerRegistryEntry("v", "w", False, True, None)]
 VALUES = {
