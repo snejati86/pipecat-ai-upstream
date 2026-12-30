@@ -31,7 +31,18 @@ credentials are retried until the attempts run out, and `Retry-After` is not see
 ## Differences
 
 - `openai_probability` reads the objects OpenAI sends. Upstream's version adds them up as numbers, and so raises.
-- An OpenAI error shows the response's body as JSON, where the SDK shows a Python dictionary.
+- A declared setting given in `extra` always replaces the setting. In upstream `model` and `language`
+  do not: Deepgram gets them a second time, next to the setting's own value.
+- A message with a value of the wrong type (`null` for a language, a list for the message) is ignored
+  or reported in other words, where Python raises an `AttributeError` or the like and reports that.
+- Speaker labels are compared as text, so `1` and `1.0` in one response are two speakers.
+- `format_speaker` leaves an unknown field or a format spec as written, where `str.format` raises.
+- Audio may change its sample rate mid-stream, where upstream's resampler raises.
+- A segmented Deepgram request that fails after the response began is sent again. Upstream reports it.
+- The Flux watchdog waits at least 0.1 seconds, and a keepalive check comes at least 1 ms after the
+  last, whatever the options. Upstream gets the same from its polling loops.
+- A `VADUserStoppedSpeakingFrame` with a timestamp of 0 counts as made when it arrives, because the
+  kernel does not stamp these frames as upstream does.
 - An OpenAI timeout is 600 seconds in all. The SDK's shorter limit on connecting is the driver's.
 - A dropped connection and one that never opened look the same in `IoEvent.Failed`, so Deepgram's
   pre-recorded API is tried a second time for both. Upstream does that only for a drop.
