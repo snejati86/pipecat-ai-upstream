@@ -1,0 +1,272 @@
+/// Speech to text over a WebSocket that takes audio as it comes. Ports `WebsocketSTTService`.
+///
+/// `SttStream` does everything but the provider's protocol, which is an `SttDialect`: where to
+/// connect, how to send audio and control messages, and what the provider's messages mean.
+namespace pipecat.stt
+
+/// What a dialect's hooks work on: the shared state, and the connection to send on.
+pub struct SttSession { pub core: SttCore, pub link: WsLink }
+
+/// One provider's protocol.
+///
+/// A new provider needs `label`, `connect` and `on_message`. The rest have defaults that suit a
+/// provider taking raw 16-bit mono PCM in binary messages.
+pub trait SttDialect {
+    /// The service's name, as upstream's class.
+    fn label(d: Self) -> str
+    /// Where to connect with the current settings. Called for every handshake.
+    fn connect(mut d: Self, core: SttCore) -> WsEndpoint
+    /// Handle a text message: push transcripts through `s.core`, answer through `s.link`. A
+    /// returned failure drops the connection and reconnects.
+    fn on_message(mut d: Self, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<str>
+    fn on_binary(mut d: Self, data: Vec<u8>, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<str> { .None }
+    /// Send audio on an open connection.
+    fn send_audio(mut d: Self, move pcm: Vec<u8>, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        let _ = s.link.send_binary(move pcm, mut ctx)
+    }
+    /// Keep an idle connection open, by default with silence that counts as audio.
+    fn keep_alive(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        let samples = (s.core.send_rate.to_f64() * KEEPALIVE_SILENCE).to_u64()
+        if s.link.send_binary(Vec.filled(samples * 2, 0u8), mut ctx) { s.core.record_usage(samples * 2) }
+    }
+    /// The rate the provider takes audio at.
+    fn send_rate(d: Self, sample_rate: u64) -> u64 { sample_rate }
+    /// The provider's code for a known language.
+    fn language(d: Self, code: str) -> str { code.clone() }
+    /// The handshake succeeded.
+    fn on_open(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// The connection ended without being asked to.
+    fn on_drop(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// The service closed the connection, to stop or to reconnect.
+    fn on_close(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// What to report for a failed handshake.
+    fn describe(d: Self, error: ConnectError) -> str { "Unable to connect: ${error.message}" }
+    fn on_speech_started(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    fn on_speech_stopped(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// The assistant finished a turn, for a provider that takes the conversation as a hint.
+    fn on_assistant_turn(mut d: Self, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+    /// Settings changed. By default the service reconnects with them.
+    fn on_settings(mut d: Self, changes: Vec<Change>, mut s: SttSession, mut ctx: pipecat.Ctx) { s.core.request_reconnect() }
+    fn deadline(d: Self, s: SttSession) -> Option<u64> { .None }
+    fn on_timer(mut d: Self, mut s: SttSession, mut ctx: pipecat.Ctx) {}
+}
+
+/// An audio frame kept while the service reconnects.
+priv struct Buffered { audio: Vec<u8>, sample_rate: u64, user_id: str }
+
+pub struct SttStream<D> {
+    pub dialect: D,
+    pub session: SttSession,
+    /// Whether a requested reconnect is under way. Frames wait and audio is kept for replay.
+    priv reconnecting: bool,
+    priv buffered: Vec<Buffered>,
+    /// When audio last went out.
+    priv last_audio: u64,
+    priv keepalive_at: Option<u64>,
+    priv stopped: bool,
+}
+
+/// A service speaking `dialect`. `ttfs_p99` is the provider's measured latency, used unless the
+/// options give one.
+pub fn SttStream.new<D: SttDialect>(
+    move dialect: D, move options: SttOptions, move settings: SttSettings, move link: WsLinkOptions, ttfs_p99: f64,
+) -> SttStream<D> {
+    let name = dialect.label()
+    if settings.text("language") is .Some(code) && is_language(code) {
+        let _ = settings.set("language", .Str(dialect.language(code)))
+    }
+    let core = SttCore.new(name.clone(), move options, move settings, ttfs_p99)
+    SttStream<D> {
+        dialect: move dialect, session: SttSession { core: move core, link: WsLink.new(move name, move link) },
+        reconnecting: false, buffered: [], last_audio: 0, keepalive_at: .None, stopped: false,
+    }
+}
+
+/// Whether a connection is open.
+pub fn SttStream.is_connected<D: SttDialect>(p: SttStream<D>) -> bool { p.session.link.is_open() }
+
+/// Act on the link's events, and on those that follow from them.
+priv fn SttStream.handle<D: SttDialect>(mut p: SttStream<D>, move events: Vec<LinkEvent>, mut ctx: pipecat.Ctx) {
+    let queue = std.VecDeque.new<LinkEvent>()
+    for e in move events { queue.push_back(move e) }
+    while queue.pop_front() is .Some(event) {
+        let more: Vec<LinkEvent> = []
+        match move event {
+            .Dial => {
+                let endpoint = p.dialect.connect(p.session.core)
+                p.session.link.dial(move endpoint, mut ctx)
+            }
+            .Opened { .. } => {
+                p.start_keepalive(ctx)
+                p.dialect.on_open(mut p.session, mut ctx)
+                p.finish_reconnect(mut ctx)
+            }
+            .ConnectFailed(error) => {
+                p.start_keepalive(ctx)
+                p.session.core.error(p.dialect.describe(error), error.category, false, mut ctx)
+                p.finish_reconnect(mut ctx)
+            }
+            .Text(text) => if p.dialect.on_message(text, mut p.session, mut ctx) is .Some(why) {
+                more = p.session.link.fail(why, p.session.core.usable, mut ctx)
+            },
+            .Binary(data) => if p.dialect.on_binary(data, mut p.session, mut ctx) is .Some(why) {
+                more = p.session.link.fail(why, p.session.core.usable, mut ctx)
+            },
+            .Dropped { .. } => p.dialect.on_drop(mut p.session, mut ctx),
+            .Error { message, category, permanent } => p.session.core.error(message, category, permanent, mut ctx),
+            .Stopped => p.finish_reconnect(mut ctx),
+        }
+        for e in move more { queue.push_back(move e) }
+    }
+}
+
+priv fn SttStream.connect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    p.keepalive_at = .None
+    let events = p.session.link.connect(p.session.core.usable, mut ctx)
+    p.handle(move events, mut ctx)
+}
+
+priv fn SttStream.disconnect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    p.session.link.disconnect(mut ctx)
+    p.keepalive_at = .None
+    p.dialect.on_close(mut p.session, mut ctx)
+}
+
+/// The first connect is over, so idle checks start.
+priv fn SttStream.start_keepalive<D: SttDialect>(mut p: SttStream<D>, ctx: pipecat.Ctx) {
+    if p.session.core.options.keepalive_timeout.is_none() || p.keepalive_at.is_some() { return }
+    p.last_audio = ctx.now()
+    p.keepalive_at = .Some(ctx.now() + nanos(p.session.core.options.keepalive_interval))
+}
+
+/// Do a reconnect that was asked for, unless the user is mid-turn.
+priv fn SttStream.maybe_reconnect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    if !p.stopped && p.session.core.reconnect_now() { p.reconnect(mut ctx) }
+}
+
+/// Reconnect with the current settings, keeping the audio that arrives meanwhile. Ports `_reconnect`.
+priv fn SttStream.reconnect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    p.buffered = []
+    p.reconnecting = true
+    ctx.hold_frames()
+    p.disconnect(mut ctx)
+    p.connect(mut ctx)
+}
+
+/// The new connection is open or failed: carry on, starting with the audio kept.
+priv fn SttStream.finish_reconnect<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    if !p.reconnecting { return }
+    p.reconnecting = false
+    ctx.release_frames()
+    for b in move std.mem.take(mut p.buffered) { p.hear(b.audio, b.sample_rate, b.user_id, mut ctx) }
+}
+
+/// Send audio to the provider. Ports `process_audio_frame`.
+priv fn SttStream.hear<D: SttDialect>(mut p: SttStream<D>, audio: Vec<u8>, sample_rate: u64, user_id: str, mut ctx: pipecat.Ctx) {
+    if p.reconnecting {
+        p.buffered.push(Buffered { audio: audio.clone(), sample_rate, user_id: user_id.clone() })
+        return
+    }
+    if p.session.core.muted || !p.session.core.usable { return }
+    p.last_audio = ctx.now()
+    p.session.core.set_user(user_id)
+    if audio.is_empty() { return }
+    let pcm = resample_stream(mut p.session.core.resampler, audio, sample_rate, p.session.core.send_rate)
+    // Upstream counts audio that a closed connection then drops, too.
+    p.session.core.record_usage(pcm.len())
+    if p.session.link.is_open() { p.dialect.send_audio(move pcm, mut p.session, mut ctx) }
+}
+
+priv fn SttStream.stop<D: SttDialect>(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+    p.stopped = true
+    p.session.core.emit_usage()
+    p.disconnect(mut ctx)
+    p.session.core.cancel_ttfb()
+    p.reconnecting = false
+    p.buffered = []
+}
+
+impl<D: SttDialect> pipecat.Processor for SttStream<D> {
+    fn name(p: SttStream<D>) -> str { p.session.core.name.clone() }
+
+    fn process(mut p: SttStream<D>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(f) => {
+                p.session.core.start(f)
+                p.session.core.send_rate = p.dialect.send_rate(p.session.core.sample_rate)
+                ctx.push(move frame, dir)
+                p.session.core.push_metadata(mut ctx)
+                p.connect(mut ctx)
+                return
+            }
+            .InputAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, "", mut ctx)
+                if !p.session.core.options.audio_passthrough { return }
+            }
+            .UserAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, f.user_id, mut ctx)
+                if !p.session.core.options.audio_passthrough { return }
+            }
+            .VADUserStartedSpeaking(_) => {
+                p.session.core.speech_started()
+                ctx.push(move frame, dir)
+                p.dialect.on_speech_started(mut p.session, mut ctx)
+                return
+            }
+            .VADUserStoppedSpeaking(f) => {
+                p.session.core.speech_stopped(f, ctx)
+                ctx.push(move frame, dir)
+                p.dialect.on_speech_stopped(mut p.session, mut ctx)
+                return
+            }
+            .UserStoppedSpeaking(_) => if p.session.core.turn_ended() { p.reconnect(mut ctx) },
+            .STTUpdateSettings(f) => if p.session.core.delta_of(f) is .Some(delta) {
+                let language: Option<str> = if given_language(delta) is .Some(code) { .Some(p.dialect.language(code)) } else { .None }
+                let changes = p.session.core.update(delta, language)
+                if !changes.is_empty() {
+                    p.dialect.on_settings(changes, mut p.session, mut ctx)
+                    p.maybe_reconnect(mut ctx)
+                }
+                return
+            },
+            .STTMute(f) => {
+                p.session.core.mute(f.mute)
+                return
+            }
+            .Interruption(_) => p.session.core.cancel_ttfb(),
+            .LLMContextAssistantTurn(f) => p.dialect.on_assistant_turn(f.text, mut p.session, mut ctx),
+            .ServiceSwitcherRequestMetadata(_) => p.session.core.push_metadata(mut ctx),
+            .End(_) | .Cancel(_) => p.stop(mut ctx),
+            _ => {}
+        }
+        ctx.push(move frame, dir)
+    }
+
+    fn on_io(mut p: SttStream<D>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let events = p.session.link.on_io(move event, p.session.core.usable, mut ctx)
+        p.handle(move events, mut ctx)
+        p.maybe_reconnect(mut ctx)
+    }
+
+    fn on_timer(mut p: SttStream<D>, mut ctx: pipecat.Ctx) {
+        p.session.core.on_timer(mut ctx)
+        let events = p.session.link.on_timer(p.session.core.usable, mut ctx)
+        p.handle(move events, mut ctx)
+        if p.keepalive_at is .Some(at) && at <= ctx.now() {
+            p.keepalive_at = .Some(ctx.now() + nanos(p.session.core.options.keepalive_interval))
+            let idle = seconds(ctx.now() - p.last_audio)
+            if p.session.link.is_open() && idle >= (p.session.core.options.keepalive_timeout ?? 0.0) {
+                p.dialect.keep_alive(mut p.session, mut ctx)
+                p.last_audio = ctx.now()
+            }
+        }
+        if p.dialect.deadline(p.session) is .Some(at) && at <= ctx.now() { p.dialect.on_timer(mut p.session, mut ctx) }
+        p.maybe_reconnect(mut ctx)
+    }
+
+    fn deadline(p: SttStream<D>) -> Option<u64> {
+        if p.stopped { return .None }
+        let own = earliest(p.session.core.ttfb_due, p.keepalive_at)
+        earliest(earliest(own, p.session.link.deadline()), p.dialect.deadline(p.session))
+    }
+}

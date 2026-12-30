@@ -1,0 +1,339 @@
+/// Deepgram Flux (`/v2/listen`), which finds turns as well as words. Ports `DeepgramFluxSTTService`.
+///
+/// Flux reports where turns start and end. The service passes that on as proposals for the
+/// pipeline's turn strategies, unless `vad_force_turn_endpoint` leaves turns to the pipeline.
+namespace pipecat.stt
+
+/// Seconds from the end of speech to the final transcript, reported when VAD ends the turns.
+pub const DEEPGRAM_FLUX_TTFS_P99: f64 = 1.0
+
+/// The threshold used when eager end of turn is on and the settings give none.
+priv const DEFAULT_EAGER_EOT_THRESHOLD: f64 = 0.5
+
+/// Seconds an unanswered `Configure` holds back the next.
+priv const CONFIGURE_ACK_TIMEOUT: f64 = 5.0
+
+/// Seconds of silence the watchdog sends.
+priv const WATCHDOG_SILENCE: f64 = 0.5
+
+priv const FLUX_MULTILINGUAL_MODEL: str = "flux-general-multi"
+
+/// Settings Flux takes on an open connection, between spaces.
+priv const FLUX_CONFIGURE_SETTINGS: str =
+    " keyterm eot_threshold eager_eot_threshold eot_timeout_ms language_hints numerals profanity_filter redact_usage "
+
+/// Options that contradict each other or miss something required.
+@derive(Eq, Show) pub enum SttConfigError { Bad { message: str } }
+
+pub struct DeepgramFluxOptions {
+    pub api_key: str = "",
+    pub url: str = "wss://api.deepgram.com/v2/listen",
+    pub encoding: str = "linear16",
+    pub mip_opt_out: Option<bool> = .None,
+    pub tag: Vec<str> = [],
+    /// Whether the pipeline's turn strategies decide when turns end. Each VAD stop then asks Flux
+    /// to finalize the audio so far.
+    pub vad_force_turn_endpoint: bool = false,
+    /// Seconds without audio during a turn after which silence is sent, at the least.
+    pub watchdog_min_timeout: f64 = 0.5,
+    /// Whether to pass on Flux's predictions that a turn has ended.
+    pub enable_eager_end_of_turn: bool = false,
+    /// Seconds Flux has to confirm a connection.
+    pub connection_timeout: f64 = 10.0,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+pub struct FluxDialect {
+    pub options: DeepgramFluxOptions,
+    /// Whether a turn is under way.
+    priv in_turn: bool = false,
+    priv turn_text: str = "",
+    priv turn_language: Option<str> = .None,
+    /// Whether a predicted end of turn awaits its outcome.
+    priv eager_pending: bool = false,
+    /// When audio last went out, and how long it was.
+    priv last_audio: Option<u64> = .None,
+    priv last_chunk: f64 = 0.0,
+    /// When the unanswered `Configure` was sent, and the settings changed since.
+    priv configure_sent: Option<u64> = .None,
+    priv configure_pending: Vec<str> = [],
+}
+
+/// A Deepgram Flux service.
+pub fn deepgram_flux_stt(
+    move options: DeepgramFluxOptions, move stt: SttOptions = SttOptions {}, move link: WsLinkOptions = WsLinkOptions {},
+) -> SttStream<FluxDialect> fails { SttConfigError } {
+    if options.vad_force_turn_endpoint && options.enable_eager_end_of_turn {
+        fail .Bad("enable_eager_end_of_turn is not supported with vad_force_turn_endpoint, where the pipeline's user turn strategies decide when the turn ends")
+    }
+    let settings = SttSettings.new([
+        ("model", .Str("flux-general-en")), ("language", .Null), ("eager_eot_threshold", .Null), ("eot_threshold", .Null),
+        ("eot_timeout_ms", .Null), ("keyterm", json_list([])), ("min_confidence", .Null), ("numerals", .Null),
+        ("profanity_filter", .Null), ("redact", .Null), ("redact_usage", .Null), ("language_hints", .Null),
+    ])
+    let _ = settings.apply(options.settings)
+    // Flux predicts nothing unless a threshold asks it to.
+    if options.enable_eager_end_of_turn && settings.value("eager_eot_threshold").is_null() {
+        let _ = settings.set("eager_eot_threshold", std.json.Value.from_f64(DEFAULT_EAGER_EOT_THRESHOLD))
+    }
+    // Without VAD there is no end of speech to measure from.
+    if !options.vad_force_turn_endpoint { stt.ttfs_p99 = .Some(0.0) }
+    link.farewell = ["{\"type\":\"CloseStream\"}"]
+    link.confirm_timeout = .Some(options.connection_timeout)
+    SttStream.new(FluxDialect { options: move options }, move stt, move settings, move link, DEEPGRAM_FLUX_TTFS_P99)
+}
+
+priv fn is_multilingual(core: SttCore) -> bool {
+    std.text.starts_with(core.settings.text("model") ?? "", FLUX_MULTILINGUAL_MODEL)
+}
+
+/// The hints as Flux codes, each once. Ports `_prepare_language_hints`.
+priv fn language_hints(core: SttCore) -> Vec<str> {
+    let codes: Vec<str> = []
+    for hint in core.settings.items("language_hints") {
+        let code = flux_language(query_text(hint))
+        if !codes.contains(code) { codes.push(move code) }
+    }
+    codes
+}
+
+/// The query of a connection with the current settings. Ports `_build_query_string`.
+pub fn FluxDialect.query(d: FluxDialect, core: SttCore) -> str {
+    let query = ""
+    let s = core.settings
+    add_query(mut query, "model", s.value("model"))
+    add_query(mut query, "sample_rate", std.json.Value.from_u64(core.sample_rate))
+    add_query(mut query, "encoding", .Str(d.options.encoding.clone()))
+    for name in ["eager_eot_threshold", "eot_threshold", "eot_timeout_ms", "numerals", "profanity_filter", "redact", "redact_usage"] {
+        add_query(mut query, name, s.value(name))
+    }
+    if d.options.mip_opt_out is .Some(on) { add_query(mut query, "mip_opt_out", .Bool(on)) }
+    add_query(mut query, "keyterm", s.value("keyterm"))
+    add_query(mut query, "tag", json_strs(d.options.tag))
+    if is_multilingual(core) { add_query(mut query, "language_hint", json_strs(language_hints(core))) }
+    query
+}
+
+/// Send the current values of the settings `names`, or keep them for later while an earlier
+/// message is unanswered: Flux caps how many may be. Ports `_send_configure`.
+priv fn FluxDialect.configure(mut d: FluxDialect, names: Vec<str>, s: SttSession, mut ctx: pipecat.Ctx) {
+    if d.configure_sent is .Some(at) && seconds(ctx.now() - at) < CONFIGURE_ACK_TIMEOUT {
+        for n in names { if !d.configure_pending.contains(n) { d.configure_pending.push(n.clone()) } }
+        return
+    }
+    let settings = s.core.settings
+    let message: Vec<(str, std.json.Value)> = [("type", .Str("Configure"))]
+    if names.contains("keyterm") { message.push(("keyterms", json_list(settings.items("keyterm")))) }
+    for n in ["numerals", "profanity_filter", "redact_usage"] {
+        if names.contains(n) { message.push((n.clone(), settings.value(n))) }
+    }
+    let thresholds: Vec<(str, std.json.Value)> = []
+    for n in ["eot_threshold", "eager_eot_threshold", "eot_timeout_ms"] {
+        if names.contains(n) { thresholds.push((n.clone(), settings.value(n))) }
+    }
+    if !thresholds.is_empty() { message.push(("thresholds", json_object(move thresholds))) }
+    // An empty list clears the hints. Other models do not take them.
+    if names.contains("language_hints") && is_multilingual(s.core) {
+        message.push(("language_hints", json_strs(language_hints(s.core))))
+    }
+    if message.len() == 1 { return }
+    d.configure_sent = .Some(ctx.now())
+    let _ = s.link.send_text(json_object(move message).encode(), mut ctx)
+}
+
+/// A `Configure` was answered: send what waited for that.
+priv fn FluxDialect.configure_done(mut d: FluxDialect, s: SttSession, mut ctx: pipecat.Ctx) {
+    d.configure_sent = .None
+    let names = std.mem.take(mut d.configure_pending)
+    if !names.is_empty() { d.configure(names, s, mut ctx) }
+}
+
+/// Forget updates the closed connection can no longer answer. The next one starts with the
+/// current settings.
+priv fn FluxDialect.reset_configure(mut d: FluxDialect) {
+    d.configure_sent = .None
+    d.configure_pending = []
+}
+
+/// Ask Flux to finalize the audio sent so far, as on a push-to-talk release. Nothing happens
+/// outside a turn. Ports `force_end_turn`.
+pub fn FluxDialect.force_end_turn(d: FluxDialect, mut s: SttSession, mut ctx: pipecat.Ctx) {
+    if !d.in_turn || !s.link.is_open() { return }
+    s.core.request_finalize()
+    let _ = s.link.send_text("{\"type\":\"ForceEndTurn\"}", mut ctx)
+}
+
+/// The language Flux heard first. The English models do not report one.
+priv fn detected_language(data: std.json.Value, core: SttCore) -> Option<str> {
+    if first_member(data, "languages") is .Some(code) { return frame_language(code.as_str()) }
+    if std.text.starts_with(core.settings.text("model") ?? "", "flux-general-en") { .Some("en") } else { .None }
+}
+
+/// The mean confidence of the words that have one.
+priv fn average_confidence(data: std.json.Value) -> Option<f64> {
+    let .Some(words) = data.get_view("words") else { return .None }
+    let sum = 0.0f64
+    let n = 0.0f64
+    for w in json_items(words) {
+        if w.get_view("confidence") is .Some(v) && v.is_number() {
+            sum += v.as_f64() ?? 0.0
+            n += 1.0
+        }
+    }
+    if n == 0.0 { .None } else { .Some(sum / n) }
+}
+
+/// End a turn whose connection closed first. What was heard so far is its transcript, not final as
+/// Flux never committed it. Ports `_end_turn_cut_short`.
+priv fn FluxDialect.cut_short(mut d: FluxDialect, mut s: SttSession, mut ctx: pipecat.Ctx) {
+    if !d.in_turn { return }
+    d.in_turn = false
+    d.eager_pending = false
+    let text = std.mem.take(mut d.turn_text)
+    if text != "" {
+        s.core.emit_usage()
+        s.core.push_transcript(pipecat.TranscriptionFrame {
+            text: move text, user_id: s.core.user_id.clone(), timestamp: iso_time(ctx), language: d.turn_language.clone(),
+        }, mut ctx)
+    }
+    if !d.options.vad_force_turn_endpoint { ctx.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {})) }
+}
+
+priv fn FluxDialect.end_of_turn(mut d: FluxDialect, move text: str, data: std.json.Value, mut s: SttSession, mut ctx: pipecat.Ctx) {
+    d.in_turn = false
+    d.turn_text = ""
+    d.eager_pending = false
+    // Only a manual trigger answers `ForceEndTurn`.
+    if member_text(data, "trigger") == .Some("manual") { s.core.confirm_finalize() }
+    let least = s.core.settings.number("min_confidence") ?? 0.0
+    if least == 0.0 || (average_confidence(data) ?? 0.0) > least {
+        s.core.emit_usage()
+        s.core.push_transcript(pipecat.TranscriptionFrame {
+            text: move text, user_id: s.core.user_id.clone(), timestamp: iso_time(ctx),
+            language: detected_language(data, s.core), result: data.clone(), finalized: true,
+        }, mut ctx)
+    }
+    if !d.options.vad_force_turn_endpoint { ctx.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {})) }
+}
+
+priv fn FluxDialect.turn_info(mut d: FluxDialect, data: std.json.Value, mut s: SttSession, mut ctx: pipecat.Ctx) {
+    let text = member_text(data, "transcript") ?? ""
+    match member_text(data, "event") ?? "" {
+        "StartOfTurn" => {
+            d.in_turn = true
+            d.turn_text = move text
+            d.turn_language = .None
+            if !d.options.vad_force_turn_endpoint { ctx.broadcast(.ProposedUserStartedSpeaking(pipecat.ProposedUserStartedSpeakingFrame {})) }
+        }
+        // The user went on speaking, so the predicted end is withdrawn.
+        "TurnResumed" => if std.mem.replace(mut d.eager_pending, false) {
+            ctx.down(.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {}))
+        },
+        "EndOfTurn" => d.end_of_turn(move text, data, mut s, mut ctx),
+        "EagerEndOfTurn" => if d.options.enable_eager_end_of_turn {
+            d.eager_pending = true
+            s.core.push_eager(move text, detected_language(data, s.core), data.clone(), mut ctx)
+        },
+        "Update" => if text != "" {
+            d.turn_text = text.clone()
+            d.turn_language = detected_language(data, s.core)
+            s.core.push_interim(move text, d.turn_language.clone(), data.clone(), mut ctx)
+        },
+        _ => {}
+    }
+}
+
+/// Seconds without audio after which the watchdog sends silence.
+priv fn FluxDialect.watchdog_wait(d: FluxDialect) -> f64 { std.f64.max(d.last_chunk * 2.0, d.options.watchdog_min_timeout) }
+
+impl SttDialect for FluxDialect {
+    fn label(d: FluxDialect) -> str { "DeepgramFluxSTTService" }
+
+    fn connect(mut d: FluxDialect, core: SttCore) -> WsEndpoint {
+        d.in_turn = false
+        WsEndpoint { url: "${d.options.url}?${d.query(core)}", headers: deepgram_headers(d.options.api_key) }
+    }
+
+    fn describe(d: FluxDialect, error: ConnectError) -> str {
+        describe_refusal(error) ?? "Unknown error occurred: ${error.message}"
+    }
+
+    fn send_audio(mut d: FluxDialect, move pcm: Vec<u8>, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        d.last_audio = .Some(ctx.now())
+        d.last_chunk = pcm.len().to_f64() / (s.core.send_rate * 2).to_f64()
+        let _ = s.link.send_binary(move pcm, mut ctx)
+    }
+
+    fn on_message(mut d: FluxDialect, text: str, mut s: SttSession, mut ctx: pipecat.Ctx) -> Option<str> {
+        // Upstream logs a message that is not JSON and moves on.
+        let data = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+        match member_text(data, "type") ?? "" {
+            "Connected" => s.link.confirm(),
+            "TurnInfo" => d.turn_info(data, mut s, mut ctx),
+            "ConfigureSuccess" => d.configure_done(s, mut ctx),
+            "ConfigureFailure" => {
+                d.configure_done(s, mut ctx)
+                let code = member_text(data, "error_code") ?? "unknown"
+                let description = member_text(data, "description") ?? "no description"
+                s.core.error("Configure rejected: [$code] $description", .Unknown, false, mut ctx)
+            }
+            "Error" => {
+                let code = member_text(data, "code") ?? "unknown"
+                let description = member_text(data, "description") ?? "no description"
+                let why = "${s.core.name}: Fatal error [$code] $description"
+                // Retrying cannot clear a message Flux does not understand.
+                let category: pipecat.ErrorCategory = if code == "UNPARSABLE_CLIENT_MESSAGE" { .InvalidRequest } else { .Unknown }
+                s.core.error("Unknown error occurred: $why", category, false, mut ctx)
+                return .Some(move why)
+            }
+            _ => {}
+        }
+        .None
+    }
+
+    fn on_drop(mut d: FluxDialect, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        d.cut_short(mut s, mut ctx)
+        d.reset_configure()
+        s.core.stop_all_metrics(mut ctx)
+    }
+
+    fn on_close(mut d: FluxDialect, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        d.last_audio = .None
+        d.reset_configure()
+        s.core.stop_all_metrics(mut ctx)
+    }
+
+    fn on_speech_stopped(mut d: FluxDialect, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        if d.options.vad_force_turn_endpoint { d.force_end_turn(mut s, mut ctx) }
+    }
+
+    fn on_settings(mut d: FluxDialect, changes: Vec<Change>, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        let reconnect = false
+        let names: Vec<str> = []
+        for c in changes {
+            // Flux keeps `redact_usage` on for the rest of a connection.
+            let was_on = if c.old is .Some(v) { v.as_bool() ?? false } else { false }
+            if c.name == "model" || c.name == "redact" || (c.name == "redact_usage" && was_on) {
+                reconnect = true
+            } else if std.text.contains(FLUX_CONFIGURE_SETTINGS, " ${c.name} ") {
+                names.push(c.name.clone())
+            }
+        }
+        if !names.is_empty() && s.link.is_open() { d.configure(names, s, mut ctx) }
+        if reconnect { s.core.request_reconnect() }
+    }
+
+    /// Flux ends a turn only while audio comes in, so when it stops mid-turn, silence takes over.
+    fn deadline(d: FluxDialect, s: SttSession) -> Option<u64> {
+        if !d.in_turn || !s.link.is_open() || s.link.is_unconfirmed() { return .None }
+        if d.last_audio is .Some(at) { .Some(at + nanos(d.watchdog_wait())) } else { .None }
+    }
+
+    fn on_timer(mut d: FluxDialect, mut s: SttSession, mut ctx: pipecat.Ctx) {
+        let samples = (s.core.sample_rate.to_f64() * WATCHDOG_SILENCE).to_u64()
+        let _ = s.link.send_binary(Vec.filled(samples * 2, 0u8), mut ctx)
+        s.core.record_usage(samples * 2)
+        d.last_audio = .Some(ctx.now())
+    }
+}
