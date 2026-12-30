@@ -31,12 +31,19 @@ tell, differ in where an edit and a call come that the context has not shown yet
 `pipecat/openai_realtime/STATUS.md` says about copies of the context. Verdicts on events agree for 3802 whole and spoiled
 ones, and session properties for 5918.
 
+An independent review compared 3600 conversations of another generator, with more settings updates, odd items and usage, lost
+connections and other rates, when contexts tell of their edits. 13 differ: 5 by the same limit, 4 in Grok audio without a
+format and 2 in the order of an error, both described below, and 2 where two running calls had the same id. Numbers in
+strings with `_` in them, and those past 64 bits, are not read as numbers.
+
 ## Different by design
 
 - What `pipecat/openai_realtime/STATUS.md` says about edits and copies of the context, `reset_conversation` and errors of
   invalid JSON arguments holds here too.
 - Grok audio of a session whose output has no format, after settings that name one without the other, is taken to be at
   24 kHz, which is xAI's default. In upstream the task that receives ends.
+- When a connection is lost while a function call's frames go out, the error about sending comes after both copies of
+  the frame. In upstream it comes between them.
 - Audio that is not base64 is ignored with a warning. In upstream it ends the task that receives, too.
 - Session properties that upstream's models would refuse are reported in `take_warnings`, and what does not fit goes out
   as it is, for the provider to refuse.

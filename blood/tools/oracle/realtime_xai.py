@@ -189,6 +189,15 @@ def scripted(who):
         frame("LLMSetToolsFrame", tools=["quick"]), frame("LLMSetToolsFrame", tools=[]), update(system_instruction=None),
         update(session_properties={"audio": {"input": {"format": {"type": "audio/pcmu"}}, "output": {"format": {"type": "audio/pcma"}}}}), audio("a"), update(session_properties={}), audio("a"),
     ])
+    same = {"instructions": "Same.", "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}, "tools": [{"type": "function", "name": "f", "description": "d", "parameters": {}}]}
+    c["settings given again"] = dict(script=[
+        *ready, update(temperature=None, max_tokens=None, seed=None), update(system_instruction=None, filter_incomplete_user_turns=False), update(session_properties=same), *OPENING,
+        update(system_instruction="Same."), update(temperature=0.5), update(temperature=0.5), update(temperature=None), update(temperature=None), update(voice="ann", tools=[]),
+        frame("TTSMetadataFrame", speakers=["Ann", "Bob"]), update(session_properties={"instructions": ""}), update(session_properties={"instructions": ""}),
+    ])
+    c["messages that say too little"] = dict(script=[
+        *ready, ["say", {"content": "Nobody."}], ["say", say("assistant", [])], ["say", say("user", [{"type": "text", "text": ""}])], *OPENING, append([{"content": "Nobody again."}, say("user", "")]), ["apply"], CONTEXT,
+    ])
     c["a context with a prompt"] = dict(settings={"system_instruction": "Base."}, tools=["quick"], script=[["say", say("system", "Mine.")], ["say", say("developer", "Dev.")], *OPENING, *ready])
     c["a prompt is all there is"] = dict(script=[*ready, ["say", say("system", "Mine.")], CONTEXT, CREATED, DONE])
     c["a history with calls"] = dict(script=[
