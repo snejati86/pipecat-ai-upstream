@@ -22,7 +22,7 @@ application gives `replace_text`.
 - Text on which upstream raises, dropping it, is kept: an abbreviation written with a letter that only matches its
   own when case is ignored ("5 lbſ"), or text that already has the private-use characters `strip_markdown` uses.
 - In the regular expressions, a group captured inside a repeat that can match nothing may keep a different capture
-  than in Python. Lookbehinds of varying width, conditional groups, `(?L)` and `(?a)` are refused as invalid.
+  than in Python. Lookbehinds of varying width, conditional groups, `(?L)`, `(?a)` and `(?x)` are refused as invalid.
 
 ## Not ported
 

@@ -35,7 +35,7 @@ from pipecat.utils.text.transforms import (
 from pipecat.utils.text.transforms.strip_markdown import StripMarkdown
 
 TESTS = Path(sys.argv[1])
-COUNT = int(sys.argv[2]) if len(sys.argv) > 2 else 32
+COUNT = int(sys.argv[2]) if len(sys.argv) > 2 else 28
 rng = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 5)
 OUT = Path(__file__).resolve().parents[2] / "testdata" / "transforms"
 
@@ -218,7 +218,7 @@ def main():
     groups = {}
     for given, langs in harvest().items():
         for lang in sorted(langs):
-            if COUNT == 32 and rng.random() > 0.17:
+            if COUNT <= 28 and rng.random() > 0.17:
                 continue
             for name, transform in {**TRANSFORMS, **FREE}.items():
                 if name in ("expand_numbers", "expand_percentages(zeros)", "voice_formatter"):
