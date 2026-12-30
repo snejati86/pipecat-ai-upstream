@@ -1,0 +1,157 @@
+/// How the harness hears the bot speak: segments of its speech are transcribed and cut into turns. Ports the inbound
+/// side of `EvalClient`'s pipeline, `_BotSpeechGate` and `_bot_turn_aggregator`.
+///
+/// The stages tell the conductor behind them what they notice, and it tells them what to forget, in messages with an
+/// `eval` field that never leave the pipeline.
+namespace pipecat.evals
+
+/// How much silence ends a segment of the bot's speech.
+pub const BOT_SPEECH_STOP_SECS: f64 = 0.4
+
+/// What stands before the conductor. `pipecat.Node<pipecat.processors.IdentityFilter>` hears nothing, for bots that
+/// only write.
+pub trait EvalListener { fn hears(s: Self) -> bool }
+
+impl EvalListener for pipecat.Node<pipecat.processors.IdentityFilter> { fn hears(s: pipecat.Node<pipecat.processors.IdentityFilter>) -> bool { false } }
+
+priv fn note(kind: str, move more: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("eval", std.json.Value.Str(kind.clone()))]
+    fields.append_move(move more)
+    pipecat.context.object_value(fields)
+}
+
+/// A note that overtakes other frames.
+priv fn note_frame(kind: str, move more: Vec<(str, std.json.Value)>) -> pipecat.Frame {
+    pipecat.Frame.new(.InputTransportMessage(pipecat.InputTransportMessageFrame { message: note(kind, move more) }))
+}
+
+/// The kind of note a frame is, if it is one.
+priv fn noted_kind(frame: pipecat.Frame) -> str {
+    match frame.kind {
+        .InputTransportMessage(f) => text_of(f.message, "eval"),
+        .OutputTransportMessage(f) => text_of(f.message, "eval"),
+        _ => "",
+    }
+}
+
+/// Transcribes the bot's speech, and drops what the user has talked over: such a segment lands late, and would pass for
+/// the reply.
+pub struct EvalBotSpeech<D> {
+    pub inner: pipecat.stt.SegmentedStt<D>,
+    /// When the segments that await transcription began, oldest first.
+    priv starts: std.VecDeque<u64>,
+    priv began: Option<u64> = .None,
+    priv talked_over_until: u64 = 0,
+}
+
+pub fn EvalBotSpeech.new<D: pipecat.stt.SegmentDialect>(move inner: pipecat.stt.SegmentedStt<D>) -> EvalBotSpeech<D> {
+    EvalBotSpeech<D> { inner: move inner, starts: std.VecDeque.new<u64>() }
+}
+
+/// Pass on what the service pushed, and tell of the segments it is done with.
+priv fn EvalBotSpeech.pass<D: pipecat.stt.SegmentDialect>(mut p: EvalBotSpeech<D>, mut ctx: pipecat.Ctx) {
+    let began = if p.starts.front() is .Some(at) { at.clone() } else { ctx.now() }
+    for (frame, dir) in move ctx.take_frames() {
+        if frame.kind is .Transcription(t) && began < p.talked_over_until {
+            ctx.push(note_frame("log", [("text", .Str("discard: bot speech from before the turn's reply ${repr_str(t.text)}"))]), .Downstream)
+            continue
+        }
+        ctx.push(move frame, dir)
+    }
+    while p.starts.len() > p.inner.unsettled() {
+        let _ = p.starts.pop_front()
+        // Behind the transcript, and past an interruption.
+        let done = pipecat.Frame.new(.OutputTransportMessage(pipecat.OutputTransportMessageFrame { message: note("segment-transcribed", []) }))
+        done.meta.interruptible = false
+        ctx.push(move done, .Downstream)
+    }
+}
+
+impl<D: pipecat.stt.SegmentDialect> pipecat.Processor for EvalBotSpeech<D> {
+    fn name(p: EvalBotSpeech<D>) -> str { "EvalBotSpeech" }
+    fn setup(mut p: EvalBotSpeech<D>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { p.inner.setup(setup, mut ctx) }
+    fn process(mut p: EvalBotSpeech<D>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .InputTransportMessage(f) => if text_of(f.message, "eval") == "talked-over" {
+                p.talked_over_until = field(f.message, "until").as_u64() ?? 0
+                return
+            },
+            .VADUserStartedSpeaking(_) => {
+                p.began = .Some(ctx.now())
+                ctx.push(note_frame("segment-started", []), .Downstream)
+            },
+            .VADUserStoppedSpeaking(_) => {
+                p.starts.push_back(p.began.take() ?? ctx.now())
+                ctx.push(note_frame("segment-ended", []), .Downstream)
+            },
+            _ => {},
+        }
+        p.inner.process(move frame, dir, mut ctx)
+        p.pass(mut ctx)
+    }
+    fn on_io(mut p: EvalBotSpeech<D>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        p.inner.on_io(move event, mut ctx)
+        p.pass(mut ctx)
+    }
+    fn on_timer(mut p: EvalBotSpeech<D>, mut ctx: pipecat.Ctx) {
+        p.inner.on_timer(mut ctx)
+        p.pass(mut ctx)
+    }
+    fn deadline(p: EvalBotSpeech<D>) -> Option<u64> { p.inner.deadline() }
+    fn draining(p: EvalBotSpeech<D>) -> bool { p.inner.draining() }
+}
+
+/// Cuts the bot's transcribed speech into turns.
+pub struct EvalBotTurns<D, A, C> { pub inner: pipecat.aggregators.LLMUserAggregator<D, A, C> }
+
+/// `vad` should stop after `BOT_SPEECH_STOP_SECS`. `make_analyzer` makes the analyzer of the default stop strategy, which upstream fills with its smart turn model.
+pub fn EvalBotTurns.new<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(
+    move vad: D, make_analyzer: fn() -> A, move classifier: C, move params: pipecat.aggregators.LLMUserAggregatorParams<A>,
+) -> EvalBotTurns<D, A, C> {
+    let inner = pipecat.aggregators.LLMUserAggregator.new(pipecat.LLMContext {}, move params, .Given(move vad), make_analyzer, move classifier)
+    inner.record_events = true
+    EvalBotTurns<D, A, C> { inner: move inner }
+}
+
+priv fn EvalBotTurns.tell<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>(mut p: EvalBotTurns<D, A, C>, mut ctx: pipecat.Ctx) {
+    for e in move p.inner.take_events() {
+        match e {
+            .TurnStarted { .. } => ctx.push(note_frame("turn-started", []), .Downstream),
+            .TurnStopped { message, .. } => ctx.push(note_frame("turn-stopped", [("text", .Str(message.content ?? ""))]), .Downstream),
+            _ => {},
+        }
+    }
+}
+
+impl<D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier> pipecat.Processor for EvalBotTurns<D, A, C> {
+    fn name(p: EvalBotTurns<D, A, C>) -> str { "EvalBotTurns" }
+    fn setup(mut p: EvalBotTurns<D, A, C>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { p.inner.setup(setup, mut ctx) }
+    fn process(mut p: EvalBotTurns<D, A, C>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if noted_kind(frame) == "reset" {
+            // What the open turn holds was said before the user talked over it.
+            p.inner.conversation.reset_user()
+            return
+        }
+        p.inner.process(move frame, dir, mut ctx)
+        p.tell(mut ctx)
+    }
+    fn on_io(mut p: EvalBotTurns<D, A, C>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        p.inner.on_io(move event, mut ctx)
+        p.tell(mut ctx)
+    }
+    fn on_timer(mut p: EvalBotTurns<D, A, C>, mut ctx: pipecat.Ctx) {
+        p.inner.on_timer(mut ctx)
+        p.tell(mut ctx)
+    }
+    fn deadline(p: EvalBotTurns<D, A, C>) -> Option<u64> { p.inner.deadline() }
+    fn draining(p: EvalBotTurns<D, A, C>) -> bool { p.inner.draining() }
+}
+
+/// Ears are `pipecat.chain(pipecat.Node.new(EvalBotSpeech.new(…)), pipecat.Node.new(EvalBotTurns.new(…)))`.
+impl<S: pipecat.stt.SegmentDialect, D: pipecat.audio.SpeechDetector, A: pipecat.turns.TurnAnalyzer + std.Storable + std.Clone, C: pipecat.turns.TurnClassifier>
+    EvalListener for pipecat.Chain<pipecat.Node<EvalBotSpeech<S>>, pipecat.Node<EvalBotTurns<D, A, C>>> {
+    fn hears(s: pipecat.Chain<pipecat.Node<EvalBotSpeech<S>>, pipecat.Node<EvalBotTurns<D, A, C>>>) -> bool { true }
+}
+
+/// Ears or a voice where there is none.
+pub fn eval_silent() -> pipecat.Node<pipecat.processors.IdentityFilter> { pipecat.Node.new(pipecat.processors.IdentityFilter {}) }
