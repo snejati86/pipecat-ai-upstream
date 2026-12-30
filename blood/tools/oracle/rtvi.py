@@ -559,4 +559,4 @@ async def main():
         for case, pushes in observer_cases(): f.write(dumps(await run_observer(case, pushes)) + "\n")
 
 
-asyncio.run(main())
+if __name__ == "__main__": asyncio.run(main())

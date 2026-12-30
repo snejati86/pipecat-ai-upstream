@@ -3,14 +3,15 @@
 namespace pipecat.rtvi
 
 /// Stands for the app and its output transport: answers client messages, and says back text that runs the LLM.
-priv struct App { label: str = "FakeOutputTransport", answer: std.json.Value = .Null, error: Option<str> = .None, log: Vec<str> = [] }
+priv struct App { label: str = "FakeOutputTransport", answer: std.json.Value = .Null, error: Option<str> = .None, echoes: bool = false, log: Vec<str> = [] }
 
 impl pipecat.Processor for App {
     fn name(p: App) -> str { p.label.clone() }
     fn process(mut p: App, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
         p.log.push(rtvi_class(frame) ?? frame.kind.class_name())
-        if rtvi_frame(frame) is .Some(f) && f is .ClientMessage { msg_id, type, .. } {
-            ctx.push(RtviFrame.frame(.ServerResponse { msg_id, type, data: p.answer.clone(), error: p.error.clone() }), .Downstream)
+        if rtvi_frame(frame) is .Some(f) && f is .ClientMessage { msg_id, type, data } {
+            let (answer, error) = if p.echoes { (data.clone(), echo(data)) } else { (p.answer.clone(), p.error.clone()) }
+            ctx.push(RtviFrame.frame(.ServerResponse { msg_id, type, data: answer, error }), .Downstream)
         }
         if frame.kind is .LLMMessagesAppend(m) && m.run_llm == .Some(true) {
             for x in m.messages { ctx.down(.LLMText(pipecat.LLMTextFrame { text: text_in(x, "content") })) }
@@ -165,4 +166,71 @@ test "a pipeline without a worker is pumped" {
     let types: Vec<str> = []
     for f in p.take_down() { if f.kind is .OutputTransportMessageUrgent(m) { types.push(text_in(m.message, "type")) } }
     assert std.text.join(types, " ") == "bot-interrupted bot-llm-text bot-transcription"
+}
+
+/// The answers of the recording's app.
+priv fn echo(data: std.json.Value) -> Option<str> { if data.is_null() { .Some("nothing asked") } else { .None } }
+
+/// The messages that reached the end, as the recording has them: without the ids of segments, which are frames' own.
+priv fn Session.messages(mut s: Session) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for line in s.sent().lines() {
+        let m = parsed(line)
+        if text_in(m, "type") == "bot-output" && m is .Object { values, .. } && values[1] is .Object { keys, values: fields } {
+            let kept: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() { if keys[i] != "segment_id" { kept.push((keys[i].clone(), fields[i].clone())) } }
+            out.push(pipecat.context.object_value([("type", values[0].clone()), ("data", pipecat.context.object_value(kept))]))
+        } else { out.push(move m) }
+    }
+    pipecat.context.list_value(out)
+}
+
+/// Queue what a recorded step says.
+priv fn Session.queue(mut s: Session, x: std.json.Value) {
+    if x.get_view("m") is .Some(m) {
+        s.w.queue_frame(pipecat.Frame.new(.InputTransportMessage(pipecat.InputTransportMessageFrame { message: m.to_owned() })), .Downstream)
+    } else if x.get_view("left").is_some() {
+        s.w.queue_frame(pipecat.Frame.new(.ClientDisconnected(pipecat.ClientDisconnectedFrame { client_id: maybe_text_in(x, "left") })), .Upstream)
+    } else if flag_in(x, "skip") is .Some(skip_tts) { s.w.queue_kind(.LLMConfigureOutput(pipecat.LLMConfigureOutputFrame { skip_tts })) }
+    else if x.get_view("interrupt").is_some() { s.w.queue_kind(.Interruption(pipecat.InterruptionFrame {})) }
+    else if flag_in(x, "bot") is .Some(on) {
+        s.w.queue_kind(if on { .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}) } else { .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}) })
+    } else { s.w.queue_kind(segment(text_in(x, "say"))) }
+}
+
+/// One step at a time: the order of frames queued together differs, see STATUS.md. Flush probes are left out of the logs.
+test "whole sessions run as in upstream's worker" {
+    let bad: Vec<str> = []
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("testdata/rtvi/worker.jsonl")? }
+    for line in text.lines() {
+        let case = parsed(line)
+        let s = session(RtviObserverParams {}, App { echoes: true })
+        let out = values_of(case, "out")
+        let steps = values_of(case, "steps")
+        for i in 0..steps.len() {
+            s.w.with_stage({ x => x.second.inner.log.clear() })
+            s.queue(steps[i])
+            let log = [n.clone() for n in s.w.stage().second.inner.log if n != "OutputTransportMessageUrgentFrame" && n != "PipelineFlushFrame"]
+            let got = pipecat.context.list_value([s.messages(), strs_value(log), .Bool(s.w.has_finished())])
+            if difference(out[i], got) is .Some(why) { bad.push("${steps[i].encode()}$why") }
+        }
+    }
+    provide { std.sys.Host } { for why in bad { std.sys.Stdio.eprintln(why) } }
+    assert bad.is_empty()
+}
+
+test "no audio a client can describe stops the observer" {
+    let s = session(RtviObserverParams { user_audio_level_enabled: true, audio_level_period_secs: 0.0 }, App {})
+    let long = std.text.repeat("AAECAwQFBgcI", 100)
+    let at: u64 = 1_000_000_000
+    let sent: u64 = 0
+    for rate in ["0", "1", "3", "10", "100", "8000", "9223372036854775807", "18446744073709551615"] {
+        for audio in ["", "AA==", "AAE=", long.clone()] {
+            at += 1_000_000_000
+            s.w.set_time(at, 1)
+            let got = s.ask("{\"type\":\"raw-audio\",\"id\":\"m\",\"data\":{\"base64Audio\":\"$audio\",\"sampleRate\":$rate,\"numChannels\":1}}")
+            if got.starts_with("{\"type\":\"user-audio-level\"") { sent += 1 }
+        }
+    }
+    assert sent == 32
 }
