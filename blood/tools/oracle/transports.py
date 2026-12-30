@@ -6,6 +6,7 @@ usage: PYTHONPATH=<upstream checkout> <upstream python> tools/oracle/transports.
   telephony  parse_telephony_websocket on provider messages, whole and mutated
   sampler    which frames VideoInSamplers passes on, for random streams and requests
   resize     Pillow's Image.resize, which upstream fits outgoing images with
+  capabilities  what RTVIClientTransport makes of a bot's first message
 """
 import asyncio, base64, copy, json, random, sys
 from types import SimpleNamespace
@@ -45,6 +46,9 @@ CASES = [
     [], ["", ""], ["not json"], ["not json", json.dumps(PLIVO)], [json.dumps(CONNECTED), "not json"], ["[]"], ["1", "2"],
     *[[json.dumps(m)] for m in (TWILIO, TELNYX, PLIVO, EXOTEL, VOICE, EVAL, connect_init())],
     *[[json.dumps(CONNECTED), json.dumps(m), "{}"] for m in (TWILIO, TELNYX, PLIVO, EXOTEL, VOICE, EVAL)],
+    # Python's `in` finds these in a text or a list as well, which then have no fields to read.
+    *[[json.dumps(m | {"start": kind(m["start"])})] for m in (TWILIO, TELNYX, PLIVO, EXOTEL) for kind in (" ".join, list)],
+    *[[json.dumps(CONNECTED), json.dumps(PLIVO | {"start": s})] for s in ("streamId", ["streamId", 1], "streamId callId")],
     [json.dumps(TWILIO), json.dumps(PLIVO)], [json.dumps(CONNECTED), json.dumps(CONNECTED)],
 ]
 
@@ -173,6 +177,26 @@ async def resize():
     return out
 
 
+# ---- capabilities ----
+
+
+async def capabilities():
+    from pipecat.transports.websocket.rtvi_client import RTVIClientTransport
+
+    flags = [True, False, None, 1, 0, 2, -0.0, 1.0, 0.5, "", "ON", "True", " true", "tRUE", "off", "f", "N", "2", "0", [], {}]
+    given = [{"audio_in": f, "metrics": True} for f in flags] + [None, {}, [], "text", 1, True, {"other": 1}, {"video_in": True, "screen_in": "no", "video_out": 1}]
+    messages = [{"label": "rtvi-ai", "type": "bot-ready", "id": "1", "data": {"version": "1", "capabilities": g}} for g in given]
+    messages += [{"label": "rtvi-ai", "type": "bot-ready"} | m for m in ({}, {"data": None}, {"data": 7}, {"data": []}, {"data": {}}, {"data": "capabilities"})]
+    messages += [[], 1, None, "bot-ready", {"type": "bot-ready"}, {"label": "rtvi-ai"}, {"label": "RTVI-AI", "type": "bot-ready"}]
+    out = []
+    for text in [json.dumps(m) for m in messages] + ["", "not json", "{", '{"label": "rtvi-ai", "type": "bot-ready", "type": "x"}']:
+        transport = RTVIClientTransport("ws://localhost")
+        await transport._on_message(None, text)
+        got = transport.bot_capabilities
+        out.append({"text": text, "ready": transport.bot_ready, "capabilities": got and got.model_dump()})
+    return out
+
+
 if __name__ == "__main__":
-    records = asyncio.run({"telephony": telephony, "sampler": sampler, "resize": resize}[sys.argv[1]]())
+    records = asyncio.run({"telephony": telephony, "sampler": sampler, "resize": resize, "capabilities": capabilities}[sys.argv[1]]())
     print("[" + ",\n".join(json.dumps(r, separators=(",", ":")) for r in records) + "]")

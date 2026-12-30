@@ -120,6 +120,9 @@ priv fn Bench.give_up<W: FrameWriter>(mut b: Bench<W>, frame: pipecat.Frame, mut
     )
 }
 
+/// `secs` after `now`, or the end of time.
+priv fn later(now: u64, secs: f64) -> u64 { if secs < 1.0e10 { now + pipecat.stt.nanos(secs) } else { std.u64.MAX } }
+
 /// Make every write that is due, until one is still under way. True when there is none left.
 priv fn Lane.run<W: FrameWriter>(mut l: Lane, mut bench: Bench<W>, mut ctx: pipecat.Ctx) -> bool {
     let now = ctx.now()
@@ -144,7 +147,7 @@ priv fn Lane.run<W: FrameWriter>(mut l: Lane, mut bench: Bench<W>, mut ctx: pipe
         if frame.meta.id == 0 { frame.meta.id = ctx.next_id() }
         let how = bench.writer.write(frame, mut ctx)
         l.unpaced = how is .Done | .Refused
-        let gives_up_at = now + pipecat.stt.nanos(bench.timeout_secs)
+        let gives_up_at = later(now, bench.timeout_secs)
         match how {
             .Refused => finish_step(move frame, move after, false, mut ctx),
             .Done => finish_step(move frame, move after, true, mut ctx),
@@ -317,7 +320,7 @@ priv fn MediaSender.run<W: FrameWriter, FO: pipecat.audio.AudioFilter, M: pipeca
                 .Sound { frame } => s.play(move frame, mut filter, mut ctx),
                 .Other { frame } => s.handle(move frame, bench, mut filter, mut tones, mut ctx),
             }
-        } else if !s.mixer.is_empty() {
+        } else if s.is_mixing() {
             if s.audio.unpaced && now < s.mix_at { break }
             s.play_mixer(mut ctx)
             s.mix_at = now + s.playout.interval_ns()
@@ -335,6 +338,9 @@ priv fn MediaSender.run<W: FrameWriter, FO: pipecat.audio.AudioFilter, M: pipeca
         if fit_image(move image, s.video.size) is .Some(fitted) { s.drawing.write(move fitted, .Nothing) }
     }
 }
+
+/// Whether the mixer fills in for what the pipeline does not say. A chunk of no length would never pass.
+priv fn MediaSender.is_mixing<M: pipecat.audio.AudioMixer>(s: MediaSender<M>) -> bool { !s.mixer.is_empty() && s.playout.chunk_size() > 0 && s.playout.interval_ns() > 0 }
 
 priv fn MediaSender.fall_silent<M: pipecat.audio.AudioMixer>(mut s: MediaSender<M>, mut ctx: pipecat.Ctx) {
     let said: Vec<pipecat.live.Played> = []
@@ -410,7 +416,7 @@ priv fn MediaSender.deadline<M: pipecat.audio.AudioMixer>(s: MediaSender<M>) -> 
         .None
     } else if !s.playout.is_empty() {
         .Some(0)
-    } else if !s.mixer.is_empty() {
+    } else if s.is_mixing() {
         .Some(if s.audio.unpaced { s.mix_at } else { 0 })
     } else if s.playout.is_speaking() {
         .Some((s.idle_since ?? 0) + pipecat.live.BOT_IDLE_STOP_NS)
@@ -441,9 +447,11 @@ pub struct OutputTransport<W, FO, M> {
     priv filter: GuardedFilter<FO>,
     priv senders: Vec<MediaSender<M>>,
     priv tones: pipecat.audio.DtmfTones,
-    /// Writes that wait for nothing.
+    /// Writes of system frames, which wait for nothing.
     priv urgent: Lane,
-    /// The frame being processed waits for an urgent write.
+    /// Writes of other frames ahead of what is queued. An interruption gives them up.
+    priv direct: Lane,
+    /// The frame being processed waits for its write in `urgent` or `direct`.
     priv held: bool,
     /// The writer hears of this interruption once the urgent writes it caused are over.
     priv interruption: Option<pipecat.Frame>,
@@ -481,7 +489,7 @@ pub fn OutputTransport.new<W: FrameWriter, FI, FO: pipecat.audio.AudioFilter, M:
         params: params.clone(),
         bench: Bench<W> { writer: move writer, usable: true, timeout_secs: params.write_timeout_secs, name: "OutputTransport" },
         filter: GuardedFilter.new(move out_filter, "Audio output filter"), senders: move senders,
-        tones: pipecat.audio.DtmfTones.new(), urgent: Lane.new(), held: false, interruption: .None, format: OutputFormat {}, ready: false, started: false,
+        tones: pipecat.audio.DtmfTones.new(), urgent: Lane.new(), direct: Lane.new(), held: false, interruption: .None, format: OutputFormat {}, ready: false, started: false,
         ending: .None, ending_at: 0,
     }
 }
@@ -519,19 +527,25 @@ priv fn OutputTransport.sender_of<W: FrameWriter, FO, M: pipecat.audio.AudioMixe
 /// Write a frame now, ahead of what is queued. Ports `handle_immediate_frame`.
 priv fn OutputTransport.write_now<W: FrameWriter, FO, M: pipecat.audio.AudioMixer>(mut t: OutputTransport<W, FO, M>, move frame: pipecat.Frame) {
     if t.sender_of(frame).is_none() { return }
-    queue_write(mut t.urgent, move frame, .Nothing, t.bench, mut t.tones, t.format.sample_rate)
+    if frame.is_system() {
+        queue_write(mut t.urgent, move frame, .Nothing, t.bench, mut t.tones, t.format.sample_rate)
+    } else {
+        queue_write(mut t.direct, move frame, .Nothing, t.bench, mut t.tones, t.format.sample_rate)
+    }
 }
 
-/// Do everything due, then see whether the end or an urgent write is over.
+/// Do everything due, then see whether the end or a write that others wait for is over.
 priv fn OutputTransport.run<W: FrameWriter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>(mut t: OutputTransport<W, FO, M>, mut ctx: pipecat.Ctx) {
-    if !t.urgent.run(mut t.bench, mut ctx) {
+    let quiet = t.urgent.run(mut t.bench, mut ctx)
+    let free = t.direct.run(mut t.bench, mut ctx)
+    if !quiet || !free {
         t.held = true
         ctx.hold_frames()
     } else if t.held {
         t.held = false
         if t.ending is .None { ctx.release_frames() }
     }
-    if !t.held && std.mem.replace(mut t.interruption, .None) is .Some(f) { t.bench.writer.interrupted(f, mut ctx) }
+    if quiet && std.mem.replace(mut t.interruption, .None) is .Some(f) { t.bench.writer.interrupted(f, mut ctx) }
     if !t.started { return }
     for i in 0..t.senders.len() { t.senders[i].run(mut t.bench, mut t.filter, mut t.tones, mut ctx) }
     while t.ending is .Some(_) {
@@ -612,11 +626,13 @@ impl<W: FrameWriter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>
             .Cancel => {
                 p.ending = .None
                 p.urgent.clear()
+                p.direct.clear()
                 p.interruption = .None
                 for i in 0..p.senders.len() { p.senders[i].stop() }
                 p.close(move frame, mut ctx)
             },
             .Interrupt => {
+                if p.direct.is_interruptible() { p.direct.clear() }
                 ctx.push(frame.clone(), dir)
                 if p.sender_of(frame) is .Some(i) { p.senders[i].interrupt(mut p.urgent, mut ctx) }
                 p.interruption = .Some(move frame)
@@ -634,6 +650,7 @@ impl<W: FrameWriter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>
     fn on_io(mut p: OutputTransport<W, FO, M>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
         if p.bench.writer.on_io(move event, mut ctx) is .Some(end) {
             p.urgent.complete(end, ctx.now())
+            p.direct.complete(end, ctx.now())
             for i in 0..p.senders.len() {
                 p.senders[i].audio.complete(end, ctx.now())
                 p.senders[i].clock.complete(end, ctx.now())
@@ -644,7 +661,7 @@ impl<W: FrameWriter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>
     }
     fn on_timer(mut p: OutputTransport<W, FO, M>, mut ctx: pipecat.Ctx) { p.run(mut ctx) }
     fn deadline(p: OutputTransport<W, FO, M>) -> Option<u64> {
-        let at = p.urgent.deadline()
+        let at = sooner(p.urgent.deadline(), p.direct.deadline())
         if !p.started { return at }
         for s in p.senders { at = sooner(at, MediaSender.deadline(s)) }
         at

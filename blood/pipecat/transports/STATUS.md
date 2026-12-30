@@ -22,8 +22,11 @@ connection to `pipecat.live.Runtime.adopt`. `pipecat/live/transport_tests.blood`
 | `telephony.json` | `parse_telephony_websocket`, for well-formed and malformed messages of each provider |
 | `sampler.json` | `VideoInSampler` |
 | `resize.json` | Pillow's resize, as the video output uses it |
+| `capabilities.json` | What `RTVIClientTransport` makes of a bot's `bot-ready` |
+| `output.json` | What `BaseOutputTransport` writes and pushes, and when, for 65 random scripts of audio, mixers, filters, volume, images, DTMF, timed frames, destinations, interruptions, and slow or refusing writers |
 
-`tools/oracle/transports.py telephony|sampler|resize` writes them. The 216 scripts in `testdata/live/playout*.json`,
+`tools/oracle/transports_output.py` writes the last, and `tools/oracle/transports.py telephony|sampler|resize|capabilities`
+the others. The 216 scripts in `testdata/live/playout*.json`,
 recorded from upstream's WebSocket output, are also played through `WebsocketTransport`.
 
 ## Not ported
@@ -53,3 +56,14 @@ recorded from upstream's WebSocket output, are also played through `WebsocketTra
 - Images are resized by width first, then height. Recent versions of Pillow sometimes start with the height, which can
   differ by some levels in images of extreme contrast. Each axis is exact to the byte, and the recording is width first.
 - Mixers and filters are stopped once, not again by `cleanup`.
+- A system frame that arrives while the write of an earlier one is still going on is handled at once, also an
+  interruption during an urgent DTMF tone. Upstream handles system frames one after the other.
+- The bot's speech is timed by when its frames are due. Upstream looks at the clock once `BotSpeakingFrame` is written,
+  so a writer that is slow with other frames than audio hears it a little less often.
+- `write_timeout_secs` holds for each tone of a DTMF frame. Upstream's holds for all of them together.
+- A DTMF frame with an empty `buttons` and a `button` plays the `button`. Upstream refuses to make one.
+- With chunks of no length (`audio_out_10ms_chunks` of 0, or a rate below 100 Hz) a mixer is silent. Upstream never
+  comes to rest.
+- `NaN` and `Infinity` are not JSON here. A telephony message with one counts as empty.
+- Where upstream's video task would die, of an image whose data do not fit its size or of a sprite without images, that
+  image is left out and the next one is shown.
