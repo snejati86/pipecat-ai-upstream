@@ -56,6 +56,8 @@ Recorded behaviour, in `testdata/live/`:
 
 ## Differences
 
+- When a connection cannot be accepted, as with no file descriptors left, the listener is not watched for 200 ms. asyncio
+  waits a second.
 - Audio is on by default in both directions, and there is no switch for input. Upstream's `audio_in_enabled` and
   `audio_out_enabled` default to off.
 - A client's `InputTransportMessageFrame` enters the top of the pipeline only. Upstream also pushes a sibling

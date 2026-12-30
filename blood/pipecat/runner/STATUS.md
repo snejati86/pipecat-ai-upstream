@@ -53,6 +53,7 @@ transport of `pipecat.evals`, and `Talk.eval` tells the bot. It gets the paramet
 
 ## Different from upstream
 
+- The log is one line for each entry, with control characters as escapes. Credentials in errors are masked.
 - Without `--proxy`, the XML for phone companies names the host of the request. Upstream's says `wss://None/ws`.
 - A transport in `/start` that is no string is answered with 400, a file without a name with 422, and a folder as a download
   with 404. Upstream fails with 500.

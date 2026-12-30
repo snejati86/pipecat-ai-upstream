@@ -19,6 +19,7 @@ Ported: `base_serializer.py`, `twilio.py`, `telnyx.py`, `plivo.py`, `vonage.py`,
 
 ## Known differences
 
+- A call ID in the request that hangs up is percent-encoded, so that it stays one segment of the path.
 - The resampler reproduces the `generic` kernel of pipecat-resampler 0.4.0 exactly. Its SIMD kernels, which upstream
   uses on most CPUs, differ from that by 1 in the last bit of about 1 sample in 2000.
 - JSON containing `NaN` or `Infinity`, or more than 256 nested containers, is ignored as malformed; Python accepts it.
