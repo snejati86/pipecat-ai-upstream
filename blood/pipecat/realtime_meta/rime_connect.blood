@@ -1,0 +1,201 @@
+/// Opening a session with Prism: the endpoint, what the session starts with, and what a refusal means.
+/// Ports `realtime/_client.py` of the SDK and the settings of `services/rime/realtime/_conversation.py`.
+namespace pipecat.realtime_meta
+
+pub const PRISM_ENDPOINT: str = "wss://prism.api.rime.ai/v1/realtime"
+
+/// How long Prism has. Ports `RealtimeTimeouts`.
+@derive(Copy, Eq, Show) pub struct RimeTimeouts {
+    /// To answer the handshake, and then to say hello.
+    pub connect_secs: f64 = 10.0,
+    /// To be ready for a reply.
+    pub ready_secs: f64 = 30.0,
+    /// To acknowledge a request.
+    pub request_secs: f64 = 10.0,
+}
+
+/// When to try again after Prism refuses a connection. Ports `RimeStartupParams`.
+@derive(Copy, Eq, Show) pub struct RimeStartup {
+    /// More attempts after a refusal that may pass.
+    pub max_retries: u64 = 3,
+    /// The least time between attempts.
+    pub retry_interval_secs: f64 = 2.0,
+    /// For one attempt, until the session has its settings.
+    pub attempt_timeout_secs: f64 = 30.0,
+    /// For all attempts and the time between them.
+    pub total_timeout_secs: f64 = 60.0,
+}
+
+/// The settings are not ones Prism takes.
+@derive(Eq, Show) pub struct RimeError { pub message: str }
+
+priv fn is_positive(x: f64) -> bool { x > 0.0 && x.is_finite() }
+
+fn check_limits(t: RimeTimeouts, s: RimeStartup) fails { RimeProblem } {
+    if !is_positive(t.connect_secs) || !is_positive(t.ready_secs) || !is_positive(t.request_secs) { fail input_problem("Timeouts must be finite and positive") }
+    if s.max_retries > 10 || !(s.retry_interval_secs >= 0.0 && s.retry_interval_secs.is_finite()) || !is_positive(s.attempt_timeout_secs) || !is_positive(s.total_timeout_secs) {
+        fail input_problem("Startup limits must be finite and positive, with at most 10 retries")
+    }
+}
+
+/// Refuse an endpoint that isn't a Prism one, or would send the key in the clear.
+fn check_endpoint(url: str) fails { RimeProblem } {
+    let wrong = input_problem("endpoint must be a full ws:// or wss:// URL ending in /v1/realtime")
+    let .Ok(i) = try std.text.find(url, "://") else { fail wrong }
+    let scheme = std.text.lower(url[0..i])
+    let rest = url[i + 3..].clone()
+    // An empty fragment is as good as none.
+    if before(rest, "#").len() + 1 < rest.len() { fail wrong }
+    let bare = before(before(rest, "#"), "?")
+    let authority = before(bare, "/")
+    let path = bare[authority.len()..].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let host = host_of(authority)
+    if (scheme != "ws" && scheme != "wss") || host.is_empty() || authority.contains("@") || path != "/v1/realtime" { fail wrong }
+    if scheme == "ws" && host != "localhost" && host != "127.0.0.1" && host != "::1" { fail input_problem("Use wss:// outside localhost to protect credentials") }
+}
+
+/// What of `s` comes before the first `mark`: all of it if there is none.
+priv fn before(s: str, mark: str) -> str { s[0..std.text.find(s, mark) ?? s.len()].clone() }
+
+priv fn host_of(authority: str) -> str {
+    if authority.starts_with("[") { return std.text.lower(authority[1..std.text.find(authority, "]") ?? 1]) }
+    std.text.lower(before(authority, ":"))
+}
+
+fn check_request_id(id: str) fails { RimeProblem } {
+    if pipecat.context.python_strip(id).is_empty() || std.bytes.of_str(id).view_of().any({ b => b < 32u8 || b > 126u8 }) {
+        fail input_problem("request_id must be nonblank printable ASCII")
+    }
+}
+
+fn header_values(headers: Vec<pipecat.Header>, name: str) -> Vec<str> { [h.value.clone() for h in headers if std.text.lower(h.name) == name] }
+
+/// What the server's answer to the handshake means. Ports `_handshake_error`.
+fn handshake_problem(status: u64, body: Vec<u8>) -> RimeProblem {
+    let reason = match status {
+        401 => "Realtime endpoint rejected credentials",
+        402 => "Realtime access requires available credits",
+        403 => "Realtime access is not permitted",
+        429 => "Realtime connection or rate limit reached",
+        503 => "Realtime endpoint is unavailable",
+        _ => "Realtime endpoint rejected the connection",
+    }
+    let message = "$reason (HTTP $status)"
+    let detail = if body.len() < 1024 { refusal_detail(body) } else { "" }
+    if !detail.is_empty() { message = "$message: $detail" }
+    RimeProblem { message, category: pipecat.stt.classify_http_status(status) }
+}
+
+/// What a refusal says for itself: plain text, or the message of a JSON error.
+priv fn refusal_detail(body: Vec<u8>) -> str {
+    let .Ok(whole) = try std.text.from_utf8(body) else { return "" }
+    let text = pipecat.context.python_strip(whole)
+    if text.starts_with(r"{") || text.starts_with("[") {
+        let v: std.json.Value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return "" }
+        text = text_at(field(v, "error"), "message")
+    }
+    if pipecat.context.python_strip(text).starts_with("<") { return "" }
+    for b in std.bytes.of_str(text).view_of() { if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 { return "" } }
+    std.text.join([w.clone() for w in std.text.split_whitespace(text)], " ")
+}
+
+/// Whether another attempt may do better.
+fn is_passing(status: u64) -> bool { status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504 }
+
+/// The seconds a `retry-after` header asks for, given as such or as a date. Ports `_retry_after`.
+fn retry_after(headers: Vec<pipecat.Header>, now_ms: u64) -> Option<f64> {
+    let values = header_values(headers, "retry-after")
+    if values.len() != 1 || values[0].len() > 256 { return .None }
+    let value = pipecat.context.python_strip(values[0])
+    if value.is_empty() { return .None }
+    if all_digits(value) {
+        let secs = std.num.parse_f64(value) ?? return .None
+        return if secs.is_finite() { .Some(secs) } else { .None }
+    }
+    let at = http_date(value, now_ms / 1000)?
+    let now = now_ms.to_f64() / 1000.0
+    .Some(std.num.max(0.0, at.to_f64() - now))
+}
+
+priv fn all_digits(s: str) -> bool { !s.is_empty() && !std.bytes.of_str(s).view_of().any({ b => b < 48u8 || b > 57u8 }) }
+
+priv fn digits(s: str, len: u64) -> Option<u64> { if s.len() == len && all_digits(s) { .Some(std.num.parse_u64(s) ?? 0) } else { .None } }
+
+priv fn month_number(name: str) -> Option<u64> {
+    let names: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..names.len() { if names[i] == name { return .Some(i + 1) } }
+    .None
+}
+
+/// Days from 1970 to a date of the proleptic Gregorian calendar.
+priv fn days_from_civil(year: u64, month: u64, day: u64) -> i64 {
+    let y = if month <= 2 { year.to_i64() - 1 } else { year.to_i64() }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let of_era = y - era * 400
+    let shifted = (month.to_i64() + 9) % 12
+    let of_year = (153 * shifted + 2) / 5 + day.to_i64() - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+priv fn days_in(year: u64, month: u64) -> u64 {
+    match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The Unix time of a date in one of the three forms HTTP allows, all of them in UTC.
+priv fn http_date(value: str, now: u64) -> Option<i64> {
+    let parts = std.text.split(value, " ")
+    let long_days: Vec<str> = ["Monday,", "Tuesday,", "Wednesday,", "Thursday,", "Friday,", "Saturday,", "Sunday,"]
+    let short_days: Vec<str> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    if parts.len() == 6 && short_days.any({ d => parts[0] == "$d," }) && parts[5] == "GMT" {
+        return moment(digits(parts[3], 4)?, month_number(parts[2])?, digits(parts[1], 2)?, parts[4])
+    }
+    if parts.len() == 4 && long_days.contains(parts[0]) && parts[3] == "GMT" {
+        let date = std.text.split(parts[1], "-")
+        if date.len() != 3 { return .None }
+        let (current, since) = civil(now)
+        let limit = current + 50
+        let year = limit / 100 * 100 + digits(date[2], 2)?
+        let month = month_number(date[1])?
+        let day = digits(date[0], 2)?
+        let at = moment(year, month, day, parts[2])?
+        // A year more than 50 years ahead is one of the century before.
+        let within = month * 100_000_000 + day * 1_000_000 + (std.num.parse_u64(std.text.replace(parts[2], ":", "")) ?? 0)
+        if year > limit || (year == limit && within > since) { return moment(year - 100, month, day, parts[2]) }
+        return .Some(at)
+    }
+    // `asctime` pads the day with a space.
+    let padded = parts.len() == 6 && parts[2].is_empty()
+    if parts.len() != 5 && !padded { return .None }
+    let day = if padded { digits(parts[3], 1)? } else { digits(parts[2], 2)? }
+    let n = parts.len()
+    if !short_days.contains(parts[0]) { return .None }
+    moment(digits(parts[n - 1], 4)?, month_number(parts[1])?, day, parts[n - 2])
+}
+
+/// The year of a Unix time, and the month, day, hour, minute and second as two digits each.
+priv fn civil(at: u64) -> (u64, u64) {
+    let days = (at / 86400).to_i64()
+    let year = 1970 + at / 86400 / 366
+    while days_from_civil(year + 1, 1, 1) <= days { year += 1 }
+    let left = (days - days_from_civil(year, 1, 1)).to_u64()
+    let month: u64 = 1
+    while left >= days_in(year, month) {
+        left -= days_in(year, month)
+        month += 1
+    }
+    let secs = at % 86400
+    (year, month * 100_000_000 + (left + 1) * 1_000_000 + secs / 3600 * 10_000 + secs / 60 % 60 * 100 + secs % 60)
+}
+
+priv fn moment(year: u64, month: u64, day: u64, clock: str) -> Option<i64> {
+    let parts = std.text.split(clock, ":")
+    if parts.len() != 3 || year == 0 || day == 0 || day > days_in(year, month) { return .None }
+    let (h, m, s) = (digits(parts[0], 2)?, digits(parts[1], 2)?, digits(parts[2], 2)?)
+    if h > 23 || m > 59 || s > 59 { return .None }
+    .Some(days_from_civil(year, month, day) * 86400 + (h * 3600 + m * 60 + s).to_i64())
+}

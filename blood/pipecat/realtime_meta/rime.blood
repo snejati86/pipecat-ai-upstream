@@ -1,0 +1,1785 @@
+/// Rime's speech-to-speech model, Prism, as an LLM service. Ports `services/rime/realtime/`.
+///
+/// One instance has one conversation. It opens with the first context, whose messages become Prism's history, and is
+/// not opened again: after an error that ends it, start another instance.
+namespace pipecat.realtime_meta
+
+/// The most operations that wait, and the most requests under way.
+const MAX_PENDING: u64 = 128
+/// 20 s of 48 kHz mono audio waiting for the session.
+const MAX_INPUT_AUDIO_BYTES: u64 = 1_920_000
+/// The most audio converted at once, and the most in one message: 40 ms.
+const AUDIO_PIECE_BYTES: u64 = 192_000
+const APPEND_BYTES: u64 = 1280
+const MAX_TEXT_CHARS: u64 = 65536
+const MAX_CALLS: u64 = 1024
+/// How often the end of the pipeline looks whether the conversation is over.
+const DRAIN_POLL_SECS: f64 = 0.005
+const REPORT_INSTRUCTION: str = "Continue according to the agent's instructions using this tool result. Reply or call a tool as appropriate."
+
+const RULES: [str; 3] = ["interrupt_min_words", "interrupt_phrases", "acknowledgment_phrases"]
+
+/// What a service on Prism is made with. Ports the arguments of `RimeRealtimeLLMService`.
+pub struct RimeOptions {
+    pub name: str = "RimeRealtimeLLMService",
+    pub endpoint: str = PRISM_ENDPOINT,
+    /// How Prism tells that the user's turn is over: `eagerness` (`low`, `medium`, `high` or `auto`),
+    /// `end_of_turn_timeout_ms` and `end_of_turn_min_silence_ms`. It may have the interruption rules of the settings.
+    pub turn_detection: std.json.Value = .Null,
+    pub timeouts: RimeTimeouts = RimeTimeouts {},
+    /// The id the connection should have in Rime's log.
+    pub request_id: Option<str> = .None,
+    pub startup: RimeStartup = RimeStartup {},
+    /// Nothing is played: drop Prism's audio, and tell Prism so.
+    pub discard_playback: bool = false,
+    /// How long `EndFrame` waits for the conversation to finish.
+    pub shutdown_timeout_secs: f64 = 5.0,
+    /// Keep what `take_events` returns.
+    pub record_events: bool = false,
+    pub run_in_parallel: bool = true,
+    pub group_parallel_tools: bool = true,
+    pub function_call_timeout_secs: Option<f64> = .None,
+}
+
+/// Ports the events `on_session_updated` and `on_rime_event`.
+pub enum RimeEvent {
+    SessionUpdated { session: PrismSessionInfo },
+    /// A message from Prism.
+    Message { event: std.json.Value },
+}
+
+/// A function call of Prism's. Ports `Tool`.
+priv struct RimeCall {
+    id: str,
+    response: str,
+    /// Prism has its result.
+    submitted: bool = false,
+    /// Its last result is on its way there.
+    is_final: bool = false,
+    /// A later reply, or Prism's limit for results, closed the round it was part of.
+    superseded: bool = false,
+    /// Progress went into the history beside it.
+    has_progress: bool = false,
+}
+
+/// New settings: a `LLMSettings` as JSON without its tools, which are apart.
+priv struct RimeDelta { settings: std.json.Value = .Null, tools: Option<RimeTools> = .None }
+
+/// Something to do about the conversation, once all before it is done. Ports `_Operation`.
+priv struct RimeOperation {
+    append: Vec<PrismItem> = [],
+    /// An item to write after another.
+    insert: Option<(PrismItem, str)> = .None,
+    delete: Option<str> = .None,
+    tools: Option<RimeTools> = .None,
+    tool_choice: Option<std.json.Value> = .None,
+    delta: Option<RimeDelta> = .None,
+    run_llm: bool = false,
+    audible: bool = true,
+    /// The call to give `output` as the result of, if `is_final`.
+    call: Option<str> = .None,
+    output: str = "",
+    is_final: bool = false,
+    /// What the history says of the call besides: its progress, or its result after that.
+    note: Option<PrismItem> = .None,
+    /// A reply can answer it.
+    answerable: bool = false,
+    /// The reply is to earlier content, and there is none if that was answered since.
+    answers_content: bool = false,
+}
+
+@derive(Copy) priv enum RimeStage { Choice, Delete, Insert, Write, Note, Tools, Delta, Reply }
+
+/// The operation under way.
+priv struct RimeRunning {
+    op: RimeOperation,
+    stage: RimeStage = .Choice,
+    /// It counts in `content_queued`.
+    queued: bool,
+    request: Option<u64> = .None,
+    /// How many items of `append` are written.
+    written: u64 = 0,
+    applying: Option<Applying> = .None,
+}
+
+/// Settings Prism has yet to accept.
+priv struct Applying {
+    /// Those before, for if it doesn't.
+    settings: pipecat.llm.LLMSettings,
+    tools: RimeTools,
+    instructions: str,
+    prism_tools: std.json.Value,
+    /// Labels for replies, sent after the rest.
+    labels: Option<std.json.Value>,
+    /// Prism accepted the rest.
+    labelling: bool = false,
+}
+
+@derive(Copy, Eq) priv enum Progress { Waiting, Moved, Finished }
+
+/// A reply to ask Prism for. Ports the arguments of `_reply`.
+priv struct RimeReply {
+    audible: bool,
+    /// The reply whose calls it follows.
+    parent: Option<str> = .None,
+    /// The reply and call it reports on.
+    report: Option<(str, str)> = .None,
+    without_tools: bool = false,
+    /// The interruptions there had been when it was wanted.
+    epoch: u64,
+    stage: ReplyStage = .Queued,
+    problem: Option<RimeProblem> = .None,
+}
+
+priv enum ReplyStage {
+    Queued,
+    /// Waits for a settings change to be over.
+    Locking,
+    RemovingTools { request: u64 },
+    /// Waits for the results and the end of the reply it follows.
+    Joining { until: u64 },
+    Continuing { request: u64 },
+    /// Waits until Prism can take a turn.
+    Admitting { until: u64 },
+    Creating { request: u64, until: u64 },
+    /// It started, but an interruption came first.
+    Stopping { id: str, request: Option<u64> },
+    RestoringTools { request: Option<u64> },
+}
+
+/// An interruption to tell Prism about. Ports `_interrupt`.
+priv struct Interrupting {
+    /// The replies there were that are not dealt with yet.
+    left: Vec<str>,
+    /// The first of them is being stopped here.
+    stopping: bool = false,
+    request: Option<u64> = .None,
+    /// The message that played, and how much of it did.
+    playing: Option<(str, str)>,
+    heard_ms: Option<u64> = .None,
+    truncating: Option<u64> = .None,
+}
+
+priv enum RimeJob {
+    Reply { reply: RimeReply },
+    Cancel { id: str, request: Option<u64> },
+    Interrupt { interruption: Interrupting },
+}
+
+@derive(Copy) priv enum Opening {
+    /// No context yet.
+    Idle,
+    Connecting { attempt_ends: u64 },
+    /// Tries again at this time.
+    Retrying { at: u64 },
+    /// Open, or it can't be.
+    Settled,
+}
+
+/// `EndFrame` waits here.
+priv struct Draining { frame: pipecat.Frame, dir: pipecat.Direction, until: u64, poll_at: Option<u64> = .None }
+
+/// All but the context sync, which calls it.
+priv struct RimeCore<H> {
+    base: pipecat.openai_realtime.RealtimeBase<H>,
+    api_key: str,
+    options: RimeOptions,
+    adapter: pipecat.context.AdapterState = pipecat.context.AdapterState.new(),
+    session: PrismSession,
+    opening: Opening = .Idle,
+    attempts: u64 = 0,
+    connect_by: u64 = 0,
+    failed: bool = false,
+    closing: bool = false,
+    draining: Option<Draining> = .None,
+
+    tools: RimeTools = RimeTools {},
+    /// The tools of the context that came last. A context brings tools only if they changed: frames carry copies.
+    context_tools: RimeTools = RimeTools {},
+    /// What Prism last accepted.
+    prism_instructions: str = "",
+    prism_tools: std.json.Value = .Null,
+    tools_off: bool = false,
+    skip_tts: bool = false,
+
+    queue: std.VecDeque<RimeOperation> = std.VecDeque.new<RimeOperation>(),
+    running: Option<RimeRunning> = .None,
+    jobs: Vec<RimeJob> = [],
+    /// Who changes the settings.
+    settings_busy: bool = false,
+
+    calls: Vec<RimeCall> = [],
+    /// Calls whose results no reply took in, and the replies they are from.
+    owed: Vec<(str, str)> = [],
+    owed_audible: bool = true,
+    content_queued: u64 = 0,
+    content_since_reply: bool = false,
+    interruptions: u64 = 0,
+    reply_epoch: u64 = 0,
+    reply_audible: bool = true,
+    requesting: bool = false,
+    admitted: Option<str> = .None,
+    /// Revisions of the settings without tools, and the first revision for which that is known.
+    toolless: Vec<u64> = [],
+    toolless_from: u64 = 0,
+    removing_tools: bool = false,
+
+    transcripts: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>(),
+    /// The messages that play, the first now: the reply and `context_id` of each.
+    playing: Vec<(str, str)> = [],
+    /// Replies to tell Prism about once they are over, with nothing played.
+    receipts: Vec<str> = [],
+    speech_clock: pipecat.observers.FrameProcessorMetrics,
+    metrics_on: bool = false,
+    /// Only the first TTFB is reported.
+    first_only: bool = false,
+
+    pending_audio: std.VecDeque<pipecat.InputAudioRawFrame> = std.VecDeque.new<pipecat.InputAudioRawFrame>(),
+    pending_bytes: u64 = 0,
+    resampler: pipecat.audio.SincStreamAudioResampler = pipecat.audio.SincStreamAudioResampler.new(),
+    resampled_rate: Option<u64> = .None,
+    converter: PrismConverter = PrismConverter.new(PRISM_INPUT_RATE, 1),
+    events: Vec<RimeEvent> = [],
+}
+
+/// The processor.
+pub struct RimeRealtimeLLMService<H> { priv core: RimeCore<H>, priv sync: pipecat.context.RealtimeContextSync }
+
+// Settings
+
+priv fn number_in(v: std.json.Value, least: f64, most: f64) -> bool { v.is_number() && v.as_f64() is .Some(x) && x >= least && x <= most }
+priv fn whole_in(v: std.json.Value, least: f64, most: f64) -> bool { number_in(v, least, most) && v.as_f64() is .Some(x) && x.floor() == x }
+
+/// Ports the checks of `TurnDetectionUpdate`.
+priv fn check_rules(v: pipecat.llm.LLMSettings) fails { RimeProblem } {
+    let words = given_value(v, "interrupt_min_words")
+    if !words.is_null() && !whole_in(words, 1.0, 10.0) { fail input_problem("Interrupt minimum must be an integer from 1 to 10") }
+    for name in ["interrupt_phrases", "acknowledgment_phrases"] {
+        let phrases = given_value(v, name)
+        if phrases.is_null() { continue }
+        let .List { items } = phrases else { fail input_problem("$name must contain at most 100 strings") }
+        if items.len() > 100 { fail input_problem("$name must contain at most 100 strings") }
+        for p in items.view_of() { if p.as_str_view().is_none() { fail input_problem("$name must contain at most 100 strings") } }
+    }
+}
+
+priv fn given_value(s: pipecat.llm.LLMSettings, name: str) -> std.json.Value { if s.get(name) is .Some(v) { v.to_owned() } else { .Null } }
+
+/// Ports `_validate_settings`.
+priv fn check_settings(s: pipecat.llm.LLMSettings) fails { RimeProblem } {
+    if s.to_json() is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].is_null() { continue }
+            match keys[i] {
+                "model" | "system_instruction" | "voice" | "interrupt_on_speech" | "tool_fillers" | "truncation" | "response_metadata" | "speed" | "interrupt_min_words"
+                | "interrupt_phrases" | "acknowledgment_phrases" | "filter_incomplete_user_turns" | "use_provider_thinking_default" | "extensions" => {},
+                name => fail input_problem("Prism does not support setting $name"),
+            }
+        }
+    }
+    if s.model() != "prism" || pipecat.context.python_truth(given_value(s, "filter_incomplete_user_turns")) { fail input_problem("Prism requires its own model and server turn detection") }
+    let instructions = given_value(s, "system_instruction")
+    if !instructions.is_null() && instructions.as_str_view().is_none() { fail input_problem("Prism instructions must be a string") }
+    if given_value(s, "interrupt_on_speech").as_bool().is_none() { fail input_problem("interrupt_on_speech must be a boolean") }
+    let speed = given_value(s, "speed")
+    if !speed.is_null() && !number_in(speed, 0.85, 1.3) { fail input_problem("Prism speed must be a number from 0.85 to 1.3") }
+    check_rules(s)?
+}
+
+/// Capacity for the history: `auto`, `disabled`, or `\{"type": "retention_ratio", "retention_ratio": 0.8\}`.
+priv fn check_truncation_setting(v: std.json.Value) fails { RimeProblem } {
+    if v is .Str(s) && (s == "auto" || s == "disabled") { return }
+    if text_at(v, "type") != "retention_ratio" { fail input_problem("truncation must be auto, disabled, or RetentionRatio") }
+    if !(number_in(field(v, "retention_ratio"), 0.0, 1.0) && field(v, "retention_ratio").as_f64() != .Some(0.0)) { fail input_problem("retention_ratio must be above zero and at most one") }
+}
+
+priv fn check_labels(v: std.json.Value) fails { RimeProblem } {
+    let .Object { values, .. } = v else { fail input_problem("response_metadata must map keys to strings") }
+    for x in values.view_of() { if x.as_str_view().is_none() { fail input_problem("response_metadata must map keys to strings") } }
+}
+
+/// The interruption rules among `names` that are set.
+priv fn rules_of(s: pipecat.llm.LLMSettings, names: Vec<str>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for name in RULES { if names.contains(name) && !given_value(s, name).is_null() { out.push((name.clone(), given_value(s, name))) } }
+    out
+}
+
+/// Take the turn settings apart: the rules go to `s`, and the rest is for the start of the session.
+priv fn take_turn_detection(v: std.json.Value, mut s: pipecat.llm.LLMSettings) fails { RimeProblem } {
+    if v.is_null() { return }
+    if !v.is_object() { fail input_problem("Prism requires SDK server turn detection") }
+    check_rules(pipecat.llm.LLMSettings.from_json(v))?
+    let silence = field(v, "end_of_turn_min_silence_ms")
+    if !silence.is_null() && !whole_in(silence, 0.0, 5000.0) { fail input_problem("Minimum silence must be an integer from 0 to 5000 ms") }
+    let eagerness = field(v, "eagerness")
+    if !eagerness.is_null() && !(eagerness is .Str(e) && (e == "low" || e == "medium" || e == "high" || e == "auto")) { fail input_problem("Turn eagerness must be low, medium, high, or auto") }
+    let timeout = field(v, "end_of_turn_timeout_ms")
+    if !timeout.is_null() && !whole_in(timeout, 1000.0, 10000.0) { fail input_problem("End-of-turn timeout must be an integer from 1000 to 10000 ms") }
+    for name in RULES {
+        let rule = field(v, name)
+        if rule.is_null() { continue }
+        if !given_value(s, name).is_null() { fail input_problem("Set $name in turn_detection or settings, not both") }
+        s.set(name, rule)
+    }
+}
+
+/// `settings` are a `RimeRealtimeSettings` as JSON: `system_instruction`, `voice`, `interrupt_on_speech`, `speed`,
+/// `tools` (with `name`, `description`, `properties` and `required`), `tool_fillers` (by the name of the tool: `type`,
+/// `text` and `instructions`), `truncation`, `response_metadata`, `interrupt_min_words`, `interrupt_phrases` and
+/// `acknowledgment_phrases`.
+pub fn RimeRealtimeLLMService.new<H: pipecat.llm.ToolHandler>(api_key: str, move handler: H, settings: std.json.Value, move options: RimeOptions) -> RimeRealtimeLLMService<H> fails { RimeError } {
+    match try make_service(api_key, move handler, settings, move options) {
+        .Ok(s) => move s,
+        .Err(p) => fail RimeError { message: p.message },
+    }
+}
+
+priv fn make_service<H: pipecat.llm.ToolHandler>(api_key: str, move handler: H, settings: std.json.Value, move options: RimeOptions) -> RimeRealtimeLLMService<H> fails { RimeProblem } {
+    let initial = pipecat.llm.LLMSettings.from_json(obj([
+        ("model", .Str("prism")), ("system_instruction", .Null), ("temperature", .Null), ("max_tokens", .Null), ("top_p", .Null), ("top_k", .Null), ("frequency_penalty", .Null),
+        ("presence_penalty", .Null), ("seed", .Null), ("filter_incomplete_user_turns", .Bool(false)), ("user_turn_completion_config", .Null), ("voice", .Null), ("interrupt_on_speech", .Bool(true)),
+        ("tool_fillers", obj([])), ("truncation", .Null), ("response_metadata", .Null), ("speed", .Null), ("interrupt_min_words", .Null), ("interrupt_phrases", .Null), ("acknowledgment_phrases", .Null),
+    ]))
+    let tools = tools_from_json(field(settings, "tools"))?
+    let _ = initial.apply_update(pipecat.llm.LLMSettings.from_json(pipecat.context.without_field(settings, "tools")))
+    take_turn_detection(options.turn_detection, mut initial)?
+    check_settings(initial)?
+    check_limits(options.timeouts, options.startup)?
+    let name = options.name.clone()
+    let service = pipecat.llm.ServiceOptions {
+        run_in_parallel: options.run_in_parallel, group_parallel_tools: options.group_parallel_tools, function_call_timeout_secs: options.function_call_timeout_secs,
+    }
+    let base = pipecat.openai_realtime.RealtimeBase.new(name, move handler, move initial, service)
+    base.settings_changed()
+    let clock = pipecat.observers.FrameProcessorMetrics.new(name)
+    clock.model = .Some("prism")
+    let session = PrismSession.new(options.timeouts)
+    let core = RimeCore<H> { base: move base, api_key: api_key.clone(), options: move options, session: move session, tools: move tools, speech_clock: move clock }
+    RimeRealtimeLLMService<H> { core: move core, sync: pipecat.context.RealtimeContextSync.new(name, pipecat.context.SyncOptions {}) }
+}
+
+/// Let the model call `name`. As `RealtimeLLMService.register_function`.
+pub fn RimeRealtimeLLMService.register_function<H: pipecat.llm.ToolHandler>(mut s: RimeRealtimeLLMService<H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.core.base.calls.register(.Some(name.clone()), options)?
+}
+
+pub fn RimeRealtimeLLMService.register_catch_all<H: pipecat.llm.ToolHandler>(mut s: RimeRealtimeLLMService<H>, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.core.base.calls.register(.None, options)?
+}
+
+/// Report the result of a pending call, or its failure.
+pub fn RimeRealtimeLLMService.resolve_call<H: pipecat.llm.ToolHandler>(
+    mut s: RimeRealtimeLLMService<H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str>,
+) { s.core.base.calls.queue_report(id, value, properties, error) }
+
+/// The session as Prism last described it, once it is open.
+pub fn RimeRealtimeLLMService.session_info<H: pipecat.llm.ToolHandler>(s: RimeRealtimeLLMService<H>) -> Option<PrismSessionInfo> { if s.core.session.is_open() { .Some(s.core.session.info.clone()) } else { .None } }
+
+/// The events since the last time, with `record_events` on.
+pub fn RimeRealtimeLLMService.take_events<H: pipecat.llm.ToolHandler>(mut s: RimeRealtimeLLMService<H>) -> Vec<RimeEvent> { std.mem.take(mut s.core.events) }
+
+/// What the application should know, for its log, since the last time.
+pub fn RimeRealtimeLLMService.take_warnings<H: pipecat.llm.ToolHandler>(mut s: RimeRealtimeLLMService<H>) -> Vec<str> {
+    let out = std.mem.take(mut s.core.base.warnings)
+    out.append_move(std.mem.take(mut s.core.adapter.warnings))
+    out.append_move(std.mem.take(mut s.sync.warnings))
+    out
+}
+
+pub fn RimeRealtimeLLMService.is_usable<H: pipecat.llm.ToolHandler>(s: RimeRealtimeLLMService<H>) -> bool { s.core.base.out.is_usable() }
+
+// Errors
+
+/// Say what went wrong, and end the conversation if it can't go on. Ports `_operation_error`.
+priv fn RimeCore.report<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, p: RimeProblem, mut ctx: pipecat.Ctx) {
+    if p.recoverable() { c.base.fail(p.message, p.category, false, mut ctx) } else { c.give_up(p, mut ctx) }
+}
+
+/// The conversation is over. Ports `_fail`.
+priv fn RimeCore.give_up<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, p: RimeProblem, mut ctx: pipecat.Ctx) {
+    c.opening = .Settled
+    if std.mem.replace(mut c.failed, true) { return }
+    c.stop_ttfb(mut ctx)
+    c.base.out.broadcast_interruption(mut ctx)
+    c.base.fail(p.message, p.category, true, mut ctx)
+    c.queue.clear()
+    c.running = .None
+    c.jobs = []
+    c.content_queued = 0
+    c.pending_audio.clear()
+    c.pending_bytes = 0
+}
+
+/// Whether the service still acts.
+priv fn RimeCore.is_live<H: pipecat.llm.ToolHandler>(c: RimeCore<H>) -> bool { !c.closing && c.base.out.is_usable() }
+
+/// The session ended by itself: what waited for an answer about the history won't know.
+priv fn RimeCore.check_session<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) {
+    let .Some(p) = c.session.failure.take() else { return }
+    let writes = c.running is .Some(r) && r.request.is_some() && (r.stage is .Delete || r.stage is .Insert || r.stage is .Write || r.stage is .Note)
+    c.give_up(if writes { broken("Prism history update uncertain") } else { p }, mut ctx)
+}
+
+// Opening
+
+/// The instructions and tools Prism should have. Ports `_prism_view`.
+priv fn RimeCore.wanted_tools<H: pipecat.llm.ToolHandler>(c: RimeCore<H>) -> std.json.Value fails { RimeProblem } { prism_tools(c.tools, c.base.calls.cancel_tools(), given_value(c.base.settings, "tool_fillers"))? }
+
+/// What the session starts with. Ports the settings in `connect`.
+priv fn RimeCore.opening_settings<H: pipecat.llm.ToolHandler>(c: RimeCore<H>) -> std.json.Value fails { RimeProblem } {
+    let s = c.base.settings
+    let tools = c.wanted_tools()?
+    check_endpoint(c.options.endpoint)?
+    let detection: Vec<(str, std.json.Value)> = [("interrupt_response", given_value(s, "interrupt_on_speech"))]
+    detection.append_move(rules_of(s, [r.clone() for r in RULES]))
+    for (name, wire) in [("eagerness", "eagerness"), ("end_of_turn_timeout_ms", "prism_end_of_turn_timeout_ms"), ("end_of_turn_min_silence_ms", "end_of_turn_min_silence_ms")] {
+        let v = field(c.options.turn_detection, name)
+        if !v.is_null() { detection.push((wire.clone(), v)) }
+    }
+    let out: Vec<(str, std.json.Value)> = [
+        ("modalities", pipecat.context.list_value([.Str("text"), .Str("audio")])), ("input_audio_format", .Str("pcm16")), ("turn_detection", obj(move detection)), ("tools", tools),
+    ]
+    let truncation = given_value(s, "truncation")
+    if !truncation.is_null() {
+        check_truncation_setting(truncation)?
+        out.push(("truncation", truncation))
+    }
+    if !given_value(s, "speed").is_null() { out.push(("speed", given_value(s, "speed"))) }
+    let labels = given_value(s, "response_metadata")
+    if !labels.is_null() {
+        check_labels(labels)?
+        out.push(("prism_response_metadata", labels))
+    }
+    if c.options.request_id is .Some(id) { check_request_id(id)? }
+    let instructions: std.json.Value = if c.base.system_instruction() is .Some(i) { .Str(i.clone()) } else if given_value(s, "system_instruction") is .Str(_) { .Str("") } else { .Null }
+    for (name, v) in [("voice", given_value(s, "voice")), ("instructions", instructions)] {
+        if v.is_null() { continue }
+        if !(v is .Str(t) && !pipecat.context.python_strip(t).is_empty()) { fail input_problem("$name must be nonblank") }
+        out.push((name.clone(), v.clone()))
+    }
+    obj(move out)
+}
+
+/// Connect. Ports one round of `connect`.
+priv fn RimeCore.dial<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) {
+    let now = ctx.now()
+    if c.attempts == 0 { c.connect_by = now + pipecat.stt.nanos(c.options.startup.total_timeout_secs) }
+    if now >= c.connect_by { return c.give_up(RimeProblem { message: "Prism startup deadline expired", category: .Connectivity }, mut ctx) }
+    c.attempts += 1
+    if pipecat.context.python_strip(c.api_key).is_empty() { return c.give_up(broken("Provide api_key or set RIME_API_KEY"), mut ctx) }
+    match try c.opening_settings() {
+        .Ok(settings) => {
+            c.prism_instructions = text_at(settings, "instructions")
+            c.prism_tools = field(settings, "tools")
+            let headers: Vec<pipecat.Header> = [pipecat.Header { name: "Authorization", value: "Bearer ${c.api_key}" }]
+            if c.options.request_id is .Some(id) { headers.push(pipecat.Header { name: "x-request-id", value: id.clone() }) }
+            c.session.dial(c.options.endpoint, move headers, settings, mut ctx)
+            c.opening = .Connecting { attempt_ends: std.num.min(c.connect_by, now + pipecat.stt.nanos(c.options.startup.attempt_timeout_secs)) }
+        },
+        .Err(p) => c.give_up(p, mut ctx),
+    }
+}
+
+/// Prism refused the connection: try again if that may help and there is time.
+priv fn RimeCore.refused<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, status: u64, headers: Vec<pipecat.Header>, body: Vec<u8>, mut ctx: pipecat.Ctx) {
+    let wait = std.num.max(c.options.startup.retry_interval_secs, retry_after(headers, ctx.wall_time_ms()) ?? 0.0)
+    let left = if c.connect_by > ctx.now() { pipecat.stt.seconds(c.connect_by - ctx.now()) } else { 0.0 }
+    let problem = handshake_problem(status, body)
+    if c.attempts > c.options.startup.max_retries || !is_passing(status) || wait >= left {
+        c.session.lost(problem, mut ctx)
+        return c.check_session(mut ctx)
+    }
+    c.session.op = 0
+    c.session.phase = .Down
+    c.opening = .Retrying { at: ctx.now() + pipecat.stt.nanos(wait) }
+}
+
+/// Go on opening the session as far as that goes. Returns whether it changed anything.
+priv fn RimeCore.open_up<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) -> bool {
+    match c.opening {
+        .Retrying { at } => if at <= ctx.now() { c.dial(mut ctx) },
+        .Connecting { attempt_ends } => {
+            if attempt_ends <= ctx.now() {
+                // As Python words a timeout.
+                c.session.end(RimeProblem { message: "", category: .Connectivity }, mut ctx)
+                return true
+            }
+            let .Configuring { request } = c.session.phase else { return false }
+            match try c.session.finished(request) {
+                .Ok(.Some(_)) => {
+                    c.session.phase = .Open
+                    c.opening = .Settled
+                    c.note(.SessionUpdated { session: c.session.info.clone() })
+                    return true
+                },
+                .Ok(.None) => {},
+                .Err(p) => c.session.end(p, mut ctx),
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+priv fn RimeCore.note<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, move event: RimeEvent) { if c.options.record_events { c.events.push(move event) } }
+
+// Operations
+
+priv fn RimeCore.enqueue<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, move op: RimeOperation, mut ctx: pipecat.Ctx) {
+    if !c.is_live() { return }
+    // The first of those that wait for the session is as good as under way.
+    if c.queue.len() + (if c.running.is_some() { 1 } else { 0 }) > MAX_PENDING { return c.give_up(broken("Prism pending operation limit exceeded"), mut ctx) }
+    if op.answerable { c.content_queued += 1 }
+    c.queue.push_back(move op)
+}
+
+/// Do what waits, one operation after another. Returns whether any got further. Ports `_control_loop`.
+priv fn RimeCore.operate<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) -> bool {
+    let moved = false
+    while c.opening is .Settled && !c.failed {
+        let r = if c.running.take() is .Some(r) { move r } else {
+            let .Some(op) = c.queue.pop_front() else { return moved }
+            let queued = op.answerable
+            RimeRunning { op: move op, queued }
+        }
+        match try c.step(mut r, mut ctx) {
+            .Ok(.Waiting) => {
+                c.running = .Some(move r)
+                return moved
+            },
+            .Ok(.Moved) => c.running = .Some(move r),
+            .Ok(.Finished) => c.unqueue(mut r),
+            .Err(p) => {
+                if r.applying.take() is .Some(a) { c.take_back(move a) }
+                c.unqueue(mut r)
+                c.report(p, mut ctx)
+            },
+        }
+        moved = true
+    }
+    moved
+}
+
+priv fn RimeCore.unqueue<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeRunning) { if std.mem.replace(mut r.queued, false) && c.content_queued > 0 { c.content_queued -= 1 } }
+
+/// Whether the request of a stage is answered. Without a request, it is not.
+priv fn RimeCore.is_answered<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut request: Option<u64>) -> bool fails { RimeProblem } {
+    let .Some(n) = request else { return false }
+    let answer = try c.session.finished(n)
+    if answer is .Ok(.None) { return false }
+    request = .None
+    move answer?.is_some()
+}
+
+priv fn RimeCore.is_written<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeRunning) -> bool fails { RimeProblem } {
+    match try c.is_answered(mut r.request) {
+        .Ok(done) => done,
+        .Err(p) => fail history_problem(p, r.written > 0),
+    }
+}
+
+priv fn RimeCore.write<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, item: PrismItem, after: Option<str>, partial: bool, mut ctx: pipecat.Ctx) -> Option<u64> fails { RimeProblem } {
+    match try c.session.create_item(item, after, mut ctx) {
+        .Ok(n) => .Some(n),
+        .Err(p) => fail history_problem(p, partial),
+    }
+}
+
+/// Take an operation a step further.
+priv fn RimeCore.step<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeRunning, mut ctx: pipecat.Ctx) -> Progress fails { RimeProblem } {
+    match r.stage {
+        .Choice => {
+            if r.op.tool_choice is .Some(choice) {
+                if !choice.is_null() && !(choice is .Str(s) && (s == "auto" || s == "none")) { fail input_problem("Prism supports automatic or disabled tool selection") }
+                c.tools_off = choice is .Str("none")
+            }
+            r.stage = .Delete
+        },
+        .Delete => {
+            let .Some(id) = r.op.delete else {
+                r.stage = .Insert
+                return .Moved
+            }
+            if r.request.is_none() {
+                r.request = .Some(c.session.delete_item(id, mut ctx))
+                return .Waiting
+            }
+            if !c.is_written(mut r)? { return .Waiting }
+            r.stage = .Insert
+        },
+        .Insert => {
+            let .Some((item, after)) = r.op.insert else {
+                r.stage = .Write
+                return .Moved
+            }
+            if r.request.is_none() {
+                r.request = c.write(item, .Some(after.clone()), false, mut ctx)?
+                return .Waiting
+            }
+            if !c.is_written(mut r)? { return .Waiting }
+            r.stage = .Write
+        },
+        .Write => return c.write_content(mut r, mut ctx)?,
+        .Note => {
+            // Prism files a result beside its call, ahead of the progress written since, so it is said again after that.
+            if r.op.note is .Some(item) {
+                if r.request.is_none() {
+                    r.request = c.write(item, .None, false, mut ctx)?
+                    return .Waiting
+                }
+                match try c.is_written(mut r) {
+                    .Ok(done) => if !done { return .Waiting },
+                    .Err(p) => {
+                        c.report(p, mut ctx)
+                        if c.failed { return .Finished }
+                    },
+                }
+            }
+            if r.op.call is .Some(id) && c.call_at(id) is .Some(i) { c.owed.push((c.calls[i].response.clone(), id.clone())) }
+            r.stage = .Tools
+            c.unqueue(mut r)
+            c.content_since_reply = true
+        },
+        .Tools => {
+            let .Some(tools) = r.op.tools else {
+                r.stage = .Delta
+                return .Moved
+            }
+            if r.applying.is_none() && tools.same_as(c.tools) {
+                r.stage = .Delta
+                return .Moved
+            }
+            if c.apply(mut r, RimeDelta { tools: .Some(tools.clone()) }, mut ctx)? { r.stage = .Delta } else { return .Waiting }
+        },
+        .Delta => {
+            let .Some(delta) = r.op.delta else {
+                r.stage = .Reply
+                return .Moved
+            }
+            if !c.apply(mut r, delta.clone(), mut ctx)? { return .Waiting }
+            r.stage = .Reply
+        },
+        .Reply => {
+            c.reply_for(r.op, mut ctx)
+            return .Finished
+        },
+    }
+    .Moved
+}
+
+/// Write what the operation has for the end of the history: messages, a call's progress or its result.
+/// Ports `History.append` and `_write_tool_update`.
+priv fn RimeCore.write_content<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeRunning, mut ctx: pipecat.Ctx) -> Progress fails { RimeProblem } {
+    if r.op.call is .Some(id) && r.op.is_final {
+        match try c.write_result(mut r, id, mut ctx) {
+            .Ok(true) => {
+                r.stage = .Note
+                return .Moved
+            },
+            .Ok(false) => return .Waiting,
+            // Without its result a call leaves the conversation in an unknown state.
+            .Err(p) => {
+                c.give_up(p, mut ctx)
+                fail p.clone()
+            },
+        }
+    }
+    let items = r.op.append.clone()
+    if r.op.call.is_some() && r.op.note is .Some(n) { items.push(n.clone()) }
+    if r.request.is_some() {
+        if !c.is_written(mut r)? { return .Waiting }
+        r.written += 1
+    }
+    if r.written < items.len() {
+        r.request = c.write(items[r.written], .None, r.written > 0, mut ctx)?
+        return .Waiting
+    }
+    if r.op.answerable { c.content_since_reply = true }
+    if !items.is_empty() { c.unqueue(mut r) }
+    r.stage = .Tools
+    .Moved
+}
+
+/// Whether Prism has a call's result by now.
+priv fn RimeCore.write_result<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeRunning, id: str, mut ctx: pipecat.Ctx) -> bool fails { RimeProblem } {
+    let .Some(i) = c.call_at(id) else { fail input_problem("Unknown tool call reference") }
+    let response = c.calls[i].response.clone()
+    if r.request.is_none() {
+        r.request = c.session.submit_result(response, id, r.op.output, mut ctx)?
+        if r.request.is_some() { return false }
+    } else if !c.is_answered(mut r.request)? { return false }
+    c.calls[i].submitted = true
+    if c.session.find(response) is .Some(k) {
+        c.session.responses[k].open_calls.retain { o => o != id }
+        // A reply that reports the call needs it.
+        c.session.responses[k].operations += 1
+    }
+    true
+}
+
+priv fn RimeCore.call_at<H: pipecat.llm.ToolHandler>(c: RimeCore<H>, id: str) -> Option<u64> {
+    for i in 0..c.calls.len() { if c.calls[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Change the settings. True once Prism has them. Ports `_settings_operation`.
+priv fn RimeCore.apply<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeRunning, delta: RimeDelta, mut ctx: pipecat.Ctx) -> bool fails { RimeProblem } {
+    let .Some(a) = r.applying.take() else {
+        // A reply without tools has the settings to itself.
+        if c.settings_busy { return false }
+        let (applying, update) = c.propose(delta)?
+        r.applying = .Some(move applying)
+        c.settings_busy = true
+        if update.is_null() { return c.label(mut r, mut ctx)? }
+        r.request = .Some(c.session.update(update, mut ctx))
+        return false
+    }
+    r.applying = .Some(move a)
+    if !c.is_answered(mut r.request)? { return false }
+    c.note(.SessionUpdated { session: c.session.info.clone() })
+    if r.applying is .Some(done) && !done.labelling {
+        c.prism_instructions = done.instructions.clone()
+        c.prism_tools = done.prism_tools.clone()
+        return c.label(mut r, mut ctx)?
+    }
+    if r.applying is .Some(done) && done.labels is .Some(labels) { c.base.settings.set("response_metadata", labels) }
+    r.applying = .None
+    c.settings_busy = false
+    true
+}
+
+/// Prism has the settings but for the labels. True if there are none.
+priv fn RimeCore.label<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeRunning, mut ctx: pipecat.Ctx) -> bool fails { RimeProblem } {
+    let .Some(a) = r.applying.take() else { return true }
+    a.labelling = true
+    let labels = a.labels.clone()
+    r.applying = .Some(move a)
+    let .Some(given) = labels else {
+        r.applying = .None
+        c.settings_busy = false
+        return true
+    }
+    let sent = if pipecat.context.python_truth(given) { given } else { obj([]) }
+    check_labels(sent)?
+    r.request = .Some(c.session.update(obj([("prism_response_metadata", sent)]), mut ctx))
+    false
+}
+
+/// Prism did not accept the settings, so those before are in force again.
+priv fn RimeCore.take_back<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, move a: Applying) {
+    c.settings_busy = false
+    if a.labelling { return }
+    let Applying { settings, tools, .. } = move a
+    c.base.settings = move settings
+    c.tools = move tools
+}
+
+/// Put new settings in force, and work out what Prism has to hear of them: null for nothing. Ports `_apply_settings`.
+priv fn RimeCore.propose<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, delta: RimeDelta) -> (Applying, std.json.Value) fails { RimeProblem } {
+    let given = pipecat.llm.LLMSettings.from_json(delta.settings)
+    let proposal = pipecat.llm.LLMSettings.from_json(c.base.settings.to_json())
+    let _ = proposal.apply_update(given)
+    check_settings(proposal)?
+    let _ = prism_tools(delta.tools ?? c.tools, c.base.calls.cancel_tools(), given_value(proposal, "tool_fillers"))?
+    for name in ["system_instruction", "voice", "interrupt_on_speech", "truncation", "speed", "interrupt_min_words", "interrupt_phrases", "acknowledgment_phrases"] {
+        if given.get(name) is .Some(.Null) { fail input_problem("Prism cannot reset $name to None") }
+    }
+    let labels: Option<std.json.Value> = if given.get("response_metadata") is .Some(l) { .Some(l.to_owned()) } else { .None }
+    given.unset("response_metadata")
+    let before = Applying { settings: pipecat.llm.LLMSettings.from_json(c.base.settings.to_json()), tools: c.tools.clone(), instructions: "", prism_tools: .Null, labels: move labels }
+    let changed = c.base.settings.apply_update(given)
+    if delta.tools is .Some(t) { c.tools = t.clone() }
+    if !changed.is_empty() { c.base.settings_changed() }
+    match try c.settings_update(changed) {
+        .Ok((update, instructions, tools)) => {
+            before.instructions = instructions
+            before.prism_tools = tools
+            (move before, update)
+        },
+        .Err(p) => {
+            c.take_back(move before)
+            fail p
+        },
+    }
+}
+
+/// What Prism has to hear of the settings, null for nothing, and the instructions and tools it then has.
+priv fn RimeCore.settings_update<H: pipecat.llm.ToolHandler>(c: RimeCore<H>, changed: Vec<str>) -> (std.json.Value, str, std.json.Value) fails { RimeProblem } {
+    let s = c.base.settings
+    let tools = c.wanted_tools()?
+    let instructions = c.base.system_instruction() ?? ""
+    let out: Vec<(str, std.json.Value)> = []
+    if changed.contains("truncation") {
+        check_truncation_setting(given_value(s, "truncation"))?
+        out.push(("truncation", given_value(s, "truncation")))
+    }
+    if instructions != c.prism_instructions { out.push(("instructions", text_value(instructions))) }
+    if changed.contains("voice") {
+        if given_value(s, "voice").as_str_view().is_none() { fail input_problem("voice must be a string") }
+        out.push(("voice", given_value(s, "voice")))
+    }
+    if tools != c.prism_tools { out.push(("tools", tools.clone())) }
+    if changed.contains("speed") { out.push(("speed", given_value(s, "speed"))) }
+    let detection = rules_of(s, changed)
+    if changed.contains("interrupt_on_speech") { detection.push(("interrupt_response", given_value(s, "interrupt_on_speech"))) }
+    if !detection.is_empty() { out.push(("turn_detection", obj(move detection))) }
+    (if out.is_empty() { std.json.Value.Null } else { obj(move out) }, move instructions, tools)
+}
+
+// Replies
+
+/// Ask for the reply an operation wants, if it still does.
+priv fn RimeCore.reply_for<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, op: RimeOperation, mut ctx: pipecat.Ctx) {
+    if !op.run_llm || (op.answers_content && !c.content_since_reply) { return }
+    let reply = RimeReply { audible: op.audible, without_tools: c.tools_off, epoch: c.interruptions }
+    if op.answers_content {
+        c.content_since_reply = false
+        if !c.choose_target(mut reply) { return }
+    }
+    c.spawn(.Reply { reply: move reply }, mut ctx)
+}
+
+priv fn RimeCore.spawn<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, move job: RimeJob, mut ctx: pipecat.Ctx) {
+    if !c.is_live() { return }
+    if c.jobs.len() >= MAX_PENDING { return c.give_up(broken("Prism request limit exceeded"), mut ctx) }
+    c.jobs.push(move job)
+}
+
+/// Choose how a reply answers the results written since the last one. False if a reply on its way does.
+/// Ports `_tool_reply_target`.
+priv fn RimeCore.choose_target<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut reply: RimeReply) -> bool {
+    let owed = c.owed.clone()
+    if owed.is_empty() { return true }
+    let (response, id) = owed[owed.len() - 1].clone()
+    let at = c.session.find(response)
+    // The reply keeps the one it reports on.
+    if at is .Some(i) { c.session.responses[i].operations += 1 }
+    c.settle_owed()
+    let superseded = c.call_at(id) is .Some(k) && c.calls[k].superseded
+    let stopped = !(at is .Some(i) && !c.session.responses[i].stopped)
+    let open = c.calls.any({ k => k.response == response && !k.submitted })
+    let .Some(i) = at else {
+        reply.report = .Some((response, id))
+        return true
+    }
+    if stopped || superseded {
+        // The round of the call is closed, and Prism speaks of its result only in a reply that names the call.
+        reply.report = .Some((response, id))
+        return true
+    }
+    if c.session.responses[i].continuing && !owed.any({ o => o.0 != response }) {
+        // The reply on its way waits for every result of the round.
+        c.session.responses[i].operations -= 1
+        c.release(response)
+        return false
+    }
+    if !c.session.responses[i].continued && !open {
+        c.session.responses[i].continued = true
+        c.session.responses[i].continuing = true
+        reply.parent = .Some(response.clone())
+    }
+    reply.report = .Some((response, id))
+    true
+}
+
+/// Let go of the replies kept for results that need no reply of their own. Ports `_settle_owed_calls`.
+priv fn RimeCore.settle_owed<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>) {
+    for (response, _) in move std.mem.take(mut c.owed) {
+        if c.session.find(response) is .Some(i) { c.session.responses[i].operations -= 1 }
+        c.release(response)
+    }
+}
+
+/// Keep a reply no longer if there is nothing left to do about it. Ports `Conversation.release`.
+priv fn RimeCore.release<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, id: str) {
+    let .Some(i) = c.session.find(id) else { return }
+    let r = c.session.responses[i]
+    if r.ended && r.open_calls.is_empty() && r.operations == 0 { c.session.responses[i].held = false }
+}
+
+/// Take the requests under way further. Returns whether any got there.
+priv fn RimeCore.work<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) -> bool {
+    let moved = false
+    let replying = false
+    let waiting: Vec<RimeJob> = []
+    for job in move std.mem.take(mut c.jobs) {
+        let progress = match move job {
+            .Reply { reply } => {
+                // One reply at a time.
+                let first = !std.mem.replace(mut replying, true)
+                let p: Progress = if first { c.step_reply(mut reply, mut ctx) } else { .Waiting }
+                if p == .Finished { replying = false }
+                if p != .Finished { waiting.push(.Reply { reply: move reply }) }
+                p
+            },
+            .Cancel { id, request } => {
+                let p: Progress = match try c.stop(id, mut request, mut ctx) {
+                    .Ok(true) => .Finished,
+                    .Ok(false) => .Waiting,
+                    .Err(e) => {
+                        c.report(e, mut ctx)
+                        .Finished
+                    },
+                }
+                if p != .Finished { waiting.push(.Cancel { id: move id, request }) }
+                p
+            },
+            .Interrupt { interruption } => {
+                let p: Progress = match try c.interrupt(mut interruption, mut ctx) {
+                    .Ok(done) => done,
+                    .Err(e) => {
+                        c.report(e, mut ctx)
+                        .Finished
+                    },
+                }
+                if p != .Finished { waiting.push(.Interrupt { interruption: move interruption }) }
+                p
+            },
+        }
+        if progress != .Waiting { moved = true }
+        if c.failed { return true }
+    }
+    // Those that began meanwhile come last.
+    waiting.append_move(std.mem.take(mut c.jobs))
+    c.jobs = move waiting
+    moved
+}
+
+/// Have Prism stop a reply. True once it is over.
+priv fn RimeCore.stop<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, id: str, mut request: Option<u64>, mut ctx: pipecat.Ctx) -> bool fails { RimeProblem } {
+    if request.is_some() { return c.is_answered(mut request)? }
+    let .Some(i) = c.session.find(id) else { fail input_problem("Unknown or expired response reference") }
+    if c.session.responses[i].ended { return true }
+    if !c.session.awaits(.Cancel, .Some(id.clone())) { request = .Some(c.session.cancel(id, mut ctx)) }
+    false
+}
+
+/// Stop the replies an interruption is about, one after another, and then say how much of the one that played was heard.
+priv fn RimeCore.interrupt<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut n: Interrupting, mut ctx: pipecat.Ctx) -> Progress fails { RimeProblem } {
+    while !n.left.is_empty() {
+        let id = n.left[0].clone()
+        let .Some(i) = c.session.find(id) else {
+            n.left.drop_front(1)
+            continue
+        }
+        if !n.stopping {
+            let r = c.session.responses[i]
+            let plays = n.playing is .Some(p) && p.0 == id
+            if r.stopped || (r.ended && r.open_calls.is_empty() && !plays) {
+                n.left.drop_front(1)
+                continue
+            }
+            c.session.responses[i].stopped = true
+            n.stopping = true
+        }
+        if !c.stop(id, mut n.request, mut ctx)? { return .Waiting }
+        n.stopping = false
+        c.end_outputs(id, mut ctx)
+        n.left.drop_front(1)
+    }
+    let .Some((response, context)) = n.playing else { return .Finished }
+    if n.truncating.is_some() { return if c.is_answered(mut n.truncating)? { .Finished } else { .Waiting } }
+    let .Some(i) = c.session.find(response) else { fail input_problem("Unknown or expired response reference") }
+    for o in c.session.responses[i].outputs {
+        if o.context_id != context { continue }
+        // Transports don't say what they played, so this is an estimate.
+        let .Some(since) = o.started_at else { return .Finished }
+        let heard = n.heard_ms ?? std.num.min((ctx.now() - since).to_f64() / 1_000_000.0, o.audio_ms).to_u64()
+        n.heard_ms = .Some(heard)
+        if !c.session.awaits(.Truncate, .None) { n.truncating = .Some(c.session.truncate(o.item_id.clone(), heard, mut ctx)) }
+        return .Waiting
+    }
+    .Finished
+}
+
+priv fn seconds_now(ctx: pipecat.Ctx) -> f64 { ctx.now().to_f64() / 1.0e9 }
+
+priv fn RimeCore.ready_by<H: pipecat.llm.ToolHandler>(c: RimeCore<H>, ctx: pipecat.Ctx) -> u64 { ctx.now() + pipecat.stt.nanos(c.options.timeouts.ready_secs) }
+
+/// Take a reply a step further. Ports `_locked_reply` and `_create_reply`.
+priv fn RimeCore.step_reply<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeReply, mut ctx: pipecat.Ctx) -> Progress {
+    match try c.advance_reply(mut r, mut ctx) {
+        .Ok(p) => p,
+        .Err(p) => {
+            r.problem = .Some(p)
+            c.conclude(mut r, mut ctx)
+        },
+    }
+}
+
+priv fn RimeCore.advance_reply<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeReply, mut ctx: pipecat.Ctx) -> Progress fails { RimeProblem } {
+    match r.stage {
+        .Queued => {
+            if r.epoch != c.interruptions { return c.leave_reply(mut r, mut ctx) }
+            c.reply_epoch = r.epoch
+            c.reply_audible = r.audible
+            c.start_ttfb(ctx)
+            if r.without_tools { r.stage = .Locking } else { c.request_reply(mut r, ctx)? }
+        },
+        .Locking => {
+            if c.settings_busy { return .Waiting }
+            c.settings_busy = true
+            c.removing_tools = true
+            r.stage = .RemovingTools { request: c.session.update(obj([("tools", pipecat.context.list_value([]))]), mut ctx) }
+        },
+        .RemovingTools { request } => {
+            if c.session.finished(request)?.is_none() { return .Waiting }
+            if c.session.info.settings_revision is .Some(n) { c.note_toolless(n) }
+            c.request_reply(mut r, ctx)?
+        },
+        .Joining { until } => {
+            let .Some(parent) = r.parent.clone() else { return .Finished }
+            match c.can_follow(parent) {
+                .Some(true) => r.stage = .Continuing { request: c.session.continue_reply(parent, mut ctx) },
+                .Some(false) => c.admit(mut r, ctx)?,
+                .None => {
+                    if until <= ctx.now() { fail RimeProblem { message: "Tool results or parent completion did not arrive before ready_s expired", kind: .Admission } }
+                    return .Waiting
+                },
+            }
+        },
+        .Continuing { request } => match try c.session.finished(request) {
+            .Ok(.Some(id)) => return c.started(mut r, id, mut ctx),
+            .Ok(.None) => return .Waiting,
+            .Err(p) => if p.refuses(["tool_continuation_unavailable"]) { c.admit(mut r, ctx)? } else { fail p },
+        },
+        .Admitting { until } => {
+            if c.session.ready { r.stage = .Creating { request: c.session.create(c.reply_body(r), mut ctx), until } }
+            else if until <= ctx.now() { fail RimeProblem { message: "Prism did not admit the turn before ready_s expired", kind: .Admission } }
+            else { return .Waiting }
+        },
+        .Creating { request, until } => match try c.session.finished(request) {
+            .Ok(.Some(id)) => return c.started(mut r, id, mut ctx),
+            .Ok(.None) => return .Waiting,
+            .Err(p) => if p.refuses(["typed_turn_busy", "instructions_busy", "proactive_unavailable"]) { r.stage = .Admitting { until } } else { fail p },
+        },
+        .Stopping { id, request } => {
+            let (which, asked) = (id.clone(), request)
+            let over = c.stop(which, mut asked, mut ctx)?
+            r.stage = .Stopping { id: which, request: asked }
+            if !over { return .Waiting }
+            return c.conclude(mut r, mut ctx)
+        },
+        .RestoringTools { request } => return c.restore_tools(mut r, request, mut ctx),
+    }
+    .Moved
+}
+
+/// Whether the reply to the calls of `parent` can be asked for: `.None` while it can't yet, and false if it won't be.
+/// Ports the wait of `continue_reply`.
+priv fn RimeCore.can_follow<H: pipecat.llm.ToolHandler>(c: RimeCore<H>, parent: str) -> Option<bool> {
+    let .Some(i) = c.session.find(parent) else { return .Some(false) }
+    let p = c.session.responses[i]
+    if !(c.session.latest is .Some(l) && l == parent) || p.asked_on { return .Some(false) }
+    if !p.ended { return .None }
+    if p.calls.is_empty() { return .Some(false) }
+    if p.calls.any({ k => k.1.is_none() }) { .None } else { .Some(true) }
+}
+
+/// Start to ask for the reply. Ports `_request_reply`.
+priv fn RimeCore.request_reply<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeReply, ctx: pipecat.Ctx) fails { RimeProblem } {
+    c.requesting = true
+    if r.parent.is_some() { r.stage = .Joining { until: c.ready_by(ctx) } } else { c.admit(mut r, ctx)? }
+}
+
+/// Ask for a reply of its own rather than one that goes on from another. Ports `request_reply` of the SDK.
+priv fn RimeCore.admit<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeReply, ctx: pipecat.Ctx) fails { RimeProblem } {
+    if r.report is .Some((response, call)) && c.session.recorded(response, call)?.is_none() { fail input_problem("Record the tool result before requesting its report") }
+    r.stage = .Admitting { until: c.ready_by(ctx) }
+}
+
+priv fn RimeCore.reply_body<H: pipecat.llm.ToolHandler>(c: RimeCore<H>, r: RimeReply) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("metadata", obj([("prism_cause", .Str("proactive"))]))]
+    if r.report is .Some((_, call)) {
+        out.push(("prism_instruction", .Str(REPORT_INSTRUCTION)))
+        out.push(("prism_call_id", text_value(call)))
+    }
+    obj(move out)
+}
+
+/// The reply started. Ports `_created_reply`.
+priv fn RimeCore.started<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeReply, id: str, mut ctx: pipecat.Ctx) -> Progress {
+    if c.session.find(id) is .Some(i) && c.session.responses[i].stopped {
+        r.stage = .Stopping { id: id.clone(), request: .None }
+        return .Moved
+    }
+    c.conclude(mut r, mut ctx)
+}
+
+/// The reply started or won't.
+priv fn RimeCore.conclude<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeReply, mut ctx: pipecat.Ctx) -> Progress {
+    c.requesting = false
+    if c.admitted.take() is .Some(id) {
+        if c.session.find(id) is .Some(i) { c.session.responses[i].operations -= 1 }
+        c.release(id)
+    }
+    if !r.without_tools { return c.leave_reply(mut r, mut ctx) }
+    r.stage = .RestoringTools { request: .None }
+    .Moved
+}
+
+/// Give Prism its tools back.
+priv fn RimeCore.restore_tools<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeReply, request: Option<u64>, mut ctx: pipecat.Ctx) -> Progress {
+    let tools: std.json.Value = c.wanted_tools() catch { p => {
+        c.give_up(p, mut ctx)
+        return .Finished
+    } }
+    let .Some(n) = request else {
+        r.stage = .RestoringTools { request: .Some(c.session.update(obj([("tools", tools)]), mut ctx)) }
+        return .Waiting
+    }
+    match try c.session.finished(n) {
+        .Ok(.None) => return .Waiting,
+        .Ok(.Some(_)) => c.prism_tools = tools,
+        .Err(p) => {
+            c.give_up(p, mut ctx)
+            return .Finished
+        },
+    }
+    c.removing_tools = false
+    c.settings_busy = false
+    c.leave_reply(mut r, mut ctx)
+}
+
+/// Let go of what the reply was about, and say what went wrong.
+priv fn RimeCore.leave_reply<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut r: RimeReply, mut ctx: pipecat.Ctx) -> Progress {
+    if r.report is .Some((held, _)) {
+        if c.session.find(held) is .Some(i) {
+            c.session.responses[i].continuing = false
+            c.session.responses[i].operations -= 1
+        }
+        c.release(held)
+    }
+    if r.problem is .Some(p) { c.report(p, mut ctx) }
+    .Finished
+}
+
+/// Remember that settings had no tools. Ports `Conversation.suppress`.
+priv fn RimeCore.note_toolless<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, revision: u64) {
+    if !c.toolless.contains(revision) { c.toolless.push(revision) }
+    if c.toolless.len() <= RETAINED { return }
+    let oldest = c.toolless[0]
+    for n in c.toolless { oldest = std.num.min(oldest, n) }
+    c.toolless.retain { n => n != oldest }
+    c.toolless_from = oldest + 1
+}
+
+// What Prism says
+
+priv fn RimeCore.start_ttfb<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, ctx: pipecat.Ctx) {
+    c.base.out.start_ttfb(ctx.now())
+    if c.metrics_on { c.speech_clock.start_ttfb(seconds_now(ctx), c.first_only) }
+}
+
+priv fn RimeCore.stop_ttfb<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) {
+    c.base.out.stop_ttfb(mut ctx)
+    let _ = c.speech_clock.stop_ttfb(seconds_now(ctx))
+}
+
+/// Ports `_end_output` for every message of a reply.
+priv fn RimeCore.end_outputs<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, id: str, mut ctx: pipecat.Ctx) {
+    let .Some(i) = c.session.find(id) else { return }
+    for k in 0..c.session.responses[i].outputs.len() { c.end_output(i, k, mut ctx) }
+}
+
+priv fn RimeCore.end_output<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, i: u64, k: u64, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut c.session.responses[i].outputs[k].closed, true) { return }
+    c.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame { context_id: .Some(c.session.responses[i].outputs[k].context_id.clone()) }), mut ctx)
+}
+
+/// Where a message of a reply is, and `.None` for one that takes nothing more.
+priv fn RimeCore.output_at<H: pipecat.llm.ToolHandler>(c: RimeCore<H>, o: PrismOutput) -> Option<(u64, u64)> fails { RimeProblem } {
+    let .Some(i) = c.session.find(o.response_id) else { return .None }
+    let r = c.session.responses[i]
+    for k in 0..r.outputs.len() {
+        if r.outputs[k].item_id == o.item_id { return if r.stopped || r.outputs[k].closed { .None } else { .Some((i, k)) } }
+    }
+    // As Python words a missing key.
+    fail broken("'${o.item_id}'")
+}
+
+/// Ports `_event`.
+priv fn RimeCore.on_event<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, event: PrismEvent, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) fails { RimeProblem } {
+    c.note(.Message { event: event.fields.clone() })
+    match event.payload {
+        .SpeechStarted { .. } => c.base.out.broadcast(.ProposedUserStartedSpeaking(pipecat.ProposedUserStartedSpeakingFrame {}), mut ctx),
+        .SpeechStopped { item_id } => {
+            // An edit that comes before an aggregator writes the turn removes this item too.
+            sync.record_speech_item(item_id)
+            c.start_ttfb(ctx)
+            c.base.out.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {}), mut ctx)
+        },
+        .TranscriptDelta { item_id, delta, transcript } => {
+            let text = if transcript is .Some(t) { t.clone() } else { "${c.transcripts.get_view(item_id) ?? ""}$delta" }
+            c.check_transcripts(text)?
+            c.transcripts.insert(item_id.clone(), text.clone())
+            c.base.out.broadcast(.InterimTranscription(pipecat.InterimTranscriptionFrame { text, timestamp: pipecat.stt.iso_time(ctx), llm_provider_item_id: .Some(item_id.clone()) }), mut ctx)
+        },
+        .TranscriptFinal { item_id, text } => {
+            c.check_transcripts(text)?
+            let _ = c.transcripts.remove(item_id)
+            c.base.out.broadcast(.Transcription(pipecat.TranscriptionFrame { text: text.clone(), timestamp: pipecat.stt.iso_time(ctx), llm_provider_item_id: .Some(item_id.clone()) }), mut ctx)
+        },
+        .TranscriptFailed { item_id, fault } => {
+            let _ = c.transcripts.remove(item_id)
+            c.base.fail(fault.text(), .Unknown, false, mut ctx)
+        },
+        .ResponseStarted { response } => c.on_response(response, mut sync, mut ctx)?,
+        .MessageStarted { output } => {
+            let .Some(i) = c.session.find(output.response_id) else { return }
+            let context_id = hex_id(mut ctx)
+            let spoken = PrismSpoken { item_id: output.item_id.clone(), context_id: context_id.clone() }
+            let known: Option<u64> = .None
+            for k in 0..c.session.responses[i].outputs.len() { if c.session.responses[i].outputs[k].item_id == output.item_id { known = .Some(k) } }
+            if known is .Some(k) { c.session.responses[i].outputs[k] = move spoken } else { c.session.responses[i].outputs.push(move spoken) }
+            if !c.session.responses[i].stopped { c.base.out.down(.TTSStarted(pipecat.TTSStartedFrame { context_id: .Some(context_id) }), mut ctx) }
+        },
+        .TextDelta { output, delta } => if c.output_at(output)? is .Some((i, k)) {
+            c.stop_ttfb(mut ctx)
+            c.session.responses[i].outputs[k].chars += pipecat.context.char_len(delta)
+            if c.session.responses[i].outputs[k].chars > MAX_TEXT_CHARS { fail broken("Prism output text retention limit exceeded") }
+            c.base.out.down(.LLMText(pipecat.LLMTextFrame { text: delta.clone(), append_to_context: false, llm_provider_item_id: .Some(output.item_id.clone()) }), mut ctx)
+        },
+        .TextDone { output, text } => if c.output_at(output)? is .Some((i, k)) {
+            c.session.responses[i].outputs[k].chars = pipecat.context.char_len(text)
+            c.base.out.down(.TTSText(pipecat.TTSTextFrame { text: text.clone(), text_type: "sentence", llm_provider_item_id: .Some(output.item_id.clone()) }), mut ctx)
+        },
+        .AudioDelta { output, audio } => if c.output_at(output)? is .Some((i, k)) { c.speak(i, k, audio, mut ctx) },
+        .AudioDone { output } => if c.output_at(output)? is .Some((i, k)) { c.end_output(i, k, mut ctx) },
+        .ToolCall { response_id, call_id, item_id, name, arguments } => c.on_call(response_id, call_id, item_id, name, arguments, mut sync, mut ctx)?,
+        .ResponseEnded { response_id, usage, drain_token, .. } => {
+            c.end_outputs(response_id, mut ctx)
+            c.base.out.report_usage(usage, mut ctx)
+            c.send_receipts(mut ctx)
+            c.release(response_id)
+            c.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+        },
+        .Fault { fault } => if fault.request_id.is_none() {
+            let running = false
+            for id in fault.call_ids { if c.call_at(id) is .Some(k) && !c.calls[k].is_final { running = true } }
+            if fault.code == "tool_result_timeout" && running {
+                // Prism still takes the result when it comes, and a reply can report it.
+                for id in fault.call_ids { if c.call_at(id) is .Some(k) { c.calls[k].superseded = true } }
+            } else { c.base.fail(fault.text(), .Unknown, false, mut ctx) }
+        },
+        _ => {},
+    }
+}
+
+priv fn RimeCore.check_transcripts<H: pipecat.llm.ToolHandler>(c: RimeCore<H>, text: str) fails { RimeProblem } {
+    if pipecat.context.char_len(text) > MAX_TEXT_CHARS || c.transcripts.len() >= RETAINED { fail broken("Prism transcript retention limit exceeded") }
+}
+
+priv fn RimeCore.on_response<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, started: PrismResponseStart, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) fails { RimeProblem } {
+    let .Some(i) = c.session.find(started.id) else { return }
+    if started.settings_revision is .Some(n) && n < c.toolless_from { fail broken("Prism response tool policy expired") }
+    c.session.responses[i].tools_disabled = if started.settings_revision is .Some(n) { c.toolless.contains(n) } else { c.removing_tools }
+    c.calls.retain { k => c.session.find(k.response).is_some() }
+    for k in mut c.calls { if !k.is_final && k.response != started.id { k.superseded = true } }
+    // A reply that starts while content waits may not take that in, so it stays unanswered.
+    if c.content_queued == 0 {
+        sync.response_started()
+        c.content_since_reply = false
+        c.settle_owed()
+    }
+    if c.requesting && (started.cause == "proactive" || started.cause == "tools") {
+        if c.admitted.is_some() { fail broken("Prism created multiple responses for one request") }
+        c.session.responses[i].operations += 1
+        c.admitted = .Some(started.id.clone())
+    }
+    if c.options.discard_playback {
+        if c.receipts.len() >= RETAINED { fail broken("Prism pending discard receipt limit exceeded") }
+        c.receipts.push(started.id.clone())
+        c.session.responses[i].unsettled = true
+    }
+    if started.cause == "proactive" {
+        c.session.responses[i].audible = c.reply_audible
+        c.session.responses[i].stopped = c.reply_epoch != c.interruptions
+    }
+    if started.parent is .Some(p) {
+        let from = c.session.find(p)
+        c.session.responses[i].stopped = from is .Some(k) && c.session.responses[k].stopped
+        if from is .Some(k) { c.session.responses[i].audible = c.session.responses[k].audible }
+    }
+    if c.options.discard_playback { c.session.responses[i].audible = false }
+    let about = obj([
+        ("provider_request_id", if c.session.info.request_id is .Some(id) { text_value(id) } else { .Null }), ("response_id", text_value(started.id)),
+        ("input_item_ids", pipecat.context.list_value([text_value(id) for id in started.input_item_ids])),
+        ("settings_revision", if started.settings_revision is .Some(n) { std.json.Value.from_u64(n) } else { .Null }), ("response_metadata", started.labels.clone()),
+        ("instruction_item_id", if started.instruction_item_id is .Some(id) { text_value(id) } else { .Null }),
+    ])
+    let frame = pipecat.Frame.new(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}))
+    frame.meta.metadata = obj([("rime", move about)])
+    c.base.out.push(move frame, .Downstream, mut ctx)
+    if c.session.responses[i].stopped { c.spawn(.Cancel { id: started.id.clone(), request: .None }, mut ctx) }
+}
+
+/// A piece of a message's audio.
+priv fn RimeCore.speak<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, i: u64, k: u64, audio: Vec<u8>, mut ctx: pipecat.Ctx) {
+    let r = c.session.responses[i]
+    if !r.audible { return }
+    let this = (r.id.clone(), r.outputs[k].context_id.clone())
+    let context_id = this.1.clone()
+    if !(c.playing.len() > 0 && c.playing[c.playing.len() - 1] == this) { c.playing.push(move this) }
+    c.session.responses[i].outputs[k].audio_ms += (audio.len() * 1000).to_f64() / (PRISM_OUTPUT_RATE * 2).to_f64()
+    if c.session.responses[i].outputs[k].started_at.is_none() { c.session.responses[i].outputs[k].started_at = .Some(ctx.now()) }
+    c.stop_ttfb(mut ctx)
+    if c.speech_clock.process_ttfa(audio.view_of(), PRISM_OUTPUT_RATE, 1) is .Some(m) { c.base.out.metric(m.value, mut ctx) }
+    c.base.out.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: audio.clone(), sample_rate: PRISM_OUTPUT_RATE, num_channels: 1, context_id: .Some(move context_id) }), mut ctx)
+}
+
+priv fn RimeCore.on_call<H: pipecat.llm.ToolHandler>(
+    mut c: RimeCore<H>, response: str, id: str, item_id: str, name: str, arguments: std.json.Value, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx,
+) fails { RimeProblem } {
+    if c.call_at(id).is_some() { return }
+    if c.calls.len() >= MAX_CALLS { fail broken("Prism tool retention limit exceeded") }
+    let .Some(i) = c.session.find(response) else { return }
+    if c.session.responses[i].stopped { return }
+    if c.session.responses[i].tools_disabled { fail broken("Prism emitted a tool call during a tool-disabled reply") }
+    c.calls.push(RimeCall { id: id.clone(), response: response.clone() })
+    sync.record_call_item(item_id, id)
+    c.session.responses[i].open_calls.push(id.clone())
+    if sync.current_context() is .Some(k) { c.base.context = k }
+    c.base.calls.request([pipecat.FunctionCall { function_name: name.clone(), tool_call_id: id.clone(), arguments: arguments.clone() }], mut c.base.out, mut ctx)
+}
+
+/// Tell Prism that nothing of the replies that are over was played, in their order. Ports `DiscardPlayback.settle`.
+priv fn RimeCore.send_receipts<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) {
+    while !c.receipts.is_empty() {
+        let id = c.receipts[0].clone()
+        let .Some(i) = c.session.find(id) else {
+            c.receipts.drop_front(1)
+            continue
+        }
+        if !c.session.responses[i].ended { return }
+        c.receipts.drop_front(1)
+        c.session.responses[i].unsettled = false
+        let .Some(token) = c.session.responses[i].drain_token.clone() else { continue }
+        if token.is_empty() { continue }
+        c.session.send("prism.playback.drained", [
+            ("response_id", text_value(id)), ("drain_token", text_value(token)), ("played_ms", std.json.Value.from_u64(0)), ("audible_tail_ms", .Null),
+        ], mut ctx)
+    }
+}
+
+// Audio in
+
+priv fn RimeCore.hear<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, f: pipecat.InputAudioRawFrame, mut ctx: pipecat.Ctx) {
+    if !c.is_live() { return }
+    if c.pending_bytes + f.audio.len() > MAX_INPUT_AUDIO_BYTES { return c.give_up(broken("Prism microphone buffer limit exceeded"), mut ctx) }
+    c.pending_bytes += f.audio.len()
+    c.pending_audio.push_back(f.clone())
+}
+
+/// Send the audio that waits, once there is a session. Ports `_audio_loop`.
+priv fn RimeCore.send_audio<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) {
+    while c.session.is_open() && !c.failed {
+        let .Some(f) = c.pending_audio.pop_front() else { return }
+        c.pending_bytes -= f.audio.len()
+        c.send_frame(f, mut ctx)
+    }
+}
+
+priv fn RimeCore.send_frame<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, f: pipecat.InputAudioRawFrame, mut ctx: pipecat.Ctx) {
+    let (rate, channels) = (f.sample_rate, f.num_channels)
+    if channels < 1 || channels > 32 || rate < 8000 || rate > 192000 || f.audio.len() % (channels * 2) != 0 {
+        return c.give_up(input_problem("Prism input requires complete PCM16 frames, 1 to 32 channels, and 8 to 192 kHz"), mut ctx)
+    }
+    let mixes = channels > 2 || (channels > 1 && !is_prism_rate(rate))
+    let audio = if mixes { mean_channels(f.audio.view_of(), channels) } else { f.audio.clone() }
+    if mixes { channels = 1 }
+    if c.resampled_rate is .Some(old) && old != rate {
+        c.flush_audio(mut ctx)
+        c.resampler = pipecat.audio.SincStreamAudioResampler.new()
+        c.resampled_rate = .None
+    }
+    if !is_prism_rate(rate) {
+        c.resampled_rate = .Some(rate)
+        // The rate is one a filter can be made for, and the frames are whole.
+        audio = c.resampler.resample(audio.view_of(), rate, PRISM_INPUT_RATE) ?? []
+        rate = PRISM_INPUT_RATE
+    }
+    let at: u64 = 0
+    while at < audio.len() {
+        let end = std.num.min(at + AUDIO_PIECE_BYTES, audio.len())
+        c.append_audio(audio.slice(at, end), rate, channels, mut ctx)
+        at = end
+    }
+}
+
+/// Send what the resampler holds back.
+priv fn RimeCore.flush_audio<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, mut ctx: pipecat.Ctx) {
+    let tail = c.resampler.flush()
+    if !tail.is_empty() { c.append_audio(tail, PRISM_INPUT_RATE, 1, mut ctx) }
+}
+
+/// Ports `send_audio` of the SDK.
+priv fn RimeCore.append_audio<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, audio: Vec<u8>, rate: u64, channels: u64, mut ctx: pipecat.Ctx) {
+    if !c.converter.takes(rate, channels) { c.converter = PrismConverter.new(rate, channels) }
+    let pcm = c.converter.convert(audio.view_of())
+    let at: u64 = 0
+    while at < pcm.len() {
+        let end = std.num.min(at + APPEND_BYTES, pcm.len())
+        c.session.send("input_audio_buffer.append", [("audio", pipecat.openai_realtime.encode_audio(pcm.slice(at, end)))], mut ctx)
+        at = end
+    }
+}
+
+// The context
+
+impl<H: pipecat.llm.ToolHandler> pipecat.context.SyncTarget for RimeCore<H> {
+    fn seed_session(mut c: RimeCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        let messages = sync.current_messages().to_owned()
+        if messages.len() > 0 && pipecat.context.field_is(messages[0].value, "role", "system") { c.adapter.warn_context_system() }
+        if c.convert(messages, mut sync, mut ctx) is .Some(items) { c.enqueue(RimeOperation { append: items, run_llm: true, audible: !c.skip_tts }, mut ctx) }
+        sync.conversation_set_up()
+    }
+
+    /// Before there is a context nothing is written: the conversation opens with these messages in it.
+    fn append_messages(mut c: RimeCore<H>, messages: Vec<pipecat.context.SyncMessage>, run_llm: Option<bool>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        if !sync.has_context() { return }
+        let .Some(items) = c.convert(messages, mut sync, mut ctx) else { return }
+        c.enqueue(RimeOperation { append: items, answerable: true }, mut ctx)
+        c.owed_audible = !c.skip_tts
+    }
+
+    fn insert_message(mut c: RimeCore<H>, message: pipecat.context.SyncMessage, previous_item_id: Option<str>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        let v = message.value
+        if pipecat.context.is_specific(v) { return }
+        let text = pipecat.context.message_text(v)
+        let role = text_at(v, "role")
+        // Prism keeps a result right after its call.
+        if role == "tool" { return c.enqueue(RimeOperation { append: [result_item(text_at(v, "tool_call_id"), text)] }, mut ctx) }
+        let after = previous_item_id.clone() ?? "root"
+        if !text.is_empty() {
+            let id = hex_id(mut ctx)
+            sync.record_item(id, message)
+            let item = message_item(if role == "user" || role == "assistant" { role } else { "system" }, text, id)
+            c.enqueue(RimeOperation { insert: .Some((move item, after.clone())) }, mut ctx)
+            after = id
+        }
+        let .List { items } = field(v, "tool_calls") else { return }
+        for call in items.view_of() {
+            let id = hex_id(mut ctx)
+            let call_id = text_at(call, "id")
+            sync.record_call_item(id, call_id)
+            let function = field(call, "function")
+            let item = call_item(call_id, text_at(function, "name"), text_at(function, "arguments"), id)
+            c.enqueue(RimeOperation { insert: .Some((move item, after.clone())) }, mut ctx)
+            after = id
+        }
+    }
+
+    fn delete_item(mut c: RimeCore<H>, item_id: str, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) { c.enqueue(RimeOperation { delete: .Some(item_id.clone()) }, mut ctx) }
+
+    fn send_result(mut c: RimeCore<H>, result: pipecat.context.SyncResult, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        if result.is_final { return c.settle_call(result.tool_call_id, result.result, false, mut sync, mut ctx) }
+        let note = call_note(result.tool_call_id, pipecat.context.async_intermediate_message(result.tool_call_id, result.result), mut sync, mut ctx)
+        c.update_call(RimeOperation { call: .Some(result.tool_call_id.clone()), note: .Some(note), answerable: true }, mut ctx)
+        if c.call_at(result.tool_call_id) is .Some(i) { c.calls[i].has_progress = true }
+    }
+
+    fn cancel_call(mut c: RimeCore<H>, tool_call_id: str, run_llm: bool, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) { c.settle_call(tool_call_id, "CANCELLED", true, mut sync, mut ctx) }
+
+    fn request_response(mut c: RimeCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        c.enqueue(RimeOperation { run_llm: true, audible: c.owed_audible, answers_content: true }, mut ctx)
+    }
+}
+
+/// The items messages become, or `.None` if Prism's history can't hold them. Ports `_history_items`.
+priv fn RimeCore.convert<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, messages: Vec<pipecat.context.SyncMessage>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) -> Option<Vec<PrismItem>> {
+    let items: Vec<PrismItem> = []
+    let converted: Vec<(pipecat.context.SyncMessage, PrismItem)> = history_items(messages, mut ctx) catch { p => {
+        c.report(history_problem(p, false), mut ctx)
+        return .None
+    } }
+    for (message, item) in move converted {
+        if item.id is .Some(id) { if item.call_id is .Some(call) { sync.record_call_item(id, call) } else { sync.record_item(id, message) } }
+        items.push(item)
+    }
+    .Some(move items)
+}
+
+/// What the history says of a call beside it. It goes when the call's messages leave the context.
+priv fn call_note(call: str, message: std.json.Value, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) -> PrismItem {
+    let id = hex_id(mut ctx)
+    sync.record_call_item(id, call)
+    message_item("system", pipecat.context.message_text(message), id)
+}
+
+/// Queue a call's last result. Ports `_enqueue_tool_result`.
+priv fn RimeCore.settle_call<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, id: str, result: str, cancelled: bool, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let note: Option<PrismItem> = .None
+    if c.call_at(id) is .Some(i) && c.calls[i].has_progress {
+        let message = if cancelled || result == "CANCELLED" { pipecat.context.async_cancelled_message(id) } else { pipecat.context.async_final_message(id, result) }
+        note = .Some(call_note(id, message, mut sync, mut ctx))
+    }
+    c.update_call(RimeOperation { call: .Some(id.clone()), output: result.clone(), is_final: true, note: move note, answerable: true }, mut ctx)
+}
+
+/// Ports `_enqueue_tool_update`.
+priv fn RimeCore.update_call<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, move op: RimeOperation, mut ctx: pipecat.Ctx) {
+    let .Some(id) = op.call.clone() else { return }
+    let .Some(i) = c.call_at(id) else { return }
+    c.calls[i].is_final = op.is_final
+    let response = c.calls[i].response.clone()
+    c.enqueue(move op, mut ctx)
+    c.owed_audible = if c.session.find(response) is .Some(k) { c.session.responses[k].audible } else { !c.skip_tts }
+}
+
+// The processor
+
+/// Tell Prism of the calls that were announced, start those that may run, and go on with all that waits.
+priv fn RimeRealtimeLLMService.settle<H: pipecat.llm.ToolHandler>(mut s: RimeRealtimeLLMService<H>, from: u64, mut ctx: pipecat.Ctx) {
+    let seen = from
+    while true {
+        s.core.base.start_calls(mut ctx)
+        let now = pipecat.openai_realtime.pushed_count(ctx)
+        s.hear_calls(seen, mut ctx)
+        seen = now
+        let moved = s.core.open_up(mut ctx)
+        s.core.check_session(mut ctx)
+        if s.core.session.is_open() && !s.core.failed && s.core.session.events.pop_front() is .Some(event) {
+            moved = true
+            match try s.core.on_event(event, mut s.sync, mut ctx) {
+                .Ok(_) => {},
+                .Err(p) => {
+                    s.core.session.failure = .Some(p)
+                    s.core.check_session(mut ctx)
+                },
+            }
+            // What an event starts comes after what the events did.
+            continue
+        }
+        s.core.send_audio(mut ctx)
+        if s.core.work(mut ctx) { moved = true }
+        if s.core.operate(mut ctx) { moved = true }
+        if !moved { break }
+    }
+    s.drain(mut ctx)
+}
+
+priv fn RimeRealtimeLLMService.hear_calls<H: pipecat.llm.ToolHandler>(mut s: RimeRealtimeLLMService<H>, from: u64, mut ctx: pipecat.Ctx) {
+    for kind in pipecat.openai_realtime.call_frames_since(from, ctx) {
+        let id = match kind {
+            .FunctionCallResult(f) => f.tool_call_id.clone(),
+            .FunctionCallCancel(f) => f.tool_call_id.clone(),
+            _ => "",
+        }
+        // Prism hears only of calls it has open.
+        s.sync.on_pushed(kind, s.core.call_at(id) is .Some(i) && !s.core.calls[i].is_final, mut s.core, mut ctx)
+    }
+}
+
+/// Close the session once `EndFrame` came and the conversation is over, or took too long to be. Ports `stop`.
+priv fn RimeRealtimeLLMService.drain<H: pipecat.llm.ToolHandler>(mut s: RimeRealtimeLLMService<H>, mut ctx: pipecat.Ctx) {
+    let .Some(d) = s.core.draining.take() else { return }
+    let now = ctx.now()
+    let over = s.core.failed || s.core.opening is .Idle
+    if !over && now >= d.until {
+        s.core.base.warn("closes its conversation before it is over: the shutdown deadline expired")
+        over = true
+    }
+    if !over {
+        let busy = !(s.core.opening is .Settled) || !s.core.queue.is_empty() || s.core.running.is_some() || !s.core.pending_audio.is_empty()
+        if d.poll_at.is_none() && !busy {
+            s.core.flush_audio(mut ctx)
+            d.poll_at = .Some(now)
+        }
+        if d.poll_at is .Some(at) && at <= now {
+            over = s.core.jobs.is_empty() && !s.core.session.responses.any({ r => !r.ended })
+            d.poll_at = .Some(now + pipecat.stt.nanos(DRAIN_POLL_SECS))
+        }
+    }
+    if !over {
+        s.core.draining = .Some(move d)
+        return
+    }
+    ctx.release_frames()
+    let Draining { frame, dir, .. } = move d
+    s.leave(move frame, dir, mut ctx)
+}
+
+/// Close the session and pass on the frame that ends the pipeline.
+priv fn RimeRealtimeLLMService.leave<H: pipecat.llm.ToolHandler>(mut s: RimeRealtimeLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    s.core.closing = true
+    s.core.session.close(mut ctx)
+    s.core.queue.clear()
+    s.core.running = .None
+    s.core.jobs = []
+    s.core.pending_audio.clear()
+    s.core.opening = .Settled
+    let _ = s.core.base.begin(frame, mut ctx)
+    let _ = s.core.base.finish(move frame, dir, s.core.metadata(), mut ctx)
+}
+
+/// Ports `service_metadata_frame`.
+priv fn RimeCore.metadata<H: pipecat.llm.ToolHandler>(c: RimeCore<H>) -> pipecat.LLMServiceMetadataFrame {
+    pipecat.LLMServiceMetadataFrame { service_name: c.base.name.clone(), kind: .Some("realtime"), user_turn_strategies: .Some(.External { enable_interruptions: true }) }
+}
+
+/// The settings of an update, with its tools apart.
+priv fn RimeCore.change_settings<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, delta: std.json.Value, mut ctx: pipecat.Ctx) {
+    let tools: Option<RimeTools> = .None
+    if delta.get_view("tools") is .Some(t) {
+        match try tools_from_json(t) {
+            .Ok(read) => tools = .Some(read),
+            .Err(p) => return c.report(p, mut ctx),
+        }
+    }
+    c.enqueue(RimeOperation { delta: .Some(RimeDelta { settings: pipecat.context.without_field(delta, "tools"), tools: move tools }) }, mut ctx)
+}
+
+/// A context: open the conversation with the first. Ports `_handle_context`.
+priv fn RimeCore.on_context<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, context: pipecat.LLMContext, mut ctx: pipecat.Ctx) {
+    if c.opening is .Idle && !c.failed { c.dial(mut ctx) }
+    let tools = RimeTools { standard: context.tools.clone(), has_custom: !context.custom_tools.is_empty() }
+    let op = RimeOperation {}
+    if !tools.same_as(c.context_tools) { op.tools = .Some(tools.clone()) }
+    c.context_tools = move tools
+    if !context.tool_choice.is_null() { op.tool_choice = .Some(context.tool_choice.clone()) }
+    c.enqueue(move op, mut ctx)
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for RimeRealtimeLLMService<H> {
+    fn name(s: RimeRealtimeLLMService<H>) -> str { s.core.base.name.clone() }
+
+    /// Nothing connects before there is a context.
+    fn setup(mut s: RimeRealtimeLLMService<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.core.base.out.configure(setup.start_frame())
+        s.core.metrics_on = setup.enable_metrics
+        s.core.first_only = setup.report_only_initial_ttfb
+    }
+
+    fn process(mut s: RimeRealtimeLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        if frame.kind is .End(_) {
+            ctx.hold_frames()
+            s.core.draining = .Some(Draining { frame: move frame, dir, until: ctx.now() + pipecat.stt.nanos(s.core.options.shutdown_timeout_secs) })
+            return s.settle(from, mut ctx)
+        }
+        if frame.kind is .Cancel(_) {
+            if s.core.draining.take().is_some() { ctx.release_frames() }
+            return s.leave(move frame, dir, mut ctx)
+        }
+        if s.core.base.begin(frame, mut ctx) == .Consumed { return s.settle(from, mut ctx) }
+        s.hear_calls(from, mut ctx)
+        let after = pipecat.openai_realtime.pushed_count(ctx)
+        let edits = false
+        match frame.kind {
+            .Start(f) => {
+                s.core.metrics_on = f.enable_metrics
+                s.core.first_only = f.report_only_initial_ttfb
+            },
+            .LLMConfigureOutput(f) => s.core.skip_tts = f.skip_tts,
+            .LLMUpdateSettings(f) => if s.core.base.delta_of(f) is .Some(delta) {
+                s.core.change_settings(delta, mut ctx)
+                return s.settle(after, mut ctx)
+            },
+            .LLMContext(f) => {
+                s.core.on_context(f.context, mut ctx)
+                let _ = s.sync.on_frame(move frame, dir, mut s.core, mut ctx)
+                return s.settle(after, mut ctx)
+            },
+            .LLMMessagesUpdate(f) => edits = f.realtime_patch.is_null(),
+            .LLMMessagesTransform(f) => edits = f.realtime_patch.is_null(),
+            .LLMSetTools(f) => s.sync.set_tools(f),
+            .InputImageRaw(_) | .UserImageRaw(_) => {
+                s.core.base.fail("Prism does not support images or video", .Unknown, false, mut ctx)
+                return s.settle(after, mut ctx)
+            },
+            _ => {},
+        }
+        let whole = s.sync.on_frame(move frame, dir, mut s.core, mut ctx)
+        if edits && s.sync.has_context() {
+            // A reply can answer the edit, once all of it is made.
+            s.core.enqueue(RimeOperation { answerable: true }, mut ctx)
+            s.core.owed_audible = !s.core.skip_tts
+        }
+        match whole.kind {
+            .LLMSetToolChoice(f) => s.core.enqueue(RimeOperation { tool_choice: .Some(f.tool_choice.clone()) }, mut ctx),
+            .LLMSetTools(f) => {
+                let tools = RimeTools { standard: f.tools.clone(), has_custom: !f.custom_tools.is_empty() }
+                s.core.context_tools = tools.clone()
+                s.core.enqueue(RimeOperation { delta: .Some(RimeDelta { tools: .Some(move tools) }) }, mut ctx)
+            },
+            .InputAudioRaw(f) => s.core.hear(f, mut ctx),
+            .UserAudioRaw(f) => s.core.hear(pipecat.InputAudioRawFrame { audio: f.audio.clone(), sample_rate: f.sample_rate, num_channels: f.num_channels }, mut ctx),
+            .BotStoppedSpeaking(_) => s.core.played(ctx),
+            .Interruption(_) => {
+                let _ = s.core.speech_clock.stop_ttfb(seconds_now(ctx))
+                s.core.interruptions += 1
+                let playing: Option<(str, str)> = if s.core.playing.is_empty() { .None } else { .Some(s.core.playing[0].clone()) }
+                s.core.playing = []
+                if s.core.session.is_open() { s.core.spawn(.Interrupt { interruption: Interrupting { left: [r.id.clone() for r in s.core.session.responses], playing: move playing } }, mut ctx) }
+            },
+            _ => {},
+        }
+        let _ = s.core.base.finish(move whole, dir, s.core.metadata(), mut ctx)
+        s.settle(after, mut ctx)
+    }
+
+    fn on_io(mut s: RimeRealtimeLLMService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if !s.core.session.owns(event.op()) { return }
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        let dialing = s.core.session.phase is .Dialing { .. }
+        match move event {
+            .WsOpen { .. } => s.core.session.connected(mut ctx),
+            .WsRefused { status, headers, body, .. } => s.core.refused(status, headers, body, mut ctx),
+            .WsText { text, .. } => s.core.session.receive(text, mut ctx),
+            .WsBinary { .. } => s.core.session.end(broken("Expected a JSON text event"), mut ctx),
+            .WsClosed { code, .. } => s.core.session.lost(broken(
+                if dialing { "Realtime handshake failed" } else if code == 1000 || code == 1001 { "Realtime connection closed; reconnect is not automatic" } else { LOST },
+            ), mut ctx),
+            .Failed { why, .. } => s.core.session.lost(broken(
+                if !dialing { LOST } else if why == .TimedOut { "Realtime connection timed out" } else { "Realtime endpoint is unavailable" },
+            ), mut ctx),
+            _ => {},
+        }
+        s.settle(from, mut ctx)
+    }
+
+    fn on_timer(mut s: RimeRealtimeLLMService<H>, mut ctx: pipecat.Ctx) {
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        s.core.session.expire(mut ctx)
+        s.core.base.tick(mut ctx)
+        s.settle(from, mut ctx)
+    }
+
+    fn deadline(s: RimeRealtimeLLMService<H>) -> Option<u64> {
+        let out = pipecat.earlier(s.core.base.calls.deadline(), s.core.session.deadline())
+        match s.core.opening {
+            .Connecting { attempt_ends } => out = pipecat.earlier(out, .Some(attempt_ends)),
+            .Retrying { at } => out = pipecat.earlier(out, .Some(at)),
+            _ => {},
+        }
+        for job in s.core.jobs {
+            if job is .Reply { reply } {
+                match reply.stage {
+                    .Joining { until } | .Admitting { until } => out = pipecat.earlier(out, .Some(until)),
+                    _ => {},
+                }
+            }
+        }
+        if s.core.draining is .Some(d) { out = pipecat.earlier(out, .Some(if d.poll_at is .Some(at) { std.num.min(at, d.until) } else { d.until })) }
+        out
+    }
+}
+
+/// The transport finished a message. The stops come in the order of the messages but don't name them, and one that
+/// comes while the first still goes on is a pause in it.
+priv fn RimeCore.played<H: pipecat.llm.ToolHandler>(mut c: RimeCore<H>, ctx: pipecat.Ctx) {
+    if c.playing.is_empty() || !c.is_closed(c.playing[0]) { return }
+    c.playing.drop_front(1)
+    if c.playing.is_empty() { return }
+    let (response, context) = c.playing[0].clone()
+    let .Some(i) = c.session.find(response) else { return }
+    for o in mut c.session.responses[i].outputs { if o.context_id == context { o.started_at = .Some(ctx.now()) } }
+}
+
+/// Whether all of a message came. One that isn't known any more is over.
+priv fn RimeCore.is_closed<H: pipecat.llm.ToolHandler>(c: RimeCore<H>, which: (str, str)) -> bool {
+    let .Some(i) = c.session.find(which.0) else { return true }
+    !c.session.responses[i].outputs.any({ o => o.context_id == which.1 && !o.closed })
+}
