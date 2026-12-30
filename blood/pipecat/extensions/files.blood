@@ -1,0 +1,200 @@
+/// Files that a context refers to by URL. Ports `utils/file_storage.py` and `utils/file_resolver.py`.
+namespace pipecat.extensions
+
+/// Uploads kept on local disk, addressed as `pipecat:<32 hex digits>`. Ports `LocalFileStorage`.
+///
+/// The name on disk is random, so an address cannot reach outside `folder` and does not give the filename away.
+pub struct LocalFileStorage {
+    /// Made on the first save.
+    pub folder: str,
+    /// The oldest files above this number are deleted after a save. 0 keeps all.
+    pub max_files: u64 = 10,
+}
+
+/// No upload has this URL.
+@derive(Eq, Show) pub struct FileNotStored { pub url: str }
+
+priv fn is_upload_name(name: str) -> bool {
+    if name.len() != 32 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn LocalFileStorage.path_of(s: LocalFileStorage, url: str) -> Option<str> {
+    let name = if url.starts_with("pipecat:") { url[8..url.len()] } else { url }
+    if is_upload_name(name) { .Some("${s.folder}/$name") } else { .None }
+}
+
+/// Store a file and return its URL.
+pub fn LocalFileStorage.save(s: LocalFileStorage, contents: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.make_dir_all(s.folder)?
+    let name = std.enc.hex_str(std.sys.Random.bytes(16)?.view_of())
+    std.sys.Fs.write("${s.folder}/$name", contents)?
+    s.trim()
+    "pipecat:$name"
+}
+
+/// Delete the oldest uploads above the limit. Other files in the folder stay, and one that cannot be deleted does too.
+priv fn LocalFileStorage.trim(s: LocalFileStorage) needs { std.sys.Fs } {
+    if s.max_files == 0 { return }
+    let entries = std.sys.Fs.list(s.folder) catch { std.sys.IoError { .. } => return }
+    let uploads: Vec<(i64, str)> = []
+    for e in entries {
+        if e.kind != .File || !is_upload_name(e.name) { continue }
+        let stat = std.sys.Fs.stat("${s.folder}/${e.name}") catch { std.sys.IoError { .. } => return }
+        uploads.push((stat.modified.ns, e.name.clone()))
+    }
+    if uploads.len() <= s.max_files { return }
+    uploads.sort_by_key { u => u.0 }
+    uploads.truncate(uploads.len() - s.max_files)
+    for u in uploads { std.sys.Fs.remove("${s.folder}/${u.1}") catch { std.sys.IoError { .. } => {} } }
+}
+
+pub fn LocalFileStorage.load(s: LocalFileStorage, url: str) -> Vec<u8> needs { std.sys.Fs } fails { FileNotStored } {
+    let .Some(path) = s.path_of(url) else { fail FileNotStored { url: url.clone() } }
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail FileNotStored { url: url.clone() } }
+}
+
+/// Delete an upload, if it is there. A resolver that has loaded one has no further use for it, and it is safe to
+/// delete: every URL of this storage is an upload that it owns. Ports `delete_after_load`.
+pub fn LocalFileStorage.delete(s: LocalFileStorage, url: str) needs { std.sys.Fs } {
+    if s.path_of(url) is .Some(path) { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
+}
+
+/// What to do for a `FileResolver` that wants a file's bytes.
+pub enum FileStep {
+    /// Its cache has them.
+    Ready,
+    /// Resolve the host name, and report its addresses with `resolved`.
+    LookUp { host: str },
+    /// Perform the request as `op`, and report its events with `on_event`. Do not follow redirects.
+    Download { request: pipecat.HttpRequest },
+    /// Ask the storage that made the URL, and report the bytes with `loaded` or their absence with `missing`.
+    Load { url: str },
+}
+
+@derive(Eq, Show) pub struct FileResolverError { pub message: str }
+
+priv struct Download { op: u64, url: str, data: Vec<u8> = [], give_up_at: u64 }
+
+/// Obtains the bytes behind the file URLs of a context that a provider cannot fetch itself. Ports `FileResolver`.
+///
+/// Files end up in `cache`, which an LLM adapter reads. Each URL is fetched once: give services that may use the same
+/// files the same cache, and use one resolver for each session. A URL that leads to this server's own network is
+/// refused unless `allowed_networks` holds its address, and so is a redirect.
+pub struct FileResolver {
+    pub cache: pipecat.context.FileCache,
+    pub allowed_networks: Vec<IpNetwork> = [],
+    /// Whether the caller has a storage to ask for URLs that are neither data nor HTTP.
+    pub has_storage: bool = false,
+    pub max_fetch_bytes: u64 = 52_428_800,
+    pub fetch_timeout_secs: f64 = 30.0,
+    priv downloads: Vec<Download> = [],
+}
+
+pub fn FileResolver.new() -> FileResolver { FileResolver { cache: pipecat.context.FileCache.new() } }
+
+priv fn is_http(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
+
+priv fn refuse(message: str) -> FileResolverError { FileResolverError { message: message.clone() } }
+
+/// What the resolver needs next to have the bytes of `url`.
+pub fn FileResolver.next(r: FileResolver, url: str) -> FileStep fails { FileResolverError } {
+    if url.starts_with("data:") {
+        if r.cache.bytes_of(url).is_none() { fail refuse("Malformed data URL") }
+        return .Ready
+    }
+    if r.cache.has(url) { return .Ready }
+    let quoted = pipecat.context.python_repr(url)
+    if !is_http(url) {
+        if r.has_storage { return .Load { url: url.clone() } }
+        fail refuse("No way to resolve file URL $quoted: configure a FileResolver with a file_storage (or a custom fetch) that understands it.")
+    }
+    let .Some(reachability) = r.cache.reachability_of(url) else {
+        if url_host(url) is .Some(host) { return .LookUp { host } }
+        fail refuse("Refusing to fetch unreachable URL: $quoted")
+    }
+    if reachability == .Blocked { fail refuse("Refusing to fetch unreachable URL: $quoted") }
+    .Download { request: pipecat.HttpRequest { method: "GET", url: url.clone() } }
+}
+
+/// The addresses of the host of `url`, none if it has none. The verdict is kept.
+pub fn FileResolver.resolved(mut r: FileResolver, url: str, addresses: Vec<str>) -> pipecat.context.UrlReachability {
+    let verdict = classify_addresses(addresses, r.allowed_networks)
+    r.cache.set_reachability(url, verdict)
+    verdict
+}
+
+/// The request of a `Download` step went out as `op`.
+pub fn FileResolver.started(mut r: FileResolver, op: u64, url: str, now: u64) {
+    r.downloads.push(Download { op, url: url.clone(), give_up_at: now + (r.fetch_timeout_secs * 1e9).to_u64() })
+}
+
+/// Storage's answer to a `Load` step.
+pub fn FileResolver.loaded(mut r: FileResolver, url: str, move data: Vec<u8>) { r.cache.set_bytes(url, move data) }
+
+/// Storage has no file for `url`.
+pub fn FileResolver.missing(url: str) -> FileResolverError { refuse("File not found in storage: ${pipecat.context.python_repr(url)}") }
+
+/// Follow a download. Returns the URL of one that is over: its bytes are in the cache. After a failure, close its `op`.
+pub fn FileResolver.on_event(mut r: FileResolver, event: pipecat.IoEvent) -> Option<str> fails { FileResolverError } {
+    let op: u64 = match event {
+        .HttpHead { op, .. } => op,
+        .HttpChunk { op, .. } => op,
+        .HttpDone { op } => op,
+        .Failed { op, .. } => op,
+        _ => 0,
+    }
+    let .Some(at) = r.downloads.find_index({ d => d.op == op }) else { return .None }
+    let d = r.downloads.remove(at) catch { NotFound { .. } => return .None }
+    let quoted = pipecat.context.python_repr(d.url)
+    match event {
+        .HttpHead { status, headers, .. } => {
+            if [301u64, 302, 303, 307, 308].any({ s => s == status }) { fail refuse("Refusing to follow redirect fetching file from URL: $quoted") }
+            if status >= 400 { fail refuse("Failed to fetch file from URL $quoted: status $status") }
+            for h in headers {
+                if std.text.ascii_lower_str(h.name) != "content-length" { continue }
+                let size: Option<u64> = try std.num.parse_u64(h.value)
+                if size is .Some(n) && n > r.max_fetch_bytes { fail r.too_large() }
+            }
+        },
+        .HttpChunk { data, .. } => {
+            if d.data.len() + data.len() > r.max_fetch_bytes { fail r.too_large() }
+            d.data.append_cloned(data)
+        },
+        .HttpDone { .. } => {
+            let Download { url, data, .. } = move d
+            r.cache.set_bytes(url, move data)
+            return .Some(move url)
+        },
+        .Failed { message, why, .. } => {
+            if why == .TimedOut { fail refuse("Timed out fetching file from URL: $quoted") }
+            fail refuse("Failed to fetch file from URL $quoted: $message")
+        },
+        _ => {},
+    }
+    r.downloads.push(move d)
+    .None
+}
+
+priv fn FileResolver.too_large(r: FileResolver) -> FileResolverError { refuse("File at URL exceeds ${r.max_fetch_bytes} byte limit") }
+
+/// When the next download runs out of time.
+pub fn FileResolver.deadline(r: FileResolver) -> Option<u64> {
+    let at: Option<u64> = .None
+    for d in r.downloads { if at is .None || at is .Some(t) && d.give_up_at < t { at = .Some(d.give_up_at) } }
+    at
+}
+
+/// Give up on downloads that ran out of time. Returns their numbers, to close, and what to report.
+pub fn FileResolver.expire(mut r: FileResolver, now: u64) -> Vec<(u64, FileResolverError)> {
+    let out: Vec<(u64, FileResolverError)> = []
+    for d in r.downloads {
+        if d.give_up_at <= now { out.push((d.op, refuse("Timed out fetching file from URL: ${pipecat.context.python_repr(d.url)}"))) }
+    }
+    r.downloads.retain { d => d.give_up_at > now }
+    out
+}

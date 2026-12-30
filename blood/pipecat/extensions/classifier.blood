@@ -1,0 +1,301 @@
+/// Questions about a text, answered by an LLM. Ports `classifiers/base_classifier.py` and `classifiers/llm/classifier.py`,
+/// for text.
+namespace pipecat.extensions
+
+/// One option of a choice, and when it applies unless its name says enough.
+@derive(Eq) pub struct ChoiceOption { pub name: str, pub description: Option<str> = .None }
+
+/// A question about the state of something.
+@derive(Eq) pub enum ClassifierQuestion {
+    /// Whether the state meets a condition. `yes` and `no` tell what counts as either.
+    YesNo { instructions: str, yes: Option<str> = .None, no: Option<str> = .None },
+    /// Which option fits the state.
+    Choice { instructions: str, options: Vec<ChoiceOption> },
+    /// Where the state falls on a scale of at least two levels, lowest first.
+    Score { instructions: str, levels: Vec<str> },
+}
+
+/// What a classifier answers, each kind to the question of the same kind. Probabilities and confidences are from 0 to 1.
+@derive(Eq, Show) pub enum ClassifierAnswer {
+    /// How likely the answer is yes.
+    YesNo { probability: f64 },
+    /// The best option, and how likely each is, in the question's order.
+    Choice { choice: str, probabilities: Vec<f64>, confidence: f64 },
+    /// The probability-weighted position on the scale, from 0, and how likely each level is.
+    Score { score: f64, levels: Vec<f64>, confidence: f64 },
+}
+
+/// The question was not answered, or not in time.
+@derive(Eq, Show) pub struct ClassifierError { pub message: str }
+
+/// A question with the name its answer goes by.
+@derive(Eq) pub struct NamedQuestion { pub name: str, pub question: ClassifierQuestion }
+
+/// Answers questions with one HTTP request each time. `Asking` sends it. Ports `BaseClassifier`.
+pub trait Classifier {
+    /// Names the classifier in metrics and errors.
+    fn name(c: Self) -> str
+    fn model(c: Self) -> str
+    /// Seconds an answer may take.
+    fn timeout_secs(c: Self) -> f64 { 10.0 }
+    fn request(c: Self, state: str, questions: Vec<NamedQuestion>) -> pipecat.HttpRequest fails { ClassifierError }
+    /// The answers in a response, in the order of the questions.
+    fn answers(c: Self, questions: Vec<NamedQuestion>, body: Vec<u8>) -> Vec<ClassifierAnswer> fails { ClassifierError }
+}
+
+/// A request to a classifier under way.
+pub struct Asking {
+    priv exchange: pipecat.llm.Exchange,
+    priv questions: Vec<NamedQuestion>,
+    priv started: u64,
+    priv give_up_at: u64,
+}
+
+/// What became of the questions: the answers with the metrics to report, or why there are none.
+pub enum Answered { Answers { answers: Vec<ClassifierAnswer>, metrics: pipecat.MetricsData }, Unanswered { message: str } }
+
+priv fn seconds_after(now: u64, secs: f64) -> u64 { now + (secs * 1e9).to_u64() }
+
+/// Ask a classifier some questions about a state.
+pub fn Asking.start<C: Classifier>(classifier: C, state: str, move questions: Vec<NamedQuestion>, mut ctx: pipecat.Ctx) -> Asking fails { ClassifierError } {
+    let request = classifier.request(state, questions)?
+    let now = ctx.now()
+    Asking {
+        exchange: pipecat.llm.start_exchange(move request, .None, true, mut ctx), questions: move questions, started: now,
+        give_up_at: seconds_after(now, classifier.timeout_secs()),
+    }
+}
+
+/// Whether an I/O event is an answer to these questions.
+pub fn Asking.awaits(a: Asking, event: pipecat.IoEvent) -> bool {
+    let op = request_of(event)
+    op != 0 && op == a.exchange.op
+}
+
+/// Follow the request. `.None` while there is no answer yet.
+pub fn Asking.on_io<C: Classifier>(mut a: Asking, classifier: C, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<Answered> {
+    let progress = a.exchange.on_event(move event, mut ctx)
+    a.judge(classifier, move progress, ctx.now())
+}
+
+pub fn Asking.on_timer<C: Classifier>(mut a: Asking, classifier: C, mut ctx: pipecat.Ctx) -> Option<Answered> {
+    if a.give_up_at <= ctx.now() {
+        a.exchange.close(mut ctx)
+        return .Some(.Unanswered("${classifier.name()} did not answer within ${classifier.timeout_secs()}s"))
+    }
+    let progress = a.exchange.on_timer(mut ctx)
+    a.judge(classifier, move progress, ctx.now())
+}
+
+priv fn Asking.judge<C: Classifier>(a: Asking, classifier: C, move progress: pipecat.llm.Progress, now: u64) -> Option<Answered> {
+    match move progress {
+        .Nothing | .Data { .. } => .None,
+        .Failed { failure } => .Some(.Unanswered("${classifier.name()} failed to answer: ${failure.message}")),
+        .Finished => {
+            let answers = classifier.answers(a.questions, a.exchange.body) catch { e => return .Some(.Unanswered(e.message.clone())) }
+            let secs = (now - a.started).to_f64() / 1e9
+            .Some(.Answers {
+                answers: move answers,
+                metrics: pipecat.MetricsData { processor: classifier.name(), model: .Some(classifier.model()), value: .Processing { secs } },
+            })
+        },
+    }
+}
+
+pub fn Asking.deadline(a: Asking) -> u64 {
+    if a.exchange.deadline() is .Some(at) { std.num.min(at, a.give_up_at) } else { a.give_up_at }
+}
+
+/// Stop waiting for the answers.
+pub fn Asking.close(mut a: Asking, mut ctx: pipecat.Ctx) { a.exchange.close(mut ctx) }
+
+/// Has an LLM answer with a JSON object.
+pub const CLASSIFIER_INSTRUCTIONS: str = "You are a classifier. Each message describes some input and asks one or more questions about it. Every question has a name and says the shape its answer must have. Reply with a single JSON object, and nothing else: one key per question name, each holding that question's answer in the shape asked for. Probabilities and confidences are numbers from 0 to 1. For example, a yes or no question named \"voicemail\" is answered {\"voicemail\": {\"probability\": 0.97}}. A choice question named \"department\" with the options billing, support and sales is answered {\"department\": {\"choice\": \"billing\", \"probabilities\": {\"billing\": 0.92, \"support\": 0.06, \"sales\": 0.02}}}. A score question named \"mood\" on a scale of three levels is answered with a probability per level, by position, {\"mood\": {\"probabilities\": {\"0\": 0.1, \"1\": 0.7, \"2\": 0.2}}}. Several questions about one input get one object with an answer for each of them."
+
+/// Asks an LLM service, which need not be in a pipeline. The probabilities are what the LLM wrote, so they are not
+/// calibrated. The provider enforces the shape of the reply where it can. Ports `LLMClassifier`.
+pub struct LLMClassifier<D, H> {
+    pub llm: pipecat.llm.LLMService<D, H>,
+    pub instructions: str = CLASSIFIER_INSTRUCTIONS,
+    pub max_tokens: Option<u64> = .None,
+    pub timeout: f64 = 10.0,
+}
+
+pub fn LLMClassifier.new<D: pipecat.llm.Dialect + std.Storable, H: pipecat.llm.ToolHandler + std.Storable>(move llm: pipecat.llm.LLMService<D, H>) -> LLMClassifier<D, H> {
+    LLMClassifier<D, H> { llm: move llm }
+}
+
+/// The message the LLM answers. Ports `_render`.
+fn render_questions(state: str, questions: Vec<NamedQuestion>) -> str {
+    let parts: Vec<str> = ["Input:\n$state"]
+    for q in questions {
+        let lines: Vec<str> = []
+        match q.question {
+            .YesNo { instructions, yes, no } => {
+                lines.push("Question \"${q.name}\": $instructions")
+                if yes is .Some(text) { lines.push("Yes means: $text") }
+                if no is .Some(text) { lines.push("No means: $text") }
+                lines.push("Answer shape: {\"probability\": <probability that the answer is yes>}")
+            },
+            .Choice { instructions, options } => {
+                lines.push("Question \"${q.name}\": $instructions")
+                lines.push("Options:")
+                for o in options { lines.push(if o.description is .Some(text) { "- ${o.name}: $text" } else { "- ${o.name}" }) }
+                lines.push("Answer shape: {\"choice\": <the option that fits best>, \"probabilities\": {<a probability per option, summing to 1>}}")
+            },
+            .Score { instructions, levels } => {
+                lines.push("Question \"${q.name}\": $instructions")
+                lines.push("Scale, lowest first:")
+                let positions: Vec<str> = []
+                for i in 0..levels.len() {
+                    lines.push("$i: ${levels[i]}")
+                    positions.push("\"$i\": <probability>")
+                }
+                lines.push("Answer shape: {\"probabilities\": {${std.text.join(positions, ", ")}}}, one per level by position, summing to 1")
+            },
+        }
+        parts.push(std.text.join(lines, "\n"))
+    }
+    let names = ["\"${q.name}\": <answer to \"${q.name}\">" for q in questions]
+    parts.push("Reply with one JSON object of this shape: {${std.text.join(names, ", ")}}")
+    std.text.join(parts, "\n\n")
+}
+
+/// A schema for an object with exactly these properties, all required.
+priv fn closed_object(move properties: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let names = [pipecat.context.str_value(p.0) for p in properties]
+    pipecat.context.object_value([
+        ("type", .Str("object")), ("properties", pipecat.context.object_value(move properties)),
+        ("required", pipecat.context.list_value(names)), ("additionalProperties", .Bool(false)),
+    ])
+}
+
+priv fn number_schema() -> std.json.Value { pipecat.context.object_value([("type", .Str("number"))]) }
+
+/// The JSON schema of the reply. Ports `_schema`.
+fn answers_schema(questions: Vec<NamedQuestion>) -> std.json.Value {
+    let answers: Vec<(str, std.json.Value)> = []
+    for q in questions {
+        let schema = match q.question {
+            .YesNo { .. } => closed_object([("probability", number_schema())]),
+            .Choice { options, .. } => {
+                let names = [pipecat.context.str_value(o.name) for o in options]
+                closed_object([
+                    ("choice", pipecat.context.object_value([("type", .Str("string")), ("enum", pipecat.context.list_value(names))])),
+                    ("probabilities", closed_object([(o.name.clone(), number_schema()) for o in options])),
+                ])
+            },
+            .Score { levels, .. } => closed_object([("probabilities", closed_object([("$i", number_schema()) for i in 0..levels.len()]))]),
+        }
+        answers.push((q.name.clone(), move schema))
+    }
+    closed_object(move answers)
+}
+
+/// The JSON object in the reply, without fences and prose around it. Ports `_parse`.
+priv fn parse_reply(reply: str) -> std.json.Value fails { ClassifierError } {
+    let text = pipecat.text.strip(reply).to_owned()
+    let open: Option<u64> = try text.find("```")
+    if open is .Some(at) {
+        let rest = text[at + 3..text.len()].clone()
+        let close: Option<u64> = try rest.find("```")
+        if close is .Some(end) {
+            let inside = rest[0..end].clone()
+            if inside.starts_with("json") { inside = inside[4..inside.len()].clone() }
+            text = move inside
+        }
+    }
+    let start: Option<u64> = try text.find("{")
+    let end: Option<u64> = try text.rfind("}")
+    let (.Some(from), .Some(to)) = (start, end) else { fail ClassifierError { message: "the LLM did not answer with a JSON object: ${pipecat.context.python_repr(reply)}" } }
+    let whole = if to >= from { text[from..to + 1].clone() } else { "" }
+    std.json.Value.parse(whole) catch { std.json.Bad { .. } => fail ClassifierError { message: "the LLM's answer is not valid JSON" } }
+}
+
+/// A number the LLM wrote, even as text. Ports Python's `float`.
+priv fn loose_number(v: std.json.Value) -> Option<f64> {
+    if v.as_bool() is .Some(b) { return .Some(if b { 1.0 } else { 0.0 }) }
+    if v.as_str_view() is .Some(s) {
+        let n: Option<f64> = try std.num.parse_f64(pipecat.text.strip(s))
+        return n
+    }
+    v.as_f64()
+}
+
+priv fn clamp(n: f64) -> f64 { if n > 0.0 { std.num.min(1.0, n) } else { 0.0 } }
+
+/// The probability under `key`, 0 if there is none that can be read.
+priv fn share(given: std.json.Value, key: str) -> f64 {
+    let .Some(v) = given.get_view(key) else { return 0.0 }
+    clamp(loose_number(v) ?? 0.0)
+}
+
+/// Ports `_result`.
+priv fn read_answer(question: ClassifierQuestion, answer: std.json.Value) -> ClassifierAnswer fails { ClassifierError } {
+    match question {
+        .YesNo { .. } => {
+            let n: Option<f64> = if answer.get_view("probability") is .Some(v) { loose_number(v) } else { .None }
+            let .Some(p) = n else { fail ClassifierError { message: "the LLM's answer has no usable 'probability'" } }
+            .YesNo { probability: clamp(p) }
+        },
+        .Choice { options, .. } => {
+            let choice = if answer.get_view("choice") is .Some(v) { pipecat.context.python_str(v) } else { "" }
+            let given = answer.get("probabilities") ?? .Null
+            let probabilities = [share(given, o.name) for o in options]
+            let at = options.find_index({ o => o.name == choice })
+            if at is .Some(i) {
+                let confidence = probabilities[i]
+                return .Choice { choice: move choice, probabilities: move probabilities, confidence }
+            }
+            fail ClassifierError { message: "the LLM chose ${pipecat.context.python_repr(choice)}, which is not an option" }
+        },
+        .Score { levels, .. } => {
+            let given = answer.get("probabilities") ?? .Null
+            let shares = [share(given, "$i") for i in 0..levels.len()]
+            let total = 0.0
+            for s in shares { total += s }
+            if total <= 0.0 { fail ClassifierError { message: "the LLM gave no probability for any level" } }
+            // A distribution that does not sum to 1 is scaled to.
+            let score = 0.0
+            let most = 0.0
+            for i in 0..shares.len() {
+                shares[i] = shares[i] / total
+                score += i.to_f64() * shares[i]
+                most = std.num.max(most, shares[i])
+            }
+            .Score { score, levels: move shares, confidence: most }
+        },
+    }
+}
+
+/// The answers in an LLM's reply. Ports the second half of `_ask`.
+fn read_answers(questions: Vec<NamedQuestion>, reply: str) -> Vec<ClassifierAnswer> fails { ClassifierError } {
+    let found = parse_reply(reply)?
+    let out: Vec<ClassifierAnswer> = []
+    for q in questions {
+        // A lone answer often comes back without its name around it.
+        let answer = found.get(q.name) ?? .Null
+        if questions.len() == 1 && found.get_view(q.name).is_none() { answer = found.clone() }
+        if !answer.is_object() { fail ClassifierError { message: "the LLM gave no answer for ${pipecat.context.python_repr(q.name)}" } }
+        out.push(read_answer(q.question, answer)?)
+    }
+    out
+}
+
+impl<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler> Classifier for LLMClassifier<D, H> {
+    fn name(c: LLMClassifier<D, H>) -> str { "LLMClassifier" }
+    fn model(c: LLMClassifier<D, H>) -> str { c.llm.settings().model() }
+    fn timeout_secs(c: LLMClassifier<D, H>) -> f64 { c.timeout }
+
+    fn request(c: LLMClassifier<D, H>, state: str, questions: Vec<NamedQuestion>) -> pipecat.HttpRequest fails { ClassifierError } {
+        let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", render_questions(state, questions))] }
+        let options = pipecat.llm.InferenceOptions {
+            max_tokens: c.max_tokens, system_instruction: .Some(c.instructions.clone()), response_schema: answers_schema(questions),
+        }
+        c.llm.inference_request(context, options) catch { e => fail ClassifierError { message: "${c.llm.name()} failed to answer: ${e.message()}" } }
+    }
+
+    fn answers(c: LLMClassifier<D, H>, questions: Vec<NamedQuestion>, body: Vec<u8>) -> Vec<ClassifierAnswer> fails { ClassifierError } {
+        read_answers(questions, c.llm.inference_text(body) ?? "")?
+    }
+}

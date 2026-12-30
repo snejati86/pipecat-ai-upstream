@@ -1,0 +1,230 @@
+/// Long-term memory from Mem0's cloud. Ports `services/mem0/memory.py`, and the client's requests from mem0ai 2.2.1.
+namespace pipecat.extensions
+
+/// Seconds a request to Mem0 may take.
+const MEM0_TIMEOUT: f64 = 300.0
+
+pub struct Mem0Options {
+    pub api_key: str = "",
+    pub host: str = "https://api.mem0.ai",
+    /// Whose memories these are. At least one of the three is needed.
+    pub user_id: Option<str> = .None,
+    pub agent_id: Option<str> = .None,
+    pub run_id: Option<str> = .None,
+    /// How many memories a message can bring back.
+    pub search_limit: u64 = 10,
+    /// How alike a memory must be, from 0 to 1.
+    pub search_threshold: f64 = 0.1,
+    /// Opens the message with the memories.
+    pub system_prompt: str = "Based on previous conversations, I recall: \n\n",
+    /// Give the memories as instructions (role "developer") rather than as the user's words.
+    pub add_as_system_message: bool = true,
+    /// Where the memories go among the messages.
+    pub position: i64 = 1,
+}
+
+/// `user_id`, `agent_id` and `run_id` are all missing.
+@derive(Eq, Show) pub struct NoMemoryOwner { pub message: str }
+
+priv struct Mem0Failure { message: str }
+
+/// A context whose memories are being looked up, and what to store of it.
+priv struct Recall { fetch: Fetch, frame: pipecat.Frame, messages: Vec<std.json.Value> }
+
+/// Adds what Mem0 remembers about the user's latest message to each context that passes, and has Mem0 store the conversation.
+/// A context waits for the memories. When Mem0 fails it goes on without them, and `take_warnings` tells why.
+pub struct Mem0Memory {
+    priv options: Mem0Options,
+    priv last_query: Option<str> = .None,
+    priv recall: Option<Recall> = .None,
+    priv storing: Vec<Fetch> = [],
+    priv listing: Option<Fetch> = .None,
+    priv listed: Option<Vec<std.json.Value>> = .None,
+    priv warnings: Vec<str> = [],
+}
+
+pub fn Mem0Memory.new(move options: Mem0Options) -> Mem0Memory fails { NoMemoryOwner } {
+    let named = (options.user_id ?? "") != "" || (options.agent_id ?? "") != "" || (options.run_id ?? "") != ""
+    if !named { fail NoMemoryOwner { message: "At least one of user_id, agent_id, or run_id must be provided" } }
+    Mem0Memory { options: move options }
+}
+
+/// Failures of Mem0, for the log.
+pub fn Mem0Memory.take_warnings(mut m: Mem0Memory) -> Vec<str> { std.mem.take(mut m.warnings) }
+
+/// Ask for every memory of the user, agent and run, for a greeting say. `take_memories` has them later. Ports `get_memories`.
+pub fn Mem0Memory.request_memories(mut m: Mem0Memory, mut ctx: pipecat.Ctx) {
+    if m.listing is .Some(f) { f.close(mut ctx) }
+    m.listed = .None
+    m.listing = .Some(m.send("/v3/memories/", pipecat.context.object_value([("filters", m.filters())]), mut ctx))
+}
+
+/// The memories asked for, once they are there. Empty when Mem0 failed.
+pub fn Mem0Memory.take_memories(mut m: Mem0Memory) -> Option<Vec<std.json.Value>> { m.listed.take() }
+
+priv fn Mem0Memory.owners(m: Mem0Memory) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if m.options.user_id is .Some(id) { out.push(("user_id", pipecat.context.str_value(id))) }
+    if m.options.agent_id is .Some(id) { out.push(("agent_id", pipecat.context.str_value(id))) }
+    if m.options.run_id is .Some(id) { out.push(("run_id", pipecat.context.str_value(id))) }
+    out
+}
+
+priv fn Mem0Memory.filters(m: Mem0Memory) -> std.json.Value {
+    let clauses: Vec<std.json.Value> = []
+    for owner in move m.owners() { clauses.push(pipecat.context.object_value([move owner])) }
+    pipecat.context.object_value([("OR", pipecat.context.list_value(clauses))])
+}
+
+priv fn Mem0Memory.send(m: Mem0Memory, path: str, body: std.json.Value, mut ctx: pipecat.Ctx) -> Fetch {
+    start_fetch(json_request("${m.options.host}$path", "Token ${m.options.api_key}", body), MEM0_TIMEOUT, mut ctx)
+}
+
+/// The text of the user's latest message that is only text.
+priv fn latest_user_text(messages: Vec<std.json.Value>) -> Option<str> {
+    for back in 0..messages.len() {
+        let m = messages[messages.len() - 1 - back]
+        if pipecat.context.is_specific(m) || !pipecat.context.field_is(m, "role", "user") { continue }
+        if pipecat.context.str_field(m, "content") is .Some(text) { return .Some(text.to_owned()) }
+    }
+    .None
+}
+
+priv fn Mem0Memory.remember(mut m: Mem0Memory, move frame: pipecat.Frame, mut ctx: pipecat.Ctx) {
+    let given: Vec<std.json.Value> = if frame.kind is .LLMContext(f) { f.context.messages.clone() } else { [] }
+    let query = latest_user_text(given) ?? ""
+    if query.is_empty() {
+        ctx.push(move frame, .Downstream)
+        return
+    }
+    let messages: Vec<std.json.Value> = []
+    for x in given {
+        if !pipecat.context.is_specific(x) && (pipecat.context.field_is(x, "role", "user") || pipecat.context.field_is(x, "role", "assistant")) { messages.push(x.clone()) }
+    }
+    let known = (m.last_query ?? "") == query
+    m.last_query = .Some(query.clone())
+    let trimmed = pipecat.text.strip(query).to_owned()
+    if !known && trimmed.is_empty() { m.warnings.push("Error retrieving memories from Mem0: Invalid query: cannot be empty or whitespace-only.") }
+    if known || trimmed.is_empty() {
+        m.store(messages, mut ctx)
+        ctx.push(move frame, .Downstream)
+        return
+    }
+    let body = pipecat.context.object_value([
+        ("query", pipecat.context.str_value(trimmed)), ("filters", m.filters()), ("top_k", std.json.Value.from_u64(m.options.search_limit)),
+        ("threshold", std.json.Value.from_f64(m.options.search_threshold)),
+    ])
+    ctx.hold_frames()
+    m.recall = .Some(Recall { fetch: m.send("/v3/memories/search/", body, mut ctx), frame: move frame, messages: move messages })
+}
+
+priv fn Mem0Memory.store(mut m: Mem0Memory, messages: Vec<std.json.Value>, mut ctx: pipecat.Ctx) {
+    let fields = [("messages", pipecat.context.list_value(messages)), ("metadata", pipecat.context.object_value([("platform", pipecat.context.str_value("pipecat"))]))].to_vec()
+    for owner in move m.owners() { if owner.1.as_str_view() != .Some("") { fields.push(move owner) } }
+    m.storing.push(m.send("/v3/memories/add/", pipecat.context.object_value(move fields), mut ctx))
+}
+
+/// The memories in an answer: under `results`, or bare.
+priv fn memories_in(answer: Fetched) -> Vec<std.json.Value> fails { Mem0Failure } {
+    match answer {
+        .Lost { message } => fail Mem0Failure { message: message.clone() },
+        .Response { status, body } => {
+            let text = std.text.from_utf8_lossy(body)
+            if status < 200 || status > 299 { fail Mem0Failure { message: text } }
+            let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Mem0Failure { message: "the answer is not JSON" } }
+            let list = if v.is_object() { v.get("results") ?? .Null } else { move v }
+            let out: Vec<std.json.Value> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+            out
+        },
+    }
+}
+
+/// The memories are there, or will not be.
+priv fn Mem0Memory.recalled(mut m: Mem0Memory, answer: Fetched, mut ctx: pipecat.Ctx) {
+    let .Some(r) = m.recall.take() else { return }
+    let memories: Vec<std.json.Value> = memories_in(answer) catch { e => {
+        m.warnings.push("Error retrieving memories from Mem0: ${e.message}")
+        []
+    } }
+    let frame = move r.frame
+    if !memories.is_empty() && frame.kind is .LLMContext(given) {
+        let f = given.clone()
+        let text = m.options.system_prompt.clone()
+        for i in 0..memories.len() {
+            let memory = if memories[i].get_view("memory") is .Some(x) { pipecat.context.python_str(x) } else { "" }
+            text.push("${i + 1}. $memory\n\n")
+        }
+        let at = std.num.min(std.num.max(m.options.position, 0).to_u64(), f.context.messages.len())
+        f.context.messages.insert(at, pipecat.context.text_message(if m.options.add_as_system_message { "developer" } else { "user" }, text)) catch { NotFound => {} }
+        frame.kind = .LLMContext(move f)
+    }
+    m.store(r.messages, mut ctx)
+    ctx.push(move frame, .Downstream)
+    ctx.release_frames()
+}
+
+priv fn Mem0Memory.memories_listed(mut m: Mem0Memory, answer: Fetched) {
+    m.listing = .None
+    m.listed = .Some(memories_in(answer) catch { e => {
+        m.warnings.push("Error retrieving memories from Mem0: ${e.message}")
+        []
+    } })
+}
+
+priv fn Mem0Memory.stored(mut m: Mem0Memory, op: u64, answer: Fetched) {
+    m.storing.retain { f => f.op != op }
+    let _: Vec<std.json.Value> = memories_in(answer) catch { e => {
+        m.warnings.push("Error storing messages in Mem0: ${e.message}")
+        []
+    } }
+}
+
+impl pipecat.Processor for Mem0Memory {
+    fn name(m: Mem0Memory) -> str { "Mem0MemoryService" }
+    fn process(mut m: Mem0Memory, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let abandons = match frame.kind {
+            .Interruption(_) => !ctx.keeps_frame(),
+            .Cancel(_) => true,
+            _ => false,
+        }
+        // Upstream cancels the work on the context, which goes no further.
+        if abandons && m.recall.take() is .Some(r) { r.fetch.close(mut ctx) }
+        if frame.kind is .LLMContext(_) { m.remember(move frame, mut ctx) } else { ctx.push(move frame, dir) }
+    }
+    fn on_io(mut m: Mem0Memory, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let op = request_of(event)
+        if m.recall is .Some(r) && r.fetch.op == op {
+            let taken = m.recall.take()
+            if move taken is .Some(r) {
+                let done = r.fetch.on_io(move event)
+                m.recall = .Some(move r)
+                if done is .Some(answer) { m.recalled(answer, mut ctx) }
+            }
+        } else if m.listing is .Some(f) && f.op == op {
+            let done: Option<Fetched> = .None
+            if m.listing.take() is .Some(f) {
+                done = f.on_io(move event)
+                m.listing = .Some(move f)
+            }
+            if done is .Some(answer) { m.memories_listed(answer) }
+        } else if m.storing.find_index({ f => f.op == op }) is .Some(i) {
+            if m.storing[i].on_io(move event) is .Some(answer) { m.stored(op, answer) }
+        }
+    }
+    fn on_timer(mut m: Mem0Memory, mut ctx: pipecat.Ctx) {
+        let recall: Option<Fetched> = if m.recall is .Some(r) { r.fetch.on_timer(mut ctx) } else { .None }
+        if recall is .Some(answer) { m.recalled(answer, mut ctx) }
+        let listing: Option<Fetched> = if m.listing is .Some(f) { f.on_timer(mut ctx) } else { .None }
+        if listing is .Some(answer) { m.memories_listed(answer) }
+        let due: Vec<(u64, Fetched)> = []
+        for f in m.storing { if f.on_timer(mut ctx) is .Some(answer) { due.push((f.op, move answer)) } }
+        for d in due { m.stored(d.0, d.1) }
+    }
+    fn deadline(m: Mem0Memory) -> Option<u64> {
+        let at: Option<u64> = if m.recall is .Some(r) { .Some(r.fetch.give_up_at) } else { .None }
+        if m.listing is .Some(f) { at = sooner(at, .Some(f.give_up_at)) }
+        for f in m.storing { at = sooner(at, .Some(f.give_up_at)) }
+        at
+    }
+}

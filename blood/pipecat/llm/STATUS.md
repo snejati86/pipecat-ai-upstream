@@ -48,7 +48,7 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 
 | Upstream | Reason |
 |---|---|
-| `BaseLLMExtension` in general, turn completion, expressive conversation | Separate features built on the service; the async tool extension is built in |
+| Expressive conversation | A separate feature. `BaseLLMExtension` and turn completion are in `pipecat.extensions`, on the hooks in `hosting.blood`; the async tool extension is built in |
 | Handlers carried by `FunctionSchema` and direct functions, with their automatic registration, tool cleanup and `@tool_options` | The kernel's `ToolSchema` has no handler, and Blood cannot inspect a function |
 | Downloading `file_url` attachments and checking hosts | Needs I/O while building a request; the context area lists what to fetch. An image URL passes through, and data URLs work |
 | Removing a rejected attachment from the shared context | A context travels by value. The error's category (`Application`) tells the owner to do it |

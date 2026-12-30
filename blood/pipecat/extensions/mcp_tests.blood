@@ -1,0 +1,271 @@
+/// The MCP client against upstream's, with the same scripted server (`tools/oracle/extensions_mcp.py`), and its part as an
+/// extension of an LLM service.
+namespace pipecat.extensions
+
+/// A server that answers from a recorded script.
+priv struct ScriptedServer {
+    replies: std.json.Value,
+    counts: Vec<str> = [],
+    /// The method, path, headers and body of each request, as the recording has them.
+    seen: Vec<std.json.Value> = [],
+    /// The stream of an SSE server.
+    stream: Option<u64> = .None,
+}
+
+priv fn scripted_client(s: std.json.Value) -> MCPClient fails { NotFound } {
+    let sse = pipecat.context.field_is(s, "transport", "sse")
+    let options = s.get("options")?
+    let c = MCPClient.new(MCPServer {
+        url: "http://127.0.0.1/mcp", headers: [pipecat.Header { name: "X-Key", value: "k" }], transport: if sse { .Sse } else { .StreamableHttp },
+    })
+    if options.get_view("filter") is .Some(names) { c.tools_filter = [text_at(names, i) ?? "" for i in 0..names.len()] }
+    if options.get_view("fixed") is .Some(fixed) && fixed is .Object { keys, values } {
+        for i in 0..keys.len() { c.tools_arguments.push(MCPFixedArguments { tool: keys[i].clone(), arguments: values[i].clone() }) }
+    }
+    c
+}
+
+priv fn strings(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in items { out.push(.Str(x.clone())) }
+    pipecat.context.list_value(out)
+}
+
+/// What the model reads of a call that ended.
+priv fn read_of(e: MCPEvent) -> Option<std.json.Value> {
+    let none = NoOutputFilter {}
+    match e {
+        .Returned { tool, text, .. } => .Some(mcp_tool_output(mut none, tool, text)),
+        .CallFailed { message, .. } => .Some(.Str(message.clone())),
+        _ => .None,
+    }
+}
+
+priv fn failed(id: str, tool: str, message: str) -> MCPEvent { .CallFailed { id: id.clone(), tool: tool.clone(), message: message.clone() } }
+
+/// Deliver a response, in two chunks.
+priv fn respond(mut c: MCPClient, op: u64, status: u64, headers: Vec<pipecat.Header>, body: str, mut ctx: pipecat.Ctx) {
+    let _ = c.on_io(.HttpHead { op, status, headers: headers.clone() }, mut ctx)
+    let bytes = std.bytes.of_str(body)
+    let half = bytes.len() / 2
+    for part in [bytes[0..half].to_vec(), bytes[half..bytes.len()].to_vec()] { if !part.is_empty() { let _ = c.on_io(.HttpChunk { op, data: part.clone() }, mut ctx) } }
+    let _ = c.on_io(.HttpDone { op }, mut ctx)
+}
+
+priv fn ScriptedServer.serve(mut srv: ScriptedServer, mut c: MCPClient, op: u64, r: pipecat.HttpRequest, mut ctx: pipecat.Ctx) fails { NotFound } {
+    let body = std.json.Value.parse(std.text.from_utf8_lossy(r.body)) catch { std.json.Bad { .. } => .Null }
+    let headers: Vec<(str, std.json.Value)> = []
+    for name in ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id", "x-key"] {
+        for h in r.headers { if std.text.ascii_lower_str(h.name) == name { headers.push((name.clone(), .Str(h.value.clone()))) } }
+    }
+    let id = (body.get("id") ?? .Null).encode()
+    let shown = pipecat.context.without_field(body, "id")
+    if shown.get_view("params") is .Some(p) { shown = pipecat.context.with_field(shown, "params", pipecat.context.without_field(p, "clientInfo")) }
+    let path = r.url["http://127.0.0.1".len()..r.url.len()].clone()
+    srv.seen.push(pipecat.context.list_value([.Str(r.method.clone()), .Str(path), pipecat.context.object_value(move headers), if body.is_null() { .Null } else { shown }]))
+    let events: Vec<pipecat.Header> = [pipecat.Header { name: "Content-Type", value: "text/event-stream; charset=utf-8" }]
+    let key = if r.method == "POST" { (pipecat.context.str_field(body, "method") ?? "").to_owned() } else { r.method.clone() }
+    let Option.Some(entries) = srv.replies.get_view(key) else {
+        // The stream of an SSE server, which names the place for messages.
+        srv.stream = .Some(op)
+        let _ = c.on_io(.HttpHead { op, status: 200, headers: events }, mut ctx)
+        let _ = c.on_io(.HttpChunk { op, data: std.bytes.of_str("event: endpoint\ndata: /messages?sessionId=1\n\n") }, mut ctx)
+        return
+    }
+    let at = srv.counts.count({ k => k == key })
+    srv.counts.push(key)
+    let entry = entries.at(std.num.min(at, entries.len() - 1))?
+    let text = std.text.replace(text_at(entry, 2) ?? "", "$$ID", id)
+    if srv.stream is .Some(stream) {
+        if !text.is_empty() { let _ = c.on_io(.HttpChunk { op: stream, data: std.bytes.of_str("event: message\ndata: $text\n\n") }, mut ctx) }
+        respond(mut c, op, 202, [], "", mut ctx)
+        return
+    }
+    let given: Vec<pipecat.Header> = []
+    if entry.at(1)? is .Object { keys, values } { for i in 0..keys.len() { given.push(pipecat.Header { name: keys[i].clone(), value: values[i].as_str() ?? "" }) } }
+    respond(mut c, op, entry.at(0)?.as_u64() ?? 0, given, text, mut ctx)
+}
+
+/// Serve requests, and let time pass for a stream to be resumed, until nothing more happens.
+priv fn ScriptedServer.settle(mut srv: ScriptedServer, mut c: MCPClient, mut ctx: pipecat.Ctx) fails { NotFound } {
+    loop {
+        let requests = ctx.take_io()
+        for q in requests { if q.command is .Http { op, request } { srv.serve(mut c, op, request, mut ctx)? } }
+        if !requests.is_empty() { continue }
+        let .Some(at) = c.deadline() else { return }
+        if at > ctx.now() + 1_000_000_000 { return }
+        ctx.set_time(at, 0)
+        c.on_timer(mut ctx)
+    }
+}
+
+test "the MCP client talks to servers as upstream does" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        for s in recorded_cases("mcp.json", "scenarios")? {
+            let name = pipecat.context.str_field(s, "name") ?? ""
+            let c = scripted_client(s)?
+            let ctx = pipecat.Ctx.new()
+            let srv = ScriptedServer { replies: s.get("replies")? }
+            c.open(mut ctx)
+            srv.settle(mut c, mut ctx)?
+            assert c.take_events() == [.Listed] && c.is_connected()
+            let listed_tools: Vec<std.json.Value> = []
+            for t in c.tools() {
+                let description: std.json.Value = if t.description.is_empty() { .Null } else { .Str(t.description.clone()) }
+                listed_tools.push(pipecat.context.list_value([.Str(t.name.clone()), move description, t.properties.clone(), strings(t.required)]))
+            }
+            let tools = pipecat.context.list_value(listed_tools)
+            std.test.assert_eq_str("$name: tools", tools.encode(), s.get("tools")?.encode())
+            let calls = s.get("calls")?
+            let results: Vec<std.json.Value> = []
+            for i in 0..calls.len() {
+                c.call("$i", text_at(calls.at(i)?, 0) ?? "", calls.at(i)?.at(1)?, mut ctx)?
+                srv.settle(mut c, mut ctx)?
+                for e in c.take_events() { if read_of(e) is .Some(value) { results.push(move value) } }
+            }
+            std.test.assert_eq_str("$name: results", pipecat.context.list_value(results).encode(), s.get("results")?.encode())
+            c.close(mut ctx)
+            srv.settle(mut c, mut ctx)?
+            // The SDK lists the tools again after a reconnection, to check structured output against their schemas.
+            let want: Vec<std.json.Value> = []
+            let requests = s.get("requests")?
+            let listed = false
+            for i in 0..requests.len() {
+                let r = requests.at(i)?
+                if pipecat.context.field_is(r.at(3)?, "method", "tools/list") {
+                    if listed { continue }
+                    listed = true
+                }
+                // An SSE server's messages go out with the HTTP client's own `accept`.
+                if text_at(r, 1) is .Some(path) && path.starts_with("/messages") {
+                    r = pipecat.context.list_value([r.at(0)?, r.at(1)?, pipecat.context.without_field(r.at(2)?, "accept"), r.at(3)?])
+                }
+                want.push(move r)
+            }
+            for i in 0..std.num.max(want.len(), srv.seen.len()) {
+                let expected: std.json.Value = if i < want.len() { want[i].clone() } else { .Null }
+                let got: std.json.Value = if i < srv.seen.len() { srv.seen[i].clone() } else { .Null }
+                if !pipecat.context.values_equal(got, expected) { std.test.assert_eq_str("$name: request $i", got.encode(), expected.encode()) }
+            }
+            count += 1
+        }
+        assert count == 18
+    }
+}
+
+test "tool schemas are inlined as upstream does" {
+    provide { std.sys.Host } {
+        for x in recorded_cases("mcp.json", "schemas")? {
+            let fixed: Vec<str> = []
+            if x.at(1)? is .Object { keys, .. } { for i in 0..keys.len() { fixed.push(keys[i].clone()) } }
+            let t = tool_schema("t", "d", x.at(0)?, fixed)?
+            std.test.assert_eq_str("properties", t.properties.encode(), x.at(2)?.encode())
+            std.test.assert_eq_str("required", strings(t.required).encode(), x.at(3)?.encode())
+        }
+    }
+    // Each definition names the next one twice, so what they grow to doubles with each.
+    let defs: Vec<(str, std.json.Value)> = []
+    for i in 0..20 {
+        let next = pipecat.context.object_value([("$$ref", .Str("#/$$defs/D${i + 1}"))])
+        defs.push(("D$i", pipecat.context.object_value([("a", next.clone()), ("b", move next)])))
+    }
+    let input = pipecat.context.object_value([
+        ("properties", pipecat.context.object_value([("x", pipecat.context.object_value([("$$ref", .Str("#/$$defs/D0"))]))])),
+        ("$$defs", pipecat.context.object_value(move defs)),
+    ])
+    assert (try tool_schema("t", "d", input, [])) is .Err(_)
+}
+
+/// A client whose server is connected and offers `search`.
+priv fn connected(mut ctx: pipecat.Ctx) -> (MCPClient, ScriptedServer) needs { std.sys.Fs } fails { NotFound, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let s = std.json.Value.parse(std.sys.Fs.read_text("testdata/extensions/mcp.json")?)?.get("scenarios")?.at(0)?
+    let c = MCPClient.new(MCPServer { url: "http://127.0.0.1/mcp" })
+    let srv = ScriptedServer { replies: s.get("replies")? }
+    c.open(mut ctx)
+    srv.settle(mut c, mut ctx)?
+    let _ = c.take_events()
+    (move c, move srv)
+}
+
+test "a lost connection fails the calls under way, and the next call connects again" {
+    provide { std.sys.Host } {
+        let ctx = pipecat.Ctx.new()
+        let (c, srv) = connected(mut ctx)?
+        let args = pipecat.context.object_value([])
+        c.call("1", "search", args, mut ctx)?
+        c.call("2", "bare", args, mut ctx)?
+        let first: u64 = if ctx.take_io()[0].command is .Http { op, .. } { op } else { 0 }
+        let _ = c.on_io(.Failed { op: first, message: "reset", why: .Dropped }, mut ctx)
+        assert c.take_events() == [
+            failed("1", "search", "Error calling MCP tool search: Connection closed"), failed("2", "bare", "Error calling MCP tool bare: Connection closed"),
+        ]
+        assert !c.is_connected()
+        srv.settle(mut c, mut ctx)?
+        c.call("3", "search", args, mut ctx)?
+        srv.settle(mut c, mut ctx)?
+        assert c.take_events() == [.Returned { id: "3", tool: "search", text: "onetwo" }]
+        // Silence counts as a loss too.
+        c.call("4", "search", args, mut ctx)?
+        assert c.deadline() == .Some(ctx.now() + 300_000_000_000)
+        ctx.set_time(ctx.now() + 300_000_000_000, 0)
+        c.on_timer(mut ctx)
+        assert c.take_events() == [failed("4", "search", "Error calling MCP tool search: Connection closed")]
+    }
+}
+
+test "a connection that fails is reported, and tried again by the next call" {
+    let ctx = pipecat.Ctx.new()
+    let c = MCPClient.new(MCPServer { url: "http://127.0.0.1/mcp" })
+    let args = pipecat.context.object_value([])
+    // Before `open` a call is a mistake of the application's.
+    assert (try c.call("0", "search", args, mut ctx)) is .Err(_)
+    c.open(mut ctx)
+    let op: u64 = if ctx.take_io()[0].command is .Http { op, .. } { op } else { 0 }
+    let _ = c.on_io(.Failed { op, message: "refused", why: .NotOpened }, mut ctx)
+    assert c.take_events() == [.Unavailable("refused")] && ctx.take_io().is_empty()
+    c.call("1", "search", args, mut ctx)?
+    let next: u64 = if ctx.take_io()[0].command is .Http { op, .. } { op } else { 0 }
+    respond(mut c, next, 401, [], "", mut ctx)
+    assert c.take_events() == [failed("1", "search", "Error calling MCP tool search: Server returned an error response")]
+    c.close(mut ctx)
+    assert (try c.call("2", "search", args, mut ctx)) is .Err(_)
+}
+
+test "a cancelled call is given up, and the server told" {
+    provide { std.sys.Host } {
+        let ctx = pipecat.Ctx.new()
+        let (c, _) = connected(mut ctx)?
+        c.call("1", "search", pipecat.context.object_value([]), mut ctx)?
+        let op: u64 = if ctx.take_io()[0].command is .Http { op, .. } { op } else { 0 }
+        c.cancel("1", mut ctx)
+        let io = ctx.take_io()
+        assert io.len() == 2 && io[0].command is .Close { op: closed } && closed == op
+        assert io[1].command is .Http { request, .. } && std.text.from_utf8_lossy(request.body).contains("notifications/cancelled")
+        assert c.take_events().is_empty() && c.is_connected()
+    }
+}
+
+/// Puts `search` in lower case, and chokes on `bare`.
+priv struct Picky {}
+
+impl MCPOutputFilter for Picky {
+    fn filter(mut f: Picky, tool: str, text: str) -> MCPOutput {
+        if tool == "other" { return .AsIs }
+        if tool == "bare" { .Failed } else { .Value(pipecat.context.object_value([("quiet", .Str(pipecat.text.lower(text)))])) }
+    }
+}
+
+test "an output filter owns what the model reads" {
+    let f = Picky {}
+    assert mcp_tool_output(mut f, "search", "ONE") == pipecat.context.object_value([("quiet", .Str("one"))])
+    assert mcp_tool_output(mut f, "search", "") == pipecat.context.object_value([("quiet", .Str(""))])
+    assert mcp_tool_output(mut f, "bare", "ONE") == .Str("Sorry, could not call the MCP tool") && mcp_tool_output(mut f, "other", "ONE") == .Str("ONE")
+}
+
+test "references resolve against the server's URL" {
+    let base = "https://h:8/a/sse?x=1"
+    assert joined_url(base, "/m?s=1") == "https://h:8/m?s=1" && joined_url(base, "m") == "https://h:8/a/m" && joined_url(base, "?s=1") == "https://h:8/a/sse?s=1"
+    assert joined_url(base, "https://other/m") == "https://other/m" && joined_url(base, "//o/m") == "https://o/m" && joined_url("https://h", "m") == "https://h/m"
+    assert url_origin("https://h:8?x") == "https://h:8"
+}

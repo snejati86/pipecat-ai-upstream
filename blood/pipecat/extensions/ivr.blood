@@ -1,0 +1,155 @@
+/// Finding a way through phone menus. Ports `extensions/ivr/ivr_navigator.py`.
+namespace pipecat.extensions
+
+/// What the LLM says about the menu it navigates. Ports `IVRStatus`.
+@derive(Copy, Eq, Show) pub enum IVRStatus {
+    /// A menu, rather than a person, is on the line.
+    Detected,
+    Completed,
+    Stuck,
+    /// The transcript is not complete enough to decide.
+    Wait,
+}
+
+priv fn ivr_status(name: str) -> Option<IVRStatus> {
+    match name {
+        "detected" => .Some(.Detected),
+        "completed" => .Some(.Completed),
+        "stuck" => .Some(.Stuck),
+        "wait" => .Some(.Wait),
+        _ => .None,
+    }
+}
+
+/// What the application does when the call takes a turn. Ports the event handlers of `IVRNavigator`.
+pub trait IVRHandler {
+    /// A person answered. `history` is the conversation so far, without its first message. Push what continues it, such
+    /// as an `LLMMessagesUpdate` frame upstream with the conversation's own prompt.
+    fn conversation_detected(mut h: Self, history: Vec<std.json.Value>, mut ctx: pipecat.Ctx) {}
+    /// The navigation is `Detected`, `Completed` or `Stuck`.
+    fn status_changed(mut h: Self, status: IVRStatus, mut ctx: pipecat.Ctx) {}
+}
+
+/// Follows the tags in an LLM's replies: `<dtmf>1</dtmf>` presses a key, `<mode>` picks menu or conversation, and
+/// `<ivr>` reports how the navigation goes. Ports `IVRProcessor`. Put it after the LLM.
+pub struct IVRProcessor<H> {
+    pub handler: H,
+    pub classifier_prompt: str,
+    pub ivr_prompt: str,
+    /// VAD parameters while navigating. A menu pauses for longer than a person.
+    pub ivr_vad_params: pipecat.VADParams = pipecat.VADParams { stop_secs: 2.0 },
+    priv saved: Vec<std.json.Value> = [],
+    priv aggregator: pipecat.text.PatternPairAggregator,
+}
+
+pub fn IVRProcessor.new<H: IVRHandler>(move handler: H, classifier_prompt: str, ivr_prompt: str) -> IVRProcessor<H> {
+    let aggregator = pipecat.text.PatternPairAggregator.new(.Sentence, .None)
+    for tag in ["dtmf", "mode", "ivr"] {
+        aggregator.add_pattern(tag, "<$tag>", "</$tag>", .Remove) catch { pipecat.text.ReservedTextType { .. } => {} }
+        aggregator.watch(tag)
+    }
+    IVRProcessor<H> { handler: move handler, classifier_prompt: classifier_prompt.clone(), ivr_prompt: ivr_prompt.clone(), aggregator: move aggregator }
+}
+
+/// The conversation to carry over when the mode changes.
+pub fn IVRProcessor.update_saved_messages<H: IVRHandler>(mut p: IVRProcessor<H>, move messages: Vec<std.json.Value>) { p.saved = move messages }
+
+priv fn IVRProcessor.history<H: IVRHandler>(p: IVRProcessor<H>) -> Vec<std.json.Value> { [p.saved[i].clone() for i in 1..std.num.max(p.saved.len(), 1u64)] }
+
+/// Text for the context that is not spoken.
+priv fn silent_text(text: str) -> pipecat.FrameKind { .Text(pipecat.TextFrame { text: text.clone(), skip_tts: .Some(true) }) }
+
+priv fn aggregated(a: pipecat.text.Aggregation) -> pipecat.Frame {
+    pipecat.Frame.new(.AggregatedText(pipecat.AggregatedTextFrame { text: a.text.clone(), text_type: a.text_type.clone() }))
+}
+
+priv fn IVRProcessor.navigate<H: IVRHandler>(mut p: IVRProcessor<H>, mut ctx: pipecat.Ctx) {
+    let messages: Vec<std.json.Value> = [pipecat.context.text_message("developer", p.ivr_prompt)]
+    messages.append_move(p.history())
+    ctx.up(.LLMMessagesUpdate(pipecat.LLMMessagesUpdateFrame { messages: move messages, run_llm: .Some(true) }))
+    ctx.up(.VADParamsUpdate(pipecat.VADParamsUpdateFrame { params: p.ivr_vad_params }))
+    p.handler.status_changed(.Detected, mut ctx)
+}
+
+priv fn IVRProcessor.act<H: IVRHandler>(mut p: IVRProcessor<H>, tag: pipecat.text.Aggregation, mut ctx: pipecat.Ctx) {
+    let value = tag.text
+    match tag.text_type {
+        "dtmf" => {
+            // Anything but a key is dropped, as upstream does.
+            if value.len() != 1 || !"0123456789*#".contains(value) { return }
+            ctx.down(.OutputDTMFUrgent(pipecat.OutputDTMFUrgentFrame { button: .Some(value.clone()) }))
+            ctx.down(silent_text("<dtmf>$value</dtmf>"))
+        },
+        // The choice of a mode is not kept in the context: its prompt is about to be replaced.
+        "mode" => {
+            if value == "conversation" {
+                let history = p.history()
+                p.handler.conversation_detected(history, mut ctx)
+            }
+            if value == "ivr" { p.navigate(mut ctx) }
+        },
+        _ => {
+            let .Some(status) = ivr_status(value) else { return }
+            match status {
+                .Detected => p.navigate(mut ctx),
+                .Completed | .Stuck => p.handler.status_changed(status, mut ctx),
+                .Wait => {},
+            }
+            ctx.down(silent_text("<ivr>$value</ivr>"))
+        },
+    }
+}
+
+impl<H: IVRHandler> pipecat.Processor for IVRProcessor<H> {
+    fn name(p: IVRProcessor<H>) -> str { "IVRProcessor" }
+    fn process(mut p: IVRProcessor<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.is_a(.LLMText) {
+            let text = if frame.text_of() is .Some(t) { t.to_owned() } else { "" }
+            let pieces = p.aggregator.aggregate(text)
+            let tags = p.aggregator.take_events()
+            for i in 0..pieces.len() + 1 {
+                for tag in tags { if tag.after == i { p.act(tag.matched, mut ctx) } }
+                if i < pieces.len() { ctx.push(aggregated(pieces[i]), dir) }
+            }
+            return
+        }
+        let starts = false
+        match frame.kind {
+            .Start(_) => { starts = true },
+            // Neither the text of an interrupted response nor a tag left open belongs to the next one.
+            .Interruption(_) => p.aggregator.handle_interruption(),
+            .LLMFullResponseEnd(_) | .End(_) => if p.aggregator.flush() is .Some(rest) { ctx.push(aggregated(rest), dir) },
+            .LLMContext(f) => { p.saved = f.context.messages.clone() },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+        if starts { ctx.up(.LLMMessagesUpdate(pipecat.LLMMessagesUpdateFrame { messages: [pipecat.context.text_message("developer", p.classifier_prompt)] })) }
+    }
+    fn on_io(mut p: IVRProcessor<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: IVRProcessor<H>, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: IVRProcessor<H>) -> Option<u64> { .None }
+}
+
+/// Shows the `IVRProcessor` behind an LLM the contexts that go into it.
+pub struct ContextTap { priv seen: Option<Vec<std.json.Value>> = .None }
+
+impl pipecat.Processor for ContextTap {
+    fn name(t: ContextTap) -> str { "IVRContextTap" }
+    fn process(mut t: ContextTap, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if dir == .Downstream && frame.kind is .LLMContext(f) { t.seen = .Some(f.context.messages.clone()) }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut t: ContextTap, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut t: ContextTap, mut ctx: pipecat.Ctx) {}
+    fn deadline(t: ContextTap) -> Option<u64> { .None }
+}
+
+/// A pipeline stage that works towards `goal` through phone menus: it finds out whether a menu or a person answered,
+/// presses keys or speaks to a menu, and leaves a person to `handler`. Ports `IVRNavigator`.
+pub fn ivr_navigator<L: pipecat.Processor, H: IVRHandler>(move llm: L, move handler: H, goal: str)
+    -> pipecat.processors.Linked<pipecat.Chain<pipecat.Node<ContextTap>, pipecat.Chain<pipecat.Node<L>, pipecat.Node<IVRProcessor<H>>>>> {
+    let prompt = IVR_NAVIGATION_PROMPT.replace("{goal}", goal)
+    let ivr = IVRProcessor.new(move handler, IVR_CLASSIFIER_PROMPT, prompt)
+    let stage = pipecat.chain(pipecat.Node.new(ContextTap {}), pipecat.chain(pipecat.Node.new(move llm), pipecat.Node.new(move ivr)))
+    pipecat.processors.linked(move stage, { mut s => if s.first.inner.seen.take() is .Some(messages) { s.second.second.inner.update_saved_messages(move messages) } })
+}

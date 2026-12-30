@@ -1,0 +1,323 @@
+/// LLM extensions: behaviours added to an LLM service without changing it. Ports
+/// `services/base_llm_extension.py` and the hosting of extensions in `services/llm_service.py`.
+namespace pipecat.extensions
+
+/// What an extension asks of the service that hosts it. Carried out as soon as the extension returns.
+@derive(Default) pub struct ExtensionHost {
+    priv calls: Vec<Vec<pipecat.FunctionCall>> = [],
+    priv settled: Vec<(str, pipecat.llm.ToolOutcome)> = [],
+    priv cancelled: Vec<u64> = [],
+}
+
+/// Run function calls, as if the model had made them. Those of the extensions outside this one filter them.
+pub fn ExtensionHost.run_function_calls(mut h: ExtensionHost, move calls: Vec<pipecat.FunctionCall>) { h.calls.push(move calls) }
+
+/// Finish a call that `LLMExtension.call_tool` left pending.
+pub fn ExtensionHost.settle_call(mut h: ExtensionHost, tool_call_id: str, move outcome: pipecat.llm.ToolOutcome) {
+    h.settled.push((tool_call_id.clone(), move outcome))
+}
+
+/// Stop answering the context frame with this id, if the service is answering it. The response ends with what was
+/// pushed so far, and the frames behind it go on. Asked while an extension filters that response's own output,
+/// this does nothing.
+pub fn ExtensionHost.cancel_inference_in_progress(mut h: ExtensionHost, context_frame_id: u64) { h.cancelled.push(context_frame_id) }
+
+/// A layer around an LLM service. Ports `BaseLLMExtension`.
+///
+/// Extensions stand in line by `order`, the lowest closest to the service. An incoming frame passes them from the
+/// farthest to the closest, and a frame or function call the service produces from the closest to the farthest.
+/// What an extension pushes through its `Ctx` passes only those farther out. `Ctx.queue_frame` queues a frame at the
+/// service's own input.
+pub trait LLMExtension {
+    /// What tells extensions apart. A service holds one of each kind.
+    fn kind(e: Self) -> str
+    fn order(e: Self) -> i64 { 0 }
+    /// Text for the end of the service's system instruction.
+    fn system_instruction(e: Self) -> Option<str> { .None }
+    /// Tools to offer the model, given the names registered with the service. Asked before each inference. A name
+    /// that the application registered stays the application's.
+    fn builtin_tools(e: Self, registered: Vec<str>) -> Vec<pipecat.llm.ExtensionTool> { [] }
+    /// Run a call of one of `builtin_tools`.
+    fn call_tool(mut e: Self, call: pipecat.FunctionCall, context: pipecat.LLMContext, mut host: ExtensionHost, mut ctx: pipecat.Ctx) -> pipecat.llm.ToolOutcome { .Pending }
+    /// A call that is pending no longer matters.
+    fn tool_cancelled(mut e: Self, call: pipecat.FunctionCall) {}
+    /// Look at a frame before the service processes it.
+    fn process_frame(mut e: Self, frame: pipecat.Frame, dir: pipecat.Direction, mut host: ExtensionHost, mut ctx: pipecat.Ctx) {}
+    /// The frames to push, in order, in place of one the service pushes.
+    fn filter_push_frame(mut e: Self, move frame: pipecat.Frame, dir: pipecat.Direction, mut host: ExtensionHost, mut ctx: pipecat.Ctx) -> Vec<pipecat.Frame> { [move frame] }
+    /// The function calls to run in place of those the model made.
+    fn filter_function_calls(mut e: Self, move calls: Vec<pipecat.FunctionCall>) -> Vec<pipecat.FunctionCall> { calls }
+    /// An event of an I/O command that this extension or another part of the service issued.
+    fn on_io(mut e: Self, event: pipecat.IoEvent, mut host: ExtensionHost, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut e: Self, mut host: ExtensionHost, mut ctx: pipecat.Ctx) {}
+    fn deadline(e: Self) -> Option<u64> { .None }
+}
+
+/// A second extension of a kind.
+@derive(Eq, Show) pub struct DuplicateExtension { pub kind: str }
+
+pub fn DuplicateExtension.message(e: DuplicateExtension) -> str {
+    "The service already has an extension of kind '${e.kind}', and holds one of each kind"
+}
+
+/// An LLM service with extensions around it. Build it with the service, then `attach` what it should start with.
+/// Others arrive in the `extensions` list of an `LLMUpdateSettingsFrame`'s delta: `factory` builds one from its entry there, or returns `.None`.
+pub struct ExtendedLLM<D, H, E> {
+    pub llm: pipecat.llm.LLMService<D, H>,
+    priv factory: fn(move std.json.Value) -> Option<E>,
+    priv extensions: Vec<E> = [],
+    priv host: ExtensionHost = ExtensionHost {},
+    /// The last frame of each metadata class, for extensions attached later.
+    priv metadata: Vec<pipecat.Frame> = [],
+    /// What leaves the service with the event being handled.
+    priv outbox: Vec<(pipecat.Frame, pipecat.Direction)> = [],
+    /// The context frame being answered.
+    priv answering: u64 = 0,
+    /// The frames being filtered are the response's own.
+    priv own_output: bool = false,
+}
+
+pub fn ExtendedLLM.new<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(
+    move llm: pipecat.llm.LLMService<D, H>, factory: fn(move std.json.Value) -> Option<E>,
+) -> ExtendedLLM<D, H, E> {
+    llm.host_extensions()
+    ExtendedLLM<D, H, E> { llm: move llm, factory }
+}
+
+/// The attached extensions, closest first.
+pub fn ExtendedLLM.extensions<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(s: ExtendedLLM<D, H, E>) -> view Vec<E> { s.extensions }
+
+/// Add an extension before the pipeline runs. Ports `add_extension`.
+pub fn ExtendedLLM.attach<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(
+    mut s: ExtendedLLM<D, H, E>, move extension: E,
+) -> u64 fails { DuplicateExtension } {
+    let kind = extension.kind()
+    if s.extensions.any({ e => e.kind() == kind }) { fail DuplicateExtension { kind: move kind } }
+    let at: u64 = 0
+    while at < s.extensions.len() && s.extensions[at].order() <= extension.order() { at += 1 }
+    s.extensions.insert(at, move extension) catch { std.NotFound { .. } => return at }
+    s.sync()
+    at
+}
+
+/// Bring the prompt and the tools in line with what the extensions add.
+priv fn ExtendedLLM.sync<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(mut s: ExtendedLLM<D, H, E>) {
+    let registered: Vec<str> = []
+    for f in s.llm.registered_functions() { if f.0 is .Some(name) { registered.push(name.clone()) } }
+    let tools: Vec<pipecat.llm.ExtensionTool> = []
+    let closer: Vec<str> = []
+    let farther: Vec<str> = []
+    for e in s.extensions {
+        for t in move e.builtin_tools(registered) {
+            // The last extension to name a tool provides it.
+            tools.retain { other => other.schema.name != t.schema.name }
+            tools.push(move t)
+        }
+        if e.system_instruction() is .Some(text) && !text.is_empty() {
+            if e.order() < ASYNC_TOOL_ORDER { closer.push(text) } else { farther.push(text) }
+        }
+    }
+    s.llm.set_extension_tools(move tools)
+    s.llm.set_extension_instructions(move closer, move farther)
+}
+
+/// Where the service's own guidance on asynchronous tools stands, as `AsyncToolLLMExtension.order` does.
+pub const ASYNC_TOOL_ORDER: i64 = 1
+
+/// Run a frame through the extensions from `from` on, and out. Ports `_push_through_extensions`.
+priv fn ExtendedLLM.push_through<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(
+    mut s: ExtendedLLM<D, H, E>, move frame: pipecat.Frame, dir: pipecat.Direction, from: u64, mut ctx: pipecat.Ctx,
+) {
+    if from >= s.extensions.len() {
+        s.llm.push_past_extensions(move frame, dir, mut ctx)
+        s.outbox.append_move(ctx.take_frames())
+        return
+    }
+    let filtered = s.extensions[from].filter_push_frame(move frame, dir, mut s.host, mut ctx)
+    s.follow(from, mut ctx)
+    for f in move filtered { s.push_through(move f, dir, from + 1, mut ctx) }
+}
+
+/// Carry out what extension `at` pushed and asked for.
+priv fn ExtendedLLM.follow<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(
+    mut s: ExtendedLLM<D, H, E>, at: u64, mut ctx: pipecat.Ctx,
+) {
+    for (frame, dir) in move ctx.take_frames() { s.push_through(move frame, dir, at + 1, mut ctx) }
+    let host = std.mem.take(mut s.host)
+    for calls in move host.calls {
+        let kept = s.filter_calls(move calls, at + 1)
+        s.llm.run_function_calls(move kept, mut ctx)
+        s.release(false, mut ctx)
+    }
+    for (id, outcome) in move host.settled {
+        s.llm.settle_extension_call(id, move outcome, mut ctx)
+        s.release(false, mut ctx)
+    }
+    for id in host.cancelled {
+        // A response cannot be cancelled from its own output.
+        if s.own_output || id == 0 || id != s.answering || !s.llm.is_responding() { continue }
+        s.llm.cancel_response(mut ctx)
+        s.release(false, mut ctx)
+    }
+}
+
+priv fn ExtendedLLM.filter_calls<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(
+    mut s: ExtendedLLM<D, H, E>, move calls: Vec<pipecat.FunctionCall>, from: u64,
+) -> Vec<pipecat.FunctionCall> {
+    for i in from..s.extensions.len() { calls = s.extensions[i].filter_function_calls(move calls) }
+    calls
+}
+
+/// Pass on what the service just did: its frames, its function calls, and the calls that extensions answer.
+/// `own` says whether that is the output of the response in progress.
+priv fn ExtendedLLM.release<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(
+    mut s: ExtendedLLM<D, H, E>, own: bool, mut ctx: pipecat.Ctx,
+) {
+    let outer = s.own_output
+    s.own_output = own
+    loop {
+        for (frame, dir) in move ctx.take_frames() { s.push_through(move frame, dir, 0, mut ctx) }
+        if s.llm.take_requested_calls() is .Some(calls) {
+            let kept = s.filter_calls(move calls, 0)
+            s.llm.finish_response(move kept, mut ctx)
+            continue
+        }
+        let waiting = s.llm.take_extension_calls()
+        if waiting.is_empty() { break }
+        for w in waiting { s.answer_call(w, mut ctx) }
+    }
+    s.own_output = outer
+}
+
+/// Let the extension that added the tool answer a call.
+priv fn ExtendedLLM.answer_call<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(
+    mut s: ExtendedLLM<D, H, E>, w: pipecat.llm.ExtensionCall, mut ctx: pipecat.Ctx,
+) {
+    let registered: Vec<str> = []
+    for f in s.llm.registered_functions() { if f.0 is .Some(name) { registered.push(name.clone()) } }
+    let owner: Option<u64> = .None
+    for i in 0..s.extensions.len() {
+        if s.extensions[i].builtin_tools(registered).any({ t => t.schema.name == w.call.function_name }) { owner = .Some(i) }
+    }
+    let .Some(at) = owner else {
+        if !w.cancelled { s.llm.settle_extension_call(w.call.tool_call_id, .Failed("The tool was withdrawn"), mut ctx) }
+        return
+    }
+    if w.cancelled { return s.extensions[at].tool_cancelled(w.call) }
+    let outcome = s.extensions[at].call_tool(w.call, s.llm.last_context(), mut s.host, mut ctx)
+    s.follow(at, mut ctx)
+    s.llm.settle_extension_call(w.call.tool_call_id, move outcome, mut ctx)
+}
+
+/// Push everything out, now that the event is dealt with.
+priv fn ExtendedLLM.flush<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(mut s: ExtendedLLM<D, H, E>, mut ctx: pipecat.Ctx) {
+    for (frame, dir) in move std.mem.take(mut s.outbox) { ctx.push(move frame, dir) }
+}
+
+/// Attach the extensions that a settings delta names.
+priv fn ExtendedLLM.attach_from<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable>(
+    mut s: ExtendedLLM<D, H, E>, f: pipecat.LLMUpdateSettingsFrame, mut ctx: pipecat.Ctx,
+) {
+    if f.service is .Some(other) && other != s.llm.name() { return }
+    let delta = if f.delta.is_null() { f.settings.clone() } else { f.delta.clone() }
+    let entries = delta.get("extensions") ?? .Null
+    let build = s.factory
+    for i in 0..entries.len() {
+        let entry = entries.at(i) catch { std.NotFound { .. } => break }
+        let text = entry.encode()
+        let .Some(built) = build(move entry) else {
+            ctx.push_error("The service cannot build the extension $text", .Application)
+            continue
+        }
+        let at = s.attach(move built) catch {
+            e => {
+                ctx.push_error(e.message(), .Application)
+                continue
+            },
+        }
+        let seen = s.metadata.clone()
+        for m in seen {
+            s.extensions[at].process_frame(m, .Downstream, mut s.host, mut ctx)
+            s.follow(at, mut ctx)
+        }
+    }
+}
+
+impl<D: pipecat.llm.Dialect, H: pipecat.llm.ToolHandler, E: LLMExtension + std.Storable> pipecat.Processor for ExtendedLLM<D, H, E> {
+    fn name(s: ExtendedLLM<D, H, E>) -> str { s.llm.name() }
+
+    fn setup(mut s: ExtendedLLM<D, H, E>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.outbox = ctx.take_frames()
+        s.sync()
+        s.llm.setup(setup, mut ctx)
+        s.release(false, mut ctx)
+        s.flush(mut ctx)
+    }
+
+    fn process(mut s: ExtendedLLM<D, H, E>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        s.outbox = ctx.take_frames()
+        if frame.is_a(.ServiceMetadata) {
+            let class = frame.kind.class_name()
+            s.metadata.retain { m => m.kind.class_name() != class }
+            s.metadata.push(frame.clone())
+        }
+        if frame.is_a(.Interruption) {
+            // The response ends before the extensions hear of the interruption, so they see it whole.
+            s.llm.interrupt_response(mut ctx)
+            s.release(true, mut ctx)
+        }
+        let at = s.extensions.len()
+        while at > 0 {
+            at -= 1
+            s.extensions[at].process_frame(frame, dir, mut s.host, mut ctx)
+            s.follow(at, mut ctx)
+        }
+        let starts = frame.is_a(.LLMContext)
+        if starts {
+            s.answering = frame.meta.id
+            s.sync()
+        }
+        let update: Option<pipecat.LLMUpdateSettingsFrame> = if frame.kind is .LLMUpdateSettings(f) { .Some(f.clone()) } else { .None }
+        s.llm.process(move frame, dir, mut ctx)
+        s.release(starts, mut ctx)
+        if update is .Some(f) {
+            s.attach_from(f, mut ctx)
+            s.release(false, mut ctx)
+        }
+        s.flush(mut ctx)
+    }
+
+    fn on_io(mut s: ExtendedLLM<D, H, E>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        s.outbox = ctx.take_frames()
+        for i in 0..s.extensions.len() {
+            s.extensions[i].on_io(event, mut s.host, mut ctx)
+            s.follow(i, mut ctx)
+        }
+        s.llm.on_io(move event, mut ctx)
+        s.release(true, mut ctx)
+        s.flush(mut ctx)
+    }
+
+    fn on_timer(mut s: ExtendedLLM<D, H, E>, mut ctx: pipecat.Ctx) {
+        s.outbox = ctx.take_frames()
+        for i in 0..s.extensions.len() {
+            let due = if s.extensions[i].deadline() is .Some(at) { at <= ctx.now() } else { false }
+            if !due { continue }
+            s.extensions[i].on_timer(mut s.host, mut ctx)
+            s.follow(i, mut ctx)
+        }
+        s.llm.on_timer(mut ctx)
+        s.release(true, mut ctx)
+        s.flush(mut ctx)
+    }
+
+    fn deadline(s: ExtendedLLM<D, H, E>) -> Option<u64> {
+        let at = s.llm.deadline()
+        for e in s.extensions {
+            if e.deadline() is .Some(t) { at = .Some(if at is .Some(u) { std.num.min(t, u) } else { t }) }
+        }
+        at
+    }
+
+    fn draining(s: ExtendedLLM<D, H, E>) -> bool { s.llm.draining() }
+}
