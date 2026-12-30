@@ -1,0 +1,528 @@
+/// Port of upstream `tests/test_amazon_connect_serializer.py` and `test_amazon_connect_helpers.py`.
+namespace pipecat.wire
+
+priv const VOICE_SESSION: str = "{\"instanceArn\": \"arn:instance\", \"contactArn\": \"arn:contact\", \"supportedFinishTypes\": [\"COMPLETE\", \"ESCALATE\"], \"audioInputConfiguration\": {\"encoding\": \"LINEAR_PCM\", \"sampleRateHertz\": 8000}, \"audioOutputConfiguration\": {\"encoding\": \"LINEAR_PCM\", \"sampleRateHertz\": 16000}}"
+priv const CHAT_SESSION: str = "{\"supportedFinishTypes\": [\"COMPLETE\"], \"contactContext\": {\"channel\": \"CHAT\"}, \"history\": [{\"messageId\": \"h\", \"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi\"}]}]}"
+priv const DELEGATE_SESSION: str = "{\"interactionMode\": \"DELEGATE\", \"subscribeToTracingEvents\": true}"
+
+/// A request from Connect with one content part.
+priv fn asks(event: str, part: str) -> Message {
+    let metadata = if event.is_empty() { "{}" } else { "{\"$EVENT_TYPE\": \"$event\"}" }
+    .Text("{\"jsonrpc\": \"2.0\", \"method\": \"SendMessage\", \"id\": \"1\", \"params\": {\"message\": {\"messageId\": \"m-1\", \"contextId\": \"ctx-1\", \"role\": \"ROLE_USER\", \"parts\": [$part], \"metadata\": $metadata}}}")
+}
+
+priv fn starts(session: str) -> Message { asks("INIT_SESSION", "{\"data\": {\"initSession\": $session}}") }
+priv fn says(text: str) -> Message { asks("", "{\"text\": \"$text\", \"mediaType\": \"text/plain\"}") }
+priv fn hears(raw: str) -> Message { asks("", "{\"raw\": \"$raw\", \"mediaType\": \"audio/lpcm\"}") }
+priv fn piece(number: u64, total: u64, payload: str) -> Message {
+    asks("FRAGMENT", "{\"data\": {\"fragment\": {\"fragmentId\": \"f\", \"partNumber\": $number, \"totalParts\": $total, \"payload\": \"$payload\"}}}")
+}
+
+/// A codec for a session that has begun but is not ready.
+priv fn begun(session: str, move params: ConnectParams) -> ConnectCodec fails { WireError } {
+    let c = ConnectCodec.new(move params, 42)?
+    c.set_time(1_000_000_000_000, 1767225600_000_000_000)
+    c.setup(pipecat.StartFrame { audio_in_sample_rate: 16000 })
+    let _ = c.deserialize_all(starts(session))
+    let _ = c.take_events()
+    c
+}
+
+/// A codec for a session whose customer is there.
+priv fn live(session: str, move params: ConnectParams) -> ConnectCodec fails { WireError } {
+    let c = begun(session, move params)?
+    let _ = c.deserialize_all(asks("CHANNEL_STATE", "{\"data\": {\"channelState\": {\"state\": \"READY\"}}}"))
+    c
+}
+
+/// The protocol reply in the frames received for `m`.
+priv fn reply_to(mut c: ConnectCodec, m: Message) -> std.json.Value {
+    let frame = c.deserialize(m) ?? return .Null
+    std.json.Value.parse(raw_reply(frame) ?? "null") ?? .Null
+}
+
+/// The results sent for `kinds`, in order.
+priv fn sends(mut c: ConnectCodec, move kinds: Vec<pipecat.FrameKind>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for kind in move kinds {
+        for m in c.serialize_all(pipecat.Frame.new(move kind)) {
+            if m is .Text(text) { out.push(owned((std.json.Value.parse(text) ?? .Null).get_view("result"))) }
+        }
+    }
+    out
+}
+
+/// What each result is, joined by spaces: its event type, or the state of the task.
+priv fn kinds_of(out: Vec<std.json.Value>) -> str {
+    std.text.join([match r.get_view("artifactUpdate") {
+        .Some(update) => str_of(owned(owned(update.get_view("artifact")).get_view("metadata")).get_view(EVENT_TYPE)),
+        .None => match r.get_view("message") {
+            .Some(message) => str_of(owned(message.get_view("metadata")).get_view(EVENT_TYPE)),
+            .None => at(r, "statusUpdate/status/state"),
+        },
+    } for r in out], " ")
+}
+
+/// The spans of the first trace sent.
+priv fn spans_in(out: Vec<std.json.Value>) -> std.json.Value {
+    for r in out {
+        let spans = r.clone()
+        for key in ["artifactUpdate", "artifact", "parts"] { spans = owned(spans.get_view(key)) }
+        spans = owned(spans.at_view(0))
+        for key in ["data", "tracingSpan", "otlp", "resourceSpans"] { spans = owned(spans.get_view(key)) }
+        spans = owned(owned(spans.at_view(0)).get_view("scopeSpans"))
+        spans = owned(owned(spans.at_view(0)).get_view("spans"))
+        if !spans.is_null() { return spans }
+    }
+    .Null
+}
+
+/// An attribute of a span or event.
+priv fn attr(item: std.json.Value, key: str) -> str {
+    let list = owned(item.get_view("attributes"))
+    for i in 0..list.len() {
+        let one = owned(list.at_view(i))
+        if is_text(one.get_view("key"), key) { return at(one, "value/stringValue") }
+    }
+    "missing"
+}
+
+/// What the customer and the agent said, from the first trace sent.
+priv fn talk(out: Vec<std.json.Value>) -> str {
+    let events = owned(owned(spans_in(out).at_view(0)).get_view("events"))
+    let content = "aws.connect.span.message.content"
+    "${attr(owned(events.at_view(0)), content)} | ${attr(owned(events.at_view(1)), content)}"
+}
+
+priv fn voice(samples: u64) -> pipecat.FrameKind { speech(samples, 16000).kind.clone() }
+priv fn word(text: str) -> pipecat.FrameKind { .TTSText(pipecat.TTSTextFrame { text: text.clone() }) }
+priv fn written(text: str) -> pipecat.FrameKind { .LLMText(pipecat.LLMTextFrame { text: text.clone() }) }
+priv fn speech_ends() -> pipecat.FrameKind { .TTSStopped(pipecat.TTSStoppedFrame {}) }
+priv fn reply_starts() -> pipecat.FrameKind { .LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}) }
+priv fn reply_ends() -> pipecat.FrameKind { .LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}) }
+priv fn barge_in() -> pipecat.FrameKind { .Interruption(pipecat.InterruptionFrame {}) }
+priv fn asked(text: str) -> pipecat.FrameKind {
+    .LLMContextUserTurn(pipecat.LLMContextUserTurnFrame { text: text.clone(), timestamp: "2026-01-01T00:00:00Z" })
+}
+priv fn calls(id: str) -> pipecat.FrameKind {
+    .FunctionCallsStarted(pipecat.FunctionCallsStartedFrame { function_calls: [pipecat.FunctionCall { function_name: "lookup", tool_call_id: id.clone() }] })
+}
+priv fn order() -> std.json.Value { object_value([("order", std.json.Value.from_u64(7))]) }
+priv fn runs(id: str) -> pipecat.FrameKind {
+    .FunctionCallInProgress(pipecat.FunctionCallInProgressFrame { function_name: "lookup", tool_call_id: id.clone(), arguments: order() })
+}
+priv fn returned(id: str, move result: std.json.Value) -> pipecat.FunctionCallResultFrame {
+    pipecat.FunctionCallResultFrame { function_name: "lookup", tool_call_id: id.clone(), arguments: order(), result: move result }
+}
+priv fn gives_up(id: str, run_llm: bool) -> pipecat.FrameKind {
+    .FunctionCallCancel(pipecat.FunctionCallCancelFrame { function_name: "lookup", tool_call_id: id.clone(), run_llm })
+}
+
+priv fn connect_defaults() -> ConnectParams { ConnectParams {} }
+
+// ---- Session ----
+
+test "init is answered with the request's ID and records the session" {
+    let c = ConnectCodec.new(connect_defaults(), 1)?
+    let reply = reply_to(mut c, starts(VOICE_SESSION))
+    assert at(reply, "id") == "1"
+    let message = owned(owned(reply.get_view("result")).get_view("message"))
+    assert is_text(owned(message.get_view("metadata")).get_view(EVENT_TYPE), "INIT_SESSION_RESPONSE")
+    assert at(message, "extensions/0") == CONNECT_EXTENSION_URI
+    assert at(message, "parts/0/data/initSessionResponse") == "{'statusCode': '200'}"
+    assert c.context_id() == .Some("ctx-1") && c.contact_arn() == .Some("arn:contact") && c.instance_arn() == .Some("arn:instance")
+    assert c.supported_finish_types() == ["COMPLETE", "ESCALATE"] && c.is_audio_session()
+    assert c.audio_in_sample_rate() == .Some(8000) && c.audio_out_sample_rate() == .Some(16000)
+}
+
+test "a request ID of zero is echoed" {
+    let c = ConnectCodec.new(connect_defaults(), 1)?
+    let .Text(text) = starts(CHAT_SESSION) else { return }
+    assert dumps(owned(reply_to(mut c, .Text(text.replace("\"id\": \"1\"", "\"id\": 0"))).get_view("id"))) == "0"
+}
+
+test "a preferred output rate counter-proposes the whole configuration" {
+    let c = ConnectCodec.new(ConnectParams { preferred_output_rate: .Some(24000) }, 1)?
+    let answer = at(reply_to(mut c, starts(VOICE_SESSION)), "result/message/parts/0/data/initSessionResponse/audioOutputConfiguration")
+    assert answer == "{'encoding': 'LINEAR_PCM', 'sampleRateHertz': 24000}" && c.audio_out_sample_rate() == .Some(24000)
+}
+
+test "an unsupported rate is an error" {
+    let c = ConnectCodec.new(ConnectParams { preferred_output_rate: .Some(44100) }, 1)?
+    assert c.deserialize(starts(VOICE_SESSION)).is_none()
+    assert c.take_error() == .Some("Unsupported audio sample rate 44100; use one of (8000, 16000, 24000)")
+}
+
+test "the audio chunk limit must be positive and even" {
+    for size in [0u64, 3] { assert (try ConnectCodec.new(ConnectParams { max_audio_chunk_bytes: size }, 1)) is .Err(_) }
+}
+
+test "a chat session has no audio and keeps its history" {
+    let c = begun(CHAT_SESSION, connect_defaults())?
+    assert !c.is_audio_session() && at(c.history(), "0/parts/0/text") == "hi" && at(c.contact_context(), "channel") == "CHAT"
+}
+
+test "readiness is reported, and reset by a new init" {
+    let c = begun(VOICE_SESSION, connect_defaults())?
+    assert !c.is_ready()
+    let _ = c.deserialize(asks("CHANNEL_STATE", "{\"data\": {\"channelState\": {\"state\": \"READY\"}}}"))
+    let events = c.take_events()
+    assert c.is_ready() && events.len() == 1 && events[0] is .Ready
+    let _ = c.deserialize(starts(VOICE_SESSION))
+    assert !c.is_ready()
+}
+
+// ---- Inbound ----
+
+test "caller audio is converted to the pipeline's rate" {
+    let c = begun(VOICE_SESSION, connect_defaults())?
+    let pcm = speech(160, 8000)
+    let raw = if pcm.audio_of() is .Some(a) { std.enc.base64_str(a.view_of(), .Standard) } else { "" }
+    let frame = c.deserialize(hears(raw)) ?? pipecat.Frame.new(barge_in())
+    assert frame.kind is .InputAudioRaw(a) && a.sample_rate == 16000 && a.audio.len() >= 576 && a.audio.len() <= 704
+    // A new input rate starts a new conversion.
+    let _ = c.deserialize(starts(VOICE_SESSION.replace("8000", "24000")))
+    assert c.deserialize(hears(raw)) is .Some(f) && f.is_a(.InputAudioRaw)
+    assert c.deserialize(hears("")).is_none()
+}
+
+test "a chat message runs the LLM, and silence becomes the configured message" {
+    let c = begun(CHAT_SESSION, ConnectParams { silence_message: "(still there?)" })?
+    for (text, content, silence) in [("my bill", "my bill", false), ("<EMPTY_USER_INPUT>", "(still there?)", true)] {
+        let frame = c.deserialize(says(text)) ?? pipecat.Frame.new(barge_in())
+        assert frame.kind is .LLMMessagesAppend(m) && m.run_llm == .Some(true) &&
+            dumps(list_value(m.messages.clone())) == "[{\"role\": \"user\", \"content\": \"$content\"}]"
+        let events = c.take_events()
+        assert events.len() == 1 && events[0] is .Text { text: said, silence: silent } && said == text && silent == silence
+    }
+    assert c.deserialize(asks("", "{\"mediaType\": \"x\"}")).is_none()
+}
+
+test "a keypad entry becomes one frame for each key" {
+    let c = begun(VOICE_SESSION, connect_defaults())?
+    let entry = asks("DTMF_INPUT_COMPLETE", "{\"data\": {\"dtmfInputComplete\": {\"inputString\": \"12#*\", \"terminationReason\": \"END_CHARACTER\"}}}")
+    let first = c.deserialize(entry)
+    let keys = ""
+    if first is .Some(f) && f.kind is .InputDTMF(d) { keys.push(d.button.clone() ?? "?") }
+    while c.next_frame() is .Some(f) { if f.kind is .InputDTMF(d) { keys.push(d.button.clone() ?? "?") } }
+    assert keys == "12#*"
+}
+
+test "fragments are put together and checked like a whole request" {
+    let c = begun(CHAT_SESSION, connect_defaults())?
+    let .Text(inner) = says("split across frames") else { return }
+    let payload = std.enc.base64_str(inner, .Standard)
+    assert c.deserialize(piece(1, 2, payload[100..payload.len()])).is_none()
+    let frame = c.deserialize(piece(0, 2, payload[0..100])) ?? pipecat.Frame.new(barge_in())
+    assert frame.kind is .LLMMessagesAppend(m) && at(m.messages[0], "content") == "split across frames"
+    let unknown = std.enc.base64_str("{\"jsonrpc\": \"2.0\", \"id\": 5, \"method\": \"GetTask\", \"params\": {}}", .Standard)
+    assert at(reply_to(mut c, piece(0, 1, unknown)), "error/data/0/reason") == "METHOD_NOT_FOUND"
+    assert at(reply_to(mut c, piece(0, 1, "***")), "error/data/0/reason") == "PARSE_ERROR"
+}
+
+test "malformed requests get a JSON-RPC error and the next one is handled" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    for text in ["not json", "[1, 2]"] {
+        let reply = reply_to(mut c, .Text(text.clone()))
+        assert at(reply, "error/code") == "-32700" && at(reply, "error/data/0/domain") == "a2a-protocol.org"
+    }
+    let unknown = reply_to(mut c, .Text("{\"jsonrpc\": \"2.0\", \"id\": \"9\", \"method\": \"GetTask\"}"))
+    assert at(unknown, "id") == "9" && at(unknown, "error/code") == "-32601"
+    let bad = reply_to(mut c, .Text("{\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"SendMessage\", \"params\": [1]}"))
+    assert at(bad, "error/data/0/reason") == "INVALID_PARAMS"
+    for raw in ["abc", "é"] { assert at(reply_to(mut c, hears(raw)), "error/data/0/reason") == "INVALID_PARAMS" }
+    assert c.deserialize(says("hi")) is .Some(f) && f.is_a(.LLMMessagesAppend)
+    // An error from Connect is not answered.
+    assert c.deserialize(.Text("{\"jsonrpc\": \"2.0\", \"id\": \"1\", \"error\": {\"code\": -1, \"message\": \"x\"}}")).is_none()
+}
+
+test "interruptions and errors reach the application" {
+    let c = begun(VOICE_SESSION, connect_defaults())?
+    let _ = c.deserialize(asks("INTERRUPTION", "{\"data\": {\"interruption\": {\"type\": \"DTMF_INPUT\", \"reason\": \"keypress\"}}}"))
+    let _ = c.deserialize(asks("ERROR", "{\"data\": {\"error\": {\"errorCode\": 408, \"errorCategory\": \"TIMEOUT\"}}}"))
+    let events = c.take_events()
+    assert events.len() == 2 && events[0] is .Interruption(i) && at(i, "type") == "DTMF_INPUT"
+    assert events[1] is .Error(e) && at(e, "error/errorCode") == "408"
+}
+
+// ---- Voice ----
+
+test "a voice response is one artifact, its trace, then its status" {
+    let c = begun(VOICE_SESSION, connect_defaults())?
+    assert sends(mut c, [voice(320)]).is_empty()
+    let c = live(VOICE_SESSION, connect_defaults())?
+    let out = sends(mut c, [asked("hello"), voice(320), voice(320), word("hi"), word("there"), speech_ends()])
+    assert kinds_of(out) == "AUDIO_RESPONSE_CHUNK AUDIO_RESPONSE_CHUNK AUDIO_RESPONSE_CHUNK TRACING_SPAN TASK_STATE_COMPLETED"
+    let task = at(out[0], "artifactUpdate/taskId")
+    let artifact = at(out[0], "artifactUpdate/artifact/artifactId")
+    for i in 0..3 {
+        assert at(out[i], "artifactUpdate/append") == (if i == 0 { "False" } else { "True" })
+        assert at(out[i], "artifactUpdate/lastChunk") == (if i == 2 { "True" } else { "False" })
+        assert at(out[i], "artifactUpdate/artifact/artifactId") == artifact && at(out[i], "artifactUpdate/taskId") == task
+    }
+    assert at(out[3], "artifactUpdate/taskId") == task && at(out[4], "statusUpdate/taskId") == task
+    assert talk(out) == "hello | hi there"
+}
+
+test "audio is converted to the negotiated rate and split in order" {
+    let c = live(VOICE_SESSION, ConnectParams { preferred_output_rate: .Some(8000) })?
+    let raw = std.enc.base64_decode_vec(at(sends(mut c, [voice(640)])[0], "artifactUpdate/artifact/parts/0/raw"), .Standard)?
+    assert raw.len() >= 576 && raw.len() <= 704
+
+    let c = live(VOICE_SESSION, ConnectParams { max_audio_chunk_bytes: 4 })?
+    let pcm: Vec<u8> = [(i + 1).to_u8() for i in 0..16]
+    let frame = pipecat.Frame.new(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: pcm.clone(), sample_rate: 16000, num_channels: 1 }))
+    // One frame becomes several messages; `next_message` gives those after the first.
+    let first = c.serialize(frame)
+    let back: Vec<u8> = []
+    let count: u64 = 0
+    while first is .Some(.Text(text)) {
+        let chunk = std.json.Value.parse(text)?
+        assert at(chunk, "result/artifactUpdate/append") == (if count == 0 { "False" } else { "True" })
+        let part = std.enc.base64_decode_vec(at(chunk, "result/artifactUpdate/artifact/parts/0/raw"), .Standard)?
+        assert part.len() == 4
+        back.push_bytes(part)
+        count += 1
+        first = c.next_message()
+    }
+    assert count == 4 && back == pcm
+}
+
+test "the trace has the fields Connect requires" {
+    let c = live(VOICE_SESSION, ConnectParams { agent_name: "bot", model: .Some("m") })?
+    c.set_trace_context(.Some("00-550e8400e29b41d4a716446655440000-6ba7b8109dad11d1-01"))
+    let out = sends(mut c, [asked("q"), voice(320), word("a"), speech_ends()])
+    let span = owned(spans_in(out).at_view(0))
+    assert at(span, "traceId") == "550e8400e29b41d4a716446655440000" && at(span, "parentSpanId") == "6ba7b8109dad11d1"
+    assert at(span, "name") == "invoke_agent bot" && at(span, "startTimeUnixNano") == "1767225600000000000"
+    assert talk(out) == "q | a"
+}
+
+test "a barge-in flushes playback and closes the response without a last chunk" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    assert sends(mut c, [barge_in()]).is_empty() && sends(mut c, [speech_ends()]).is_empty()
+    let _ = sends(mut c, [asked("my bill"), voice(320), word("cut off")])
+    let out = sends(mut c, [barge_in()])
+    assert kinds_of(out) == "INTERRUPTION TRACING_SPAN TASK_STATE_COMPLETED" && talk(out) == "my bill | (no transcript)"
+    // Neither the customer's words nor the agent's reach the next trace.
+    let out = sends(mut c, [voice(320), word("fresh"), speech_ends()])
+    assert talk(out) == "(no transcript) | fresh"
+}
+
+test "a barge-in flushes audio still playing after the response closed" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    let now: u64 = 1_000_000_000_000
+    // Two seconds of audio, sent at once.
+    let _ = sends(mut c, [voice(32000), speech_ends()])
+    c.set_time(now + 1_500_000_000, 1)
+    assert kinds_of(sends(mut c, [barge_in()])) == "INTERRUPTION"
+    let _ = sends(mut c, [voice(32000), speech_ends()])
+    c.set_time(now + 4_000_000_000, 1)
+    assert sends(mut c, [barge_in()]).is_empty()
+}
+
+test "the end of the LLM's response does not close a voice response" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    assert kinds_of(sends(mut c, [voice(320), word("Hi"), reply_ends()])) == "AUDIO_RESPONSE_CHUNK"
+}
+
+test "words that trail the end of the speech do not reach the next trace" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    assert talk(sends(mut c, [voice(320), word("Hello"), speech_ends(), word("there.")])) == "(no transcript) | Hello"
+    assert talk(sends(mut c, [voice(320), word("Bye."), speech_ends()])) == "(no transcript) | Bye."
+}
+
+// ---- Chat ----
+
+test "only the final chunk of a chat response is marked last" {
+    let c = live(CHAT_SESSION, connect_defaults())?
+    let _ = c.deserialize(says("why"))
+    let out = sends(mut c, [reply_starts(), written("Your bill "), written("went up "), written("by $4."), reply_ends()])
+    assert kinds_of(out) == "TEXT_RESPONSE_CHUNK TEXT_RESPONSE_CHUNK TEXT_RESPONSE_CHUNK TRACING_SPAN TASK_STATE_COMPLETED"
+    let text = std.text.join([at(out[i], "artifactUpdate/artifact/parts/0/text") for i in 0..3], "")
+    assert text == "Your bill went up by $4." && talk(out) == "why | Your bill went up by $4."
+    assert at(out[1], "artifactUpdate/lastChunk") == "False" && at(out[2], "artifactUpdate/lastChunk") == "True"
+}
+
+test "text before the channel is ready is neither sent nor reported" {
+    let c = begun(CHAT_SESSION, connect_defaults())?
+    assert sends(mut c, [written("Too early."), reply_ends()]).is_empty()
+    let _ = c.deserialize(asks("CHANNEL_STATE", "{\"data\": {\"channelState\": {\"state\": \"READY\"}}}"))
+    assert sends(mut c, [voice(320)]).is_empty()
+    let _ = c.deserialize(says("<EMPTY_USER_INPUT>"))
+    assert talk(sends(mut c, [written("Hello."), reply_ends()])) == "(no transcript) | Hello."
+}
+
+test "an eager turn that was withdrawn is not reported, in either order" {
+    let c = live(CHAT_SESSION, connect_defaults())?
+    let eager: pipecat.FrameKind = .LLMContextUserTurn(pipecat.LLMContextUserTurnFrame { text: "eager words", timestamp: "t", speculation: true })
+    let turn = pipecat.Frame.new(eager.clone())
+    let cancel = pipecat.Frame.new(.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {}))
+    let newer = pipecat.Frame.new(move eager)
+    // The pipeline numbers frames as they are pushed; the cancel overtakes the older turn.
+    turn.meta.id = 1
+    cancel.meta.id = 2
+    newer.meta.id = 3
+    let _ = c.serialize_all(cancel)
+    let _ = c.serialize_all(turn)
+    assert talk(sends(mut c, [written("Still there?"), reply_ends()])) == "(no transcript) | Still there?"
+    let _ = c.serialize_all(newer)
+    assert talk(sends(mut c, [written("Hello"), reply_ends()])) == "eager words | Hello"
+}
+
+// ---- Tools ----
+
+test "a tool call is a child span with its input and result" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    let out = sends(mut c, [voice(320), word("a"), runs("call-1"), .FunctionCallResult(returned("call-1", text_value("ok"))), speech_ends()])
+    let spans = spans_in(out)
+    let root = owned(spans.at_view(0))
+    let tool = owned(spans.at_view(1))
+    assert spans.len() == 2 && at(tool, "name") == "execute_tool lookup" && at(tool, "status") == "{'code': 1}"
+    assert at(tool, "parentSpanId") == at(root, "spanId") && at(tool, "traceId") == at(root, "traceId")
+    assert attr(tool, "aws.connect.span.message.tool_id") == "call-1" && attr(tool, "gen_ai.tool.name") == "lookup"
+    let events = owned(tool.get_view("events"))
+    assert attr(owned(events.at_view(0)), "aws.connect.span.message.content") == "{\"order\": 7}"
+    assert attr(owned(events.at_view(1)), "aws.connect.span.message.content") == "ok"
+}
+
+test "failed, cancelled, unfinished and unknown tool calls" {
+    let failed = returned("c1", text_value("ok"))
+    failed.error = .Some("timed out")
+    let partial = returned("c1", text_value("working"))
+    partial.properties = .Some(pipecat.FunctionCallResultProperties { is_final: false })
+    let c = live(VOICE_SESSION, connect_defaults())?
+    let spans = spans_in(sends(mut c, [voice(320), runs("c1"), .FunctionCallResult(move failed), speech_ends()]))
+    assert at(spans, "1/status") == "{'code': 2, 'message': 'timed out'}"
+    assert attr(owned(spans.at_view(1)), "aws.connect.error.type") == "TOOL_ERROR"
+    assert spans_in(sends(mut c, [voice(320), runs("c1"), gives_up("c1", false), speech_ends()])).len() == 1
+    assert spans_in(sends(mut c, [voice(320), runs("c1"), .FunctionCallResult(move partial), speech_ends()])).len() == 1
+    let unknown: pipecat.FrameKind = .FunctionCallResult(returned("c9", text_value("ok")))
+    assert at(spans_in(sends(mut c, [voice(320), move unknown, speech_ends()])), "1/name") == "execute_tool lookup"
+}
+
+test "a chat response stays open for the answer after a tool call" {
+    let ran = returned("c1", text_value("sunny"))
+    ran.run_llm = .Some(true)
+    // A call that timed out is answered in the same response too.
+    let endings: Vec<pipecat.FrameKind> = [.FunctionCallResult(move ran), gives_up("c1", true)]
+    for ending in endings {
+        let c = live(CHAT_SESSION, connect_defaults())?
+        let out = sends(mut c, [reply_starts(), written("Checking."), calls("c1"), runs("c1"), reply_ends(), ending.clone(),
+            reply_starts(), written("It is sunny."), reply_ends()])
+        assert kinds_of(out) == "TEXT_RESPONSE_CHUNK TEXT_RESPONSE_CHUNK TEXT_RESPONSE_CHUNK TRACING_SPAN TASK_STATE_COMPLETED"
+        assert talk(out) == "(no transcript) | Checking. It is sunny." && spans_in(out).len() == 2
+    }
+}
+
+test "a chat response closes when nothing answers the tool call" {
+    let quiet = returned("c1", text_value("ok"))
+    quiet.run_llm = .Some(false)
+    let told = returned("c1", text_value("ok"))
+    told.properties = .Some(pipecat.FunctionCallResultProperties { run_llm: .Some(false), is_final: true })
+    let endings: Vec<pipecat.FrameKind> =
+        [.FunctionCallResult(move quiet), .FunctionCallResult(move told), .FunctionCallResult(returned("c1", .Null)), gives_up("c1", false)]
+    for ending in endings {
+        let c = live(CHAT_SESSION, connect_defaults())?
+        let out = sends(mut c, [reply_starts(), written("Bye."), calls("c1"), runs("c1"), reply_ends()])
+        assert kinds_of(out) == "TEXT_RESPONSE_CHUNK"
+        let out = sends(mut c, [ending.clone()])
+        assert kinds_of(out) == "TEXT_RESPONSE_CHUNK TRACING_SPAN TASK_STATE_COMPLETED" && talk(out) == "(no transcript) | Bye. "
+        assert kinds_of(sends(mut c, [reply_starts(), written("Hi."), reply_ends()])).ends_with("TASK_STATE_COMPLETED")
+    }
+}
+
+test "a chat turn of tool calls without text gets a trace and a status" {
+    let c = live(CHAT_SESSION, connect_defaults())?
+    let quiet = returned("c1", text_value("ok"))
+    quiet.run_llm = .Some(false)
+    let out = sends(mut c, [asked("hang up"), reply_starts(), calls("c1"), runs("c1"), reply_ends(), .FunctionCallResult(move quiet)])
+    assert kinds_of(out) == "TRACING_SPAN TASK_STATE_COMPLETED" && spans_in(out).len() == 2
+}
+
+test "each trace reports the customer's words that it answers" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    let done: pipecat.FrameKind = .FunctionCallResult(returned("c1", text_value("ok")))
+    let out = sends(mut c, [asked("first"), asked("weather in Seattle"), voice(320), runs("c1"), move done, word("Checking."), speech_ends()])
+    assert talk(out) == "weather in Seattle | Checking."
+    // The answer to a tool result reports the same words, and the response after it none.
+    assert talk(sends(mut c, [voice(320), word("Sunny."), speech_ends()])) == "weather in Seattle | Sunny."
+    assert talk(sends(mut c, [voice(320), word("Else?"), speech_ends()])) == "(no transcript) | Else?"
+    let _ = c.deserialize_all(asks("DTMF_INPUT_COMPLETE", "{\"data\": {\"dtmfInputComplete\": {\"inputString\": \"1234\"}}}"))
+    assert talk(sends(mut c, [voice(320), word("Thanks."), speech_ends()])) == "1234 | Thanks."
+}
+
+// ---- Finish and failure ----
+
+test "a finish closes the open response, says why and silences the session" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    let out = sends(mut c, [voice(320), finish_message("ESCALATE", "wants a person")])
+    assert kinds_of(out) == "AUDIO_RESPONSE_CHUNK AUDIO_RESPONSE_CHUNK TRACING_SPAN TASK_STATE_COMPLETED"
+    assert at(out[3], "statusUpdate/status/message/parts/0/data/finish") == "{'type': 'ESCALATE', 'reason': 'wants a person'}"
+    assert at(out[0], "artifactUpdate/taskId") == at(out[3], "statusUpdate/taskId")
+    assert sends(mut c, [voice(320)]).is_empty()
+    // Protocol replies still pass.
+    let reply = pipecat.Frame.new(.OutputTransportMessage(pipecat.OutputTransportMessageFrame { message: object_value([(RAW_KEY.clone(), text_value("{}"))]) }))
+    assert c.serialize(reply) == .Some(Message.Text("{}"))
+}
+
+test "a finish type must be one Connect supports" {
+    let c = live(CHAT_SESSION, connect_defaults())?
+    assert sends(mut c, [finish_message("ESCALATE", "x")]).is_empty()
+}
+
+test "a failure is traced, then sent as a structured error that ends the session" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    let out = sends(mut c, [error_message(424, "lookup timed out", "DEPENDENCY_FAILURE")])
+    assert kinds_of(out) == "TRACING_SPAN TASK_STATE_FAILED"
+    assert at(out[1], "statusUpdate/status/message/parts/0/data/error") ==
+        "{'errorCode': 424, 'errorReason': 'lookup timed out', 'errorCategory': 'DEPENDENCY_FAILURE'}"
+    let root = owned(spans_in(out).at_view(0))
+    assert at(root, "status") == "{'code': 2, 'message': 'lookup timed out'}" && attr(root, "aws.connect.error.type") == "DEPENDENCY_FAILURE"
+    assert sends(mut c, [voice(320)]).is_empty()
+}
+
+// ---- Delegation ----
+
+test "a delegated session needs no ready event and sends no finish" {
+    let c = begun(DELEGATE_SESSION, connect_defaults())?
+    assert c.is_delegated() && c.is_ready() && c.interaction_mode() == "DELEGATE"
+    assert sends(mut c, [finish_message("COMPLETE", "done")]).is_empty()
+    let out = sends(mut c, [written("Approved."), reply_ends()])
+    assert kinds_of(out) == "TEXT_RESPONSE_CHUNK TRACING_SPAN TASK_STATE_COMPLETED" && talk(out) == "(no transcript) | Approved."
+    assert c.deserialize(says("12345")) is .Some(f) && f.is_a(.LLMMessagesAppend)
+    let _ = c.deserialize(starts("{}"))
+    assert !c.is_delegated() && !c.is_ready() && c.interaction_mode() == "HANDOFF"
+}
+
+// ---- Other frames and helpers ----
+
+test "unrelated frames send nothing" {
+    let c = live(VOICE_SESSION, connect_defaults())?
+    let other: pipecat.FrameKind = .OutputTransportMessage(pipecat.OutputTransportMessageFrame { message: object_value([("x", .Bool(true))]) })
+    let text: pipecat.FrameKind = .OutputTransportMessage(pipecat.OutputTransportMessageFrame { message: text_value("text") })
+    let caller: pipecat.FrameKind = .InputAudioRaw(pipecat.InputAudioRawFrame { audio: [0, 0], sample_rate: 16000, num_channels: 1 })
+    assert sends(mut c, [move other, move text, move caller, voice(0)]).is_empty()
+    assert raw_reply(pipecat.Frame.new(barge_in())).is_none()
+}
+
+test "history becomes LLM messages" {
+    let history = std.json.Value.parse(
+        "[{\"role\": \"ROLE_USER\", \"parts\": [{\"text\": \"hi \"}, {\"text\": \"there\"}]}, {\"role\": \"ROLE_AGENT\", \"parts\": [{\"text\": \"hello\"}]}, {\"role\": \"ROLE_AGENT\", \"parts\": [{\"data\": {}}]}]",
+    )?
+    assert dumps(list_value(history_to_messages(history))) ==
+        "[{\"role\": \"user\", \"content\": \"hi there\"}, {\"role\": \"assistant\", \"content\": \"hello\"}]"
+}
+
+priv fn init_request(event: str, parts: str) -> std.json.Value {
+    std.json.Value.parse("{\"method\": \"SendMessage\", \"params\": {\"message\": {\"parts\": $parts, \"metadata\": {\"$EVENT_TYPE\": \"$event\"}}}}") ?? .Null
+}
+
+test "only a complete init request is an init session" {
+    assert is_init_session(init_request("INIT_SESSION", "[{\"data\": {\"initSession\": {}}}]"))
+    assert !is_init_session(init_request("CHANNEL_STATE", "[{\"data\": {\"initSession\": {}}}]"))
+    for parts in ["[]", "[{}]", "[{\"data\": {}}]", "[{\"data\": {\"initSession\": 1}}]"] { assert !is_init_session(init_request("INIT_SESSION", parts)) }
+    for text in ["{}", "{\"method\": \"SendMessage\", \"params\": {}}", "{\"method\": \"GetTask\", \"params\": {\"message\": {\"parts\": [], \"metadata\": {}}}}"] {
+        assert !is_init_session(std.json.Value.parse(text)?)
+    }
+}
