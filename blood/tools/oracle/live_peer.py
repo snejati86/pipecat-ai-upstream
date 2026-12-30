@@ -533,7 +533,8 @@ async def client(port, scenario):
     print(json.dumps({"seen": c.seen, "closed": c.closed}))
 
 
-if sys.argv[1] == "serve":
-    asyncio.run(serve(sys.argv[2], sys.argv[3]))
-else:
-    asyncio.run(client(int(sys.argv[2]), sys.argv[3]))
+if __name__ == "__main__":
+    if sys.argv[1] == "serve":
+        asyncio.run(serve(sys.argv[2], sys.argv[3]))
+    else:
+        asyncio.run(client(int(sys.argv[2]), sys.argv[3]))

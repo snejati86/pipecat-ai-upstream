@@ -1,0 +1,577 @@
+/// Runs a manifest's scenarios, each against a bot of its own. Ports `EvalSuite`.
+///
+/// Every run has two processes: the bot, started by the manifest's `spawn:` command, and a harness that plays the
+/// scenario against it. The harness is a program of the caller's, for only a program knows which services its judge and
+/// voices are; it gets the path of a file to read with `EvalWorkerJob.load`, and gives its result to
+/// `EvalWorkerJob.save`. The files are upstream's, so `python -m pipecat.evals._session_subprocess` is such a program too.
+namespace pipecat.evals
+
+/// How long a bot may take to accept connections.
+pub const BOT_CONNECT_TIMEOUT_S: f64 = 60.0
+/// How long it may take to end when asked to, before it is killed.
+pub const BOT_STOP_TIMEOUT_S: u64 = 10
+/// How long a harness may take in all, for one that hangs would keep its place forever.
+pub const WORKER_SAFETY_TIMEOUT_S: u64 = 600
+priv const POLL_NS: u64 = 10_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+/// Upstream's `EvalSessionParams.model_dump()`.
+pub fn EvalSessionParams.to_json(p: EvalSessionParams) -> std.json.Value {
+    let level: std.json.Value = if p.function_call_report_level is .Some(l) { text(l.value()) } else { .Null }
+    object([
+        ("connect_timeout_s", float_value(p.connect_timeout_s)), ("bot_ready_timeout_s", float_value(p.bot_ready_timeout_s)),
+        ("default_timeout_ms", count(p.default_timeout_ms)), ("record_path", optional_text(p.record_path)), ("cache_dir", optional_text(p.cache_dir)),
+        ("use_cache", .Bool(p.use_cache)), ("audio_support_check", text(if p.audio_support_check { "when_advertised" } else { "off" })),
+        ("function_call_report_level", level), ("stop_bot", .Bool(false)), ("trigger_disconnect", .Bool(false)),
+    ])
+}
+
+/// Read what `to_json`, or upstream, wrote. What is absent has its default.
+pub fn EvalSessionParams.from_json(v: std.json.Value) -> EvalSessionParams {
+    let d = EvalSessionParams {}
+    EvalSessionParams {
+        connect_timeout_s: field(v, "connect_timeout_s").as_f64() ?? d.connect_timeout_s,
+        bot_ready_timeout_s: field(v, "bot_ready_timeout_s").as_f64() ?? d.bot_ready_timeout_s,
+        default_timeout_ms: field(v, "default_timeout_ms").as_u64() ?? d.default_timeout_ms,
+        record_path: text_field(v, "record_path"), cache_dir: text_field(v, "cache_dir"), use_cache: bool_or(v, "use_cache", true),
+        audio_support_check: text_of(v, "audio_support_check") == "when_advertised",
+        function_call_report_level: pipecat.rtvi.ReportLevel.from_value(text_of(v, "function_call_report_level")),
+    }
+}
+
+/// What a harness process is to do.
+pub struct EvalWorkerJob {
+    pub scenario_path: str,
+    pub scenario_name: str,
+    pub bot_url: str,
+    pub params: EvalSessionParams,
+    /// Whether to write `<logs_dir>/<prefix>.debug.log`.
+    pub debug: bool = false,
+    pub logs_dir: str = "",
+    pub prefix: str = "",
+    pub result_path: str = "",
+}
+
+pub fn EvalWorkerJob.to_json(j: EvalWorkerJob) -> std.json.Value {
+    object([
+        ("scenario_path", text(j.scenario_path)), ("scenario_name", text(j.scenario_name)), ("bot_url", text(j.bot_url)), ("params", j.params.to_json()),
+        ("debug", .Bool(j.debug)), ("logs_dir", text(j.logs_dir)), ("prefix", text(j.prefix)), ("result_path", text(j.result_path)),
+    ])
+}
+
+/// Read the job that the suite left at `path`, the harness's last argument.
+pub fn EvalWorkerJob.load(path: str) -> EvalWorkerJob needs { std.sys.Fs } fails { EvalError } {
+    let v = read_json(path)?
+    EvalWorkerJob {
+        scenario_path: text_of(v, "scenario_path"), scenario_name: text_of(v, "scenario_name"), bot_url: text_of(v, "bot_url"),
+        params: EvalSessionParams.from_json(field(v, "params")), debug: bool_or(v, "debug", false), logs_dir: text_of(v, "logs_dir"),
+        prefix: text_of(v, "prefix"), result_path: text_of(v, "result_path"),
+    }
+}
+
+/// The scenario to play.
+pub fn EvalWorkerJob.scenario(j: EvalWorkerJob) -> EvalLoadedScenario needs { std.sys.Fs } fails { EvalError } {
+    EvalRun { bot: "", scenario: j.scenario_name.clone(), scenario_path: j.scenario_path.clone() }.load()?
+}
+
+/// Hand the result to the suite.
+pub fn EvalWorkerJob.save(j: EvalWorkerJob, result: EvalRunResult) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v = match result { .Script(r) => r.to_json(), .Simulation(r) => r.to_json() }
+    write_text(j.result_path, pipecat.context.json_dumps(v, true))?
+}
+
+priv fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { EvalError } {
+    let source = std.sys.Fs.read_text(path) catch { _ => fail EvalError { message: "$path: cannot be read" } }
+    std.json.decode<std.json.Value>(source) catch { _ => fail EvalError { message: "$path: not valid JSON" } }
+}
+
+priv fn write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(content))? }
+
+/// Where a run's files go, all of them named after it.
+pub struct EvalRunFiles { pub prefix: str, logs_dir: str, record_dir: Option<str> }
+
+/// The names carry the bot, for one can run several scenarios at once; the entry's own name, if it has one; and the
+/// attempt's number, if there are several.
+pub fn EvalRunFiles.new(run: EvalRun, logs_dir: str, record_dir: Option<str>) -> EvalRunFiles {
+    let prefix = run.bot.replace("/", "_")
+    if run.name is .Some(n) { prefix.push("__${n.replace("/", "_")}") }
+    prefix.push("__${run.stem()}")
+    if run.attempts > 1 {
+        let n = "${run.attempt}"
+        while n.len() < 3 { n = "0$n" }
+        prefix.push("__$n")
+    }
+    EvalRunFiles { prefix, logs_dir: logs_dir.clone(), record_dir: record_dir.clone() }
+}
+
+/// `.log` is the bot's output, `.harness.log` the harness's, `.eval.log` the harness's trace, `.conversation.json` a
+/// simulation's; `.config.json` and `.result.json` pass between suite and harness; `.body.json` is what the bot is given.
+pub fn EvalRunFiles.path(f: EvalRunFiles, suffix: str) -> str { "${f.logs_dir}/${f.prefix}$suffix" }
+
+pub fn EvalRunFiles.recording(f: EvalRunFiles) -> Option<str> {
+    if f.record_dir is .Some(d) { .Some("$d/${f.prefix}.wav") } else { .None }
+}
+
+/// The line of `results.jsonl` for a finished run, for pass rates and for what went wrong. `artifacts` maps kinds of file to
+/// paths.
+pub fn EvalRun.record(r: EvalRun, artifacts: std.json.Value) -> std.json.Value {
+    let head: Vec<(str, std.json.Value)> = [("bot", text(r.bot)), ("name", text(r.label())), ("scenario", text(r.scenario)), ("kind", text(r.kind.id())), ("attempt", count(r.attempt))]
+    let duration: std.json.Value = if r.duration_ms is .Some(ms) { count(ms) } else { .Null }
+    if r.kind == .Simulation {
+        simulation_record(r, move head, duration, artifacts)
+    } else {
+        script_record(r, move head, duration, artifacts)
+    }
+}
+
+priv fn script_record(run: EvalRun, move out: Vec<(str, std.json.Value)>, duration: std.json.Value, artifacts: std.json.Value) -> std.json.Value {
+    let empty = EvalScriptResult { scenario_name: "", passed: false }
+    let has_result = run.result is .Some(.Script(_))
+    let r = if run.result is .Some(.Script(r)) { r.clone() } else { move empty }
+    let passed = r.passed && r.skipped.is_none()
+    out.push(("passed", .Bool(passed)))
+    out.push(("skipped", optional_text(r.skipped)))
+    out.push(("error", optional_text(run.error)))
+    out.push(("duration_ms", duration.clone()))
+    out.push(("failures", list([object([
+        ("turn_index", integer(f.turn_index)), ("expectation_index", integer(f.expectation_index)), ("event_name", text(f.event_name)), ("kind", text(f.kind)), ("reason", text(f.reason)),
+    ]) for f in r.failures])))
+    out.push(("turns", list([object([
+        ("turn_index", integer(t.turn_index)), ("status", text(t.status.id())), ("duration_ms", count(t.duration_ms)), ("expectations", list([e.to_json() for e in t.expectations])),
+    ]) for t in r.turns])))
+    out.push(("bot_metrics", list(r.bot_metrics)))
+    out.push(("artifacts", artifacts.clone()))
+    if has_result && !passed { out.push(("events_seen", list(r.events_seen))) }
+    object(move out)
+}
+
+priv fn simulation_record(run: EvalRun, move out: Vec<(str, std.json.Value)>, duration: std.json.Value, artifacts: std.json.Value) -> std.json.Value {
+    let result: Option<EvalSimulationResult> = if run.result is .Some(.Simulation(r)) { .Some(r.clone()) } else { .None }
+    let r = result.clone() ?? EvalSimulationResult { simulation_name: "", succeeded: false }
+    let passed = result.is_some() && r.passed()
+    let error = if run.error is .Some(e) && !e.is_empty() { run.error.clone() } else if result.is_some() { r.error.clone() } else { run.error.clone() }
+    out.push(("success", text(r.success)))
+    out.push(("passed", .Bool(passed)))
+    out.push(("succeeded", .Bool(r.succeeded)))
+    out.push(("error", optional_text(error)))
+    out.push(("failure_kind", optional_text(r.failure_kind)))
+    out.push(("confidence", optional_float(r.confidence)))
+    out.push(("probabilities", shares(r.probabilities)))
+    out.push(("ended_by", text(if result.is_some() { r.ended_by.id() } else { "error" })))
+    out.push(("turns", count(r.turns)))
+    out.push(("metrics", list([object([
+        ("name", text(m.name)), ("criterion", optional_text(m.criterion)), ("score", optional_float(m.score)), ("passed", .Bool(m.passed)),
+        ("min_score", optional_float(m.min_score)), ("value", optional_float(m.value)), ("reason", text(m.reason)), ("failure_kind", optional_text(m.failure_kind)),
+        ("verdicts", list([object([
+            ("turn", count(v.turn)), ("passed", .Bool(v.passed)), ("verdict", text(v.verdict)), ("confidence", optional_float(v.confidence)),
+            ("probabilities", shares(v.probabilities)), ("reason", text(v.reason)),
+        ]) for v in m.verdicts])),
+    ]) for m in r.metrics])))
+    out.push(("reason", text(r.reason)))
+    out.push(("end_call", if r.end_call is .Some(e) { e.clone() } else { .Null }))
+    out.push(("duration_ms", duration.clone()))
+    out.push(("messages", list(r.messages)))
+    out.push(("bot_metrics", list(r.bot_metrics)))
+    out.push(("artifacts", artifacts.clone()))
+    if result.is_some() && !passed { out.push(("events_seen", list(r.events_seen))) }
+    object(move out)
+}
+
+/// Splits a command as a POSIX shell would. Ports `shlex.split`.
+pub fn split_command(command: str) -> Vec<str> fails { EvalError } {
+    let out: Vec<str> = []
+    let word = ""
+    let started = false
+    // The quote it is in, and whether a backslash came before.
+    let quote: Option<str> = .None
+    let escaped = false
+    for c in command.chars() {
+        let one = std.text.from_scalar(c)
+        if escaped {
+            if quote.is_some() && one != "\"" && one != "\\" { word.push("\\") }
+            word.push(one)
+            escaped = false
+        } else if quote is .Some(q) {
+            if one == q { quote = .None } else if one == "\\" && q == "\"" { escaped = true } else { word.push(one) }
+        } else if one is " " | "\t" | "\n" | "\r" {
+            if started { out.push(std.mem.replace(mut word, "")) }
+            started = false
+            continue
+        } else if one == "\\" {
+            escaped = true
+        } else if one is "\"" | "'" {
+            quote = .Some(one)
+        } else {
+            word.push(one)
+        }
+        started = true
+    }
+    if quote.is_some() { fail EvalError { message: "No closing quotation" } }
+    if escaped { fail EvalError { message: "No escaped character" } }
+    if started { out.push(move word) }
+    out
+}
+
+/// The command that starts `run`'s bot. A path with spaces stays one argument.
+pub fn EvalManifest.spawn_argv(m: EvalManifest, bot_path: str, port: u64, body_path: Option<str>) -> Vec<str> fails { EvalError } {
+    let out: Vec<str> = []
+    for word in split_command(m.spawn)? { out.push(filled_in(word, [("python", m.python.clone()), ("bot", bot_path.clone()), ("port", "$port")])?) }
+    if body_path is .Some(p) {
+        out.push("--runner-body")
+        out.push(p.clone())
+    }
+    out
+}
+
+/// `text.format(**values)`, for names in braces; `{{` and `}}` are braces.
+priv fn filled_in(template: str, values: Vec<(str, str)>) -> str fails { EvalError } {
+    let out = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let rest = template[at..]
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            out.push(rest[0..1])
+            at += 2
+        } else if rest.starts_with("}") {
+            fail EvalError { message: "Single '}' encountered in format string" }
+        } else if rest.starts_with("{") {
+            let end = rest.find("}") catch { NotFound => fail EvalError { message: "expected '}' before end of string" } }
+            let name = rest[1..end]
+            let found = false
+            for v in values {
+                if v.0 == name {
+                    out.push(v.1)
+                    found = true
+                }
+            }
+            if !found { fail EvalError { message: "the spawn command has {$name}, which is none of {python}, {bot} and {port}" } }
+            at += end + 1
+        } else {
+            let next = at + 1
+            while next < template.len() && !(template[next..].starts_with("{") || template[next..].starts_with("}")) { next += 1 }
+            out.push(template[at..next])
+            at = next
+        }
+    }
+    out
+}
+
+/// Hands out runs in the manifest's order, every first attempt before any second: the next one is of the first entry that
+/// has runs left and is below its own limit.
+pub struct EvalRunQueue {
+    /// An entry's runs for one attempt, by their places in the suite.
+    priv queues: Vec<QueuedRuns>,
+    /// Runs in flight, by entry.
+    priv in_flight: Map<u64, u64>,
+}
+
+priv struct QueuedRuns { attempt: u64, entry: u64, cap: Option<u64>, runs: std.VecDeque<u64> }
+
+pub fn EvalRunQueue.new(runs: Vec<EvalRun>) -> EvalRunQueue {
+    let queues: Vec<QueuedRuns> = []
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let place = queues.len()
+        for j in 0..queues.len() { if queues[j].attempt == r.attempt && queues[j].entry == r.entry { place = j } }
+        if place == queues.len() { queues.push(QueuedRuns { attempt: r.attempt, entry: r.entry, cap: r.concurrency, runs: std.VecDeque.new() }) }
+        queues[place].runs.push_back(i)
+        for j in 0..queues.len() { if queues[j].entry == r.entry { queues[j].cap = r.concurrency } }
+    }
+    queues.sort_by_key { q => q.attempt }
+    EvalRunQueue { queues, in_flight: Map.new() }
+}
+
+/// Whether no run is left to hand out.
+pub fn EvalRunQueue.is_empty(q: EvalRunQueue) -> bool { q.queues.all { r => r.runs.is_empty() } }
+
+/// The place of the next run. `.None` while every entry with runs left is at its limit.
+pub fn EvalRunQueue.take(mut q: EvalRunQueue) -> Option<u64> {
+    for i in 0..q.queues.len() {
+        let entry = q.queues[i].entry
+        let going = q.in_flight.get(entry) ?? 0
+        if q.queues[i].cap is .Some(cap) && going >= cap { continue }
+        if q.queues[i].runs.pop_front() is .Some(run) {
+            q.in_flight.insert(entry, going + 1)
+            return .Some(run)
+        }
+    }
+    .None
+}
+
+/// A run of `entry` is over, and its bot has stopped.
+pub fn EvalRunQueue.done(mut q: EvalRunQueue, entry: u64) { q.in_flight.insert(entry, (q.in_flight.get(entry) ?? 1) - 1) }
+
+pub struct EvalSuiteOptions {
+    /// The command of the harness. The path of the job's file is added to it.
+    pub harness: Vec<str>,
+    pub logs_dir: str,
+    /// Where recordings go, if any are made.
+    pub record_dir: Option<str> = .None,
+    /// The file that gets a line for each finished run.
+    pub results_path: Option<str> = .None,
+    pub debug: bool = false,
+    /// The suite sets the time to connect, the recording and the manifest's cache.
+    pub params: EvalSessionParams = EvalSessionParams {},
+}
+
+pub struct EvalSuite {
+    pub manifest: EvalManifest,
+    pub runs: Vec<EvalRun>,
+}
+
+pub fn EvalSuite.new(move manifest: EvalManifest) -> EvalSuite {
+    let runs = manifest.runs.clone()
+    EvalSuite { manifest: move manifest, runs }
+}
+
+/// Keep only the runs that match.
+pub fn EvalSuite.filter(mut s: EvalSuite, by: EvalRunFilter) { s.runs = [r.clone() for r in s.runs if by.keeps(r)] }
+
+/// A run in flight.
+priv struct Flight {
+    run: u64,
+    files: EvalRunFiles,
+    bot: Option<std.sys.IoChild> = .None,
+    worker: Option<std.sys.IoChild> = .None,
+    /// When the harness has had enough time.
+    worker_until: u64 = 0,
+    /// When to kill the bot, once it has been asked to end.
+    bot_until: Option<u64> = .None,
+}
+
+priv fn Flight.abort(move f: Flight) needs { std.sys.Process } {
+    let Flight { bot, worker, .. } = move f
+    match move bot {
+        .Some(c) => c.abort(),
+        .None => {},
+    }
+    match move worker {
+        .Some(c) => c.abort(),
+        .None => {},
+    }
+}
+
+/// Run everything, as many at once as the manifest says, with the results in `runs`. `on_update` is told whenever a run
+/// starts or is done. It fails only if the folders for the results cannot be made.
+pub fn EvalSuite.run(mut s: EvalSuite, options: EvalSuiteOptions, on_update: EvalRun -> ()) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(options.logs_dir)?
+    if options.record_dir is .Some(d) { std.sys.Fs.make_dir_all(d)? }
+    if options.results_path is .Some(p) { std.sys.Fs.make_dir_all(parent_folder(p))? }
+    let env = child_env(s.manifest.concurrency)
+    let queue = EvalRunQueue.new(s.runs)
+    let flights: Vec<Flight> = []
+    while !queue.is_empty() || !flights.is_empty() {
+        while flights.len() < std.num.max(s.manifest.concurrency, 1) {
+            let .Some(i) = queue.take() else { break }
+            flights.push(s.launch(i, options, env, on_update))
+        }
+        let over = false
+        let before = move flights
+        flights = []
+        for f in move before {
+            let entry = s.runs[f.run].entry
+            match s.go_on(move f, options, on_update) {
+                .Some(f) => flights.push(move f),
+                .None => {
+                    queue.done(entry)
+                    over = true
+                },
+            }
+        }
+        if !over { std.sys.Clock.sleep(std.time.nanos(POLL_NS)) }
+    }
+    // There are none left.
+    for f in move flights { f.abort() }
+}
+
+/// How many processors there are, as Linux tells; 1 where nothing does.
+priv fn cores() -> u64 needs { std.sys.Fs } {
+    let info: str = std.sys.Fs.read_text("/proc/cpuinfo") catch { _ => "" }
+    std.num.max(1, info.split("\n").count { l => l.starts_with("processor") })
+}
+
+/// This process's environment, with the threads of local models limited so that runs share the cores.
+priv fn child_env(concurrency: u64) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+    if std.sys.Env.var("OMP_NUM_THREADS").is_none() { out.push("OMP_NUM_THREADS=${std.num.max(1, cores() / std.num.max(1, concurrency))}") }
+    out
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Why a run cannot start, if one of its files is missing.
+priv fn EvalRun.missing_file(r: EvalRun) -> Option<str> needs { std.sys.Fs } {
+    if r.bot_path.is_empty() || !is_there(r.bot_path) { return .Some("bot not found: ${r.bot_path}") }
+    if !is_there(r.scenario_path) { return .Some("${r.kind.id()} not found: ${r.scenario_path}") }
+    if r.runner_body_path is .Some(p) && !is_there(p) { return .Some("body not found: $p") }
+    .None
+}
+
+/// Start a run's bot and harness. What fails to start is the run's error, and it is over at once.
+priv fn EvalSuite.launch(mut s: EvalSuite, i: u64, options: EvalSuiteOptions, env: Vec<str>, on_update: EvalRun -> ()) -> Flight needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let files = EvalRunFiles.new(s.runs[i], options.logs_dir, options.record_dir)
+    s.runs[i].status = .Running
+    s.runs[i].started_at = .Some(std.sys.Clock.now())
+    on_update(s.runs[i])
+    s.runs[i].error = s.runs[i].missing_file()
+    let bot: Option<std.sys.IoChild> = if s.runs[i].error.is_some() { .None } else {
+        match try s.start_bot(i, files, env) {
+            .Ok(c) => .Some(move c),
+            .Err(e) => {
+                s.stumble(i, files, e)
+                .None
+            },
+        }
+    }
+    let worker: Option<std.sys.IoChild> = if s.runs[i].error.is_some() { .None } else {
+        match try s.start_worker(i, files, options, env) {
+            .Ok(c) => .Some(move c),
+            .Err(e) => {
+                s.stumble(i, files, e)
+                .None
+            },
+        }
+    }
+    Flight { run: i, files, bot: move bot, worker: move worker, worker_until: std.sys.Clock.now() + WORKER_SAFETY_TIMEOUT_S * SECOND }
+}
+
+/// A failure of the suite's own, rather than of the harness.
+priv fn EvalSuite.stumble(mut s: EvalSuite, i: u64, files: EvalRunFiles, e: EvalError) needs { std.sys.Fs } {
+    s.runs[i].error = .Some("error: ${e.message}")
+    write_text(files.path(".eval.log"), "${e.message}\n") catch { std.sys.IoError {..} => {} }
+}
+
+priv fn child(argv: Vec<str>, folder: str, env: Vec<str>, log: str) -> std.sys.IoChild needs { std.sys.Process } fails { EvalError } {
+    if argv.is_empty() { fail EvalError { message: "there is no command to run" } }
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..] { std.sys.arg(mut cmd, a) }
+    if !folder.is_empty() { std.sys.in_dir(mut cmd, folder) }
+    cmd.env = .Some(env.clone())
+    let how = std.sys.SpawnOptions.piped()
+    how.stdin = .Null
+    how.stdout = .File { path: log.clone() }
+    how.stderr = .MergeStdout
+    std.sys.spawn_io(cmd, how) catch { e => fail EvalError { message: "cannot run ${argv[0]}: ${e.kind}" } }
+}
+
+priv fn EvalSuite.start_bot(s: EvalSuite, i: u64, files: EvalRunFiles, env: Vec<str>) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { EvalError } {
+    let run = s.runs[i]
+    // Paths inside a body's file are from its folder.
+    let folder = if run.runner_body_path is .Some(p) { parent_folder(p) } else { "" }
+    let body_path = run.runner_body_path.clone()
+    if run.runner_body is .Some(body) {
+        let p = files.path(".body.json")
+        write_text(p, pipecat.context.json_dumps(body, true)) catch { e => fail EvalError { message: "cannot write $p: ${e.kind}" } }
+        body_path = .Some(move p)
+    }
+    child(s.manifest.spawn_argv(run.bot_path, s.manifest.base_port + i, body_path)?, folder, env, files.path(".log"))?
+}
+
+priv fn EvalSuite.start_worker(s: EvalSuite, i: u64, files: EvalRunFiles, options: EvalSuiteOptions, env: Vec<str>) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { EvalError } {
+    let run = s.runs[i]
+    let params = options.params.clone()
+    params.connect_timeout_s = BOT_CONNECT_TIMEOUT_S
+    params.record_path = files.recording()
+    params.cache_dir = s.manifest.cache_dir.clone()
+    let job = EvalWorkerJob {
+        scenario_path: run.scenario_path.clone(), scenario_name: run.scenario.clone(), bot_url: "ws://localhost:${s.manifest.base_port + i}/ws", params: move params,
+        debug: options.debug, logs_dir: options.logs_dir.clone(), prefix: files.prefix.clone(), result_path: files.path(".result.json"),
+    }
+    let config = files.path(".config.json")
+    write_text(config, pipecat.context.json_dumps(job.to_json(), true)) catch { e => fail EvalError { message: "cannot write $config: ${e.kind}" } }
+    remove(job.result_path)
+    let argv = options.harness.clone()
+    argv.push(move config)
+    child(argv, "", env, files.path(".harness.log"))?
+}
+
+priv fn remove(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { std.sys.IoError {..} => {} } }
+
+/// Take a run as far as it goes without waiting. `.None` once it is done and its bot has stopped.
+priv fn EvalSuite.go_on(mut s: EvalSuite, move f: Flight, options: EvalSuiteOptions, on_update: EvalRun -> ()) -> Option<Flight> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Flight { run: i, files, bot, worker, worker_until, bot_until } = move f
+    let now = std.sys.Clock.now()
+    match move worker {
+        .Some(w) => {
+            let worker = move w
+            let exit: Option<std.sys.Exit> = worker.try_wait() catch { std.sys.IoError {..} => .Some(.Unknown) }
+            if exit.is_none() && now < worker_until {
+                return .Some(Flight { run: i, files, bot: move bot, worker: .Some(move worker), worker_until, bot_until })
+            }
+            worker.abort()
+            if exit is .Some(how) { s.read_result(i, files, how) } else { s.runs[i].error = .Some("error: harness worker timed out after ${WORKER_SAFETY_TIMEOUT_S}s") }
+        },
+        .None => {},
+    }
+    if s.runs[i].status != .Done {
+        // The bot's time to end does not count.
+        s.runs[i].duration_ms = .Some((now - (s.runs[i].started_at ?? now)) / 1_000_000)
+        s.runs[i].status = .Done
+        on_update(s.runs[i])
+        s.runs[i].stopping = true
+    }
+    match move bot {
+        .Some(b) => {
+            let bot = move b
+            let exit: Option<std.sys.Exit> = bot.try_wait() catch { std.sys.IoError {..} => .Some(.Unknown) }
+            // The conversation has ended, but what served it goes on until it is told to stop.
+            let until = bot_until ?? now + BOT_STOP_TIMEOUT_S * SECOND
+            if exit.is_none() && now < until {
+                if bot_until.is_none() { std.sys.Process.kill(bot.pid().to_u64(), std.os.SIGTERM) catch { std.os.Errno {..} => {} } }
+                return .Some(Flight { run: i, files, bot: .Some(move bot), worker: .None, worker_until, bot_until: .Some(until) })
+            }
+            bot.abort()
+        },
+        .None => {},
+    }
+    s.runs[i].stopping = false
+    s.keep_files(files, i, options)
+    .None
+}
+
+/// What the harness has left.
+priv fn EvalSuite.read_result(mut s: EvalSuite, i: u64, files: EvalRunFiles, exit: std.sys.Exit) needs { std.sys.Fs } {
+    let path = files.path(".result.json")
+    let code = match exit { .Code(n) => n.to_i64(), .Signal(n) => 0 - n.to_i64(), .Unknown => -1 }
+    if code != 0 || !(std.sys.Fs.exists(path) ?? false) {
+        s.runs[i].error = .Some("error: harness worker exited $code (see ${files.prefix}.harness.log)")
+        return
+    }
+    match try result_at(path, s.runs[i].kind) {
+        .Ok(r) => s.runs[i].result = .Some(r.clone()),
+        .Err(e) => s.runs[i].error = .Some("error: ${e.message}"),
+    }
+}
+
+priv fn result_at(path: str, kind: EvalKind) -> EvalRunResult needs { std.sys.Fs } fails { EvalError } {
+    let v = read_json(path)?
+    if kind == .Simulation { .Simulation(EvalSimulationResult.from_json(v)?) } else { .Script(EvalScriptResult.from_json(v)?) }
+}
+
+/// Leave only the files that tell something, and add the run's line to the results.
+priv fn EvalSuite.keep_files(s: EvalSuite, files: EvalRunFiles, i: u64, options: EvalSuiteOptions) needs { std.sys.Fs } {
+    let run = s.runs[i]
+    // With no result, the harness's output says why.
+    if run.result.is_some() { remove(files.path(".harness.log")) }
+    remove(files.path(".config.json"))
+    remove(files.path(".result.json"))
+    let trace: Vec<str> = match run.result { .Some(.Script(r)) => r.debug_log.clone(), .Some(.Simulation(r)) => r.debug_log.clone(), .None => [] }
+    if !trace.is_empty() { write_text(files.path(".eval.log"), "${std.text.join(trace, "\n")}\n") catch { std.sys.IoError {..} => {} } }
+    if run.result is .Some(.Simulation(r)) {
+        write_text(files.path(".conversation.json"), "${std.json.encode_pretty_with(list(r.conversation), std.json.PrettyOptions { indent: 2, escape_non_ascii: true })}\n") catch { std.sys.IoError {..} => {} }
+    }
+    let .Some(results) = options.results_path else { return }
+    let artifacts: Vec<(str, std.json.Value)> = [("log", text(files.path(".log")))]
+    for (suffix, key) in [(".eval.log", "eval_log"), (".debug.log", "debug_log"), (".conversation.json", "conversation")] {
+        if std.sys.Fs.exists(files.path(suffix)) ?? false { artifacts.push((key.clone(), text(files.path(suffix)))) }
+    }
+    if files.recording() is .Some(wav) && (std.sys.Fs.exists(wav) ?? false) { artifacts.push(("recording", text(wav))) }
+    append_line(results, pipecat.context.json_dumps(run.record(object(move artifacts)), true)) catch { std.sys.IoError {..} => {} }
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e }
+}
