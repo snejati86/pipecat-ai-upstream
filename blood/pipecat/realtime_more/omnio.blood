@@ -1,0 +1,866 @@
+/// Soniox Omnio, a speech-to-speech service. Ports `services/soniox/omnio/llm.py` and `frames.py`.
+///
+/// Omnio listens, decides when to speak, speaks, calls functions and handles being talked over by itself. The pipeline
+/// streams the user's audio in and plays Omnio's outputs. It needs no voice detection, STT or TTS:
+/// `transport input -> user aggregator -> service -> transport output -> assistant aggregator`.
+namespace pipecat.realtime_more
+
+pub const DEFAULT_OMNIO_MODEL: str = "omnio-v1"
+const OMNIO_AUDIO_FORMAT: str = "pcm_s16le"
+/// The largest message of audio the server takes.
+const MAX_AUDIO_MESSAGE_BYTES: u64 = 65536
+/// How long the end waits for the server to end the interaction.
+pub const OMNIO_STOP_TIMEOUT_SECS: f64 = 3.0
+/// How often playback is looked at.
+const PLAYBACK_TICK_NS: u64 = 100_000_000
+
+/// Construction options that settings do not cover.
+pub struct OmnioOptions {
+    pub name: str = "SonioxOmnioLLMService",
+    pub base_url: str = "wss://interactions-rt.soniox.com/v1/interactions-websocket",
+    /// How long audio takes from the output transport to the listener's ear.
+    pub playout_delay_secs: f64 = 0.3,
+    /// Whether the service reports how much of each output was heard, by a clock it starts when the output transport starts
+    /// to speak. Without, call `report_playback`: an output that is never reported `done` keeps Omnio's turn open, and
+    /// holds its next output back.
+    pub auto_playback_reports: bool = true,
+    pub service: pipecat.llm.ServiceOptions = pipecat.llm.ServiceOptions {},
+}
+
+/// Upstream's event handlers.
+@derive(Eq, Show) pub enum OmnioEvent {
+    /// `on_interaction_ready`
+    InteractionReady { interaction_id: Option<str> },
+    /// `on_interaction_ended`
+    InteractionEnded { reason: str, message: Option<str> },
+    /// `on_agent_output_start`: an app that reports playback itself tracks outputs by the index.
+    AgentOutputStart { output_index: i64 },
+}
+
+/// Something the application tells Omnio. Ports the frames of `frames.py`.
+priv enum Told {
+    Event { content: str, source: str, allow_interrupting_user: bool },
+    State { name: str, content: Option<str> },
+    Playback { output_index: i64, played_secs: f64, done: bool },
+}
+
+/// Where an output is. Each stage follows the one before, and any can be cancelled.
+@derive(Copy, Eq, Show) priv enum OutputStage {
+    /// A message about it came, but not its start.
+    Seen,
+    /// Waits for the outputs before it to play out.
+    Started,
+    /// Its frames go into the pipeline.
+    Released,
+    Cancelled,
+}
+
+/// One of Omnio's outputs, from its first message until its last report.
+priv struct SpokenOutput {
+    index: i64,
+    stage: OutputStage = .Seen,
+    ended: bool = false,
+    /// Frames held back until the output is released.
+    buffered: Vec<pipecat.FrameKind> = [],
+    /// Text was shown.
+    shown: bool = false,
+    /// The unfinished word at the end of the last chunk of audio.
+    partial_word: str = "",
+    /// Seconds of audio pushed.
+    audio_s: f64 = 0.0,
+    reported_s: f64 = 0.0,
+}
+
+/// A text sent as typed, which Omnio has yet to take in. `in_context` is whether the context records it already.
+priv struct TypedText { text: str, in_context: bool }
+
+/// The Omnio service. `H` runs the functions the model calls.
+///
+/// The interaction starts with the first `LLMContext`, so send an `LLMRun` when the client connects; audio before then is
+/// dropped. Later contexts bring the user, system and developer messages added to them. What the user says goes upstream as
+/// transcriptions between proposals of a turn, which the user aggregator resolves with the external strategies the
+/// service recommends.
+pub struct SonioxOmnioLLMService<H> {
+    pub base: pipecat.openai_realtime.RealtimeBase<H>,
+    pub adapter: OmnioAdapter = OmnioAdapter.new(),
+    priv api_key: str,
+    priv options: OmnioOptions,
+    priv tracker: Option<PlaybackTracker>,
+    priv in_rate: u64 = 16000,
+    priv out_rate: u64 = 24000,
+    priv has_context: bool = false,
+    /// `create`, to send once connected.
+    priv create: std.json.Value = .Null,
+    /// The context's messages when last seen, to find those added since.
+    priv seen: Vec<std.json.Value> = [],
+    priv ready: bool = false,
+    /// The interaction is over, or no word of its end can come.
+    priv ended: bool = false,
+    priv error_received: bool = false,
+    /// `stop` was sent.
+    priv stopping: bool = false,
+    priv user_turn_open: bool = false,
+    /// Texts Omnio has that the context may still record: transcripts, and messages appended behind the aggregators.
+    priv known: Vec<str> = [],
+    priv typed: Vec<TypedText> = [],
+    /// Messages from before the interaction was ready.
+    priv pending: Vec<std.json.Value> = [],
+    priv open_calls: std.Set<str> = std.Set.new<str>(),
+    priv outputs: Vec<SpokenOutput> = [],
+    /// Messages about outputs up to this one, once they are gone, are stragglers.
+    priv newest_finished: i64 = -1,
+    priv last_cancel: Option<u64> = .None,
+    /// When to look at playback next.
+    priv playback_at: Option<u64> = .None,
+    priv ending: Option<HeldEnd> = .None,
+    priv told: Vec<Told> = [],
+    priv events: Vec<OmnioEvent> = [],
+    priv warned_playback: bool = false,
+}
+
+/// `EndFrame`, which waits for the interaction to end.
+priv struct HeldEnd { frame: pipecat.Frame, dir: pipecat.Direction, deadline: u64 }
+
+/// `settings` are a `SonioxOmnioLLMSettings` as JSON. They go to the server once, when the interaction starts. Languages are
+/// codes such as `en-US`.
+pub fn SonioxOmnioLLMService.new<H: pipecat.llm.ToolHandler>(api_key: str, move handler: H, settings: std.json.Value, move options: OmnioOptions) -> SonioxOmnioLLMService<H> {
+    let initial = realtime_settings()
+    initial.set("model", text(DEFAULT_OMNIO_MODEL))
+    initial.set("voice", .Str("Emma"))
+    for name in [
+        "speed", "language_hints", "initial_language", "single_language", "timezone", "recognition_context", "voice_isolation_enabled", "opening", "typing_enabled",
+        "user_events_enabled", "system_events_enabled", "max_duration_ms", "client_reference_id", "initial_state", "tool_timeout_secs",
+    ] { initial.set(name, .Null) }
+    let _ = initial.apply_update(pipecat.llm.LLMSettings.from_json(settings))
+    let base = pipecat.openai_realtime.RealtimeBase.new(options.name, move handler, move initial, options.service)
+    base.out.watch_calls()
+    let tracker: Option<PlaybackTracker> = if options.auto_playback_reports { .Some(PlaybackTracker.new(options.playout_delay_secs)) } else { .None }
+    SonioxOmnioLLMService<H> { base: move base, api_key: api_key.clone(), options: move options, tracker: move tracker }
+}
+
+/// Let the model call `name`. Omnio keeps the tools of the first context.
+pub fn SonioxOmnioLLMService.register_function<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.base.calls.register(.Some(name.clone()), options)?
+}
+
+/// Send every call that no registered name matches to the handler.
+pub fn SonioxOmnioLLMService.register_catch_all<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.base.calls.register(.None, options)?
+}
+
+/// Report the result of a pending call, or its failure.
+pub fn SonioxOmnioLLMService.resolve_call<H: pipecat.llm.ToolHandler>(
+    mut s: SonioxOmnioLLMService<H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str>,
+) { s.base.calls.queue_report(id, value, properties, error) }
+
+/// Tell Omnio about something other than the user's speech: `source` is `user` for something the user did, and `system`
+/// for something that happened elsewhere. The settings `user_events_enabled` and `system_events_enabled` allow it. Before
+/// the interaction is ready, it waits. This and the next two methods take effect when the pipeline next runs timers, in the
+/// order they were called. Ports `SonioxOmnioEventFrame`.
+pub fn SonioxOmnioLLMService.send_event<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, content: str, source: str, allow_interrupting_user: bool) {
+    s.told.push(.Event { content: content.clone(), source: source.clone(), allow_interrupting_user })
+}
+
+/// Set one named part of the application state Omnio knows, or with `.None` say that it is gone. A name has 1 to 64
+/// letters, digits, `_`, `.` or `-`. Ports `SonioxOmnioStateFrame`.
+pub fn SonioxOmnioLLMService.send_state<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, name: str, content: Option<str>) {
+    s.told.push(.State { name: name.clone(), content: content.clone() })
+}
+
+/// With `auto_playback_reports` off, report how much of an output the listener has heard, in seconds from its start, and at
+/// last that it is `done`: played to its end, or stopped. A `done` before the output's end counts as progress. Ports
+/// `SonioxOmnioPlaybackFrame`.
+pub fn SonioxOmnioLLMService.report_playback<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, output_index: i64, played_secs: f64, done: bool) {
+    s.told.push(.Playback { output_index, played_secs, done })
+}
+
+/// What happened since the last time.
+pub fn SonioxOmnioLLMService.take_events<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>) -> Vec<OmnioEvent> { std.mem.take(mut s.events) }
+
+/// What the application should know, for its log, since the last time.
+pub fn SonioxOmnioLLMService.take_warnings<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>) -> Vec<str> {
+    let out = std.mem.take(mut s.base.warnings)
+    out.append_move(std.mem.take(mut s.adapter.base.warnings))
+    out
+}
+
+// Sending
+
+/// Send a message. Nothing happens without a connection, and losing one is reported when it happens.
+priv fn SonioxOmnioLLMService.send<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, message: std.json.Value, mut ctx: pipecat.Ctx) { let _ = s.base.link.send(message, mut ctx) }
+
+priv fn SonioxOmnioLLMService.send_when_ready<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, move message: std.json.Value, mut ctx: pipecat.Ctx) {
+    if s.ready { s.send(message, mut ctx) } else { s.pending.push(move message) }
+}
+
+priv fn SonioxOmnioLLMService.send_user_text<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, t: str, in_context: bool, mut ctx: pipecat.Ctx) {
+    s.typed.push(TypedText { text: pipecat.context.python_strip(t), in_context })
+    s.send_when_ready(omnio_user_text(t), mut ctx)
+}
+
+priv fn SonioxOmnioLLMService.hear<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, audio: Vec<u8>, mut ctx: pipecat.Ctx) {
+    if !s.ready { return }
+    let from: u64 = 0
+    while from < audio.len() {
+        let to = std.num.min(from + MAX_AUDIO_MESSAGE_BYTES, audio.len())
+        let _ = s.base.link.send_binary(audio.slice(from, to), mut ctx)
+        from = to
+    }
+}
+
+// Contexts
+
+/// Where the messages begin that were added to a context since `before`. `.None` when its last message is gone.
+///
+/// Upstream finds that message by identity. Here a context is a copy, so the message is found by its value, and of
+/// equal ones the one with the most of `before` ahead of it is taken. A call's message changes as the call ends.
+priv fn added_from(before: Vec<std.json.Value>, now: Vec<std.json.Value>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..now.len() {
+        let same: u64 = 0
+        while same < before.len() && same <= i && same_message(before[before.len() - 1 - same], now[i - same]) { same += 1 }
+        if same > most {
+            most = same
+            best = .Some(i + 1)
+        }
+    }
+    best
+}
+
+priv fn same_message(a: std.json.Value, b: std.json.Value) -> bool {
+    if pipecat.context.values_equal(a, b) { return true }
+    pipecat.context.field_is(a, "role", "tool") && pipecat.context.field_is(b, "role", "tool") && str_at(a, "tool_call_id").is_some() && str_at(a, "tool_call_id") == str_at(b, "tool_call_id")
+}
+
+/// Open the interaction with the first context, and send what was added to a later one. Ports `_handle_context`.
+priv fn SonioxOmnioLLMService.on_context<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, context: pipecat.LLMContext, mut ctx: pipecat.Ctx) {
+    s.base.context = context.clone()
+    let before = std.mem.replace(mut s.seen, context.messages.clone())
+    if !std.mem.replace(mut s.has_context, true) { return s.connect(context, mut ctx) }
+    let messages = context.messages
+    let from: u64 = 0
+    if !before.is_empty() {
+        match added_from(before, messages) {
+            .Some(i) => from = i,
+            .None => {
+                s.base.warn("context messages were removed or replaced: Omnio keeps its own conversation and takes only the last message")
+                from = std.u64.saturating_sub(messages.len(), 1)
+            },
+        }
+    }
+    for i in from..messages.len() {
+        let m = messages[i]
+        if pipecat.context.is_specific(m) || pipecat.context.parse_async_message(m).is_some() { continue }
+        let t = pipecat.context.python_strip(pipecat.context.message_text(m))
+        if t.is_empty() || s.takes_known(t) { continue }
+        let role = str_at(m, "role") ?? ""
+        if role == "user" { s.send_user_text(t, true, mut ctx) }
+        // A system message at the start is the instructions, which can't change.
+        else if role == "developer" || role == "system" && i != 0 { s.send_when_ready(omnio_event(t, "system", .None), mut ctx) }
+    }
+}
+
+/// Whether a message of the context holds nothing but known texts, which are then forgotten.
+priv fn SonioxOmnioLLMService.takes_known<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, t: str) -> bool {
+    let rest = t.clone()
+    for i in 0..s.known.len() {
+        // `strip` for upstream's `lstrip`: the text has no space at its end.
+        if rest.starts_with(s.known[i]) { rest = pipecat.context.python_strip(rest[s.known[i].len()..]) }
+        if rest.is_empty() {
+            s.known = s.known.slice(i + 1, s.known.len())
+            return true
+        }
+    }
+    false
+}
+
+priv fn SonioxOmnioLLMService.on_append<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, messages: Vec<std.json.Value>, mut ctx: pipecat.Ctx) {
+    for m in messages {
+        let t = pipecat.context.message_text(m)
+        if t.is_empty() { continue }
+        s.known.push(pipecat.context.python_strip(t))
+        if pipecat.context.field_is(m, "role", "user") { s.send_user_text(t, true, mut ctx) }
+        else { s.send_when_ready(omnio_event(t, "system", .None), mut ctx) }
+    }
+}
+
+// The interaction
+
+priv fn SonioxOmnioLLMService.connect<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, context: pipecat.LLMContext, mut ctx: pipecat.Ctx) {
+    s.adapter.base.builtin_tools = s.base.calls.cancel_tools()
+    let p = s.adapter.invocation_params(context, s.base.system_instruction())
+    if p.instructions is .Some(i) && !i.is_empty() {
+        s.create = s.create_message(p, i)
+        s.base.link.dial(pipecat.openai_realtime.RealtimeEndpoint {
+            url: s.options.base_url.clone(), headers: [pipecat.Header { name: "Authorization", value: "Bearer ${s.api_key}" }],
+        }, mut ctx)
+        return
+    }
+    s.base.fail("Omnio needs instructions: a leading system message in the context, or settings.system_instruction", .Unknown, true, mut ctx)
+}
+
+/// Each language once, by Soniox's codes. Regional variants share one.
+priv fn language_hints(v: std.json.Value) -> std.json.Value {
+    if v.is_null() { return .Null }
+    let codes: Vec<str> = []
+    for l in items(v) {
+        let code = pipecat.stt_streaming.soniox_language(l.as_str() ?? "")
+        if !codes.contains(code) { codes.push(move code) }
+    }
+    list([text(c) for c in codes])
+}
+
+priv fn SonioxOmnioLLMService.setting<H: pipecat.llm.ToolHandler>(s: SonioxOmnioLLMService<H>, name: str) -> std.json.Value {
+    if s.base.settings.get(name) is .Some(v) { v.to_owned() } else { .Null }
+}
+
+/// `create`, the first message of a connection. What is unset is left out. Ports `_create_event`.
+priv fn SonioxOmnioLLMService.create_message<H: pipecat.llm.ToolHandler>(s: SonioxOmnioLLMService<H>, p: OmnioParams, instructions: str) -> std.json.Value {
+    let opening = s.setting("opening")
+    // A developer message at the end asks the bot to open the conversation. It stays in the history as what to say.
+    if opening.is_null() && !p.history.is_empty() {
+        let last = p.history[p.history.len() - 1]
+        if pipecat.context.field_is(last, "type", "event") && pipecat.context.field_is(last, "source", "system") { opening = object([("mode", .Str("agent"))]) }
+    }
+    let timeout = s.setting("tool_timeout_secs")
+    let tools = if timeout.is_null() { p.tools.clone() } else { [pipecat.context.with_field(t, "timeout_seconds", timeout) for t in p.tools] }
+    let language = str_at(s.base.settings.to_json(), "initial_language") ?? ""
+    let model = s.base.settings.model()
+    let all: Vec<(str, std.json.Value)> = [
+        ("type", .Str("create")), ("model", text(if model.is_empty() { DEFAULT_OMNIO_MODEL } else { model })), ("voice", s.setting("voice")), ("instructions", text(instructions)),
+        ("speed", s.setting("speed")), ("language_hints", language_hints(s.setting("language_hints"))),
+        ("initial_language", if language.is_empty() { .Null } else { .Str(pipecat.stt_streaming.soniox_language(language)) }),
+        ("single_language", s.setting("single_language")), ("timezone", s.setting("timezone")), ("recognition_context", s.setting("recognition_context")),
+        ("voice_isolation_enabled", s.setting("voice_isolation_enabled")), ("opening", move opening), ("tools", if tools.is_empty() { .Null } else { list(tools) }),
+        ("typing_enabled", s.setting("typing_enabled")), ("user_events_enabled", s.setting("user_events_enabled")), ("system_events_enabled", s.setting("system_events_enabled")),
+        ("input_audio_format", text(OMNIO_AUDIO_FORMAT)), ("input_sample_rate", std.json.Value.from_u64(s.in_rate)),
+        ("output_audio_format", text(OMNIO_AUDIO_FORMAT)), ("output_sample_rate", std.json.Value.from_u64(s.out_rate)),
+        ("max_duration_ms", s.setting("max_duration_ms")), ("return_timestamps", .Bool(true)), ("client_reference_id", s.setting("client_reference_id")),
+        ("history", if p.history.is_empty() { .Null } else { list(p.history.clone()) }), ("initial_state", s.setting("initial_state")),
+    ]
+    object([f.clone() for f in all if !f.1.is_null()])
+}
+
+/// Ports `_disconnect`.
+priv fn SonioxOmnioLLMService.disconnect<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.ready = false
+    s.base.link.close(mut ctx)
+    s.playback_at = .None
+    s.pending = []
+    s.open_calls = std.Set.new<str>()
+    s.user_turn_open = false
+    s.known = []
+    s.typed = []
+}
+
+/// The interaction ended, or took too long to: let `EndFrame` go.
+priv fn SonioxOmnioLLMService.end<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    let .Some(HeldEnd { frame, dir, .. }) = s.ending.take() else { return }
+    s.disconnect(mut ctx)
+    s.base.out.push(move frame, dir, mut ctx)
+    ctx.release_frames()
+}
+
+priv fn SonioxOmnioLLMService.on_ready<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, interaction_id: Option<str>, rate: Option<i64>, mut ctx: pipecat.Ctx) {
+    if rate is .Some(r) && r > 0 { s.out_rate = r.to_u64() }
+    for m in move std.mem.take(mut s.pending) { s.send(m, mut ctx) }
+    s.ready = true
+    s.playback_at = .Some(ctx.now() + PLAYBACK_TICK_NS)
+    s.events.push(.InteractionReady { interaction_id: interaction_id.clone() })
+}
+
+priv fn SonioxOmnioLLMService.on_ended<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, reason: str, message: Option<str>, mut ctx: pipecat.Ctx) {
+    s.ready = false
+    s.ended = true
+    if reason != "client_stop" && !s.error_received {
+        s.base.fail(pipecat.context.python_strip("Omnio interaction ended: $reason ${message ?? ""}"), .Unknown, true, mut ctx)
+    }
+    s.playback_at = .None
+    s.events.push(.InteractionEnded { reason: reason.clone(), message: message.clone() })
+    // The server would keep the connection open for a while.
+    s.base.link.close(mut ctx)
+}
+
+priv fn SonioxOmnioLLMService.on_message<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, message: str, mut ctx: pipecat.Ctx) {
+    let m = parse_omnio_message(message) catch { OmnioMessageError { reason } => return s.base.warn("ignoring unparseable server message: $reason") }
+    match m {
+        .Ready { interaction_id, output_sample_rate } => s.on_ready(interaction_id, output_sample_rate, mut ctx),
+        .Ended { reason, message: more } => s.on_ended(reason, more, mut ctx),
+        .Error { code, kind, message: what, request_id, validation_errors } => {
+            s.error_received = true
+            let number: Option<str> = if code is .Some(n) { .Some("$n") } else { .None }
+            let details = "${number ?? "None"} ${kind ?? "None"}: ${what ?? "None"}"
+            if pipecat.context.python_truth(validation_errors) { details = "$details ${pipecat.context.python_str(validation_errors)}" }
+            let category = if code is .Some(n) && n > 0 { pipecat.stt.classify_http_status(n.to_u64()) } else { pipecat.ErrorCategory.Unknown }
+            s.base.fail("Omnio error $details (interaction ${request_id ?? "None"})", category, true, mut ctx)
+        },
+        .Rejected { kind, reason, message: what } => {
+            s.base.warnings.push("${s.base.name}: $kind: ${reason ?? "None"}: ${what ?? "None"}")
+            // The rejection names no text. Omnio rejects a text as it comes, so it is the one sent last.
+            if kind == "user_text_rejected" { let _ = s.typed.try_pop() }
+        },
+        .UserHearing { settled, tentative } => s.on_hearing(message, "$settled$tentative", mut ctx),
+        .UserInput { text: t, typed } => s.on_user_input(message, t, typed, mut ctx),
+        .OutputStart { index } => {
+            s.close_user_turn(mut ctx)
+            let .Some(at) = s.output_at(index, true) else { return }
+            s.outputs[at].stage = .Started
+            s.events.push(.AgentOutputStart { output_index: index })
+            s.release_next(mut ctx)
+        },
+        .OutputText { index, text: t } => if s.output_at(index, true).is_some() { s.show(index, t, mut ctx) },
+        .OutputAudio { index, audio, characters } => s.on_audio(index, audio, characters, mut ctx),
+        .OutputTextEnd { index, text: t } => if s.output_at(index, false) is .Some(at) && !s.outputs[at].shown { s.show(index, t, mut ctx) },
+        .OutputEnd { index } => s.on_output_end(index, mut ctx),
+        .OutputCancel { index, .. } => s.on_output_cancel(index, mut ctx),
+        .ToolCall { call_id, name, arguments } => s.on_tool_call(call_id, name, arguments, mut ctx),
+        .ToolCancel { call_id } => {
+            // Omnio takes no result for it now.
+            let _ = s.open_calls.remove(call_id)
+            s.base.calls.cancel_ids([call_id], mut s.base.handler, mut s.base.out, mut ctx)
+        },
+        .Other { .. } => {},
+    }
+}
+
+// The user
+
+/// Take the typed texts out of `typed` that are in `t`, and out of `t` those the context has. Ports `_take_texts`.
+priv fn take_texts(t: str, mut typed: Vec<TypedText>) -> str {
+    let rest = t.clone()
+    let left: Vec<TypedText> = []
+    for item in move std.mem.take(mut typed) {
+        let place: Option<u64> = try std.text.find(rest, item.text)
+        let .Some(at) = place else {
+            left.push(move item)
+            continue
+        }
+        if item.in_context { rest = "${rest[..at]}${rest[at + item.text.len()..]}" }
+    }
+    typed = move left
+    rest
+}
+
+priv fn is_blank(t: str) -> bool { pipecat.context.python_strip(t).is_empty() }
+
+priv fn SonioxOmnioLLMService.open_user_turn<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.base.out.broadcast(.ProposedUserStartedSpeaking(pipecat.ProposedUserStartedSpeakingFrame {}), mut ctx)
+}
+
+/// Close a turn that Omnio heard but took no input from.
+priv fn SonioxOmnioLLMService.close_user_turn<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut s.user_turn_open, false) { s.base.out.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {}), mut ctx) }
+}
+
+/// The first words heard open a turn, and no words close it: Omnio dropped what it heard.
+priv fn SonioxOmnioLLMService.on_hearing<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, message: str, heard: str, mut ctx: pipecat.Ctx) {
+    if is_blank(heard) { return s.close_user_turn(mut ctx) }
+    // Omnio hears typed text, too, before it takes it in. The context has some of it already.
+    let copy = [TypedText { text: t.text.clone(), in_context: t.in_context } for t in s.typed]
+    let t = take_texts(heard, mut copy)
+    if is_blank(t) { return }
+    if !std.mem.replace(mut s.user_turn_open, true) { s.open_user_turn(mut ctx) }
+    s.base.out.push(pipecat.Frame.new(.InterimTranscription(pipecat.InterimTranscriptionFrame {
+        text: move t, timestamp: pipecat.stt.iso_time(ctx), result: parse(message),
+    })), .Upstream, mut ctx)
+}
+
+priv fn SonioxOmnioLLMService.on_user_input<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, message: str, input: str, typed: bool, mut ctx: pipecat.Ctx) {
+    // One typed input can join several texts, and speech.
+    let t = if typed { take_texts(input, mut s.typed) } else { input.clone() }
+    if is_blank(t) { return s.close_user_turn(mut ctx) }
+    if !std.mem.replace(mut s.user_turn_open, false) { s.open_user_turn(mut ctx) }
+    s.known.push(pipecat.context.python_strip(t))
+    s.base.out.push(pipecat.Frame.new(.Transcription(pipecat.TranscriptionFrame { text: move t, timestamp: pipecat.stt.iso_time(ctx), result: parse(message) })), .Upstream, mut ctx)
+    s.base.out.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {}), mut ctx)
+}
+
+// Outputs
+
+/// Where an output is in `outputs`, opening it if asked. `.None` if it is unknown, finished or cancelled.
+priv fn SonioxOmnioLLMService.output_at<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, index: i64, create: bool) -> Option<u64> {
+    for i in 0..s.outputs.len() {
+        if s.outputs[i].index == index { return if s.outputs[i].stage == .Cancelled { .None } else { .Some(i) } }
+    }
+    if !create || index <= s.newest_finished { return .None }
+    s.outputs.push(SpokenOutput { index })
+    // In the order they play.
+    s.outputs.sort_by_key { o => o.index }
+    for i in 0..s.outputs.len() { if s.outputs[i].index == index { return .Some(i) } }
+    .None
+}
+
+priv fn SonioxOmnioLLMService.show<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, index: i64, t: str, mut ctx: pipecat.Ctx) {
+    let .Some(at) = s.output_at(index, false) else { return }
+    if !t.is_empty() { s.outputs[at].shown = true }
+    // For display. The context gets the text that comes with the audio.
+    s.emit(index, [.LLMText(pipecat.LLMTextFrame { text: t.clone(), append_to_context: false })], mut ctx)
+}
+
+/// Where the last whole word of `t` ends: behind a space, or a character of a script written without spaces.
+priv fn whole_words_end(t: str) -> u64 {
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in t.chars() {
+        let n: u32 = c
+        at += if n < 0x80 { 1 } else if n < 0x800 { 2 } else if n < 0x10000 { 3 } else { 4 }
+        if pipecat.context.is_python_space(n) || pipecat.text.is_unspaced_script(n) { end = at }
+    }
+    end
+}
+
+priv fn spoken(t: str) -> pipecat.FrameKind { .TTSText(pipecat.TTSTextFrame { text: t.clone(), text_type: "sentence", includes_inter_frame_spaces: true }) }
+
+/// Push audio, then the text spoken in it: the output transport passes the text on once the audio before it has played, so
+/// that after an interruption the context has only what was heard.
+priv fn SonioxOmnioLLMService.on_audio<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, index: i64, audio: str, characters: Vec<str>, mut ctx: pipecat.Ctx) {
+    let .Some(at) = s.output_at(index, true) else { return }
+    let .Some(pcm) = pipecat.context.base64_decode_loose(audio) else { return s.base.warn("ignoring audio that is not base64") }
+    let frames: Vec<pipecat.FrameKind> = []
+    if !pcm.is_empty() { frames.push(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move pcm, sample_rate: s.out_rate, num_channels: 1 })) }
+    if !characters.is_empty() {
+        // Chunks split words. The unfinished one goes out with the next chunk, so that each frame has whole words.
+        let t = "${s.outputs[at].partial_word}${std.text.join(characters, "")}"
+        let end = whole_words_end(t)
+        if end > 0 { frames.push(spoken(t[..end].clone())) }
+        s.outputs[at].partial_word = t[end..].clone()
+    }
+    s.emit(index, move frames, mut ctx)
+}
+
+priv fn SonioxOmnioLLMService.on_output_end<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, index: i64, mut ctx: pipecat.Ctx) {
+    let .Some(at) = s.output_at(index, false) else { return }
+    if std.mem.replace(mut s.outputs[at].ended, true) { return }
+    let frames: Vec<pipecat.FrameKind> = []
+    let word = std.mem.take(mut s.outputs[at].partial_word)
+    if !word.is_empty() { frames.push(spoken(word)) }
+    frames.push(.TTSStopped(pipecat.TTSStoppedFrame {}))
+    frames.push(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}))
+    s.emit(index, move frames, mut ctx)
+}
+
+/// Push an output's frames, or hold them until it is released.
+priv fn SonioxOmnioLLMService.emit<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, index: i64, move frames: Vec<pipecat.FrameKind>, mut ctx: pipecat.Ctx) {
+    let .Some(at) = s.output_at(index, false) else { return }
+    if s.outputs[at].stage != .Released { return s.outputs[at].buffered.append_move(move frames) }
+    for f in move frames { s.push_output(at, move f, mut ctx) }
+}
+
+/// Push one of an output's frames, counting its audio for the reports.
+priv fn SonioxOmnioLLMService.push_output<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, at: u64, move kind: pipecat.FrameKind, mut ctx: pipecat.Ctx) {
+    let index = s.outputs[at].index
+    let last = kind is .LLMFullResponseEnd(_)
+    if kind is .TTSAudioRaw(f) {
+        let secs = f.audio.len().to_f64() / 2.0 / f.sample_rate.to_f64()
+        s.outputs[at].audio_s += secs
+        if s.tracker.take() is .Some(t) {
+            t.add_audio(index, secs, clock(ctx))
+            s.tracker = .Some(move t)
+        }
+    }
+    s.base.out.down(move kind, mut ctx)
+    if last && s.tracker.take() is .Some(t) {
+        t.end_output(index, clock(ctx))
+        s.tracker = .Some(move t)
+    }
+}
+
+/// The time by the tracker's clock.
+priv fn clock(ctx: pipecat.Ctx) -> f64 { ctx.now().to_f64() / 1_000_000_000.0 }
+
+priv fn SonioxOmnioLLMService.is_played_out<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, index: i64, ctx: pipecat.Ctx) -> bool {
+    let .Some(t) = s.tracker.take() else { return false }
+    let out = t.is_played_out(index, clock(ctx))
+    s.tracker = .Some(move t)
+    out
+}
+
+/// Release the lowest output that has started, once every one before it has played out: its `done` is sent, or waits only
+/// for the playout delay. Ports `_release_next`.
+priv fn SonioxOmnioLLMService.release_next<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    for at in 0..s.outputs.len() {
+        let (index, stage) = (s.outputs[at].index, s.outputs[at].stage)
+        if stage == .Cancelled { continue }
+        if stage == .Released {
+            if s.is_played_out(index, ctx) { continue }
+            return
+        }
+        if stage == .Seen { return }
+        s.outputs[at].stage = .Released
+        if s.tracker.take() is .Some(t) {
+            t.start_output(index)
+            s.tracker = .Some(move t)
+        }
+        s.base.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx)
+        s.base.out.down(.TTSStarted(pipecat.TTSStartedFrame {}), mut ctx)
+        for f in move std.mem.take(mut s.outputs[at].buffered) { s.push_output(at, move f, mut ctx) }
+        return
+    }
+}
+
+/// Omnio stopped an output. Those queued behind it may be cancelled next, so the next one starts a moment later.
+/// While the interaction stops, the pipeline plays what it has instead, and nothing is reported.
+priv fn SonioxOmnioLLMService.on_output_cancel<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, index: i64, mut ctx: pipecat.Ctx) {
+    let .Some(at) = s.output_at(index, true) else { return }
+    // First, so that the transport drops the audio, and the context gets what was played, before the output ends.
+    if s.outputs[at].stage == .Released && !s.is_played_out(index, ctx) && !s.stopping {
+        s.base.out.stop_clocks(mut ctx)
+        s.base.out.broadcast_interruption(mut ctx)
+    }
+    s.drop_output(at, mut ctx)
+    if s.stopping { return }
+    s.last_cancel = .Some(ctx.now())
+    s.report_last(index, mut ctx)
+}
+
+/// Cancel an output: drop its held frames, and end it in the pipeline.
+priv fn SonioxOmnioLLMService.drop_output<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, at: u64, mut ctx: pipecat.Ctx) {
+    let cut = s.outputs[at].stage == .Released && !s.outputs[at].ended
+    s.outputs[at].stage = .Cancelled
+    s.outputs[at].buffered = []
+    if !cut { return }
+    s.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx)
+    s.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx)
+}
+
+/// Send a cancelled output's `done`: as far as the tracker says, or as the application last reported.
+priv fn SonioxOmnioLLMService.report_last<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, index: i64, mut ctx: pipecat.Ctx) {
+    if s.tracker.take() is .Some(t) {
+        let report = t.cancel_output(index, clock(ctx))
+        s.tracker = .Some(move t)
+        // None when it had played out: that report still comes.
+        if report is .Some(r) { s.report(r, mut ctx) }
+        return
+    }
+    for o in s.outputs {
+        if o.index != index { continue }
+        let played_s = o.reported_s
+        return s.report(PositionReport { output_index: index, played_s, done: true }, mut ctx)
+    }
+}
+
+/// Send a `position`. Reports only grow, and never pass the audio pushed. After an output's one `done` the next may
+/// be released; before the output's end it counts as progress. Ports `_report_position`.
+priv fn SonioxOmnioLLMService.report<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, r: PositionReport, mut ctx: pipecat.Ctx) {
+    let found: Option<u64> = .None
+    for i in 0..s.outputs.len() { if s.outputs[i].index == r.output_index { found = .Some(i) } }
+    let .Some(at) = found else { return }
+    let stage = s.outputs[at].stage
+    if stage != .Released && stage != .Cancelled { return }
+    let done = r.done && (s.outputs[at].ended || stage == .Cancelled)
+    let (audio_s, reported_s) = (s.outputs[at].audio_s, s.outputs[at].reported_s)
+    let played_s = if audio_s < r.played_s { audio_s } else { r.played_s }
+    if done {
+        if reported_s > played_s { played_s = reported_s }
+        s.outputs.retain { o => o.index != r.output_index }
+        s.newest_finished = std.num.max(s.newest_finished, r.output_index)
+    } else {
+        if !(played_s > reported_s) { return }
+        s.outputs[at].reported_s = played_s
+    }
+    s.send(omnio_position(r.output_index, played_s, done), mut ctx)
+    if done && stage != .Cancelled { s.release_next(mut ctx) }
+}
+
+/// An interruption by the application has flushed the audio of Omnio's outputs. Omnio's own cancels for them, which come
+/// later, are ignored. Ports `_handle_interruption`.
+priv fn SonioxOmnioLLMService.interrupt<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    if !s.ready { return }
+    s.send(object([("type", .Str("stop_agent_output"))]), mut ctx)
+    let indexes = [o.index for o in s.outputs if o.stage != .Cancelled]
+    for index in indexes { if s.output_at(index, false) is .Some(at) { s.drop_output(at, mut ctx) } }
+    for index in indexes { s.report_last(index, mut ctx) }
+}
+
+// Functions
+
+priv fn SonioxOmnioLLMService.answer_call<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, id: str, result: str, failed: bool, mut ctx: pipecat.Ctx) {
+    let _ = s.open_calls.remove(id)
+    s.send(omnio_tool_result(id, result, failed), mut ctx)
+}
+
+priv fn SonioxOmnioLLMService.on_tool_call<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, id: str, name: str, arguments: str, mut ctx: pipecat.Ctx) {
+    let value = std.json.Value.parse(if arguments.is_empty() { "{}" } else { arguments }) catch {
+        std.json.Bad { .. } => {
+            s.base.fail("Invalid arguments for function call $name: they are not JSON", .Unknown, false, mut ctx)
+            return s.answer_call(id, "Invalid JSON arguments: they are not JSON", true, mut ctx)
+        }
+    }
+    let _ = s.open_calls.insert(id.clone())
+    s.base.calls.request([pipecat.FunctionCall { function_name: name.clone(), tool_call_id: id.clone(), arguments: move value }], mut s.base.out, mut ctx)
+}
+
+/// Answer the calls that ended. Ports `_handle_function_call_result` and `_handle_function_call_cancel`.
+priv fn SonioxOmnioLLMService.tell_calls<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    for kind in move s.base.out.take_call_news() {
+        match kind {
+            .FunctionCallResult(f) => {
+                if !s.open_calls.contains(f.tool_call_id) { continue }
+                if f.properties is .Some(p) && !p.is_final {
+                    s.base.warn("Omnio takes one result per tool call; dropping intermediate result for ${f.function_name}:${f.tool_call_id}")
+                } else if f.error is .Some(e) && !e.is_empty() {
+                    // The function failed, and the result says so.
+                    s.answer_call(f.tool_call_id, if f.result is .Str(t) { t.clone() } else { pipecat.context.json_dumps(f.result, false) }, true, mut ctx)
+                } else {
+                    // As the context has it.
+                    s.answer_call(f.tool_call_id, if f.result.is_null() { "COMPLETED" } else { pipecat.context.json_dumps(f.result, false) }, false, mut ctx)
+                }
+            },
+            .FunctionCallCancel(f) => if s.open_calls.contains(f.tool_call_id) {
+                s.answer_call(f.tool_call_id, "The function call was cancelled before it produced a result.", true, mut ctx)
+            },
+            _ => {},
+        }
+    }
+}
+
+// The processor
+
+/// Do what the application asked for, in order.
+priv fn SonioxOmnioLLMService.carry_out<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    for t in move std.mem.take(mut s.told) {
+        // Upstream's frames with these wait behind an `EndFrame`, and find the interaction over.
+        if s.ending.is_some() && !(t is .Playback { .. }) { continue }
+        match move t {
+            .Event { content, source, allow_interrupting_user } => s.send_when_ready(omnio_event(content, source, .Some(allow_interrupting_user)), mut ctx),
+            .State { name, content } => s.send_when_ready(omnio_state(name, content), mut ctx),
+            .Playback { output_index, played_secs, done } => {
+                if s.tracker.is_none() { s.report(PositionReport { output_index, played_s: played_secs, done }, mut ctx) }
+                else if !std.mem.replace(mut s.warned_playback, true) {
+                    s.base.warn("ignoring reported playback: the service reports playback itself (auto_playback_reports: true)")
+                }
+            },
+        }
+    }
+}
+
+/// Every 100 ms, send the tracker's reports and release the next output.
+priv fn SonioxOmnioLLMService.watch_playback<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    let .Some(at) = s.playback_at else { return }
+    if at > ctx.now() { return }
+    s.playback_at = .Some(ctx.now() + PLAYBACK_TICK_NS)
+    if s.tracker.take() is .Some(t) {
+        let reports = t.poll(clock(ctx))
+        s.tracker = .Some(move t)
+        for r in reports { s.report(r, mut ctx) }
+    }
+    if !(s.last_cancel is .Some(then) && ctx.now() - then < PLAYBACK_TICK_NS) { s.release_next(mut ctx) }
+}
+
+/// Omnio decides about turns and interruptions, and `kind` is a cascade's on purpose: for a realtime service the
+/// aggregators put off writing the user's message until the assistant responds, which would put function calls ahead of it.
+priv fn SonioxOmnioLLMService.metadata<H: pipecat.llm.ToolHandler>(s: SonioxOmnioLLMService<H>) -> pipecat.LLMServiceMetadataFrame {
+    pipecat.LLMServiceMetadataFrame { service_name: s.base.name.clone(), user_turn_strategies: .Some(.External { enable_interruptions: false }) }
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for SonioxOmnioLLMService<H> {
+    fn name(s: SonioxOmnioLLMService<H>) -> str { s.base.name.clone() }
+
+    /// The connection waits for the first context: the server closes one that brings no `create` within 10 seconds.
+    fn setup(mut s: SonioxOmnioLLMService<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        s.in_rate = setup.audio_in_sample_rate
+        s.out_rate = setup.audio_out_sample_rate
+    }
+
+    fn process(mut s: SonioxOmnioLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if s.base.begin(frame, mut ctx) == .Consumed { return s.settle(mut ctx) }
+        // Calls that an interruption cancels are answered before Omnio is told to stop.
+        s.tell_calls(mut ctx)
+        match frame.kind {
+            .Start(f) => {
+                s.in_rate = f.audio_in_sample_rate
+                s.out_rate = f.audio_out_sample_rate
+            },
+            .LLMUpdateSettings(f) => if s.base.delta_of(f) is .Some(delta) {
+                let changed = s.base.settings.apply_update(pipecat.llm.LLMSettings.from_json(delta))
+                if !changed.is_empty() { s.base.settings_changed() }
+                s.base.warn_unhandled(move changed)
+            },
+            .LLMContext(f) => s.on_context(f.context, mut ctx),
+            .InputAudioRaw(f) => s.hear(f.audio, mut ctx),
+            .UserAudioRaw(f) => s.hear(f.audio, mut ctx),
+            // The assistant aggregator would take the text for the bot's.
+            .InputTextRaw(f) => return s.send_user_text(f.text, false, mut ctx),
+            .LLMMessagesAppend(f) => s.on_append(f.messages, mut ctx),
+            .LLMSetTools(_) => s.base.warn("ignoring new tools: Omnio fixes its tools at create"),
+            .BotStartedSpeaking(_) => if dir == .Upstream && s.tracker.take() is .Some(t) {
+                t.bot_started(clock(ctx))
+                s.tracker = .Some(move t)
+            },
+            .BotStoppedSpeaking(_) => if dir == .Upstream && s.tracker.take() is .Some(t) {
+                t.bot_stopped()
+                s.tracker = .Some(move t)
+            },
+            .Interruption(_) => {
+                // The frame first: it flushes the audio of the outputs dropped here.
+                let _ = s.base.finish(move frame, dir, s.metadata(), mut ctx)
+                s.interrupt(mut ctx)
+                return s.settle(mut ctx)
+            },
+            .End(_) => {
+                if s.ready {
+                    s.stopping = true
+                    s.send(object([("type", .Str("stop"))]), mut ctx)
+                    if !s.ended {
+                        ctx.hold_frames()
+                        s.ending = .Some(HeldEnd { frame: move frame, dir, deadline: ctx.now() + pipecat.stt.nanos(OMNIO_STOP_TIMEOUT_SECS) })
+                        return s.settle(mut ctx)
+                    }
+                }
+                s.disconnect(mut ctx)
+            },
+            .Cancel(_) => {
+                if s.ending.take().is_some() { ctx.release_frames() }
+                s.disconnect(mut ctx)
+            },
+            _ => {},
+        }
+        let _ = s.base.finish(move frame, dir, s.metadata(), mut ctx)
+        s.settle(mut ctx)
+    }
+
+    fn on_io(mut s: SonioxOmnioLLMService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let .Some(what) = s.base.link.on_io(move event) else { return }
+        match move what {
+            .Opened => {
+                let create = std.mem.replace(mut s.create, .Null)
+                s.send(create, mut ctx)
+            },
+            .Refused { message, category } => s.base.fail("Error connecting: $message", category, true, mut ctx),
+            .Text { text: t } => s.on_message(t, mut ctx),
+            .Binary { data } => s.on_message(std.text.from_utf8_lossy(data.view_of()), mut ctx),
+            .Lost { message, clean } => {
+                if !clean { s.base.fail("Connection closed: $message", .Unknown, true, mut ctx) }
+                else if !s.ended && !s.error_received { s.base.fail("Connection closed before the interaction ended", .Unknown, true, mut ctx) }
+                // No word of the end can come now.
+                s.ended = true
+            },
+        }
+        s.settle(mut ctx)
+        if s.ended { s.end(mut ctx) }
+    }
+
+    fn on_timer(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+        s.carry_out(mut ctx)
+        s.watch_playback(mut ctx)
+        s.base.tick(mut ctx)
+        s.settle(mut ctx)
+        if s.ending is .Some(e) && e.deadline <= ctx.now() {
+            s.base.warn("timed out waiting for interaction_ended")
+            s.end(mut ctx)
+        }
+    }
+
+    fn deadline(s: SonioxOmnioLLMService<H>) -> Option<u64> {
+        if !s.told.is_empty() { return .Some(0) }
+        let ending: Option<u64> = if s.ending is .Some(e) { .Some(e.deadline) } else { .None }
+        pipecat.earlier(pipecat.earlier(s.playback_at, ending), s.base.calls.deadline())
+    }
+}
+
+/// Start the calls that may run, and answer those that ended.
+priv fn SonioxOmnioLLMService.settle<H: pipecat.llm.ToolHandler>(mut s: SonioxOmnioLLMService<H>, mut ctx: pipecat.Ctx) {
+    s.base.start_calls(mut ctx)
+    s.tell_calls(mut ctx)
+}

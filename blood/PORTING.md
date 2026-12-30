@@ -87,6 +87,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | A speech-to-speech provider with OpenAI's protocol | `RealtimeDialect` for `pipecat.openai_realtime.RealtimeLLMService`: only `label` and `endpoint` have no default |
 | Grok or Inworld, speech to speech | `pipecat.realtime_xai.VoiceLLMService` with `GrokRealtime` or `InworldRealtime` |
 | One with a protocol of its own | `pipecat.openai_realtime.RealtimeBase` (connection, prompt, settings, functions, metrics), or `pipecat.llm.Output` and `Calls` by themselves, as `pipecat.gemini_live` does. Ask `Output.watch_calls` and `take_call_news` for the calls to report |
+| An LLM that hears the user but answers over HTTP | `pipecat.realtime_more.NvidiaOmniLLMService` is one |
 | A provider that keeps the conversation itself | `pipecat.context.RealtimeContextSync` with a `SyncTarget`: seeds the session, and makes edits, results and cancellations there. `SyncOptions` says what the provider can do |
 | A WebSocket for any service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals |
 | Telephone calls over SIP | `pipecat.sip.SipTransport` with `SipRuntime`, or `SipStack` with `SipSockets` for calls without a pipeline |

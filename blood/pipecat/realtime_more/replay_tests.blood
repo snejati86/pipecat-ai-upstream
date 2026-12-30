@@ -1,0 +1,186 @@
+/// Replays what upstream's services did, as recorded by `tools/oracle/realtime_more_*.py`. The steps, and what is recorded
+/// for each, are described in `tools/oracle/realtime_harness.py` and `realtime_more_harness.py`.
+namespace pipecat.realtime_more
+
+fn jt(s: str) -> std.json.Value { .Str(s.clone()) }
+fn jl(move all: Vec<std.json.Value>) -> std.json.Value { list(move all) }
+fn ju(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+fn at(v: std.json.Value, i: u64) -> std.json.Value { pipecat.openai_realtime.at(v, i) }
+
+/// A frame as `describe` of the harness writes it.
+fn describe(f: pipecat.Frame, way: str) -> std.json.Value {
+    match f.kind {
+        .Transcription(v) => jl([jt(way), jt("TranscriptionFrame"), jt(v.text), jt(v.user_id), jt(v.timestamp[11..23].clone())]),
+        .LLMServiceMetadata(v) => jl([
+            jt(way), jt("LLMServiceMetadataFrame"), jt(v.kind ?? ""),
+            if v.user_turn_strategies is .Some(.External { enable_interruptions }) { .Bool(enable_interruptions) } else { .Null },
+        ]),
+        .Error(v) => jl([jt(way), jt("ErrorFrame"), jt(v.error), jt(category_name(v.category ?? .Unknown)), .Bool(!f.leaves_unusable())]),
+        _ => pipecat.openai_realtime.describe(f, way),
+    }
+}
+
+fn category_name(c: pipecat.ErrorCategory) -> str {
+    match c {
+        .Unknown => "unknown", .Authentication => "authentication", .Authorization => "authorization", .InvalidRequest => "invalid_request",
+        .RateLimit => "rate_limit", .Quota => "quota", .Connectivity => "connectivity", .Server => "server", .Application => "application",
+        .ContentFiltered => "content_filtered",
+    }
+}
+
+fn frame_named(name: str, x: std.json.Value) -> pipecat.FrameKind {
+    let fill = (field(x, "fill").as_u64() ?? 0).to_u8()
+    let bytes = [fill for _ in 0..field(x, "bytes").as_u64() ?? 0]
+    let rate = field(x, "rate").as_u64() ?? 16000
+    match name {
+        "InputAudioRawFrame" => .InputAudioRaw(pipecat.InputAudioRawFrame { audio: move bytes, sample_rate: rate, num_channels: 1 }),
+        "UserAudioRawFrame" => .UserAudioRaw(pipecat.UserAudioRawFrame { audio: move bytes, sample_rate: rate, num_channels: 1, user_id: str_at(x, "user_id") ?? "" }),
+        "InputTextRawFrame" => .InputTextRaw(pipecat.InputTextRawFrame { text: str_at(x, "text") ?? "" }),
+        "LLMRunFrame" => .LLMRun(pipecat.LLMRunFrame {}),
+        "BotStartedSpeakingFrame" => .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}),
+        "BotStoppedSpeakingFrame" => .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}),
+        "TTSSpeakFrame" => .TTSSpeak(pipecat.TTSSpeakFrame { text: str_at(x, "text") ?? "" }),
+        "VADUserStartedSpeakingFrame" => .VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame { start_secs: field(x, "start_secs").as_f64() ?? 0.0 }),
+        "VADUserStoppedSpeakingFrame" => .VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: field(x, "stop_secs").as_f64() ?? 0.0 }),
+        _ => pipecat.openai_realtime.frame_named(name, x),
+    }
+}
+
+/// The aggregators and the server around a service, as `MoreWorld` of the harness.
+struct World<P> {
+    p: pipecat.Pipeline<P>,
+    context: pipecat.LLMContext = pipecat.LLMContext {},
+    applied: pipecat.context.PatchLog = pipecat.context.PatchLog.new(),
+    applied_ids: Vec<std.json.Value> = [],
+    edits: Vec<pipecat.context.RealtimePatch> = [],
+    op: Option<u64> = .None,
+    refuse: Option<str> = .None,
+    /// The status and body an HTTP request gets.
+    answer: std.json.Value = .Null,
+}
+
+/// What a service sent and pushed, the frames that go up after those that go down.
+struct Taken { sent: Vec<std.json.Value> = [], down: Vec<std.json.Value> = [], up: Vec<std.json.Value> = [] }
+
+fn World.new<P: pipecat.Stage>(move stage: P, c: std.json.Value) -> World<P> {
+    let w = World { p: pipecat.Pipeline.new(move stage), refuse: str_at(c, "refuse"), answer: field(c, "answer") }
+    w.context.tools = pipecat.openai_realtime.tools_named(field(c, "tools"))
+    w.p.set_time(100_000_000_000, 1_700_000_000_000)
+    let own = field(c, "setup")
+    let metrics = field(own, "enable_metrics").as_bool() ?? true
+    let setup = pipecat.Setup {
+        enable_metrics: metrics, enable_usage_metrics: metrics,
+        audio_in_sample_rate: field(own, "audio_in_sample_rate").as_u64() ?? 16000, audio_out_sample_rate: field(own, "audio_out_sample_rate").as_u64() ?? 24000,
+    }
+    w.p.setup(setup)
+    w.p.send_kind(.Start(setup.start_frame()))
+    w
+}
+
+fn World.aggregated<P: pipecat.Stage>(w: World<P>, move kind: pipecat.FrameKind) -> pipecat.Frame {
+    let f = pipecat.Frame.new(move kind)
+    f.meta.metadata = object([("applied_realtime_patches", jl(w.applied_ids.clone()))])
+    f
+}
+
+/// Play a step that is the same for every service. False for another one.
+fn World.play<P: pipecat.Stage>(mut w: World<P>, step: std.json.Value) -> bool {
+    let first = at(step, 1)
+    let op = w.op ?? 0
+    match at(step, 0).as_str() ?? "" {
+        "server" => w.p.deliver(1, .WsText { op, text: first.encode() }),
+        "raw" => w.p.deliver(1, .WsText { op, text: first.as_str() ?? "" }),
+        "bytes" => w.p.deliver(1, .WsBinary { op, data: pipecat.openai_realtime.silence(first.as_u64() ?? 0) }),
+        "frame" => {
+            let kind = frame_named(first.as_str() ?? "", at(step, 2))
+            if kind is .LLMSetTools(f) { w.context.tools = f.tools.clone() }
+            w.p.send(pipecat.Frame.new(move kind), if at(step, 3) == jt("up") { .Upstream } else { .Downstream })
+        },
+        "context" => w.p.send(w.aggregated(.LLMContext(pipecat.LLMContextFrame { context: w.context.clone() })), if first == jt("up") { .Upstream } else { .Downstream }),
+        "say" => w.context.messages.push(first),
+        "apply" => for e in move std.mem.take(mut w.edits) {
+            w.applied.apply(e, mut w.context)
+            w.applied_ids.push(ju(e.id))
+        },
+        "wait" => w.p.advance((first.as_u64() ?? 0) * 1_000_000),
+        "close" => w.p.deliver(1, .WsClosed { op, code: first.as_u64() ?? 0, reason: at(step, 2).as_str() ?? "" }),
+        _ => return false,
+    }
+    true
+}
+
+fn World.take<P: pipecat.Stage>(mut w: World<P>) -> Taken {
+    w.p.advance(0)
+    let t = Taken {}
+    while true {
+        let answered = false
+        for io in move w.p.take_io() {
+            match move io.command {
+                .WsConnect { op, url, .. } => {
+                    answered = true
+                    if w.refuse is .Some(why) {
+                        w.p.deliver(1, .Failed { op, message: why.clone(), why: .NotOpened })
+                    } else {
+                        t.sent.push(jl([jt("connect"), jt(url)]))
+                        w.op = .Some(op)
+                        w.p.deliver(1, .WsOpen { op, headers: [] })
+                    }
+                },
+                .Http { op, request } => {
+                    answered = true
+                    let headers = object([(h.name.clone(), jt(h.value)) for h in request.headers if h.name != "Content-Type"])
+                    t.sent.push(jl([jt("post"), jt(request.url), headers, parse(std.text.from_utf8_lossy(request.body.view_of()))]))
+                    let whole = w.answer.is_null()
+                    let status = if whole { 201 } else { at(w.answer, 0).as_u64() ?? 0 }
+                    let body = if whole { "{\"joinUrl\": \"wss://ultravox.test/made\"}" } else { at(w.answer, 1).as_str() ?? "" }
+                    w.p.deliver(1, .HttpHead { op, status, headers: [] })
+                    w.p.deliver(1, .HttpChunk { op, data: std.bytes.of_str(body) })
+                    w.p.deliver(1, .HttpDone { op })
+                },
+                .WsSendText { text: m, .. } => t.sent.push(parse(m)),
+                .WsSendBinary { data, .. } => t.sent.push(jl([jt("bytes"), ju(data.len())])),
+                .Close { op } => {
+                    t.sent.push(jl([jt("close")]))
+                    if w.op == .Some(op) { w.op = .None }
+                },
+                _ => t.sent.push(jt("another command")),
+            }
+        }
+        w.p.advance(0)
+        for f in move w.p.take_down() {
+            pipecat.openai_realtime.aggregate(mut w.context, mut w.edits, f.kind)
+            t.down.push(describe(f, "down"))
+        }
+        for f in move w.p.take_up() {
+            if pipecat.openai_realtime.is_edit(f.kind) { pipecat.openai_realtime.aggregate(mut w.context, mut w.edits, f.kind) }
+            t.up.push(describe(f, "up"))
+        }
+        if !answered { break }
+    }
+    t
+}
+
+fn Taken.to_json(t: Taken) -> std.json.Value {
+    let frames = t.down.clone()
+    frames.append_cloned(t.up)
+    jl([jl(t.sent.clone()), jl(move frames)])
+}
+
+/// What differs between a step's record and what happened, empty for nothing.
+fn difference(c: std.json.Value, i: u64, step: std.json.Value, got: std.json.Value, want: std.json.Value) -> str {
+    let expected = pipecat.openai_realtime.sorted_ways(want)
+    if pipecat.openai_realtime.same(got, expected) { return "" }
+    "${str_at(c, "name") ?? ""}, step $i ${step.encode()}\n got  ${got.encode()}\n want ${expected.encode()}"
+}
+
+fn register_scripted(mut calls: pipecat.llm.Calls) fails { pipecat.llm.RegisterError } {
+    let own = pipecat.llm.FunctionOptions {}
+    for (name, options) in [
+        ("quick", own), ("nothing", own), ("slow", own), ("later", pipecat.llm.FunctionOptions { cancel_on_interruption: false }), ("brief", pipecat.llm.FunctionOptions { timeout_secs: .Some(2.0) }),
+    ] { calls.register(.Some(name.clone()), options)? }
+}
+
+/// The properties of a result step.
+fn result_properties(step: std.json.Value) -> Option<pipecat.FunctionCallResultProperties> {
+    if at(step, 3) == jt("partial") { .Some(pipecat.FunctionCallResultProperties { is_final: false }) } else { .None }
+}
