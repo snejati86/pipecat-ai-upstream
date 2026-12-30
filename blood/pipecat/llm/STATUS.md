@@ -27,7 +27,8 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 - The providers compatible with OpenAI, and OpenAI's Responses API, are in `pipecat.llm_providers`. `Dialect` has defaulted
   methods for what they need: `end_response`, `keeps_call`, `check_settings`, `conversion_message`, and `send` with `abandon`
   for a request that does not go over HTTP.
-- `inference_request` and `inference_text` are the two halves of upstream's `run_inference`.
+- `inference_request` and `inference_text` are the two halves of upstream's `run_inference`. `Inference` carries the
+  request between them, with its retries and timeouts, for a processor other than the service.
 
 ## Different by design
 
