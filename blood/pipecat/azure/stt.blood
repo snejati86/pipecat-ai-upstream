@@ -1,0 +1,466 @@
+/// Azure's speech recognition, streamed over a WebSocket. Ports `AzureSTTService` of `services/azure/stt.py`, and as much
+/// of the continuous recognition of Microsoft's Speech SDK as it uses; see `speech_protocol.blood`.
+///
+/// The SDK hides its connection from upstream: it buffers the audio until there is one, connects again when it is lost and
+/// then sends again what the service had not answered yet. `Recognizer` does the same.
+namespace pipecat.azure
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile. Upstream's `AZURE_TTFS_P99`.
+pub const AZURE_TTFS_P99: f64 = 1.80
+
+/// How often the SDK tries to connect before it gives up, and the seconds between two attempts.
+priv const MOST_ATTEMPTS: u64 = 5
+priv const ATTEMPT_GAP_SECS: f64 = 0.25
+/// Seconds of audio in a message.
+priv const CHUNKS_PER_SEC: u64 = 10
+/// Seconds of audio kept for another connection if the service never answers it.
+priv const KEPT_SECS: u64 = 60
+
+/// Where Azure is, and how it recognizes.
+pub struct AzureSttOptions {
+    pub resource: AzureSpeechResource = AzureSpeechResource {},
+    /// The id of a custom model's endpoint.
+    pub endpoint_id: Option<str> = .None,
+    /// An object with the names of upstream's `AzureSTTSettings`: `model`, `language`, `profanity` ("raw", "masked" or
+    /// "removed"), `segmentation_silence_timeout_ms` and `post_processing_option` ("TrueText" or "PostRefinement").
+    pub settings: std.json.Value = .Null,
+}
+
+/// Upstream's defaults: Azure's own for everything but the language.
+fn azure_stt_settings() -> pipecat.stt.SttSettings {
+    pipecat.stt.SttSettings.new([
+        ("model", .Null), ("language", .Str("en-US")), ("profanity", .Null), ("segmentation_silence_timeout_ms", .Null), ("post_processing_option", .Null),
+    ])
+}
+
+/// What the SDK is configured with. A setting that goes back to `.None` leaves it as it was, except the model.
+@derive(Eq) priv struct RecognitionConfig {
+    model: Option<str> = .None,
+    language: str = "en-US",
+    profanity: Option<str> = .None,
+    silence_ms: Option<u64> = .None,
+    post_processing: Option<str> = .None,
+}
+
+priv fn RecognitionConfig.apply(mut c: RecognitionConfig, settings: pipecat.stt.SttSettings) {
+    c.model = settings.text("model")
+    let language = settings.text("language") ?? ""
+    c.language = if language == "" { "en-US" } else { language }
+    if settings.text("profanity") is .Some(p) { c.profanity = .Some(p) }
+    if settings.value("segmentation_silence_timeout_ms").as_u64() is .Some(ms) { c.silence_ms = .Some(ms) }
+    if settings.text("post_processing_option") is .Some(p) { c.post_processing = .Some(p) }
+}
+
+/// The message that starts a recognition. `resume` says where to go on after an earlier one: the audio answered so far, in
+/// ticks, if there was an answer. As the SDK writes it.
+priv fn recognition_context(c: RecognitionConfig, resume: Option<Option<u64>>) -> str {
+    let detection: Vec<(str, std.json.Value)> = [("mode", .Str("CONVERSATION")), ("language", .Str(c.language.clone()))]
+    let enrichment: Vec<(str, std.json.Value)> = []
+    if c.profanity is .Some(p) { enrichment.push(("profanity", .Str(p.clone()))) }
+    if c.post_processing is .Some(option) {
+        enrichment.push(("conversation", if option == "TrueText" {
+            pipecat.context.object_value([
+                ("punctuationMode", .Str("Implicit")), ("disfluencyMode", .Str("Removed")),
+                ("intermediatePunctuationMode", .Str("Implicit")), ("intermediatedisfluencymode", .Str("Removed")),
+            ])
+        } else { pipecat.context.object_value([("postprocessingoption", .Str("PostRefinement"))]) }))
+    }
+    if !enrichment.is_empty() { detection.push(("enrichment", pipecat.context.object_value(move enrichment))) }
+    if c.silence_ms is .Some(ms) {
+        let segmentation = pipecat.context.object_value([("segmentationSilenceTimeoutMs", std.json.Value.from_u64(ms)), ("mode", .Str("Custom"))])
+        detection.push(("CONVERSATION", pipecat.context.object_value([("segmentation", move segmentation)])))
+    }
+    let all: Vec<(str, std.json.Value)> = [("phraseDetection", pipecat.context.object_value(move detection))]
+    if c.model is .Some(m) { all.push(("model", pipecat.context.object_value([("name", .Str(m.clone()))]))) }
+    all.push(("audio", streams(.Null)))
+    if resume is .Some(answered) {
+        all.push(("continuation", if answered is .Some(ticks) {
+            pipecat.context.object_value([("audio", streams(pipecat.context.object_value([("offset", .Str("$ticks"))])))])
+        } else { pipecat.context.object_value([]) }))
+    }
+    pipecat.context.object_value(move all).encode()
+}
+
+priv fn streams(move first: std.json.Value) -> std.json.Value {
+    pipecat.context.object_value([("streams", pipecat.context.object_value([("1", move first)]))])
+}
+
+/// A WAV header for audio whose length is not known.
+priv fn stream_header(rate: u64) -> Vec<u8> {
+    let out = pipecat.audio.pcm_to_wav([], rate, 1)
+    for i in 4..8u64 { out[i] = 0 }
+    out
+}
+
+/// What the recognizer reports, as the SDK's events of these names.
+priv enum RecognizerEvent {
+    Recognizing { text: str, result: std.json.Value },
+    Recognized { text: str, result: std.json.Value },
+    Canceled(str),
+}
+
+/// Whether there is a connection. `Dead` is a recognition that failed and does not come back by itself.
+@derive(Copy, Eq) priv enum RecognizerPhase { Idle, Waiting, Dialing, Open, Dead }
+
+/// A continuous recognition.
+priv struct Recognizer {
+    phase: RecognizerPhase = .Idle,
+    config: RecognitionConfig = RecognitionConfig {},
+    rate: u64 = 16000,
+    op: u64 = 0,
+    url: str = "",
+    /// The connection's id, which the SDK also calls the session's.
+    session: str = "",
+    attempts: u64 = 0,
+    /// When a phase ends by itself.
+    due: u64 = 0,
+    /// Empty if there is no request, as none starts before there is a full message of new audio.
+    request_id: str = "",
+    /// The request's audio is over. More waits for the next.
+    request_over: bool = false,
+    /// Counts the times the audio was ended.
+    stream_id: u64 = 1,
+    /// Whether an earlier request heard some of this audio.
+    resumed: bool = false,
+    /// Audio the service has not answered yet, and where in the whole that starts, in bytes.
+    kept: Vec<u8> = [],
+    kept_from: u64 = 0,
+    /// Up to where the audio is sent to this request, and where the request's audio starts.
+    sent_to: u64 = 0,
+    /// Up to where any request heard the audio.
+    heard_to: u64 = 0,
+    request_from: u64 = 0,
+    /// How much of the audio was answered, in ticks, now and when the request began.
+    answered: u64 = 0,
+    /// Whether any was.
+    has_answer: bool = false,
+    request_ticks: u64 = 0,
+    ids: std.rand.Rng,
+}
+
+/// The audio sent in a second.
+priv fn Recognizer.bytes_per_sec(r: Recognizer) -> u64 { std.num.max(r.rate, CHUNKS_PER_SEC) * 2 }
+
+/// Start anew with `config`.
+priv fn Recognizer.begin(mut r: Recognizer, resource: AzureSpeechResource, endpoint_id: Option<str>, mut ctx: pipecat.Ctx) {
+    r.kept = []
+    r.kept_from = 0
+    r.sent_to = 0
+    r.heard_to = 0
+    r.answered = 0
+    r.has_answer = false
+    r.attempts = 0
+    r.resumed = false
+    r.request_id = ""
+    r.stream_id = 1
+    r.url = resource.socket_url("stt")
+    if endpoint_id is .Some(id) && id != "" { r.url = "${r.url}${if r.url.contains("?") { "&" } else { "?" }}cid=$id" }
+    r.dial(resource, mut ctx)
+}
+
+priv fn Recognizer.dial(mut r: Recognizer, resource: AzureSpeechResource, mut ctx: pipecat.Ctx) {
+    r.attempts += 1
+    r.phase = .Dialing
+    r.op = ctx.next_id()
+    r.due = ctx.now() + pipecat.stt.nanos(OPEN_SECS)
+    let headers = socket_headers(resource, mut r.ids)
+    r.session = headers[1].value.clone()
+    ctx.start_io(.WsConnect { op: r.op, url: r.url.clone(), headers: move headers, protocol: .None })
+}
+
+/// Start a request, from the first audio that is not answered.
+priv fn Recognizer.request(mut r: Recognizer, mut ctx: pipecat.Ctx) {
+    r.request_id = hex_id(mut r.ids)
+    r.request_over = false
+    let answered: Option<u64> = if r.has_answer { .Some(r.answered) } else { .None }
+    let resume: Option<Option<u64>> = if r.resumed { .Some(answered) } else { .None }
+    ctx.start_io(.WsSendText { op: r.op, text: speech_text("speech.context", "", r.request_id, recognition_context(r.config, resume), ctx) })
+    ctx.start_io(.WsSendBinary { op: r.op, data: speech_audio("audio/x-wav", r.request_id, r.stream_id, stream_header(r.rate), ctx) })
+    r.resumed = true
+    r.request_from = r.kept_from
+    r.request_ticks = r.answered
+    r.sent_to = r.kept_from
+}
+
+/// Send the full messages there is audio for. They end where they would have if all the audio had gone to one request.
+priv fn Recognizer.send_ready(mut r: Recognizer, mut ctx: pipecat.Ctx) {
+    if r.phase != .Open { return }
+    let size = r.bytes_per_sec() / CHUNKS_PER_SEC
+    let end = r.kept_from + r.kept.len()
+    if r.request_id == "" && end >= r.heard_to + size { r.request(mut ctx) }
+    if r.request_id == "" || r.request_over { return }
+    while end >= (r.sent_to / size + 1) * size {
+        let to = (r.sent_to / size + 1) * size
+        ctx.start_io(.WsSendBinary { op: r.op, data: speech_audio("", r.request_id, r.stream_id, r.kept[r.sent_to - r.kept_from..to - r.kept_from], ctx) })
+        r.sent_to = to
+    }
+    r.heard_to = std.num.max(r.heard_to, r.sent_to)
+}
+
+/// Forget the audio before `position`.
+priv fn Recognizer.forget(mut r: Recognizer, position: u64) {
+    if position <= r.kept_from { return }
+    let gone = std.num.min(position - r.kept_from, r.kept.len())
+    let rest: Vec<u8> = []
+    rest.push_bytes(r.kept[gone..])
+    r.kept = move rest
+    r.kept_from += gone
+    let ticks = r.kept_from * 10_000_000 / r.bytes_per_sec()
+    if ticks > r.answered {
+        r.answered = ticks
+        r.has_answer = true
+    }
+    r.sent_to = std.num.max(r.sent_to, r.kept_from)
+}
+
+priv fn Recognizer.write(mut r: Recognizer, audio: Vec<u8>, mut ctx: pipecat.Ctx) {
+    if r.phase == .Idle || r.phase == .Dead { return }
+    r.kept.push_bytes(audio)
+    r.send_ready(mut ctx)
+    let most = KEPT_SECS * r.bytes_per_sec()
+    // Seldom, as it moves all of it.
+    if r.kept.len() > most + most / 10 { r.forget(r.kept_from + r.kept.len() - most) }
+}
+
+/// Tell the service that the request has all its audio.
+priv fn Recognizer.end_audio(mut r: Recognizer, mut ctx: pipecat.Ctx) {
+    if r.request_id == "" || r.request_over { return }
+    r.request_over = true
+    ctx.start_io(.WsSendBinary { op: r.op, data: speech_audio("", r.request_id, r.stream_id, [], ctx) })
+    r.stream_id += 1
+}
+
+/// End the audio and the connection. As with the SDK, audio that does not fill a message is not sent.
+priv fn Recognizer.stop(mut r: Recognizer, mut ctx: pipecat.Ctx) {
+    if r.phase == .Open { r.end_audio(mut ctx) }
+    if r.phase == .Open || r.phase == .Dialing { ctx.start_io(.Close(r.op)) }
+    r.phase = .Idle
+    r.kept = []
+}
+
+/// The connection is gone. Try again, or give up.
+priv fn Recognizer.lost(mut r: Recognizer, why: str, final: bool, mut ctx: pipecat.Ctx) -> Option<RecognizerEvent> {
+    if !final && r.attempts < MOST_ATTEMPTS {
+        r.phase = .Waiting
+        r.due = ctx.now() + pipecat.stt.nanos(ATTEMPT_GAP_SECS)
+        return .None
+    }
+    r.phase = .Dead
+    r.kept = []
+    .Some(.Canceled("$why SessionId: ${r.session}"))
+}
+
+/// The statuses of a result. Any other says that the service failed.
+priv const RESULT_STATUSES: [str; 5] = ["Success", "NoMatch", "InitialSilenceTimeout", "BabbleTimeout", "EndOfDictation"]
+
+/// What the SDK says of a failure the service reports.
+priv fn status_text(status: str) -> str {
+    match status {
+        "Error" => "The speech service encountered an internal error and could not continue.",
+        "TooManyRequests" => "The number of parallel requests exceeded the number of allowed concurrent transcriptions. For more information and next steps, see https://aka.ms/csspeech-concurrent-limit",
+        "BadRequest" => "Invalid parameter or unsupported audio format in the request.",
+        "Forbidden" => "The recognizer is using a free subscription that ran out of quota.",
+        "ServiceUnavailable" => "The service is currently unavailable.",
+        _ => "Invalid response.",
+    }
+}
+
+/// A result or the end of a request.
+priv fn Recognizer.receive(mut r: Recognizer, m: SpeechMessage, mut ctx: pipecat.Ctx) -> Option<RecognizerEvent> {
+    if r.request_id == "" || m.request_id != r.request_id { return .None }
+    match m.path {
+        "speech.hypothesis" | "speech.fragment" => {
+            let body = m.content()
+            let text = (pipecat.context.str_field(body, "Text") ?? "").to_owned()
+            return .Some(.Recognizing { text: move text, result: move body })
+        }
+        "speech.phrase" => {
+            let body = m.content()
+            let status = (pipecat.context.str_field(body, "RecognitionStatus") ?? "").to_owned()
+            if !RESULT_STATUSES.any({ s => s == status }) {
+                ctx.start_io(.Close(r.op))
+                let said = if body.is_null() { "" } else { std.text.from_utf8_lossy(m.body) }
+                return r.lost("${status_text(status)} Response text: $said", false, mut ctx)
+            }
+            r.attempts = 0
+            let ticks = std.u64.saturating_add(number_field(body, "Offset"), number_field(body, "Duration"))
+            // The SDK drops audio by whole milliseconds. No recording is as long as `most`.
+            let most = std.u64.MAX / 4 / std.num.max(r.rate, 1)
+            let position = r.request_from + std.num.min(ticks / 10_000, most) * r.rate / 1000 * 2
+            r.answered = std.u64.saturating_add(r.request_ticks, ticks)
+            r.has_answer = true
+            r.forget(std.num.min(position, r.sent_to))
+            if status != "Success" { return .None }
+            let text = (pipecat.context.str_field(body, "DisplayText") ?? "").to_owned()
+            if body.get_view("DisplayText").is_none() && body.get_view("NBest") is .Some(best) {
+                let all = pipecat.stt.json_items(best)
+                if !all.is_empty() { text = (pipecat.context.str_field(all[0], "Display") ?? "").to_owned() }
+            }
+            return .Some(.Recognized { text: move text, result: move body })
+        }
+        "speech.enddetected" => r.end_audio(mut ctx),
+        "turn.end" => {
+            r.request_id = ""
+            r.send_ready(mut ctx)
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn number_field(v: std.json.Value, name: str) -> u64 { if v.get_view(name) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
+
+priv fn Recognizer.on_io(mut r: Recognizer, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<RecognizerEvent> {
+    if !(r.phase == .Dialing || r.phase == .Open) || event.op() != r.op { return .None }
+    match event {
+        .WsOpen { .. } => {
+            r.phase = .Open
+            ctx.start_io(.WsSendText { op: r.op, text: speech_text("speech.config", "application/json", "", speech_config(.Some(r.rate)), ctx) })
+            r.request_id = ""
+            r.send_ready(mut ctx)
+        }
+        .WsRefused { status, headers, body, .. } => { return r.lost(refusal_text(status, headers, body, r.url, r.session), is_final_refusal(status), mut ctx) }
+        .Failed { message, .. } => { return r.lost(if r.phase == .Dialing { unreachable_text(message) } else { closed_text(1006, "") }, false, mut ctx) }
+        .WsClosed { code, reason, .. } => { return r.lost(closed_text(code, reason), is_final_close(code), mut ctx) }
+        .WsText { text, .. } => { return r.receive(read_speech_text(text), mut ctx) }
+        _ => {}
+    }
+    .None
+}
+
+priv fn Recognizer.deadline(r: Recognizer) -> Option<u64> { if r.phase == .Waiting || r.phase == .Dialing { .Some(r.due) } else { .None } }
+
+/// Azure's speech-to-text service.
+pub struct AzureStt {
+    pub core: pipecat.stt.SttCore,
+    pub resource: AzureSpeechResource,
+    pub endpoint_id: Option<str>,
+    priv recognizer: Recognizer,
+    priv started: bool = false,
+}
+
+/// The service. Ports the constructor of `AzureSTTService`.
+pub fn azure_stt(move options: AzureSttOptions, move stt: pipecat.stt.SttOptions = pipecat.stt.SttOptions {}) -> AzureStt {
+    let settings = azure_stt_settings()
+    let _ = settings.apply(options.settings)
+    if settings.text("language") is .Some(code) && pipecat.stt.is_language(code) { let _ = settings.set("language", .Str(azure_language(code))) }
+    let config = RecognitionConfig {}
+    config.apply(settings)
+    AzureStt {
+        core: pipecat.stt.SttCore.new("AzureSTTService", move stt, move settings, AZURE_TTFS_P99), resource: options.resource,
+        endpoint_id: options.endpoint_id, recognizer: Recognizer { config: move config, ids: std.rand.seeded(1) },
+    }
+}
+
+priv fn AzureStt.connect(mut p: AzureStt, mut ctx: pipecat.Ctx) {
+    // Upstream raises this when the service is made.
+    if p.resource.fault() is .Some(why) { return p.core.error(why, .Application, true, mut ctx) }
+    // Here upstream raises a `KeyError`.
+    if p.recognizer.config.profanity is .Some(option) && option != "raw" && option != "masked" && option != "removed" {
+        return p.core.error("Unknown profanity option: $option", .Application, true, mut ctx)
+    }
+    p.recognizer.rate = p.core.sample_rate
+    p.recognizer.begin(p.resource, p.endpoint_id, mut ctx)
+}
+
+priv fn AzureStt.report(mut p: AzureStt, move event: RecognizerEvent, mut ctx: pipecat.Ctx) {
+    match move event {
+        .Recognizing { text, result } => if text != "" { p.core.push_interim(move text, p.core.settings.text("language"), move result, mut ctx) },
+        .Recognized { text, result } => if text != "" {
+            // Usage goes out before the transcript it belongs to.
+            p.core.emit_usage(mut ctx)
+            p.core.push_transcript(pipecat.TranscriptionFrame {
+                text: move text, user_id: p.core.user_id.clone(), timestamp: pipecat.stt.iso_time(ctx), language: p.core.settings.text("language"),
+                result: move result, finalized: true,
+            }, mut ctx)
+        },
+        .Canceled(why) => p.core.error("Azure STT recognition canceled: CancellationReason.Error - $why", .Unknown, false, mut ctx),
+    }
+}
+
+priv fn AzureStt.hear(mut p: AzureStt, audio: Vec<u8>, sample_rate: u64, user_id: str, mut ctx: pipecat.Ctx) {
+    if p.core.take_audio(audio, sample_rate, user_id) is .Some(pcm) { p.recognizer.write(pcm, mut ctx) }
+}
+
+/// Take a settings delta. All of these settings are the recognizer's from its start, so it starts again.
+priv fn AzureStt.update(mut p: AzureStt, delta: std.json.Value, mut ctx: pipecat.Ctx) {
+    let language: Option<str> = if pipecat.stt.given_language(delta) is .Some(code) { .Some(azure_language(code)) } else { .None }
+    let changes = p.core.update(delta, language)
+    if changes.is_empty() { return }
+    p.recognizer.config.apply(p.core.settings)
+    if p.recognizer.phase == .Idle { return }
+    let known: Vec<str> = ["model", "language", "profanity", "segmentation_silence_timeout_ms", "post_processing_option"]
+    if changes.any({ c => known.contains(c.name) }) {
+        p.recognizer.stop(mut ctx)
+        p.connect(mut ctx)
+    }
+}
+
+impl pipecat.Processor for AzureStt {
+    fn name(p: AzureStt) -> str { p.core.name.clone() }
+
+    fn setup(mut p: AzureStt, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        p.core.start(setup.start_frame())
+        p.started = true
+        p.recognizer.ids = id_source(mut ctx)
+        p.connect(mut ctx)
+    }
+
+    fn process(mut p: AzureStt, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(f) => {
+                let early = std.mem.replace(mut p.started, true)
+                if !early {
+                    p.core.start(f)
+                    p.recognizer.ids = id_source(mut ctx)
+                }
+                ctx.push(move frame, dir)
+                p.core.push_metadata(mut ctx)
+                if !early { p.connect(mut ctx) }
+                return
+            }
+            .InputAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, "", mut ctx)
+                if !p.core.options.audio_passthrough { return }
+            }
+            .UserAudioRaw(f) => {
+                p.hear(f.audio, f.sample_rate, f.user_id, mut ctx)
+                if !p.core.options.audio_passthrough { return }
+            }
+            .VADUserStartedSpeaking(_) => p.core.speech_started(),
+            .VADUserStoppedSpeaking(f) => p.core.speech_stopped(f, ctx),
+            .UserStoppedSpeaking(_) => { let _ = p.core.turn_ended() }
+            .STTUpdateSettings(f) => if p.core.delta_of(f) is .Some(delta) {
+                p.update(delta, mut ctx)
+                return
+            },
+            .STTMute(f) => {
+                p.core.mute(f.mute)
+                return
+            }
+            .Interruption(_) => p.core.interrupted(mut ctx),
+            .ServiceSwitcherRequestMetadata(_) => p.core.push_metadata(mut ctx),
+            .End(_) | .Cancel(_) => {
+                p.core.emit_usage(mut ctx)
+                p.core.cancel_ttfb()
+                p.recognizer.stop(mut ctx)
+            }
+            _ => {}
+        }
+        ctx.push(move frame, dir)
+    }
+
+    fn on_io(mut p: AzureStt, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if p.recognizer.on_io(event, mut ctx) is .Some(e) { p.report(e, mut ctx) }
+    }
+
+    fn on_timer(mut p: AzureStt, mut ctx: pipecat.Ctx) {
+        p.core.on_timer(mut ctx)
+        if (p.recognizer.deadline() ?? ctx.now() + 1) > ctx.now() { return }
+        if p.recognizer.phase == .Waiting { return p.recognizer.dial(p.resource, mut ctx) }
+        ctx.start_io(.Close(p.recognizer.op))
+        if p.recognizer.lost(unreachable_text("timed out during opening handshake"), false, mut ctx) is .Some(e) { p.report(e, mut ctx) }
+    }
+
+    fn deadline(p: AzureStt) -> Option<u64> { pipecat.earlier(p.core.deadline(), p.recognizer.deadline()) }
+}

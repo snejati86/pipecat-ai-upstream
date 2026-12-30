@@ -1,0 +1,153 @@
+/// Replays what upstream's Voice Live service did, as recorded by `tools/oracle/azure_voice_live.py`. The steps and what is
+/// recorded for each are described in `tools/oracle/realtime_harness.py`. The cases go through what upstream's
+/// `test_azure_voice_live_{frames,service,text_turns,tools}.py` test, and are named after its tests.
+namespace pipecat.azure
+
+/// An event of the script, with "@request" for the id of the last request for a response.
+priv fn name_request(v: std.json.Value, request: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => pipecat.context.object_value([(keys[i].clone(), name_request(values[i], request)) for i in 0..keys.len()]),
+        .Str(s) => if s == "@request" { .Str(request.clone()) } else { v.clone() },
+        _ => v.clone(),
+    }
+}
+
+priv fn text_or(c: std.json.Value, key: str, other: str) -> str { pipecat.openai_realtime.field(c, key).as_str() ?? other.clone() }
+
+priv fn replay_voice_live(c: std.json.Value, tells: bool) -> str fails { pipecat.llm.RegisterError } {
+    let auth: pipecat.openai_realtime.AzureAuth = if pipecat.openai_realtime.field(c, "token") == .Bool(true) { .Token { token: "token" } } else { .ApiKey { key: "key" } }
+    let options = pipecat.openai_realtime.field(c, "options")
+    let service = AzureVoiceLiveLLMService.new(pipecat.openai_realtime.Scripted {}, VoiceLiveOptions {
+        endpoint: text_or(c, "endpoint", "https://h.example"), auth: move auth, api_version: text_or(c, "api_version", VOICE_LIVE_API_VERSION), settings: pipecat.openai_realtime.field(c, "settings"),
+        start_audio_paused: pipecat.openai_realtime.field(options, "start_audio_paused").as_bool() ?? false,
+    })
+    let own = pipecat.llm.FunctionOptions {}
+    for (name, how) in [
+        ("quick", own), ("nothing", own), ("slow", own), ("later", pipecat.llm.FunctionOptions { cancel_on_interruption: false }), ("brief", pipecat.llm.FunctionOptions { timeout_secs: .Some(2.0) }),
+    ] { service.register_function(name, how)? }
+    let world = pipecat.openai_realtime.World {
+        p: pipecat.Pipeline.new(pipecat.Node.new(move service)), context: pipecat.LLMContext { tools: pipecat.openai_realtime.tools_named(pipecat.openai_realtime.field(c, "tools")) },
+        refuse: pipecat.openai_realtime.field(c, "refuse").as_str(), tells,
+    }
+    let setup = pipecat.openai_realtime.field(c, "setup")
+    let metrics = pipecat.openai_realtime.field(setup, "enable_metrics").as_bool() ?? true
+    let input = pipecat.openai_realtime.field(setup, "audio_in_sample_rate").as_u64() ?? 16000
+    let output = pipecat.openai_realtime.field(setup, "audio_out_sample_rate").as_u64() ?? 24000
+    world.p.set_time(0, 1_700_000_000_000)
+    world.p.setup(pipecat.Setup { enable_metrics: metrics, enable_usage_metrics: metrics, audio_in_sample_rate: input, audio_out_sample_rate: output })
+    world.p.send_kind(.Start(pipecat.StartFrame { enable_metrics: metrics, enable_usage_metrics: metrics, audio_in_sample_rate: input, audio_out_sample_rate: output }))
+    let steps: Vec<std.json.Value> = [pipecat.openai_realtime.jt("setup")]
+    steps.append_move(pipecat.openai_realtime.items_in(pipecat.openai_realtime.field(c, "script")))
+    let want = pipecat.openai_realtime.items_in(pipecat.openai_realtime.field(c, "want"))
+    // The service forgets a request once it is announced, and errors about it may come later still.
+    let request = ""
+    for i in 0..steps.len() {
+        let step = name_request_in(steps[i], request)
+        if i > 0 && !world.play(step) {
+            match pipecat.openai_realtime.at(step, 0).as_str() ?? "" {
+                "result" => {
+                    let partial = pipecat.openai_realtime.at(step, 3) == .Str("partial")
+                    world.p.stage.inner.resolve_call(pipecat.openai_realtime.at(step, 1).as_str() ?? "", pipecat.openai_realtime.at(step, 2),
+                        if partial { .Some(pipecat.FunctionCallResultProperties { is_final: false }) } else { .None }, .None)
+                },
+                "reset" => world.p.stage.inner.reset_conversation(),
+                _ => return "unknown step ${step.encode()}",
+            }
+        }
+        let got = pipecat.openai_realtime.sorted_ways(world.take())
+        if world.p.stage.inner.core.session.request_id is .Some(id) { request = id.clone() }
+        let expected = results_before_errors(pipecat.openai_realtime.sorted_ways(want[i]))
+        if !pipecat.openai_realtime.same(got, expected) {
+            return "${text_or(c, "name", "")}, step $i ${step.encode()}\n got  ${got.encode()}\n want ${expected.encode()}\n log ${std.text.join(world.p.stage.inner.take_warnings(), "; ")}"
+        }
+    }
+    ""
+}
+
+/// Upstream reports that it dropped a partial result between sending the result down and sending it up. Here both copies
+/// go out before the service looks at them, so the error comes after the second.
+priv fn results_before_errors(want: std.json.Value) -> std.json.Value {
+    let frames = pipecat.openai_realtime.items_in(pipecat.openai_realtime.at(want, 1))
+    for i in 1..frames.len() {
+        let is_error = pipecat.openai_realtime.at(frames[i - 1], 2) == .Str("Voice Live does not support streamed async tool results.")
+        if is_error && pipecat.openai_realtime.at(frames[i], 0) == .Str("up") && pipecat.openai_realtime.at(frames[i], 1) == .Str("FunctionCallResultFrame") { frames.swap(i - 1, i) }
+    }
+    pipecat.context.list_value([pipecat.openai_realtime.at(want, 0), pipecat.context.list_value(frames)])
+}
+
+/// A step of the script, for `World.play`.
+priv fn name_request_in(step: std.json.Value, request: str) -> std.json.Value {
+    if step is .List { items } { pipecat.context.list_value([name_request(x, request) for x in items.view_of()]) } else { step.clone() }
+}
+
+priv fn check_voice_live(tells: bool) needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad, pipecat.llm.RegisterError } {
+    let wrong: Vec<str> = []
+    let cases = pipecat.openai_realtime.items_in(pipecat.openai_realtime.field(std.json.Value.parse(std.sys.Fs.read_text("testdata/azure/voice_live.json")?)?, "cases"))
+    assert cases.len() > 80
+    for c in cases {
+        let difference = replay_voice_live(c, tells)?
+        if !difference.is_empty() {
+            std.sys.Stdio.eprintln(difference)
+            wrong.push(pipecat.openai_realtime.field(c, "name").as_str() ?? "")
+        }
+    }
+    std.test.assert_eq_str("cases that differ", std.text.join(wrong, ", "), "")
+}
+
+test "voice live conversations match upstream when contexts tell of their edits" {
+    provide { std.sys.Host } { check_voice_live(true)? }
+}
+
+test "voice live conversations match upstream when contexts do not tell of their edits" {
+    provide { std.sys.Host } { check_voice_live(false)? }
+}
+
+test "session properties are read as upstream reads them" {
+    provide { std.sys.Host } {
+        let sessions = pipecat.openai_realtime.items_in(pipecat.openai_realtime.field(std.json.Value.parse(std.sys.Fs.read_text("testdata/azure/voice_live.json")?)?, "sessions"))
+        assert sessions.len() > 20
+        for s in sessions {
+            let given = pipecat.openai_realtime.at(s, 0)
+            let got = normalize_voice_live(given)
+            // As a session update writes them.
+            if turns_are_manual(got) { got = pipecat.context.with_field(got, "turn_detection", .Null) }
+            if got.get_view("input_audio_transcription") is .Some(t) && t.is_null() { got = pipecat.context.without_field(got, "input_audio_transcription") }
+            let want = pipecat.openai_realtime.at(s, 1)
+            if !pipecat.openai_realtime.same(got, want) { std.test.assert_eq_str(given.encode(), got.encode(), want.encode()) }
+        }
+    }
+}
+
+/// `v` with the value at the place `path` changed.
+priv fn changed_at(v: std.json.Value, path: [std.json.Value], value: std.json.Value) -> std.json.Value {
+    if path.len() == 0 { return value.clone() }
+    match v {
+        .Object { keys, values } => pipecat.context.object_value([
+            (keys[i].clone(), if path[0].as_str() == .Some(keys[i].clone()) { changed_at(values[i], path[1..], value) } else { values[i].clone() }) for i in 0..keys.len()
+        ]),
+        .List { items } => pipecat.context.list_value([if path[0].as_u64() == .Some(i) { changed_at(items[i], path[1..], value) } else { items[i].clone() } for i in 0..items.len()]),
+        _ => v.clone(),
+    }
+}
+
+priv fn judged_as(event: std.json.Value) -> str {
+    match parse_voice_live_event(event.encode()) { .Known { .. } => "known", .Unknown => "unknown", .Fault { .. } => "fault" }
+}
+
+test "events are known, unknown or refused as upstream's models have it" {
+    provide { std.sys.Host } {
+        let events = pipecat.openai_realtime.items_in(pipecat.openai_realtime.field(std.json.Value.parse(std.sys.Fs.read_text("testdata/azure/voice_live.json")?)?, "events"))
+        assert events.len() > 15
+        let wrong: Vec<str> = []
+        for e in events {
+            let event = pipecat.openai_realtime.at(e, 0)
+            std.test.assert_eq_str(event.encode(), judged_as(event), pipecat.openai_realtime.at(e, 1).as_str() ?? "")
+            for change in pipecat.openai_realtime.items_in(pipecat.openai_realtime.at(e, 2)) {
+                let other = changed_at(event, pipecat.openai_realtime.items_in(pipecat.openai_realtime.at(change, 0)), pipecat.openai_realtime.at(change, 1))
+                let want = pipecat.openai_realtime.at(change, 2).as_str() ?? ""
+                if judged_as(other) != want { wrong.push("not $want: ${other.encode()}") }
+            }
+        }
+        std.test.assert_eq_str("judged differently", std.text.join(wrong, "\n"), "")
+    }
+}
