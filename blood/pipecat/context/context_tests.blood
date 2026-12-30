@@ -1,0 +1,382 @@
+/// Upstream's own tests for contexts, patches, adapters and summarization.
+namespace pipecat.context
+
+priv fn user(text: str) -> std.json.Value { text_message("user", text) }
+
+priv fn talk() -> Vec<std.json.Value> {
+    [text_message("system", "You are helpful."), user("What's the weather?"), text_message("assistant", "It's sunny.")]
+}
+
+priv fn context_of(move messages: Vec<std.json.Value>) -> pipecat.LLMContext { pipecat.LLMContext { messages: move messages } }
+
+priv fn file_item(kind: str, move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    object_value([
+        ("role", str_value("user")),
+        ("content", list_value([object_value([("type", str_value(kind)), ("file", object_value(move fields))])])),
+    ])
+}
+
+test "file messages hold data inline or a URL" {
+    let inline = file_message(.Bytes, "application/pdf", "data:application/pdf;base64,abc", .{ text: .Some("Read this"), name: .Some("doc.pdf") })
+    assert inline.encode() == "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Read this\"},{\"type\":\"file_base64\",\"file\":{\"file_data\":\"data:application/pdf;base64,abc\",\"filename\":\"doc.pdf\",\"mime_type\":\"application/pdf\"}}]}"
+    let url = file_message(.Url, "application/pdf", "https://example.com/doc.pdf", .{})
+    assert url.encode() == "{\"role\":\"user\",\"content\":[{\"type\":\"file_url\",\"file\":{\"url\":\"https://example.com/doc.pdf\",\"filename\":\"\",\"mime_type\":\"application/pdf\"}}]}"
+}
+
+test "an encoded image keeps its bytes and type" {
+    let m = image_message(pipecat.ImageData { image: [1, 2, 3], size: .{ width: 1, height: 1 }, format: .Some("image/png") }, .{ text: .Some("Look") })?
+    assert m.encode() == "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Look\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AQID\"}}]}"
+}
+
+test "pixels with alpha are encoded as a JPEG of the same picture" {
+    let pixels: Vec<u8> = []
+    for y in 0..32 {
+        for x in 0..48 {
+            pixels.append_copy([(x * 5).to_u8(), (y * 7).to_u8(), 90, 10])
+        }
+    }
+    let (data, mime) = encode_image(pipecat.ImageData { image: pixels.clone(), size: .{ width: 48, height: 32 }, format: .Some("RGBA") })?
+    assert mime == "image/jpeg"
+    let back = image.decode(data, image.Caps.default())?
+    assert back.w == 48 && back.h == 32
+    for i in 0..48 * 32 {
+        for b in 0..3 {
+            let p = pixels[i * 4 + b]
+            let q = back.pixels[i * 4 + b]
+            assert std.num.max(p, q) - std.num.min(p, q) < 12
+        }
+    }
+}
+
+test "an image with the wrong size or an unknown mode is refused" {
+    let short = try encode_image(pipecat.ImageData { image: [1, 2], size: .{ width: 1, height: 1 } })
+    assert short is .Err(e) && e.reason == "not enough image data"
+    let odd = try encode_image(pipecat.ImageData { image: [1], size: .{ width: 1, height: 1 }, format: .Some("XYZ") })
+    assert odd is .Err(e) && e.reason == "unsupported image mode 'XYZ'"
+}
+
+test "a tool call and its result use OpenAI's shape" {
+    assert tool_call_message("c1", "get", "{}").encode() == "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"get\",\"arguments\":\"{}\"},\"type\":\"function\"}]}"
+    assert tool_message("c1", "IN_PROGRESS").encode() == "{\"role\":\"tool\",\"content\":\"IN_PROGRESS\",\"tool_call_id\":\"c1\"}"
+}
+
+test "specific messages reach only their own service" {
+    let context = context_of([user("hi"), specific_message("openai", object_value([("x", .Null)])), specific_message("google", str_value("thought"))])
+    let (mine, dropped) = messages_for(context, "openai")
+    assert mine.len() == 2 && dropped == 1
+    let params = OpenAIAdapter {}
+    let sent = params.invocation_params(context, .{})?.messages
+    assert sent.len() == 2 && sent[1].encode() == "{\"x\":null}"
+}
+
+test "transforms edit the message list" {
+    let context = context_of(talk())
+    transform_messages(mut context, .Keep)
+    assert context.messages.len() == 3
+    transform_messages(mut context, .DropRole("system"))
+    assert context.messages.len() == 2
+    transform_messages(mut context, .KeepLast(1))
+    assert field_is(context.messages[0], "role", "assistant") && context.messages.len() == 1
+    transform_messages(mut context, .KeepLast(5))
+    assert context.messages.len() == 1
+    transform_messages(mut context, .Replace([user("new")]))
+    expect_messages("replaced", context.messages, [user("new")])
+}
+
+test "only the oldest file since the last reply is removed" {
+    let a = image_url_message("https://example.com/a.png", .{})
+    let b = file_message(.Url, "text/plain", "https://example.com/b", .{})
+    let context = context_of([a.clone(), text_message("assistant", "Seen."), b.clone(), user("and?"), a.clone()])
+    assert remove_invalid_file_message(mut context)
+    expect_messages("first", context.messages, [a.clone(), text_message("assistant", "Seen."), user("and?"), a.clone()])
+    assert remove_invalid_file_message(mut context)
+    assert !remove_invalid_file_message(mut context)
+    assert context.messages.len() == 3
+}
+
+// Patches: upstream's cases where identity matters only through position.
+
+test "diffing groups insertions after the kept message before them" {
+    let messages = talk()
+    let first = text_message("developer", "First note.")
+    let second = text_message("developer", "Second note.")
+    let patch = RealtimePatch.from_diff(messages, [messages[0].clone(), first.clone(), messages[1].clone(), messages[2].clone(), second.clone()], 1)
+    assert patch.removals.is_empty() && patch.insertions.len() == 2
+    assert patch.insertions[0].after is .Some(r) && values_equal(r.value, messages[0])
+    assert patch.insertions[1].after is .Some(r) && values_equal(r.value, messages[2])
+    assert RealtimePatch.from_diff(messages, talk(), 2).is_empty()
+}
+
+test "dropping one of two equal messages removes only that one" {
+    let messages: Vec<std.json.Value> = [user("Yes."), text_message("assistant", "Great."), user("Yes.")]
+    let last = RealtimePatch.from_diff(messages, [messages[0].clone(), messages[1].clone()], 1)
+    assert last.removals.len() == 1 && last.removals[0].nth == 1
+    last.apply(mut messages)
+    expect_messages("kept the first", messages, [user("Yes."), text_message("assistant", "Great.")])
+}
+
+test "a late message stays when everything else is replaced" {
+    let messages = talk()
+    let patch = RealtimePatch.from_diff(messages, [user("Start over.")], 1)
+    messages.push(text_message("assistant", "Have a nice day!"))
+    patch.apply(mut messages)
+    expect_messages("late", messages, [user("Start over."), text_message("assistant", "Have a nice day!")])
+}
+
+test "changes around messages the list lost are skipped or go at the end" {
+    let messages = talk()
+    let note = text_message("developer", "A note.")
+    let insert = RealtimePatch.from_diff(messages, [messages[0].clone(), note.clone(), messages[1].clone(), messages[2].clone()], 1)
+    let left: Vec<std.json.Value> = [messages[1].clone(), messages[2].clone()]
+    insert.apply(mut left)
+    expect_messages("insertion", left, [messages[1].clone(), messages[2].clone(), note])
+    let remove = RealtimePatch.from_diff(messages, [messages[0].clone(), messages[1].clone()], 2)
+    let short: Vec<std.json.Value> = [messages[0].clone(), messages[1].clone()]
+    remove.apply(mut short)
+    assert short.len() == 2
+}
+
+test "a log knows the patches it applied and no others" {
+    let context = context_of(talk())
+    let log = PatchLog.new()
+    let patch = RealtimePatch.from_diff(context.messages, [context.messages[0].clone()], 1)
+    let twin = RealtimePatch.from_diff(context.messages, [context.messages[0].clone()], 2)
+    assert !log.has_applied(patch)
+    log.apply(patch, mut context)
+    assert log.has_applied(patch) && !log.has_applied(twin) && context.messages.len() == 1
+}
+
+// Adapters.
+
+test "files OpenAI cannot take fail loudly" {
+    let adapter = OpenAIAdapter {}
+    let text = file_message(.Bytes, "text/plain", "data:text/plain;base64,aGVsbG8=", .{})
+    let a = try adapter.invocation_params(context_of([text]), .{})
+    assert a is .Err(e) && e.message() == "Error mapping context messages to provider format: Unsupported 'file' MIME type for OpenAI: text/plain"
+    let pdf = file_message(.Url, "application/pdf", "https://example.com/doc.pdf", .{})
+    let b = try adapter.invocation_params(context_of([pdf]), .{})
+    assert b is .Err(e) && e.cause.starts_with("Unresolved file URL for this provider: 'https://example.com/doc.pdf'")
+    let c = try adapter.invocation_params(context_of([file_item("file_url", [("url", str_value("x"))])]), .{})
+    assert c is .Err(e) && e.cause == "'mime_type'"
+}
+
+test "files are classified, fetched, then inlined" {
+    let adapter = OpenAIAdapter {}
+    let photo = "https://example.com/photo.jpg"
+    let pdf = "https://10.0.0.1/doc.pdf"
+    let context = context_of([
+        file_message(.Url, "image/jpeg", photo, .{}),
+        file_message(.Url, "application/pdf", pdf, .{ name: .Some("doc.pdf") }),
+        file_message(.Url, "application/pdf", "pipecat:7", .{}),
+        file_message(.Url, "application/pdf", pdf, .{}),
+    ])
+    assert pending_files(adapter, context)?.is_empty()
+    let files = FileCache.new()
+    adapter.base.files = .Some(files.clone())
+    assert pending_files(adapter, context)? == [.Classify(photo.clone()), .Classify(pdf.clone()), .Fetch("pipecat:7")]
+    files.set_reachability(photo, .Public)
+    files.set_reachability(pdf, .Blocked)
+    adapter.base.files = .Some(files.clone())
+    let blocked = try pending_files(adapter, context)
+    assert blocked is .Err(e) && e.cause == "Refusing to fetch unreachable URL: 'https://10.0.0.1/doc.pdf'"
+    files.set_reachability(pdf, .Allowed)
+    files.set_bytes("pipecat:7", [1])
+    adapter.base.files = .Some(files.clone())
+    assert pending_files(adapter, context)? == [.Fetch(pdf.clone())]
+    files.set_bytes(pdf, [104, 105])
+    adapter.base.files = .Some(files.clone())
+    assert pending_files(adapter, context)?.is_empty()
+    let sent = adapter.invocation_params(context, .{})?.messages
+    assert sent[0].encode() == "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/photo.jpg\"}}]}"
+    assert sent[1].encode() == "{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"doc.pdf\",\"file_data\":\"data:application/pdf;base64,aGk=\"}}]}"
+    files.forget(pdf)
+    assert files.bytes_of(pdf).is_none() && files.reachability_of(pdf).is_none()
+}
+
+test "an image the provider cannot reach is fetched instead" {
+    let photo = "http://192.168.1.5/a.png"
+    let files = FileCache.new()
+    files.set_reachability(photo, .Allowed)
+    let adapter = OpenAIAdapter {}
+    adapter.base.files = .Some(files.clone())
+    let context = context_of([file_message(.Url, "image/png", photo, .{})])
+    assert pending_files(adapter, context)? == [.Fetch(photo.clone())]
+    files.set_bytes(photo, [1, 2, 3])
+    adapter.base.files = .Some(files.clone())
+    let sent = adapter.invocation_params(context, .{})?.messages
+    assert sent[0].encode() == "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AQID\"}}]}"
+}
+
+test "system instruction conflicts warn once and keep both messages" {
+    let adapter = OpenAIAdapter {}
+    let context = context_of(talk())
+    let options = OpenAIOptions { system_instruction: .Some("Be kind.") }
+    let sent = adapter.invocation_params(context, options)?.messages
+    assert sent.len() == 4 && field_is(sent[0], "content", "Be kind.")
+    let _ = adapter.invocation_params(context, options)?
+    assert adapter.base.warnings.len() == 2
+    let quiet = OpenAIAdapter {}
+    let _ = quiet.invocation_params(context_of([text_message("developer", "note"), user("hi")]), options)?
+    assert quiet.base.warnings.is_empty()
+}
+
+test "tools and tool choice are omitted when absent" {
+    let adapter = OpenAIAdapter {}
+    let tool = pipecat.ToolSchema { name: "t", description: "d", required: ["a"] }
+    let context = pipecat.LLMContext { tools: [tool.clone()], tool_choice: str_value("auto") }
+    let params = adapter.invocation_params(context, .{})?
+    assert params.tools is .Some(t) && list_value(t).encode() == "[{\"type\":\"function\",\"function\":{\"name\":\"t\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[\"a\"]}}}]"
+    assert params.tool_choice is .Some(c) && c.as_str() == .Some("auto")
+    let own = ToolsSchema { standard: [pipecat.ToolSchema { name: "own" }] }
+    assert realtime_session_tools(adapter, ToolsSchema {}, own) is .Some(t) && t.len() == 1
+    assert realtime_session_tools(adapter, ToolsSchema {}, ToolsSchema {}).is_none()
+    adapter.base.set_builtin_tool(tool.clone())
+    adapter.base.set_builtin_tool(tool)
+    assert provider_tools(adapter, ToolsSchema {}) is .Some(t) && t.len() == 1
+    adapter.base.remove_builtin_tool("t")
+    assert provider_tools(adapter, ToolsSchema {}).is_none()
+}
+
+test "an initial system message is extracted unless it is alone" {
+    let s = AdapterState {}
+    let messages = talk()
+    assert s.extract_initial_system(mut messages, .None) == .Some("You are helpful.") && messages.len() == 2
+    assert s.extract_initial_system(mut messages, .None).is_none()
+    let alone: Vec<std.json.Value> = [text_message("system", "Only.")]
+    assert s.extract_initial_system(mut alone, .Some("Own.")).is_none()
+    expect_messages("alone", alone, [user("Only.")])
+    assert s.warnings.len() == 2
+    let parts = object_value([("role", str_value("system")), ("content", list_value([
+        object_value([("type", str_value("text")), ("text", str_value("a"))]),
+        object_value([("type", str_value("image_url"))]),
+        object_value([("type", str_value("text")), ("text", str_value("b"))]),
+    ]))])
+    let listed: Vec<std.json.Value> = [parts, user("hi")]
+    assert s.extract_initial_system(mut listed, .None) == .Some("a b")
+}
+
+test "the service's system instruction wins over the context's" {
+    let s = AdapterState {}
+    assert s.resolve_system_instruction(.Some("ctx"), .Some("own"), true) == .Some("own")
+    assert s.warnings.len() == 1
+    assert s.resolve_system_instruction(.Some("ctx"), .None, true) == .Some("ctx")
+    assert s.resolve_system_instruction(.Some("ctx"), .None, false).is_none()
+    assert s.resolve_system_instruction(.None, .Some("own"), false) == .Some("own")
+    assert s.resolve_system_instruction(.Some(""), .Some(""), true).is_none()
+    assert s.warnings.len() == 1
+}
+
+test "logged messages carry no binary data" {
+    let context = context_of([image_url_message("data:image/png;base64,AAAA", .{}), specific_message("google", str_value("x"))])
+    let shown = messages_for_logging(OpenAIAdapter {}, context)
+    assert shown.len() == 1 && shown[0].encode().contains("\"url\":\"data:image/...\"")
+    assert context.messages[0].encode().contains("AAAA")
+}
+
+// Summarization.
+
+test "limits are validated and an oversized target shrinks to 80%" {
+    let none = try AutoSummarizationConfig { max_context_tokens: .None, max_unsummarized_messages: .None }.validated()
+    assert none is .Err(e) && e.message == "At least one of max_context_tokens and max_unsummarized_messages must be set"
+    let zero = try AutoSummarizationConfig { max_context_tokens: .Some(0) }.validated()
+    assert zero is .Err(e) && e.message == "max_context_tokens must be positive"
+    let few = try AutoSummarizationConfig { max_unsummarized_messages: .Some(0) }.validated()
+    assert few is .Err(e) && e.message == "max_unsummarized_messages must be at least 1"
+    let target = try AutoSummarizationConfig { summary: SummaryConfig { target_context_tokens: 0 } }.validated()
+    assert target is .Err(e) && e.message == "target_context_tokens must be positive"
+    assert AutoSummarizationConfig {}.validated()?.summary.target_context_tokens == 6000
+    assert AutoSummarizationConfig { max_context_tokens: .Some(4999) }.validated()?.summary.target_context_tokens == 3999
+    assert AutoSummarizationConfig { max_context_tokens: .None, summary: SummaryConfig { target_context_tokens: 9000 } }.validated()?.summary.target_context_tokens == 9000
+}
+
+test "a summary config survives the frame it travels in" {
+    let config = SummaryConfig { target_context_tokens: 9, summarization_prompt: .Some("p"), summary_message_template: "{summary}", llm: .Some("fast"), summarization_timeout: 0.5 }
+    let back = SummaryConfig.from_json(config.to_json())?
+    assert back.target_context_tokens == 9 && back.min_messages_after_summary == 4 && back.prompt() == "p"
+    assert back.summary_message_template == "{summary}" && back.llm == .Some("fast") && back.summarization_timeout == 0.5
+    let empty = SummaryConfig.from_json(std.json.object().finish())?
+    assert empty.target_context_tokens == 6000 && empty.prompt() == DEFAULT_SUMMARIZATION_PROMPT
+    let bad = try SummaryConfig.from_json(std.json.Value.parse("{\"target_context_tokens\":-1}")?)
+    assert bad is .Err(e) && e.message == "target_context_tokens must be positive"
+}
+
+test "audio counts by its duration" {
+    // Two seconds of 16 kHz mono.
+    let frame = pipecat.InputAudioRawFrame { audio: Vec.filled<u8>(64000, 0), sample_rate: 16000, num_channels: 1 }
+    let .Some(m) = audio_message([frame], .{}) else { assert false }
+    // 10 of overhead, 3 of text, 32 for each second.
+    assert estimate_context_tokens(context_of([m])) == 77
+}
+
+test "a summary is asked for with a transcript, and its answer checked" {
+    let request = pipecat.LLMContextSummaryRequestFrame {
+        request_id: "r", context: context_of(talk()), min_messages_to_keep: 1, target_context_tokens: 100, summarization_prompt: "Sum up.",
+    }
+    let .Some(ask) = summary_inference(request) else { assert false }
+    expect_messages("asked", ask.context.messages, [user("Conversation history:\nUSER: What's the weather?")])
+    assert ask.max_tokens == 100 && ask.system_instruction == "Sum up." && ask.last_summarized_index == 1
+    let good = summary_result("r", " Weather. \n", 1)
+    assert good.summary == "Weather." && good.error.is_none() && good.last_summarized_index == 1
+    let empty = summary_result("r", "", 1)
+    assert empty.error == .Some("Error generating context summary: LLM returned empty summary") && empty.last_summarized_index == -1
+    let short = pipecat.LLMContextSummaryRequestFrame { context: context_of([text_message("system", "S")]), min_messages_to_keep: 1 }
+    assert summary_inference(short).is_none()
+}
+
+priv fn busy(llm: Option<str>, timeout: f64) -> Summarizer fails { ConfigError } {
+    Summarizer.new(AutoSummarizationConfig {
+        max_context_tokens: .Some(50), summary: SummaryConfig { llm: llm.clone(), summarization_timeout: timeout },
+    }, true)?
+}
+
+priv fn long_talk() -> pipecat.LLMContext { context_of([user("Test message $i that adds tokens to context.") for i in 0..10]) }
+
+priv fn start() -> pipecat.Frame { pipecat.Frame.new(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {})) }
+
+test "a dedicated service is asked directly and its result applied" {
+    let s = busy(.Some("fast"), 5.0)?
+    let context = long_talk()
+    let ctx = pipecat.Ctx.new()
+    let .Some(event) = s.process_frame(start(), mut context, mut ctx) else { assert false }
+    let .RequestFrom { llm, frame } = event else { assert false }
+    assert llm == "fast" && frame.summarization_timeout == .Some(5.0) && s.deadline() == .Some(5_000_000_000)
+    let done = s.handle_result(summary_result(frame.request_id, "Dedicated summary", 5), mut context)
+    assert done is .Some(.Applied(n)) && n.new_message_count == 5 && n.summarized_message_count == 6
+    assert field_is(context.messages[0], "content", "Conversation summary: Dedicated summary")
+    assert s.deadline().is_none() && !s.in_progress()
+}
+
+test "a dedicated service that is too slow is given up on" {
+    let s = busy(.Some("slow"), 0.1)?
+    let context = long_talk()
+    let ctx = pipecat.Ctx.new()
+    let .Some(.RequestFrom { frame, .. }) = s.process_frame(start(), mut context, mut ctx) else { assert false }
+    assert s.on_timer(99_999_999).is_none()
+    let late = s.on_timer(100_000_000)
+    assert late is .Some(.Failed(m)) && m == "Context summarization failed: Context summarization timed out after 0.1s"
+    assert s.handle_result(summary_result(frame.request_id, "late", 5), mut context).is_none()
+    assert context.messages.len() == 10
+    assert s.process_frame(start(), mut context, mut ctx) is .Some(.RequestFrom { .. })
+}
+
+test "without a dedicated service the pipeline's is asked, with no timer here" {
+    let s = busy(.None, 5.0)?
+    let context = long_talk()
+    let ctx = pipecat.Ctx.new()
+    assert s.process_frame(start(), mut context, mut ctx) is .Some(.Request(_))
+    assert s.deadline().is_none() && s.in_progress()
+    assert s.process_frame(start(), mut context, mut ctx).is_none()
+    s.clear()
+    assert !s.in_progress()
+}
+
+test "a template with another field reports the problem and keeps the context" {
+    let s = Summarizer.new(AutoSummarizationConfig {
+        max_context_tokens: .Some(50), summary: SummaryConfig { summary_message_template: "{other}" },
+    }, true)?
+    let context = long_talk()
+    let ctx = pipecat.Ctx.new()
+    let .Some(.Request(frame)) = s.process_frame(start(), mut context, mut ctx) else { assert false }
+    assert s.handle_result(summary_result(frame.request_id, "x", 2), mut context) is .Some(.Failed(_))
+    assert context.messages.len() == 10
+}

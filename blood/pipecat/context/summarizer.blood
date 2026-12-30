@@ -1,0 +1,203 @@
+/// Compressing a context when it grows too large. Ports `processors/aggregators/llm_context_summarizer.py`.
+namespace pipecat.context
+
+/// Counts from one applied summary. Ports `SummaryAppliedEvent`.
+@derive(Copy, Eq, Show) pub struct SummaryApplied {
+    pub original_message_count: u64,
+    pub new_message_count: u64,
+    pub summarized_message_count: u64,
+    pub preserved_message_count: u64,
+}
+
+/// What the owner of the summarizer has to do. Upstream calls event handlers instead.
+pub enum SummarizerEvent {
+    /// Broadcast the request to the pipeline's LLM. Upstream's `on_request_summarization`.
+    Request { frame: pipecat.LLMContextSummaryRequestFrame },
+    /// Send the request to the dedicated service `llm`, and pass its result to `handle_result`.
+    RequestFrom { llm: str, frame: pipecat.LLMContextSummaryRequestFrame },
+    /// The context was compressed. Upstream's `on_summary_applied`.
+    Applied { counts: SummaryApplied },
+    /// Nothing changed; the reason belongs in the log.
+    Failed { message: str },
+}
+
+/// Watches frames for the need to summarize, and applies the summaries that come back. The owner keeps
+/// the context and passes it in. Ports `LLMContextSummarizer`.
+pub struct Summarizer {
+    priv config: AutoSummarizationConfig,
+    /// Whether to check the limits at each response; without it only `LLMSummarizeContextFrame` starts one.
+    priv auto_trigger: bool,
+    priv in_progress: bool,
+    priv pending: Option<str>,
+    /// The message the last summary wrote, left out of the message count while it heads the context.
+    priv summary_message: std.json.Value,
+    /// When a dedicated service runs out of time, and the timeout in seconds.
+    priv expires: Option<(u64, f64)>,
+}
+
+pub fn Summarizer.new(move config: AutoSummarizationConfig, auto_trigger: bool) -> Summarizer fails { ConfigError } {
+    let checked = config.validated()?
+    Summarizer {
+        config: move checked, auto_trigger, in_progress: false, pending: .None, summary_message: .Null, expires: .None,
+    }
+}
+
+/// Whether a request is out and no interruption has released it.
+pub fn Summarizer.in_progress(s: Summarizer) -> bool { s.in_progress }
+
+/// Messages since the last summary, not counting the system message and the summary itself.
+priv fn Summarizer.messages_since_summary(s: Summarizer, messages: Vec<std.json.Value>) -> u64 {
+    let excluded = leading_system_count(messages)
+    if !s.summary_message.is_null() && messages.len() > excluded && values_equal(messages[excluded], s.summary_message) {
+        excluded += 1
+    }
+    messages.len() - excluded
+}
+
+priv fn Summarizer.should_summarize(s: Summarizer, context: pipecat.LLMContext) -> bool {
+    if !s.auto_trigger || s.in_progress { return false }
+    if s.config.max_unsummarized_messages is .Some(n) && s.messages_since_summary(context.messages) >= n { return true }
+    s.config.max_context_tokens is .Some(n) && estimate_context_tokens(context) >= n
+}
+
+/// React to a frame passing the aggregator: `LLMFullResponseStartFrame`, `LLMSummarizeContextFrame`,
+/// `LLMContextSummaryResultFrame` and `InterruptionFrame` matter, others do not. Ports `process_frame`.
+pub fn Summarizer.process_frame(mut s: Summarizer, frame: pipecat.Frame, mut context: pipecat.LLMContext, mut ctx: pipecat.Ctx) -> Option<SummarizerEvent> {
+    match frame.kind {
+        .LLMFullResponseStart(_) => {
+            if !s.should_summarize(context) { return .None }
+            let config = s.config.summary.clone()
+            .Some(s.request(config, context, mut ctx))
+        },
+        .LLMSummarizeContext(f) => {
+            if s.in_progress { return .None }
+            let config = if f.config.is_null() {
+                s.config.summary.clone()
+            } else {
+                SummaryConfig.from_json(f.config) catch { ConfigError { message } => return .Some(.Failed(message)) }
+            }
+            .Some(s.request(config, context, mut ctx))
+        },
+        .LLMContextSummaryResult(f) => s.handle_result(f, mut context),
+        .Interruption(_) => {
+            // The request may have been dropped with the queues, so allow another. Its result cannot be
+            // interrupted and may still arrive, so its id stays pending.
+            s.in_progress = false
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn Summarizer.request(mut s: Summarizer, config: SummaryConfig, context: pipecat.LLMContext, mut ctx: pipecat.Ctx) -> SummarizerEvent {
+    let request_id = "summary-${ctx.next_id()}"
+    s.in_progress = true
+    s.pending = .Some(request_id.clone())
+    s.expires = .None
+    let frame = pipecat.LLMContextSummaryRequestFrame {
+        request_id: move request_id,
+        context: context.clone(),
+        min_messages_to_keep: config.min_messages_after_summary,
+        target_context_tokens: config.target_context_tokens,
+        summarization_prompt: config.prompt(),
+        summarization_timeout: .Some(config.summarization_timeout),
+    }
+    if config.llm is .Some(llm) {
+        let timeout = if config.summarization_timeout == 0.0 { DEFAULT_SUMMARIZATION_TIMEOUT } else { config.summarization_timeout }
+        s.expires = .Some((ctx.now() + (timeout * 1e9).to_u64(), timeout))
+        return .RequestFrom { llm: llm.clone(), frame: move frame }
+    }
+    .Request(move frame)
+}
+
+/// When `on_timer` is due: a dedicated service's time limit. The pipeline's LLM keeps its own.
+pub fn Summarizer.deadline(s: Summarizer) -> Option<u64> { if s.expires is .Some(e) { .Some(e.0) } else { .None } }
+
+/// Give up on a dedicated service that ran out of time.
+pub fn Summarizer.on_timer(mut s: Summarizer, now: u64) -> Option<SummarizerEvent> {
+    let .Some(e) = s.expires else { return .None }
+    let (at, timeout) = e
+    if now < at { return .None }
+    s.expires = .None
+    s.finish_pending()
+    .Some(.Failed("Context summarization failed: Context summarization timed out after ${std.json.Value.from_f64(timeout).encode()}s"))
+}
+
+/// Forget any request, as when the pipeline stops. Ports `cleanup`.
+pub fn Summarizer.clear(mut s: Summarizer) {
+    s.expires = .None
+    s.finish_pending()
+}
+
+/// As upstream, a request released by an interruption stays pending even once answered.
+priv fn Summarizer.finish_pending(mut s: Summarizer) {
+    if s.in_progress {
+        s.in_progress = false
+        s.pending = .None
+    }
+}
+
+/// Apply a summary if it answers the pending request and still fits the context. `.None` when stale.
+/// Ports `_handle_summary_result`.
+pub fn Summarizer.handle_result(mut s: Summarizer, result: pipecat.LLMContextSummaryResultFrame, mut context: pipecat.LLMContext) -> Option<SummarizerEvent> {
+    if s.pending != .Some(result.request_id.clone()) { return .None }
+    s.expires = .None
+    s.finish_pending()
+    if result.error is .Some(e) && !e.is_empty() { return .Some(.Failed("Context summarization failed: $e")) }
+    let count = context.messages.len()
+    let last = result.last_summarized_index
+    let keep = s.config.summary.min_messages_after_summary
+    if last < 0 || last.to_u64() >= count || count - 1 - last.to_u64() < keep {
+        return .Some(.Failed("Context state changed, skipping summary application"))
+    }
+    let text = format_summary(s.config.summary.summary_message_template, result.summary) catch {
+        ConfigError { message } => return .Some(.Failed(message)),
+    }
+    .Some(.Applied(s.apply(text, last.to_u64() + 1, mut context)))
+}
+
+/// Replace the messages before `recent_from` with the summary, keeping the initial system message.
+priv fn Summarizer.apply(mut s: Summarizer, text: str, recent_from: u64, mut context: pipecat.LLMContext) -> SummaryApplied {
+    let count = context.messages.len()
+    let system = leading_system_count(context.messages)
+    // A user message: the summary is told to the assistant, not said by it.
+    let message = text_message("user", text)
+    let out = context.messages.slice(0, system)
+    out.push(message.clone())
+    out.append_cloned(context.messages.slice(recent_from, count))
+    s.summary_message = move message
+    context.messages = move out
+    SummaryApplied {
+        original_message_count: count,
+        new_message_count: context.messages.len(),
+        summarized_message_count: recent_from - system,
+        preserved_message_count: count - recent_from + system,
+    }
+}
+
+/// Python's `template.format(summary=summary)`, for plain fields: `{{` and `}}` are literal braces.
+priv fn format_summary(template: str, summary: str) -> str fails { ConfigError } {
+    let out = ""
+    let at: u64 = 0
+    while at < template.len() {
+        let rest: view str = template[at..template.len()]
+        if rest.starts_with("{{") {
+            out.push("{")
+            at += 2
+        } else if rest.starts_with("}}") {
+            out.push("}")
+            at += 2
+        } else if rest.starts_with("{summary}") {
+            out.push(summary)
+            at += 9
+        } else if rest.starts_with("{") || rest.starts_with("}") {
+            fail ConfigError { message: "summary_message_template has a field other than {summary}" }
+        } else {
+            let next = at + 1
+            while next < template.len() && template.byte(next) != '{' && template.byte(next) != '}' { next += 1 }
+            out.push(template[at..next])
+            at = next
+        }
+    }
+    out
+}

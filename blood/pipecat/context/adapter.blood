@@ -1,0 +1,229 @@
+/// Converting an `LLMContext` to a provider's request format. Ports `adapters/llm/base_llm_adapter.py`.
+namespace pipecat.context
+
+/// A context message that cannot be written in the provider's format. Ports `LLMContextConversionError`.
+@derive(Show) pub struct ConversionError { pub cause: str }
+
+/// The text upstream's exception carries.
+pub fn ConversionError.message(e: ConversionError) -> str { "Error mapping context messages to provider format: ${e.cause}" }
+
+/// State every adapter holds. Ports the fields of `BaseLLMAdapter`.
+pub struct AdapterState {
+    /// Tools added to every request without the app declaring them.
+    pub builtin_tools: Vec<pipecat.ToolSchema> = [],
+    pub files: Option<FileCache> = .None,
+    /// Text for the log, each at most once per adapter. Drain with `std.mem.take`.
+    pub warnings: Vec<str> = [],
+    priv warned_system_instruction: bool = false,
+    priv warned_context_system: bool = false,
+}
+
+/// What differs between providers. Ports the abstract half of `BaseLLMAdapter`; the shared half is
+/// the functions below, and each adapter has its own `invocation_params`.
+pub trait LLMAdapter {
+    fn state(a: Self) -> view AdapterState
+    /// The `llm` of the specific messages this provider understands.
+    fn specific_id(a: Self) -> str
+    /// Tools in the provider's format.
+    fn to_provider_tools(a: Self, tools: ToolsSchema) -> Vec<std.json.Value>
+    /// Whether the provider can fetch `url` itself.
+    fn supports_file_url(a: Self, url: str, mime_type: str) -> bool
+    /// Whether inline files go out as raw bytes (`inlined_file_bytes`) rather than data URLs (`inlined_file_url`).
+    fn prefers_raw_file_bytes(a: Self) -> bool
+}
+
+/// Add or replace a built-in tool, keyed by its name.
+pub fn AdapterState.set_builtin_tool(mut s: AdapterState, move tool: pipecat.ToolSchema) {
+    for t in mut s.builtin_tools {
+        if t.name == tool.name {
+            t = move tool
+            return
+        }
+    }
+    s.builtin_tools.push(move tool)
+}
+
+pub fn AdapterState.remove_builtin_tool(mut s: AdapterState, name: str) { s.builtin_tools.retain { t => t.name != name } }
+
+/// The tools for a request, built-in ones last, or `.None` when there are none. Ports `from_standard_tools`.
+pub fn provider_tools<A: LLMAdapter>(adapter: A, tools: ToolsSchema) -> Option<Vec<std.json.Value>> {
+    let builtin = adapter.state().builtin_tools
+    if tools.is_empty() && builtin.is_empty() { return .None }
+    let merged = tools.clone()
+    merged.standard.append_cloned(builtin)
+    .Some(adapter.to_provider_tools(merged))
+}
+
+/// The tools a realtime session carries: the context's, else the service's own, with the built-in
+/// ones. Ports `_realtime_session_tools`.
+pub fn realtime_session_tools<A: LLMAdapter>(adapter: A, context_tools: ToolsSchema, service_tools: ToolsSchema) -> Option<Vec<std.json.Value>> {
+    provider_tools(adapter, if context_tools.is_empty() { service_tools } else { context_tools })
+}
+
+/// The messages for this provider, shortened for a log. Ports `get_messages(truncate_large_values=True)`.
+pub fn messages_for_logging<A: LLMAdapter>(adapter: A, context: pipecat.LLMContext) -> Vec<std.json.Value> {
+    truncate_large_values(messages_for(context, adapter.specific_id()).0)
+}
+
+priv fn is_http(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.starts_with("http:") || lower.starts_with("https:")
+}
+
+/// What to store in the adapter's `FileCache` before `invocation_params` can inline every file. Empty
+/// without a cache. Fails on a URL found blocked, on a corrupt data URL and on a file item without a
+/// `url` or `mime_type`. Ports `prepare_file_content`.
+pub fn pending_files<A: LLMAdapter>(adapter: A, context: pipecat.LLMContext) -> Vec<FileNeed> fails { ConversionError } {
+    let out: Vec<FileNeed> = []
+    let state = adapter.state()
+    let .Some(files) = state.files else { return out }
+    for m in context.messages {
+        if is_specific(m) { continue }
+        let .Some(content) = m.get_view("content") else { continue }
+        let .List { items } = content else { continue }
+        for item in items.view_of() {
+            if field_is(item, "type", "file_base64") && adapter.prefers_raw_file_bytes() {
+                let .Some(file) = item.get_view("file") else { fail ConversionError { cause: "'file'" } }
+                let data = required_str(file, "file_data")?
+                if decode_data_url(data).is_none() { fail ConversionError { cause: "Malformed data URL" } }
+            }
+            if !field_is(item, "type", "file_url") { continue }
+            let (url, mime) = file_url_parts(item)?
+            if adapter.supports_file_url(url, mime) {
+                if !is_http(url) { continue }
+                match files.reachability_of(url) {
+                    .Some(.Public) => continue,
+                    .None => {
+                        note_need(mut out, .Classify { url: url.clone() })
+                        continue
+                    },
+                    _ => {},
+                }
+            }
+            if url.starts_with("data:") {
+                if adapter.prefers_raw_file_bytes() && decode_data_url(url).is_none() { fail ConversionError { cause: "Malformed data URL" } }
+                continue
+            }
+            if files.has(url) { continue }
+            if is_http(url) {
+                match files.reachability_of(url) {
+                    .None => {
+                        note_need(mut out, .Classify { url: url.clone() })
+                        continue
+                    },
+                    .Some(.Blocked) => fail ConversionError { cause: "Refusing to fetch unreachable URL: ${python_repr(url)}" },
+                    _ => {},
+                }
+            }
+            note_need(mut out, .Fetch { url: url.clone() })
+        }
+    }
+    out
+}
+
+priv fn note_need(mut out: Vec<FileNeed>, move need: FileNeed) {
+    if !out.contains(need) { out.push(move need) }
+}
+
+/// The string under `key`, or upstream's `KeyError` text.
+priv fn required_str(v: std.json.Value, key: str) -> str fails { ConversionError } {
+    let .Some(s) = str_field(v, key) else { fail ConversionError { cause: python_repr(key) } }
+    s.to_owned()
+}
+
+priv fn file_url_parts(item: std.json.Value) -> (str, str) fails { ConversionError } {
+    let .Some(file) = item.get_view("file") else { fail ConversionError { cause: "'file'" } }
+    let url = required_str(file, "url")?
+    let mime = required_str(file, "mime_type")?
+    (move url, move mime)
+}
+
+/// Whether a `file_url` goes to the provider as it is. An unclassified URL does.
+priv fn passes_through<A: LLMAdapter>(adapter: A, url: str, mime_type: str) -> bool {
+    if !adapter.supports_file_url(url, mime_type) { return false }
+    if !is_http(url) { return true }
+    let state = adapter.state()
+    let reach: Option<UrlReachability> = if state.files is .Some(files) { files.reachability_of(url) } else { .None }
+    reach is .None | .Some(.Public)
+}
+
+priv fn unresolved(url: str) -> ConversionError {
+    ConversionError { cause: "Unresolved file URL for this provider: ${python_repr(url)} (store it in the adapter's FileCache, as pending_files asks)" }
+}
+
+/// The data URL to inline for a `file_url` item, or `.None` when the provider fetches the URL itself.
+/// Fails when the provider cannot and the file is not in the cache. Ports `inlined_file_content`.
+pub fn inlined_file_url<A: LLMAdapter>(adapter: A, url: str, mime_type: str) -> Option<str> fails { ConversionError } {
+    if passes_through(adapter, url, mime_type) { return .None }
+    let state = adapter.state()
+    if state.files is .Some(files) && files.data_url_of(url, mime_type) is .Some(data) { return .Some(move data) }
+    fail unresolved(url)
+}
+
+/// As `inlined_file_url`, for a provider that takes raw bytes.
+pub fn inlined_file_bytes<A: LLMAdapter>(adapter: A, url: str, mime_type: str) -> Option<Vec<u8>> fails { ConversionError } {
+    if passes_through(adapter, url, mime_type) { return .None }
+    let state = adapter.state()
+    if state.files is .Some(files) && files.bytes_of(url) is .Some(data) { return .Some(move data) }
+    fail unresolved(url)
+}
+
+/// Warn once that the prompt belongs in the service's system instruction, not in the context.
+pub fn AdapterState.warn_context_system(mut s: AdapterState) {
+    if s.warned_context_system { return }
+    s.warned_context_system = true
+    s.warnings.push("A \"system\" message at the start of LLMContext is deprecated since 1.9.0 and will be removed in 2.0.0. Use `system_instruction` on the LLM service instead.")
+}
+
+priv fn AdapterState.warn_system_conflict(mut s: AdapterState, text: str) {
+    if s.warned_system_instruction { return }
+    s.warned_system_instruction = true
+    s.warnings.push(text.clone())
+}
+
+/// Take an initial system message out of `messages`, for a provider with a separate system parameter.
+/// A lone system message becomes a user message instead, so the history is never empty.
+/// Ports `_extract_initial_system`.
+pub fn AdapterState.extract_initial_system(mut s: AdapterState, mut messages: Vec<std.json.Value>, system_instruction: Option<str>) -> Option<str> {
+    if messages.is_empty() || !field_is(messages[0], "role", "system") { return .None }
+    s.warn_context_system()
+    if messages.len() == 1 {
+        if system_instruction is .Some(i) && !i.is_empty() {
+            s.warn_system_conflict("Both system_instruction and an initial system message in context are set. Using system_instruction. The context system message is being converted to a user message to avoid sending an empty conversation history.")
+        }
+        messages[0] = with_field(messages[0], "role", str_value("user"))
+        return .None
+    }
+    let first = messages.remove(0) catch { std.NotFound { .. } => return .None }
+    let .Some(content) = first.get_view("content") else { return .Some("") }
+    match content {
+        .Str(t) => .Some(t.clone()),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for x in items.view_of() {
+                if field_is(x, "type", "text") { parts.push(if str_field(x, "text") is .Some(t) { t.to_owned() } else { "" }) }
+            }
+            .Some(std.text.join(parts, " "))
+        },
+        _ => .None,
+    }
+}
+
+/// The system instruction to send, given the one found in the context and the service's own.
+/// `discard_context_system` is for providers that can send only one. Ports `_resolve_system_instruction`.
+pub fn AdapterState.resolve_system_instruction(
+    mut s: AdapterState, from_context: Option<str>, system_instruction: Option<str>, discard_context_system: bool,
+) -> Option<str> {
+    let context = if from_context is .Some(t) { t.clone() } else { "" }
+    let own = if system_instruction is .Some(t) { t.clone() } else { "" }
+    if !context.is_empty() && !own.is_empty() {
+        s.warn_system_conflict(if discard_context_system {
+            "Both system_instruction and an initial system message in context are set. Using system_instruction; the context system message is not sent to the model. Move the prompt to system_instruction on the LLM service."
+        } else {
+            "Both system_instruction and an initial system message in context are set, which may be unintended. Keeping both, but consider using system_instruction for system-level instructions and developer messages in context for supplementary guidance."
+        })
+    }
+    if !own.is_empty() { return .Some(move own) }
+    if !context.is_empty() && discard_context_system { return .Some(move context) }
+    .None
+}
