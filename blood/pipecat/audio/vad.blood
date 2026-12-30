@@ -1,0 +1,191 @@
+/// Voice activity detection: the state machine, and the source of voice confidence it runs on.
+namespace pipecat.audio
+
+/// Whether the user is speaking. Ports `VADState`.
+@derive(Copy, Eq, Show) pub enum VADState { Quiet, Starting, Speaking, Stopping }
+
+/// Scores windows of audio for speech: the part of upstream's `VADAnalyzer` a model implements.
+pub trait VoiceConfidence {
+    /// Samples per window at `sample_rate`.
+    fn num_frames_required(v: Self, sample_rate: u64) -> u64
+    /// How likely the window is speech, from 0 to 1.
+    fn voice_confidence(mut v: Self, window: [u8], sample_rate: u64) -> f64
+}
+
+/// What `VADController` needs from an analyzer. `VADAnalyzer` implements it for any
+/// `VoiceConfidence`; implement it directly for a detector with its own state machine.
+pub trait SpeechDetector {
+    fn set_sample_rate(mut d: Self, sample_rate: u64)
+    fn params(d: Self) -> pipecat.VADParams
+    fn set_params(mut d: Self, params: pipecat.VADParams)
+    fn analyze_audio(mut d: Self, audio: [u8]) -> VADState
+}
+
+/// Turns confidence and loudness into speech state. Ports `VADAnalyzer`.
+///
+/// Audio is cut into the windows the model wants. A window counts as speech when both its
+/// confidence and its smoothed volume reach their thresholds. Speech must hold for `start_secs`
+/// before the state is `Speaking`, and silence for `stop_secs` before it is `Quiet`.
+pub struct VADAnalyzer<V> {
+    pub model: V,
+    priv fixed_rate: Option<u64>,
+    priv sample_rate: u64,
+    priv params: pipecat.VADParams,
+    priv buffer: Vec<u8>,
+    priv volume: AudioVolumeTracker,
+    priv prev_volume: f64,
+    priv window_bytes: u64,
+    priv start_windows: u64,
+    priv stop_windows: u64,
+    priv starting: u64,
+    priv stopping: u64,
+    priv state: VADState,
+}
+
+/// Weight of the newest volume in the smoothed one.
+priv const VOLUME_SMOOTHING: f64 = 0.2
+
+/// An analyzer over `model`. A `sample_rate` given here overrides the pipeline's.
+pub fn VADAnalyzer.new<V: VoiceConfidence>(move model: V, sample_rate: Option<u64>, params: pipecat.VADParams) -> VADAnalyzer<V> {
+    VADAnalyzer<V> {
+        model: move model, fixed_rate: sample_rate, sample_rate: 0, params, buffer: [], volume: AudioVolumeTracker {},
+        prev_volume: 0.0, window_bytes: 0, start_windows: 0, stop_windows: 0, starting: 0, stopping: 0, state: .Quiet,
+    }
+}
+
+/// The sample rate in use, or 0 before `set_sample_rate`.
+pub fn VADAnalyzer.rate<V: VoiceConfidence>(a: VADAnalyzer<V>) -> u64 { a.sample_rate }
+
+/// The volume the thresholds were last checked against.
+pub fn VADAnalyzer.smoothed_volume<V: VoiceConfidence>(a: VADAnalyzer<V>) -> f64 { a.prev_volume }
+
+/// Fold one window into the state.
+priv fn VADAnalyzer.step<V: VoiceConfidence>(mut a: VADAnalyzer<V>, speaking: bool) {
+    match (speaking, a.state) {
+        (true, .Quiet) => {
+            a.state = .Starting
+            a.starting = 1
+        }
+        (true, .Starting) => { a.starting += 1 }
+        (true, .Stopping) => {
+            a.state = .Speaking
+            a.stopping = 0
+        }
+        (false, .Starting) => {
+            a.state = .Quiet
+            a.starting = 0
+        }
+        (false, .Speaking) => {
+            a.state = .Stopping
+            a.stopping = 1
+        }
+        (false, .Stopping) => { a.stopping += 1 }
+        _ => {}
+    }
+}
+
+/// The rate an analyzer was built with, unless that is absent or 0, as upstream's `or` has it.
+priv fn rate_or(fixed: Option<u64>, given: u64) -> u64 { if fixed is .Some(r) && r > 0 { r } else { given } }
+
+/// Python's `round`, clamped at zero.
+priv fn round_windows(x: f64) -> u64 { std.f64.round_ties_even(x).to_u64() }
+
+impl<V: VoiceConfidence> SpeechDetector for VADAnalyzer<V> {
+    fn set_sample_rate(mut d: VADAnalyzer<V>, sample_rate: u64) {
+        d.sample_rate = rate_or(d.fixed_rate, sample_rate)
+        let p = d.params
+        d.set_params(p)
+    }
+    fn params(d: VADAnalyzer<V>) -> pipecat.VADParams { d.params }
+    /// Resets the speech state, but not the volume, which follows the stream.
+    fn set_params(mut d: VADAnalyzer<V>, params: pipecat.VADParams) {
+        d.params = params
+        d.starting = 0
+        d.stopping = 0
+        d.state = .Quiet
+        // Without a sample rate there is nothing to size windows with; `set_sample_rate` calls again.
+        if d.sample_rate == 0 { return }
+        let frames = d.model.num_frames_required(d.sample_rate)
+        d.window_bytes = frames * 2
+        let window_secs = frames.to_f64() / d.sample_rate.to_f64()
+        d.start_windows = round_windows(params.start_secs / window_secs)
+        d.stop_windows = round_windows(params.stop_secs / window_secs)
+    }
+    fn analyze_audio(mut d: VADAnalyzer<V>, audio: [u8]) -> VADState {
+        push_bytes(mut d.buffer, audio)
+        let size = d.window_bytes
+        if size == 0 || d.buffer.len() < size { return d.state }
+        let at: u64 = 0
+        while at + size <= d.buffer.len() {
+            let window = d.buffer.view_of()[at..at + size]
+            let confidence = d.model.voice_confidence(window, d.sample_rate)
+            d.volume.update(window, d.sample_rate)
+            d.prev_volume = exp_smoothing(d.volume.volume(), d.prev_volume, VOLUME_SMOOTHING)
+            d.step(confidence >= d.params.confidence && d.prev_volume >= d.params.min_volume)
+            at += size
+        }
+        d.buffer.drop_front(at)
+        // Checked once per call rather than per window, as upstream does.
+        if d.state == .Starting && d.starting >= d.start_windows {
+            d.state = .Speaking
+            d.starting = 0
+        }
+        if d.state == .Stopping && d.stopping >= d.stop_windows {
+            d.state = .Quiet
+            d.stopping = 0
+        }
+        d.state
+    }
+}
+
+/// Confidence from signal energy, for use without a neural model. Not in upstream, whose default,
+/// Silero, needs an ONNX runtime.
+///
+/// Each 32 ms window's level is compared with a tracked noise floor, which drops at once to a
+/// quieter level and rises slowly under a louder one. Confidence grows from 0 at `low_db` above
+/// the floor to 1 at `high_db` above it. It finds sound, not speech: steady music or a loud
+/// background passes until the floor reaches it.
+pub struct EnergyConfidence {
+    pub low_db: f64 = 6.0,
+    pub high_db: f64 = 18.0,
+    /// The floor never goes below this level, in dBFS.
+    pub min_floor_db: f64 = -65.0,
+    /// How fast the floor rises under louder audio, in dB per second.
+    pub rise_db_per_sec: f64 = 1.0,
+    priv floor_db: f64 = -65.0,
+}
+
+/// The tracked noise floor in dBFS.
+pub fn EnergyConfidence.floor(e: EnergyConfidence) -> f64 { std.f64.max(e.floor_db, e.min_floor_db) }
+
+/// Level of `pcm` in dBFS with its mean removed, or negative infinity for a constant signal.
+pub fn level_dbfs(pcm: [u8]) -> f64 {
+    let n = sample_count(pcm)
+    if n == 0 { return std.f64.NEG_INFINITY }
+    let sum = 0.0f64
+    let squares = 0.0f64
+    for i in 0..n {
+        let x = sample_at(pcm, i).to_f64() / 32768.0
+        sum += x
+        squares += x * x
+    }
+    let mean = sum / n.to_f64()
+    let variance = squares / n.to_f64() - mean * mean
+    if variance <= 1.0e-15 { std.f64.NEG_INFINITY } else { 10.0 * std.f64.log10(variance) }
+}
+
+impl VoiceConfidence for EnergyConfidence {
+    fn num_frames_required(v: EnergyConfidence, sample_rate: u64) -> u64 { sample_rate * 32 / 1000 }
+    fn voice_confidence(mut v: EnergyConfidence, window: [u8], sample_rate: u64) -> f64 {
+        let level = level_dbfs(window)
+        let above = level - v.floor()
+        if level < v.floor_db {
+            v.floor_db = std.f64.max(level, v.min_floor_db)
+        } else {
+            let secs = sample_count(window).to_f64() / sample_rate.to_f64()
+            v.floor_db = std.f64.min(level, v.floor() + v.rise_db_per_sec * secs)
+            v.floor_db = std.f64.max(v.floor_db, v.min_floor_db)
+        }
+        normalize_value(above, v.low_db, v.high_db)
+    }
+}
