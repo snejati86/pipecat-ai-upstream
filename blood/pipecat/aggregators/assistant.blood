@@ -31,7 +31,9 @@ pub struct LLMAssistantAggregator {
     pub record_events: bool,
     /// Queued frames that will run the LLM if a run is still owed when they are handled. `AssistantNode` counts them.
     priv queued_edits: u64,
-    arriving: Arriving,
+    /// Whether an `AssistantNode` runs this, and what it then queues: the frame that closes an interrupted turn.
+    priv has_node: bool,
+    priv close_due: bool,
     priv announce_tools: bool,
     priv summarizer: pipecat.context.Summarizer,
     /// `.None` follows the LLM service's metadata.
@@ -76,7 +78,7 @@ fn LLMAssistantAggregator.with_mode(move context: pipecat.LLMContext, params: LL
     let config = params.auto_context_summarization_config.clone()
     let summarizer = pipecat.context.Summarizer.new(move config, params.enable_auto_context_summarization)?
     LLMAssistantAggregator {
-        conversation: Conversation.new(move context), record_events: false, queued_edits: 0, arriving: Arriving.new(),
+        conversation: Conversation.new(move context), record_events: false, queued_edits: 0, has_node: false, close_due: false,
         announce_tools: params.add_tool_change_messages, summarizer: move summarizer, realtime_mode,
         kind: if realtime_mode == .Some(true) { .Realtime } else { .Cascade }, expressive: false, tagged_after_llm: false,
         parts: [], item_ids: [], speaker: .None, calls: Map.new(), early_cancels: Map.new(), images: Map.new(), markers: [],
@@ -242,9 +244,13 @@ priv fn LLMAssistantAggregator.on_interruption(mut a: LLMAssistantAggregator, mu
     }
     // This overtook text the user has already heard. Close the turn behind that text instead of now.
     a.turn_interrupted = true
+    if a.has_node { a.close_due = true } else { ctx.queue_frame(closing_frame(), .Downstream) }
+}
+
+priv fn closing_frame() -> pipecat.Frame {
     let close = pipecat.Frame.new(.LLMAssistantPushAggregation(pipecat.LLMAssistantPushAggregationFrame {}))
     close.meta.metadata = pipecat.context.object_value([(INTERRUPTED_MARK, .Bool(true))])
-    ctx.queue_frame(move close, .Downstream)
+    close
 }
 
 /// Close the interrupted turn, unless its own end, waiting in the queue too, already has.
@@ -464,9 +470,13 @@ priv fn LLMAssistantAggregator.on_call_cancelled(mut a: LLMAssistantAggregator, 
 /// What upstream's processor reports when handling a frame raises.
 priv fn fail_frame(reason: str, mut ctx: pipecat.Ctx) { ctx.push_error("Error processing frame: $reason", .Unknown) }
 
+/// Upstream asserts that an image has a format, so the reason is empty.
+priv fn no_format() -> pipecat.context.ImageError { pipecat.context.ImageError { reason: "" } }
+
 /// Add an image to the context if it is meant for it. False if not.
 priv fn LLMAssistantAggregator.append_image(mut a: LLMAssistantAggregator, f: pipecat.UserImageRawFrame) -> bool fails { pipecat.context.ImageError } {
     if f.append_to_context != .Some(true) { return false }
+    if f.format.is_none() { fail no_format() }
     let picture = pipecat.ImageData { image: f.image.clone(), size: f.size, format: f.format.clone() }
     a.conversation.context.messages.push(pipecat.context.image_message(picture, pipecat.context.MessageOptions { text: f.text.clone() })?)
     true
@@ -505,6 +515,9 @@ priv fn LLMAssistantAggregator.on_assistant_image(mut a: LLMAssistantAggregator,
     if f.original_data is .Some(data) && !data.is_empty() && f.original_mime_type is .Some(mime) && !mime.is_empty() {
         picture.image = data.clone()
         picture.format = .Some(mime.clone())
+    } else if f.format.is_none() {
+        fail_frame(no_format().reason, mut ctx)
+        return
     }
     let message = pipecat.context.image_message(picture, pipecat.context.MessageOptions { role: "assistant" }) catch {
         pipecat.context.ImageError { reason } => {
@@ -554,13 +567,13 @@ priv fn LLMAssistantAggregator.handle(mut a: LLMAssistantAggregator, frame: pipe
             if f.append_to_context && a.turn_started_at.is_empty() { a.start_turn(ctx) }
             return .Some(true)
         }
-        .LLMFullResponseStart(_) => {
+        .LLMFullResponseStart(_) | .VisionFullResponseStart(_) => {
             a.run_owed = false
             a.run_after_speech = false
             if a.kind.user_transcript_can_arrive_after_turn_end() { a.conversation.flush_later(ctx.now()) }
             a.start_turn(ctx)
         }
-        .LLMFullResponseEnd(_) => {
+        .LLMFullResponseEnd(_) | .VisionFullResponseEnd(_) => {
             if a.kind.user_transcript_can_arrive_after_turn_end() { a.conversation.flush_now() }
             a.stop_turn(false, mut ctx)
         }
@@ -646,7 +659,6 @@ impl pipecat.Processor for LLMAssistantAggregator {
     fn name(a: LLMAssistantAggregator) -> str { "LLMAssistantAggregator" }
 
     fn process(mut a: LLMAssistantAggregator, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
-        a.arriving.release(mut frame)
         let .Some(forward) = a.handle(frame, dir, mut ctx) else { return }
         let event = a.summarizer.process_frame(frame, mut a.conversation.context, mut ctx)
         if forward { ctx.push(move frame, dir) }
@@ -662,51 +674,58 @@ impl pipecat.Processor for LLMAssistantAggregator {
     fn deadline(a: LLMAssistantAggregator) -> Option<u64> { a.summarizer.deadline() }
 }
 
-/// Frames in the assistant half's queue that an interruption would drop, had the queue not been told otherwise.
-///
-/// Upstream's interruption drops the frames a processor has taken in, not those still arriving. This half never waits,
-/// so whatever its queue holds is still arriving. An interruption that comes with it goes ahead and drops none of it:
-/// the user has heard the words. The kernel's queue would, so those frames wait in it as uninterruptible ones.
-struct Arriving { ids: std.Set<u64> }
-
-fn Arriving.new() -> Arriving { Arriving { ids: std.Set.new<u64>() } }
-
-/// Before `f` goes into the queue.
-fn Arriving.hold(mut a: Arriving, mut f: pipecat.Frame) {
-    if f.is_system() || !f.meta.interruptible { return }
-    f.meta.interruptible = false
-    let _ = a.ids.insert(f.meta.id)
-}
-
-/// Once `f` is out of the queue.
-fn Arriving.release(mut a: Arriving, mut f: pipecat.Frame) { if a.ids.remove(f.meta.id) { f.meta.interruptible = true } }
-
 /// Whether this frame makes a run that is owed when it is handled.
 priv fn makes_owed_run(f: pipecat.Frame) -> bool {
     f.kind is .FunctionCallResult(_) | .LLMMessagesAppend(_) | .LLMMessagesUpdate(_) | .LLMMessagesTransform(_)
 }
 
-/// The assistant half with its queue, which it looks into: results and edits already waiting share one LLM run.
-pub struct AssistantNode { node: pipecat.Node<LLMAssistantAggregator> }
+/// A frame that has come to a half and isn't in its node's queue yet.
+struct Arrival { frame: pipecat.Frame, dir: pipecat.Direction }
 
-pub fn AssistantNode.new(move aggregator: LLMAssistantAggregator) -> AssistantNode { AssistantNode { node: pipecat.Node.new(move aggregator) } }
+/// The assistant half with its queue, which it looks into: results and edits already waiting share one LLM run.
+///
+/// Upstream's interruption drops the frames a processor has taken in, not those still arriving. This half never waits
+/// unless it is paused, so what has come and isn't handled is still arriving. An interruption that comes with it goes
+/// ahead and drops none of it: the user has heard the words. So frames wait here, out of the interruption's reach, and
+/// go into the node's queue one at a time, or all of them during a pause.
+pub struct AssistantNode { node: pipecat.Node<LLMAssistantAggregator>, priv arrivals: std.VecDeque<Arrival> }
+
+pub fn AssistantNode.new(move aggregator: LLMAssistantAggregator) -> AssistantNode {
+    aggregator.has_node = true
+    AssistantNode { node: pipecat.Node.new(move aggregator), arrivals: std.VecDeque.new<Arrival>() }
+}
+
+/// Move what is next into the node's queue.
+priv fn AssistantNode.take_in(mut s: AssistantNode) {
+    if s.node.cancelled { s.arrivals.clear() }
+    while s.node.paused || s.node.data.is_empty() {
+        let .Some(a) = s.arrivals.pop_front() else { return }
+        let Arrival { frame, dir } = move a
+        s.node.feed(move frame, dir)
+    }
+}
 
 impl pipecat.Stage for AssistantNode {
     fn assign(mut s: AssistantNode, next: u64) -> u64 { s.node.assign(next) }
     fn entry(s: AssistantNode, dir: pipecat.Direction) -> str { s.node.entry(dir) }
     fn feed(mut s: AssistantNode, move frame: pipecat.Frame, dir: pipecat.Direction) {
-        s.node.inner.arriving.hold(mut frame)
-        s.node.feed(move frame, dir)
+        if frame.is_system() { s.node.feed(move frame, dir) } else { s.arrivals.push_back(Arrival { frame: move frame, dir }) }
     }
     fn setup(mut s: AssistantNode, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) { s.node.setup(setup, mut ctx, mut edges) }
     fn draining(s: AssistantNode) -> bool { s.node.draining() }
     fn step(mut s: AssistantNode, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        if !system && s.node.system.is_empty() {
+            // Not when the interruption comes: words that are on their way here with it still belong to the turn.
+            if std.mem.replace(mut s.node.inner.close_due, false) { s.arrivals.push_back(Arrival { frame: closing_frame(), dir: .Downstream }) }
+            s.take_in()
+        }
         let count: u64 = 0
         // The first frame, if this step takes it, is no longer waiting.
         let taken: u64 = if system || !s.node.system.is_empty() { 0 } else { 1 }
         for i in taken..s.node.data.len() {
             if s.node.data.get(i) is .Some(q) && makes_owed_run(q.frame) { count += 1 }
         }
+        for i in 0..s.arrivals.len() { if s.arrivals.get(i) is .Some(q) && makes_owed_run(q.frame) { count += 1 } }
         s.node.inner.queued_edits = count
         s.node.step(system, mut ctx, mut edges)
     }

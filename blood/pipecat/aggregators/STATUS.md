@@ -49,14 +49,18 @@ half for each of that half's calls. Nothing is shared by reference, and either h
   `FunctionResultRecorded`, and log warnings are `Warning`. One can't change a turn from a handler while it runs.
 - A summary by a dedicated LLM is asked for with `SummaryRequested`. Send its `LLMContextSummaryResultFrame` into the
   pipeline.
-- Turn strategies are cloned where upstream shares the objects given to it.
+- Turn strategies are cloned where upstream shares the objects given to it. When a service's strategies join the
+  caller's in the middle of a turn, the running ones' state carries over, so this can't be seen in a session.
 - Transforms are `MessageTransform` values, which can't fail, so upstream's handling of one that raises has no port.
 - `Null` function arguments are recorded as `{}`, as an empty dict is.
-- An interruption leaves the frames waiting at the assistant half in place, as upstream's does with frames that arrive
-  together with it. At the user half the kernel's rule holds, which drops them, though upstream keeps those that
-  came in the same instant.
-- Frames due at the same instant: system frames always go first here. Upstream they race with the data frames around
-  them, and timers of 0 seconds with the frame that set them.
+- An interruption drops what a half has taken in and spares what is still arriving, as upstream: `AssistantNode` and
+  `Pair` keep arriving frames out of the node's queue. Words that come in one burst with the start of speech are thus
+  kept. A user half alone in a plain `Node`, and any other processor, follows the kernel, which drops them.
+- When a burst mixes system frames and others, a half can push the same frames as upstream in another order within that
+  instant. In 1,176 random conversations, most with such bursts, 15 differed, all in this way only.
+- The error for an image in a mode that can't be encoded has other words than Pillow's.
+- Upstream's `push_aggregation`, `reset`, `aggregation_string` and the context's setters are not public: edit
+  `conversation.context`, or send frames.
 
 ## Not ported
 
@@ -75,7 +79,10 @@ half for each of that half's calls. Nothing is shared by reference, and either h
   event and the final context (`tools/oracle/aggregators.py`). 30 are kept. More than 4,000 others, with other seeds,
   were compared with whole contexts while porting, and the last 900 of them had no difference. To run more, raise the
   number of cases; to see contexts instead of their checksums, set `FULL` for the script and in `oracle_tests.blood`.
+- `wide.txt`: the same with audio, vision, extending strategies, wake phrases, odd texts and settings from either end
+  (`aggregators_wide.py`). 13 are kept.
 - `scenarios.txt`: the conversations of upstream's `test_context_aggregators_universal.py` and
-  `test_empty_user_turn.py`, with full traces (`aggregators_scenarios.py`).
+  `test_empty_user_turn.py`, and some of bursts, pauses and vision that those leave out, with full traces
+  (`aggregators_scenarios.py`).
 - `expression.txt`: tags and perception (`aggregators_expression.py`).
 - `pair_tests.blood`: what those can't hold.

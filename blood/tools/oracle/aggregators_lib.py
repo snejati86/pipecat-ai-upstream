@@ -25,6 +25,7 @@ import pipecat.processors.aggregators.llm_response_universal as universal
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.turn.smart_turn import local_smart_turn_v3
+from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADState
 from pipecat.bus.serializers.json import JSONMessageSerializer
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -38,7 +39,10 @@ from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
 from pipecat.turns.user_turn_strategies import (
     EagerUserTurnStrategies,
     ExternalUserTurnStrategies,
+    MergeMode,
+    StrategyMode,
     UserTurnStrategies,
+    UserTurnStrategiesParams,
 )
 from pipecat.utils.asyncio.task_manager import TaskManager, TaskManagerParams
 
@@ -109,16 +113,21 @@ def frame_of(spec, assistant=None, requests=(), service=None):
         return f.UserTurnCompletionFrame(kind=given["kind"], context_frame_id=service.asked)
     if name == "tools":
         return f.LLMSetToolsFrame(tools=ToolsSchema(standard_tools=[tool(t) for t in given["names"]]))
-    if name == "metadata":
+    if name in ("metadata", "stt"):
         strategies = {
             None: None,
             "external": ExternalUserTurnStrategies(),
             "quiet": ExternalUserTurnStrategies(enable_interruptions=False),
             "eager": EagerUserTurnStrategies(),
         }[given.get("strategies")]
+        if name == "stt":
+            return f.STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.35, user_turn_strategies=strategies)
         return f.LLMServiceMetadataFrame(
             service_name="llm", kind=f.LLMServiceKind(given["kind"]), user_turn_strategies=strategies
         )
+    if name == "pause":
+        cls = f.FrameProcessorPauseUrgentFrame if given["on"] else f.FrameProcessorResumeUrgentFrame
+        return cls(processor=assistant)
     if name == "image":
         frame = f.UserImageRawFrame(
             image=b"abc", size=(2, 1), format="image/png", user_id="u", text=given.get("text"),
@@ -169,6 +178,22 @@ def show(frame):
     return f"{type(frame).__name__} {dumps(out)}"
 
 
+class Ears(VADAnalyzer):
+    """Hears speech in audio that starts with a byte other than 0."""
+
+    def __init__(self):
+        super().__init__(sample_rate=16000)
+
+    def num_frames_required(self):
+        return 1
+
+    def voice_confidence(self, buffer):
+        return 1.0
+
+    async def analyze_audio(self, buffer):
+        return VADState.SPEAKING if buffer[0] else VADState.QUIET
+
+
 class End(FrameProcessor):
     async def queue_frame(self, frame, direction=DOWN, callback=None):
         pass
@@ -204,8 +229,17 @@ def make_pair(config, context):
             stop=[make_stop(s, None) for s in config["stop"].split(",")],
         )
     empty = config.get("empty")
+    start_mode, stop_mode = config.get("modes", "first,all").split(",")
+    extends = config.get("extends", "")
     user_params = universal.LLMUserAggregatorParams(
         user_turn_strategies=strategies,
+        user_turn_strategies_params=UserTurnStrategiesParams(
+            start_mode=StrategyMode(start_mode), stop_mode=StrategyMode(stop_mode),
+            start_merge_mode=MergeMode.EXTEND if "start" in extends else MergeMode.REPLACE,
+            stop_merge_mode=MergeMode.EXTEND if "stop" in extends else MergeMode.REPLACE,
+        ),
+        vad_analyzer=Ears() if config.get("vad") else None,
+        audio_idle_timeout=config.get("audio_idle", 1.0),
         user_mute_strategies=[MUTES[m]() for m in config.get("mutes", [])],
         user_turn_stop_timeout=config.get("stop_timeout", 5.0),
         user_idle_timeout=config.get("idle", 0),

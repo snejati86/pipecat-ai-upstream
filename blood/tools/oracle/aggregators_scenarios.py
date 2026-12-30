@@ -3,7 +3,7 @@
 Run from blood/: python -W ignore tools/oracle/aggregators_scenarios.py > testdata/aggregators/scenarios.txt
 
 The scenarios come from tests/test_context_aggregators_universal.py and tests/test_empty_user_turn.py, and carry the
-names of those tests. A recording holds every frame and event, so it covers more than each test asserts. See
+names of those tests. The last group is about what upstream's tests leave out. A recording holds every frame and event, so it covers more than each test asserts. See
 aggregators_lib.py for the format.
 """
 
@@ -388,8 +388,53 @@ def empty_turn_tests():
     scenario("disabled_in_explicit_realtime_mode", {**SPEECH, "empty": {}, "realtime": True}, *speaking, *nothing)
 
 
+def untested():
+    """Frames that come at once, pauses, and frames of rarer classes."""
+    vision = ["VisionFullResponseStartFrame", {}], ["VisionTextFrame", {"text": "A cat."}], ["VisionFullResponseEndFrame", {}]
+    scenario("a_vision_reply_is_an_assistant_turn", SPEECH, (10, "down", *vision))
+    scenario("a_vision_reply_starts_a_summary", {**SPEECH, "summarize_at": 1, "messages": [NOTE]}, (10, "down", *vision))
+
+    joined = {"start": "vad", "stop": "speech:0.3:n", "extends": "stop", "stop_timeout": 2.4003}
+    scenario("strategies_joined_by_a_services_in_mid_turn_know_the_user_is_speaking", joined, (10, "head", VAD_ON),
+             (20, "head", heard("Well,")), (20, "head", ["stt", {"strategies": "external"}]), (20, "head", heard("hello.")),
+             (20, "head", PROPOSE_OFF), (700, "head", VAD_OFF))
+    joined = {"start": "min:3:i", "stop": "speech:0.3:n", "extends": "start,stop", "stop_timeout": 2.4003, "proposes": True}
+    scenario("joined_start_strategies_keep_their_state", joined, (10, "tail", BOT_ON), (20, "head", heard("one two")),
+             (20, "head", ["stt", {"strategies": "quiet"}]), (20, "head", heard("three")), (20, "head", heard("one two three")))
+
+    paused, resumed = ["pause", {"on": True}], ["pause", {"on": False}]
+    scenario("an_interruption_ends_a_pause", SPEECH, (10, "down", START, text("Hi")), (10, "down", paused),
+             (10, "down", text(" there"), END), (10, "down", INTERRUPT), (10, "down", START, text("Yes?"), END))
+    scenario("a_pause_ends", SPEECH, (10, "down", START, text("Hi")), (10, "down", paused), (10, "down", text(" there"), END),
+             (10, "down", resumed))
+    scenario("what_comes_with_an_interruption_of_a_pause_is_kept", SPEECH, (10, "down", START, text("Hi"), paused),
+             (10, "down", text(" lost")), (10, "down", text(" kept"), INTERRUPT))
+    scenario("a_result_waits_out_a_pause", SPEECH, (10, "down", begun("1")), (10, "down", paused),
+             (10, "down", append(NOTE), result("1", "ok")), (10, "down", INTERRUPT), (10, "down", append(NOTE, run_llm=True)))
+
+    image = {"image": {"__type__": "bytes", "__data__": "YWJj"}, "size": {"__type__": "tuple", "__data__": [1, 1]}, "format": None}
+    scenario("an_image_without_a_format_is_an_error", SPEECH, (10, "down", ["AssistantImageRawFrame", image]), (10, "down", RUN))
+
+    bursts = {
+        "speech_and_words": [VAD_ON, heard("Hello,"), heard("you."), VAD_OFF], "words_and_words": [heard("Hello,"), heard("you.")],
+        "words_and_speech": [heard("Hello."), VAD_ON, VAD_OFF], "words_and_an_interruption": [heard("Hello."), INTERRUPT],
+        "edits_around_an_interruption": [append(NOTE), append(FRESH), INTERRUPT, append(QUIET_NOTE)],
+        "words_and_an_edit": [heard("Hello."), append(NOTE, run_llm=True)],
+    }
+    for name, frames in bursts.items():
+        scenario(f"{name}_at_once", {**SPEECH, "empty": {}}, (10, "head", *frames), (1500, "head", OVER))
+    typed = ["TextFrame", {"text": "typed"}]
+    scenario("words_on_their_way_with_an_interruption_join_the_interrupted_turn", SPEECH, (10, "down", START, text("Sure")),
+             (10, "head", typed, typed, INTERRUPT))
+    scenario("words_ahead_of_a_transcription_that_interrupts_join_the_interrupted_turn", {**SPEECH, "empty": {}},
+             (10, "down", START, text("Sure")), (10, "head", typed, heard("Hi.")))
+    scenario("a_whole_turn_at_once", PROPOSED, (10, "head", PROPOSE_ON, heard("Hello."), PROPOSE_OFF), (1500, "head", OVER))
+    scenario("a_whole_turn_at_once_from_the_llm", {**PROPOSED, "realtime": False},
+             (10, "up", PROPOSE_ON, PROPOSE_OFF, heard("Hello.")), (1500, "head", OVER))
+
+
 def main():
-    for tests in (user_tests, assistant_tests, tool_change_tests, realtime_tests, empty_turn_tests):
+    for tests in (user_tests, assistant_tests, tool_change_tests, realtime_tests, empty_turn_tests, untested):
         tests()
     for name, config, steps in SCENARIOS:
         given = {"name": name, **config}
