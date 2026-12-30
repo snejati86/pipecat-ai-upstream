@@ -1,0 +1,179 @@
+/// Port of `pipecat.bus.network.redis`: a worker bus over Redis pub/sub.
+///
+/// `RedisBus` does no I/O itself. The bytes it makes and reads belong on two connections to one Redis server, since a
+/// connection that subscribes can do nothing else. `RedisLink` is such a pair of plain TCP connections.
+namespace pipecat.workers
+
+/// Redis's reply to a command, or a message it pushed.
+pub enum RedisReply {
+    Nil,
+    /// A simple or bulk string.
+    Text { value: str },
+    Number { value: i64 },
+    Error { message: str },
+    List { items: Vec<RedisReply> },
+}
+
+/// The peer sent something that is not the Redis protocol. The connection cannot be used further.
+@derive(Eq, Show) pub struct RedisProtocolError { pub message: str }
+
+/// Upstream `RedisBus`, for a `WorkerBus.networked()`.
+pub struct RedisBus {
+    pub channel: str,
+    priv inbound: std.bytes.Bytes,
+    priv replies: std.bytes.Bytes,
+    priv subscribed: bool,
+    priv errors: Vec<str>,
+}
+
+/// Upstream's default channel.
+pub const REDIS_CHANNEL: str = "pipecat:bus"
+
+pub fn RedisBus.new(channel: str) -> RedisBus {
+    RedisBus {
+        channel: channel.clone(), inbound: std.bytes.Bytes.new(), replies: std.bytes.Bytes.new(), subscribed: false,
+        errors: [],
+    }
+}
+
+/// Whether Redis has confirmed the subscription.
+pub fn RedisBus.is_subscribed(b: RedisBus) -> bool { b.subscribed }
+
+/// What went wrong since the last call: bad payloads, which are skipped, and errors Redis answered.
+pub fn RedisBus.take_errors(mut b: RedisBus) -> Vec<str> { std.mem.take(mut b.errors) }
+
+/// What to write on the subscribing connection first.
+pub fn RedisBus.subscribe_bytes(b: RedisBus) -> std.bytes.Bytes { redis_command(["SUBSCRIBE", b.channel.clone()]) }
+
+/// What to write on the subscribing connection last.
+pub fn RedisBus.unsubscribe_bytes(b: RedisBus) -> std.bytes.Bytes { redis_command(["UNSUBSCRIBE", b.channel.clone()]) }
+
+/// What to write on the publishing connection: everything the bus has to send.
+pub fn RedisBus.publish_bytes(b: RedisBus, mut bus: WorkerBus) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for message in bus.take_outbox() {
+        if serialize_message(message) is .Some(data) {
+            push_command(mut out, ["PUBLISH", b.channel.clone(), data.clone()])
+        }
+    }
+    out
+}
+
+/// Take in bytes from the subscribing connection. Messages go to every subscriber of the bus, one this runner
+/// published included. Upstream ignores a payload it cannot read, and so does this, noting the error.
+pub fn RedisBus.on_subscriber_bytes(
+    mut b: RedisBus, data: [u8], mut bus: WorkerBus,
+) fails { RedisProtocolError } {
+    b.inbound.push_bytes(data)
+    while next_reply(mut b.inbound)? is .Some(reply) {
+        let items: Vec<RedisReply> = match reply {
+            .List(items) => items.clone(),
+            .Error(message) => {
+                b.errors.push(message.clone())
+                continue
+            }
+            _ => continue,
+        }
+        if items.len() < 3 { continue }
+        let kind = items[0].text()
+        if items[1].text() != b.channel { continue }
+        if kind == "subscribe" { b.subscribed = true }
+        if kind == "unsubscribe" { b.subscribed = false }
+        if kind != "message" { continue }
+        try {
+            if deserialize_message(items[2].text())? is .Some(message) { bus.on_message_received(message) }
+        } catch { _ => b.errors.push("failed to deserialize message") }
+    }
+}
+
+priv fn RedisReply.text(r: RedisReply) -> str { if r is .Text(s) { s.clone() } else { "" } }
+
+/// Take in Redis's replies on the publishing connection.
+pub fn RedisBus.on_publisher_bytes(mut b: RedisBus, data: [u8]) fails { RedisProtocolError } {
+    b.replies.push_bytes(data)
+    while next_reply(mut b.replies)? is .Some(reply) {
+        if reply is .Error(message) { b.errors.push(message.clone()) }
+    }
+}
+
+/// A command in the Redis protocol. Also for what the application needs of its own, such as `AUTH`.
+pub fn redis_command(words: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_command(mut out, words)
+    out
+}
+
+priv fn push_command(mut out: std.bytes.Bytes, words: Vec<str>) {
+    out.push_str("*${words.len()}\r\n")
+    for w in words {
+        out.push_str("$$${w.len()}\r\n")
+        out.push_str(w)
+        out.push_str("\r\n")
+    }
+}
+
+/// Take one complete reply off the front of `data`, or nothing until more arrives.
+priv fn next_reply(mut data: std.bytes.Bytes) -> Option<RedisReply> fails { RedisProtocolError } {
+    let at: u64 = 0
+    let reply = read_reply(data.view_of(), mut at, 0)?
+    if reply.is_some() { data.consume(at) }
+    reply
+}
+
+const SIMPLE: u8 = 43
+const FAILURE: u8 = 45
+const INTEGER: u8 = 58
+const BULK: u8 = 36
+const ARRAY: u8 = 42
+const PUSH: u8 = 62
+
+priv fn read_reply(data: [u8], mut at: u64, depth: u64) -> Option<RedisReply> fails { RedisProtocolError } {
+    let .Some(end) = line_end(data, at) else { return .None }
+    if end == at || depth > 8 { fail RedisProtocolError { message: "malformed reply" } }
+    let kind = data[at]
+    let line = std.text.from_utf8_lossy(data[at + 1..end])
+    let next = end + 2
+    if kind == SIMPLE || kind == FAILURE {
+        at = next
+        return .Some(if kind == SIMPLE { .Text(line) } else { .Error(line) })
+    }
+    if kind != INTEGER && kind != BULK && kind != ARRAY && kind != PUSH {
+        fail RedisProtocolError { message: "unknown reply type $kind" }
+    }
+    let n = number(line)?
+    if kind == INTEGER {
+        at = next
+        return .Some(.Number(n))
+    }
+    if n < 0 {
+        at = next
+        return .Some(.Nil)
+    }
+    let count = n.to_u64()
+    if kind == BULK {
+        if data.len < next + count + 2 { return .None }
+        at = next + count + 2
+        return .Some(.Text(std.text.from_utf8_lossy(data[next..next + count])))
+    }
+    let from = next
+    let items: Vec<RedisReply> = []
+    for _ in 0..count {
+        let .Some(item) = read_reply(data, mut from, depth + 1)? else { return .None }
+        items.push(move item)
+    }
+    at = from
+    .Some(.List(move items))
+}
+
+priv fn line_end(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < data.len {
+        if data[i] == 13 && data[i + 1] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn number(text: str) -> i64 fails { RedisProtocolError } {
+    try { std.text.parse_i64(text)? } catch { _ => fail RedisProtocolError { message: "malformed number" } }
+}

@@ -1,0 +1,274 @@
+// Ports tests/test_redis_bus.py and tests/test_pgmq_bus.py.
+namespace pipecat.workers
+
+/// Counts what reaches it.
+struct Listener { label: str, got: Vec<BusMessage> = [] }
+
+impl BusSubscriber for Listener {
+    fn name(s: Listener) -> str { s.label.clone() }
+    fn on_bus_message(mut s: Listener, move message: BusMessage, mut bus: WorkerBus) fails { BusError } {
+        s.got.push(move message)
+    }
+}
+
+fn hear(mut bus: WorkerBus, mut l: Listener) { while bus.dispatch(mut l) {} }
+
+fn listening(label: str) -> (WorkerBus, Listener) {
+    let bus = WorkerBus.networked()
+    bus.subscribe(label)
+    bus.start()
+    (move bus, Listener { label: label.clone() })
+}
+
+/// What Redis sends a subscriber.
+fn push(kind: str, channel: str, payload: str) -> std.bytes.Bytes {
+    // A push has the shape of a command.
+    redis_command([kind.clone(), channel.clone(), payload.clone()])
+}
+
+fn text_of_bytes(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b) }
+
+test "Redis commands are framed" {
+    let redis = RedisBus.new("pipecat:bus")
+    assert text_of_bytes(redis.subscribe_bytes()) == "*2\r\n$$9\r\nSUBSCRIBE\r\n$$11\r\npipecat:bus\r\n"
+    assert text_of_bytes(redis_command(["SET", "é"])) == "*2\r\n$$3\r\nSET\r\n$$2\r\né\r\n"
+}
+
+test "messages go to Redis and come back to every subscriber" {
+    let (bus, l) = listening("w")
+    bus.subscribe("second")
+    let second = Listener { label: "second" }
+    let redis = RedisBus.new(REDIS_CHANNEL)
+    bus.send(BusMessage.to("a", "w", .JobRequest { job_id: "j", job_name: .Some("n"), payload: .Bool(true) }))
+    hear(mut bus, mut l)
+    assert l.got.len() == 0
+    let out = text_of_bytes(redis.publish_bytes(mut bus))
+    let parts = std.text.split(out, "\r\n")
+    assert parts[2] == "PUBLISH" && parts[4] == "pipecat:bus"
+    let wire = push("message", REDIS_CHANNEL, parts[6])
+    redis.on_subscriber_bytes(wire.view_of(), mut bus)?
+    hear(mut bus, mut l)
+    hear(mut bus, mut second)
+    assert l.got.len() == 1 && second.got.len() == 1
+    assert l.got[0].body is .JobRequest { payload: .Bool(true), .. }
+    assert l.got[0].name == "BusJobRequestMessage#0"
+}
+
+test "local messages never reach Redis" {
+    let (bus, l) = listening("w")
+    bus.send(BusMessage.broadcast("a", .AddWorker("child")))
+    hear(mut bus, mut l)
+    assert l.got.len() == 1
+    assert RedisBus.new(REDIS_CHANNEL).publish_bytes(mut bus).is_empty()
+}
+
+test "Redis replies may arrive in pieces and bad ones are skipped" {
+    let (bus, l) = listening("w")
+    let redis = RedisBus.new("c")
+    let json = serialize_message(BusMessage.broadcast("a", .End(.Some("é")))) ?? ""
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("*3\r\n$$9\r\nsubscribe\r\n$$1\r\nc\r\n:1\r\n")
+    wire.push_bytes(push("message", "c", "not json").view_of())
+    wire.push_bytes(push("message", "other", json).view_of())
+    wire.push_bytes(push("message", "c", "{\"__type__\":\"pipecat.bus.messages.Unknown\",\"__data__\":{}}").view_of())
+    wire.push_bytes(push("message", "c", json).view_of())
+    for i in 0..wire.len() { redis.on_subscriber_bytes(wire.view_of()[i..i + 1], mut bus)? }
+    assert redis.is_subscribed()
+    hear(mut bus, mut l)
+    assert l.got.len() == 1 && l.got[0].body is .End(.Some("é"))
+    assert redis.take_errors() == ["failed to deserialize message"]
+    redis.on_publisher_bytes(std.bytes.of_str(":2\r\n-NOPERM no\r\n+OK\r\n$$-1\r\n*-1\r\n"))?
+    assert redis.take_errors() == ["NOPERM no"]
+}
+
+test "bytes that are not the Redis protocol fail" {
+    let (bus, _) = listening("w")
+    let redis = RedisBus.new("c")
+    let failed = false
+    try { redis.on_subscriber_bytes(std.bytes.of_str("HTTP/1.1 400\r\n"), mut bus)? } catch { _ => failed = true }
+    assert failed
+}
+
+test "channels become queue names Postgres takes" {
+    // Upstream's `_sanitize_channel` gave these.
+    assert sanitize_channel("pipecat:bus") == "pipecat_bus"
+    assert sanitize_channel("123corp") == "q_123corp"
+    assert sanitize_channel("") == "pipecat_bus"
+    assert sanitize_channel("a-b c.d") == "a_b_c_d"
+    assert sanitize_channel("9999999999999999999999999999999999999999") == "q_9999999999999999999999999999"
+    assert sanitize_channel("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") == "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    assert sanitize_channel("hé😀y") == "h__y"
+    assert sanitize_channel("_ok") == "_ok"
+    assert sanitize_channel("-1") == "_1"
+}
+
+/// Upstream's `FakePgmq`: an in-memory queue server.
+struct FakePgmq {
+    queues: Map<str, Vec<PgmqRow>> = Map.new(),
+    sent: Vec<str> = [],
+    listed: u64 = 0,
+    archived: u64 = 0,
+    next_id: i64 = 1,
+    fail_next: Option<PgmqOp> = .None,
+}
+
+/// Run the calls of one bus until only an empty read is left. True if it did anything.
+fn FakePgmq.serve(mut db: FakePgmq, mut q: PgmqBus, mut bus: WorkerBus, mut waiting: Vec<PgmqCall>, now: u64) -> bool {
+    let busy = false
+    for c in move q.take_calls() { waiting.push(move c) }
+    for c in move std.mem.take(mut waiting) {
+        if db.run(c) is .Some(result) {
+            q.on_result(c.id, result, mut bus, now)
+            busy = true
+        } else {
+            waiting.push(move c)
+        }
+    }
+    busy
+}
+
+/// `.None` while a read has nothing to return.
+fn FakePgmq.run(mut db: FakePgmq, c: PgmqCall) -> Option<PgmqResult> {
+    if db.fail_next == .Some(c.op) {
+        db.fail_next = .None
+        return .Some(.Failed("simulated failure"))
+    }
+    let queue = if c.params.is_empty() { "" } else { c.params[0].clone() }
+    match c.op {
+        .Join => db.queues.insert(queue, []),
+        .Leave => { let _ = db.queues.shift_remove(queue) }
+        .Archive => db.archived += 1,
+        .ListQueues => {
+            db.listed += 1
+            return .Some(.Names(db.queues.keys()))
+        }
+        .Send => {
+            if !db.queues.contains(queue) { return .Some(.Failed("queue '$queue' does not exist")) }
+            db.queues.push_entry(queue.clone(), PgmqRow { msg_id: db.next_id, message: c.params[1].clone() })
+            db.next_id += 1
+            db.sent.push(queue)
+        }
+        .Read => {
+            let rows = db.queues.lookup(queue) ?? []
+            if rows.is_empty() { return .None }
+            db.queues.insert(queue, [])
+            return .Some(.Messages(rows))
+        }
+    }
+    .Some(.Done)
+}
+
+test "every PGMQ bus on a channel gets every message" {
+    let db = FakePgmq {}
+    let (a_bus, a) = listening("a")
+    let (b_bus, b) = listening("b")
+    let options = PgmqOptions { channel: "test_bus" }
+    let qa = PgmqBus.new(options)
+    let qb = PgmqBus.new(options)
+    let wa: Vec<PgmqCall> = []
+    let wb: Vec<PgmqCall> = []
+    a_bus.send(BusMessage.broadcast("a", .Data))
+    qa.publish(mut a_bus, 0)
+    assert qa.take_errors() == ["publish called before start(); dropping message"]
+    qa.start(1)
+    qb.start(2)
+    let _ = db.serve(mut qa, mut a_bus, mut wa, 0)
+    let _ = db.serve(mut qb, mut b_bus, mut wb, 0)
+    let name = qa.queue_name() ?? ""
+    assert name.starts_with("test_bus_") && name.len() == 21 && qb.queue_name() != .Some(name)
+    db.queues.insert("other_channel", [])
+    a_bus.send(BusMessage.broadcast("a", .Data))
+    a_bus.send(BusMessage.to("a", "b", .JobCancel { job_id: "j" }))
+    a_bus.send(BusMessage.broadcast("a", .WorkerLocalError("local")))
+    qa.publish(mut a_bus, 0)
+    for _ in 0..4 {
+        let _ = db.serve(mut qa, mut a_bus, mut wa, 0)
+        let _ = db.serve(mut qb, mut b_bus, mut wb, 0)
+    }
+    hear(mut a_bus, mut a)
+    hear(mut b_bus, mut b)
+    assert a.got.len() == 3 && b.got.len() == 2
+    assert db.sent.len() == 4 && db.archived == 4 && db.listed == 1
+    assert qa.take_errors() == []
+
+    // The list of queues is good for a second. A peer that left in the meantime costs an error and a new list.
+    qb.stop()
+    let _ = db.serve(mut qb, mut b_bus, mut wb, 0)
+    assert qb.queue_name().is_none()
+    a_bus.send(BusMessage.broadcast("a", .Data))
+    qa.publish(mut a_bus, 999_999_999)
+    while db.serve(mut qa, mut a_bus, mut wa, 999_999_999) {}
+    assert db.listed == 1
+    assert qa.take_errors().len() == 1
+    a_bus.send(BusMessage.broadcast("a", .Data))
+    qa.publish(mut a_bus, 999_999_999)
+    while db.serve(mut qa, mut a_bus, mut wa, 999_999_999) {}
+    assert db.listed == 2
+    assert qa.take_errors() == []
+    a_bus.send(BusMessage.broadcast("a", .Data))
+    qa.publish(mut a_bus, 3_000_000_000)
+    while db.serve(mut qa, mut a_bus, mut wa, 3_000_000_000) {}
+    assert db.listed == 3
+    hear(mut a_bus, mut a)
+    assert a.got.len() == 6
+}
+
+test "a PGMQ bus survives failed reads, archives and payloads" {
+    let db = FakePgmq {}
+    let (bus, l) = listening("a")
+    let q = PgmqBus.new(PgmqOptions {})
+    let waiting: Vec<PgmqCall> = []
+    q.start(1)
+    db.fail_next = .Some(.Read)
+    while db.serve(mut q, mut bus, mut waiting, 5) {}
+    assert q.take_errors() == ["simulated failure"]
+    assert q.deadline() == .Some(1_000_000_005)
+    let name = q.queue_name() ?? ""
+    db.queues.push_entry(name.clone(), PgmqRow { msg_id: 100, message: "nonsense" })
+    let json = serialize_message(BusMessage.broadcast("x", .Data)) ?? ""
+    db.queues.push_entry(name, PgmqRow { msg_id: 101, message: json })
+    q.on_timer(5)
+    assert q.take_calls().len() == 0
+    q.on_timer(1_000_000_005)
+    assert q.deadline().is_none()
+    db.fail_next = .Some(.Archive)
+    while db.serve(mut q, mut bus, mut waiting, 1_000_000_005) {}
+    hear(mut bus, mut l)
+    assert l.got.len() == 1
+    assert db.archived == 1
+    assert q.take_errors() == ["failed to deserialize message 100", "simulated failure"]
+    db.fail_next = .Some(.Leave)
+    q.stop()
+    let _ = db.serve(mut q, mut bus, mut waiting, 1_000_000_005)
+    assert q.queue_name().is_none() && q.take_errors() == ["simulated failure"]
+}
+
+fn note(c: PgmqCall) -> str { "${c.sql} ${std.text.join(c.params, "|")}" }
+
+test "the isolated backend only calls the bus functions" {
+    let (bus, _) = listening("a")
+    let q = PgmqBus.new(PgmqOptions { backend: .Isolated, channel: "secret", batch_size: 3 })
+    q.start(1)
+    let sql: Vec<str> = []
+    let result: PgmqResult = .Name("q1")
+    let join = q.take_calls()
+    sql.push(note(join[0]))
+    q.on_result(join[0].id, result, mut bus, 0)
+    assert q.queue_name() == .Some("q1")
+    let read = q.take_calls()
+    sql.push(note(read[0]))
+    q.on_result(read[0].id, .Messages([PgmqRow { msg_id: 4, message: "{}" }]), mut bus, 0)
+    sql.push(note(q.take_calls()[0]))
+    bus.send(BusMessage { id: 1, name: "n", source: "a", body: .Data })
+    q.publish(mut bus, 0)
+    sql.push(note(q.take_calls()[0]))
+    q.stop()
+    sql.push(note(q.take_calls()[0]))
+    assert std.text.join(sql, "\n") == std.text.join([
+        "SELECT public.bus_join($$1) secret",
+        "SELECT msg_id, message FROM public.bus_subscribe($$1, $$2, $$3::integer, $$4::integer, $$5::integer) q1|secret|30|3|5",
+        "SELECT public.bus_archive($$1, $$2, $$3::bigint) q1|secret|4",
+        "SELECT public.bus_publish($$1, $$2, $$3::jsonb) secret|q1|{\"__type__\":\"pipecat.bus.messages.BusDataMessage\",\"__data__\":{\"id\":1,\"name\":\"n\",\"source\":\"a\",\"target\":null}}",
+        "SELECT public.bus_leave($$1, $$2) q1|secret",
+    ], "\n")
+}

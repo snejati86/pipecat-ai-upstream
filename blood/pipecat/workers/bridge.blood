@@ -1,0 +1,128 @@
+/// Port of `pipecat.bus.bridge_processor`: pipeline frames over the worker bus.
+///
+/// A processor cannot reach the bus, so a bridge keeps an outbox for its owner to send, and an inbox that a due timer
+/// empties: after `on_bus_message`, `Pipeline.advance(0)` moves the frames on.
+namespace pipecat.workers
+
+/// Start, end, cancel and stop belong to one pipeline and never cross the bus.
+priv fn is_lifecycle(f: pipecat.Frame) -> bool { f.is_a(.Start) || f.is_a(.End) || f.is_a(.Cancel) || f.is_a(.Stop) }
+
+priv fn is_any(f: pipecat.Frame, classes: Vec<pipecat.FrameClass>) -> bool {
+    for c in classes { if f.is_a(c) { return true } }
+    false
+}
+
+/// Upstream `BusBridgeProcessor`: takes frames out of its pipeline and onto the bus, and puts other workers' frames
+/// in their place.
+pub struct BusBridge {
+    /// The name of this processor, and of its bus subscription.
+    pub label: str = "BusBridgeProcessor",
+    /// The worker whose pipeline this is. Sent as the source, and its own frames are ignored.
+    pub worker_name: str,
+    /// Take frames from this worker alone.
+    pub target_worker: Option<str> = .None,
+    /// Tag outgoing frames, and take only frames with this tag.
+    pub bridge: Option<str> = .None,
+    /// Frames that stay in the pipeline.
+    pub exclude_frames: Vec<pipecat.FrameClass> = [],
+    priv outbox: Vec<BusMessage> = [],
+    priv inbox: Vec<(pipecat.Frame, pipecat.Direction)> = [],
+    priv flush_probes: Vec<(u64, Option<str>)> = [],
+}
+
+/// A bridge for a worker's pipeline, with the defaults for everything else.
+pub fn BusBridge.new(worker_name: str) -> BusBridge { BusBridge { worker_name: worker_name.clone() } }
+
+/// What to send on the bus.
+pub fn BusBridge.take_messages(mut b: BusBridge) -> Vec<BusMessage> { std.mem.take(mut b.outbox) }
+
+/// Flush probes of other workers that entered this pipeline: id and origin. Upstream
+/// `PipelineWorker.track_flush_probe` is told of each.
+pub fn BusBridge.take_flush_probes(mut b: BusBridge) -> Vec<(u64, Option<str>)> { std.mem.take(mut b.flush_probes) }
+
+/// Whether a bus message brings a frame for this pipeline.
+pub fn BusBridge.accepts(b: BusBridge, message: BusMessage) -> bool {
+    let .Frame { bridge, .. } = message.body else { return false }
+    if message.source == b.worker_name { return false }
+    if b.bridge is .Some(own) && !own.is_empty() && bridge != .Some(own.clone()) { return false }
+    if b.target_worker is .Some(t) && !t.is_empty() && message.source != t { return false }
+    !(message.target is .Some(t) && !t.is_empty() && t != b.worker_name)
+}
+
+/// Take in a bus message. Its frame enters the pipeline when the bridge's timer next runs.
+pub fn BusBridge.receive(mut b: BusBridge, message: BusMessage) {
+    if !b.accepts(message) { return }
+    if message.body is .Frame { frame, direction, .. } {
+        if frame.kind is .PipelineFlush(probe) { b.flush_probes.push((probe.flush_id, probe.origin.clone())) }
+        b.inbox.push((frame.clone(), direction))
+    }
+}
+
+impl pipecat.Processor for BusBridge {
+    fn name(b: BusBridge) -> str { b.label.clone() }
+    fn process(mut b: BusBridge, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if is_lifecycle(frame) || frame.is_a(.OutputTransportMessageUrgent) || is_any(frame, b.exclude_frames) {
+            ctx.push(move frame, dir)
+            return
+        }
+        let bridge = b.bridge.clone()
+        b.outbox.push(BusMessage.broadcast(b.worker_name, .Frame { frame: move frame, direction: dir, bridge }))
+    }
+    fn on_io(mut b: BusBridge, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut b: BusBridge, mut ctx: pipecat.Ctx) {
+        for (frame, dir) in move std.mem.take(mut b.inbox) { ctx.push(move frame, dir) }
+    }
+    fn deadline(b: BusBridge) -> Option<u64> { if b.inbox.is_empty() { .None } else { .Some(0) } }
+}
+
+impl BusSubscriber for BusBridge {
+    fn name(b: BusBridge) -> str { "${b.worker_name}::${b.label}" }
+    fn on_bus_message(mut b: BusBridge, move message: BusMessage, mut bus: WorkerBus) fails { BusError } {
+        b.receive(message)
+    }
+}
+
+/// Upstream `_BusEdgeProcessor`: at each end of a bridged worker's pipeline, copies frames leaving that way to the bus.
+pub struct BusEdge {
+    pub label: str = "BusEdgeProcessor",
+    pub worker_name: str,
+    /// The way frames leave here: downstream at the end of the pipeline, upstream at its start.
+    pub direction: pipecat.Direction,
+    /// Frames to keep off the bus.
+    pub exclude_frames: Vec<pipecat.FrameClass> = [],
+    priv outbox: Vec<BusMessage> = [],
+}
+
+pub fn BusEdge.new(worker_name: str, direction: pipecat.Direction) -> BusEdge {
+    BusEdge { worker_name: worker_name.clone(), direction }
+}
+
+/// What to send on the bus.
+pub fn BusEdge.take_messages(mut b: BusEdge) -> Vec<BusMessage> { std.mem.take(mut b.outbox) }
+
+impl pipecat.Processor for BusEdge {
+    fn name(b: BusEdge) -> str { b.label.clone() }
+    fn process(mut b: BusEdge, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if dir == b.direction && !is_lifecycle(frame) && !is_any(frame, b.exclude_frames) {
+            b.outbox.push(BusMessage.broadcast(b.worker_name, .Frame { frame: frame.clone(), direction: dir }))
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut b: BusEdge, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut b: BusEdge, mut ctx: pipecat.Ctx) {}
+    fn deadline(b: BusEdge) -> Option<u64> { .None }
+}
+
+/// The frame a bridged worker queues into its pipeline for a bus message: upstream
+/// `PipelineWorker._queue_bridged_frame`. `bridges` is `.None` for a worker that is not bridged, and empty for one
+/// that takes frames from every bridge.
+pub fn bridged_frame(
+    worker_name: str, bridges: Option<Vec<str>>, message: BusMessage,
+) -> Option<(pipecat.Frame, pipecat.Direction)> {
+    let .Some(names) = bridges else { return .None }
+    if message.source == worker_name { return .None }
+    if message.target is .Some(t) && !t.is_empty() && t != worker_name { return .None }
+    let .Frame { frame, direction, bridge } = message.body else { return .None }
+    if !names.is_empty() && !(bridge is .Some(b) && names.contains(b)) { return .None }
+    .Some((frame.clone(), direction))
+}

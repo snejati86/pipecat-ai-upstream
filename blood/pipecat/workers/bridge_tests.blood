@@ -1,0 +1,124 @@
+// Ports tests/test_bridge_processor.py.
+namespace pipecat.workers
+
+fn text_frame(text: str) -> pipecat.Frame { pipecat.Frame.new(.Text(pipecat.TextFrame { text: text.clone() })) }
+fn words(frames: Vec<pipecat.Frame>) -> str {
+    let out: Vec<str> = []
+    for f in frames { out.push(if f.kind is .Text(v) { v.text.clone() } else { f.kind.class_name() }) }
+    std.text.join(out, " ")
+}
+fn carrier(source: str, text: str) -> BusMessage {
+    BusMessage.broadcast(source, .Frame { frame: text_frame(text), direction: .Downstream })
+}
+
+test "a bridge takes frames out of the pipeline" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(BusBridge { worker_name: "w", bridge: .Some("voice") }))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.send_kind(.Text(pipecat.TextFrame { text: "hello" }))
+    p.send(text_frame("back"), .Upstream)
+    p.send_kind(.OutputTransportMessageUrgent(pipecat.OutputTransportMessageUrgentFrame {}))
+    p.send_kind(.End(pipecat.EndFrame {}))
+    assert words(p.take_down()) == "StartFrame OutputTransportMessageUrgentFrame EndFrame"
+    assert p.take_up().len() == 0
+    let sent = p.stage.inner.take_messages()
+    let seen: Vec<str> = []
+    for m in sent {
+        if m.body is .Frame { frame, direction, bridge } {
+            seen.push("${m.source} ${words([frame.clone()])} $direction ${bridge ?? "-"}")
+        }
+    }
+    assert std.text.join(seen, ", ") == "w hello Direction.Downstream voice, w back Direction.Upstream voice"
+}
+
+test "excluded frames stay in the pipeline" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(BusBridge { worker_name: "w", exclude_frames: [.Text] }))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.send_kind(.Text(pipecat.TextFrame { text: "excluded" }))
+    p.send_kind(.LLMText(pipecat.LLMTextFrame { text: "a subclass" }))
+    assert words(p.take_down()) == "StartFrame excluded LLMTextFrame"
+    assert p.stage.inner.take_messages().len() == 0
+}
+
+/// Follows every text frame with another.
+@derive(Copy) struct Append {}
+
+impl pipecat.Processor for Append {
+    fn name(p: Append) -> str { "Append" }
+    fn process(mut p: Append, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let more = frame.is_a(.Text)
+        ctx.push(move frame, dir)
+        if more { ctx.push(text_frame("after_bridge"), dir) }
+    }
+    fn on_io(mut p: Append, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Append, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: Append) -> Option<u64> { .None }
+}
+
+test "frames from the bus enter the pipeline at the bridge" {
+    let bus = WorkerBus.local()
+    let p = pipecat.Pipeline.new(pipecat.chain(pipecat.Node.new(BusBridge.new("main")), pipecat.Node.new(Append {})))
+    let subscription = "main::BusBridgeProcessor"
+    bus.subscribe(subscription)
+    bus.start()
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    bus.send(carrier("child", "from_child"))
+    assert bus.dispatch(mut p.stage.first.inner)
+    p.advance(0)
+    assert words(p.take_down()) == "StartFrame from_child after_bridge"
+    assert p.deadline().is_none()
+}
+
+fn frame_from(source: str, target: Option<str>, bridge: Option<str>) -> BusMessage {
+    let m = carrier(source, "x")
+    m.target = target.clone()
+    m.body = .Frame { frame: text_frame("x"), direction: .Downstream, bridge: bridge.clone() }
+    m
+}
+
+test "a bridge ignores frames that are not for it" {
+    let b = BusBridge { worker_name: "main", target_worker: .Some("child"), bridge: .Some("voice") }
+    assert b.accepts(frame_from("child", .None, .Some("voice")))
+    assert b.accepts(frame_from("child", .Some("main"), .Some("voice")))
+    assert !b.accepts(frame_from("child", .Some("other"), .Some("voice")))
+    assert !b.accepts(frame_from("child", .None, .None))
+    assert !b.accepts(frame_from("child", .None, .Some("chat")))
+    assert !b.accepts(frame_from("someone", .None, .Some("voice")))
+    let open = BusBridge.new("main")
+    assert open.accepts(frame_from("child", .None, .Some("chat")))
+    assert !open.accepts(frame_from("main", .None, .None))
+    assert !open.accepts(BusMessage.broadcast("child", .Data))
+}
+
+test "flush probes that enter are reported" {
+    let b = BusBridge.new("main")
+    let probe = pipecat.Frame.new(.PipelineFlush(pipecat.PipelineFlushFrame { flush_id: 7, origin: .Some("w") }))
+    b.receive(BusMessage.broadcast("w", .Frame { frame: probe, direction: .Downstream }))
+    let probes = b.take_flush_probes()
+    assert probes.len() == 1 && probes[0].0 == 7 && probes[0].1 == .Some("w")
+}
+
+test "an edge copies what leaves its way and passes everything on" {
+    let edge = BusEdge { worker_name: "w", direction: .Downstream, exclude_frames: [.LLMText] }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move edge))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.send(text_frame("down"), .Downstream)
+    p.send(text_frame("up"), .Upstream)
+    p.send_kind(.LLMText(pipecat.LLMTextFrame { text: "kept" }))
+    assert words(p.take_down()) == "StartFrame down LLMTextFrame"
+    assert words(p.take_up()) == "up"
+    let sent = p.stage.inner.take_messages()
+    assert sent.len() == 1
+    assert bridged_frame("other", .Some([]), sent[0]).is_some()
+}
+
+test "a bridged worker takes frames from its bridges" {
+    let m = BusMessage.broadcast("a", .Frame { frame: text_frame("x"), direction: .Upstream, bridge: .Some("voice") })
+    assert bridged_frame("w", .None, m).is_none()
+    assert bridged_frame("a", .Some([]), m).is_none()
+    assert bridged_frame("w", .Some([]), m) is .Some((_, .Upstream))
+    assert bridged_frame("w", .Some(["voice"]), m).is_some()
+    assert bridged_frame("w", .Some(["chat"]), m).is_none()
+    assert bridged_frame("w", .Some(["voice"]), carrier("a", "untagged")).is_none()
+    m.target = .Some("someone")
+    assert bridged_frame("w", .Some([]), m).is_none()
+}

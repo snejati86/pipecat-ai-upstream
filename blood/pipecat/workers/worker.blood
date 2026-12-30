@@ -1,0 +1,704 @@
+/// Port of `pipecat.workers.base_worker`: a worker's lifecycle, activation, children and jobs.
+namespace pipecat.workers
+
+/// What `BaseWorker.__init__` takes.
+@derive(Eq, Show) pub struct WorkerOptions {
+    /// Unique among the workers of the session.
+    pub name: str,
+    /// Whether it starts active. An inactive worker hears nothing but lifecycle messages.
+    pub active: bool = true,
+    /// Whether it takes frames from a bus bridge. Only announced in the registry.
+    pub bridged: bool = false,
+}
+
+/// Upstream `WorkerActivationArgs`.
+pub struct WorkerActivationArgs { pub metadata: std.json.Value = .Null }
+
+/// Read the known fields of an activation payload and ignore the rest.
+pub fn WorkerActivationArgs.from_dict(data: std.json.Value) -> WorkerActivationArgs {
+    let metadata: std.json.Value = .Null
+    if data.get_view("metadata") is .Some(m) { metadata = m.to_owned() }
+    WorkerActivationArgs { metadata: move metadata }
+}
+
+/// The fields that are set.
+pub fn WorkerActivationArgs.to_dict(a: WorkerActivationArgs) -> std.json.Value {
+    let o = std.json.object()
+    if !(a.metadata is .Null) { o.push("metadata", a.metadata.clone()) }
+    o.finish()
+}
+
+/// The answer to a job, from a `BusJobResponseMessage` or its urgent form.
+pub struct JobResponse { pub job_id: str, pub source: str, pub status: JobStatus, pub response: std.json.Value }
+
+/// One piece of news about a job this worker requested.
+pub struct JobNews { pub job_id: str, pub source: str, pub data: std.json.Value }
+
+/// Everything `BaseWorker`'s hooks and events tell a worker, named after them.
+pub enum WorkerEvent {
+    /// Upstream `on_activated`.
+    Activated { args: std.json.Value },
+    Deactivated,
+    /// A watched worker is registered. Upstream `on_worker_ready` and `@worker_ready`.
+    WorkerReady { data: WorkerReadyData },
+    /// A child reported an error.
+    WorkerFailed { data: WorkerErrorData },
+    JobResponse { response: JobResponse },
+    /// A worker failed in a group that cancels on error. The cancel follows.
+    JobError { response: JobResponse },
+    JobUpdate { news: JobNews },
+    /// The requester wants an update on an active job.
+    JobUpdateRequested { job_id: str, source: str },
+    /// A group is about to be sent out. Its record is `core.job_group(job_id)`.
+    JobGroupCreated { job_id: str },
+    JobCompleted { result: JobGroupResponse },
+    JobStreamStart { news: JobNews },
+    JobStreamData { news: JobNews },
+    JobStreamEnd { news: JobNews },
+    /// The requester cancelled an active job. The `Cancelled` answer follows.
+    JobCancelled { job_id: str, reason: Option<str> },
+    /// A job that returned `JobFlow.Running` must stop: upstream cancels its task.
+    JobInterrupted { job_id: str },
+    /// A context opened with `open_job_group` has its outcome, for `close_job_group`.
+    JobContextDone { job_id: str },
+    /// A request without a context failed before it was sent. Upstream raises `JobGroupError` to the caller.
+    JobRequestFailed { job_id: str, error: JobGroupError },
+    /// Upstream `on_bus_message`, once a message for this worker has been handled.
+    Message { message: BusMessage },
+    /// The worker has stopped.
+    Stopped,
+}
+
+/// A worker's own behaviour: upstream's `BaseWorker` subclass. All of it runs at one instant of virtual time.
+pub trait JobHandler {
+    /// The jobs `on_job` takes, by name.
+    fn job_routes(s: Self) -> Vec<JobRoute> { [] }
+    /// Workers to watch from the start. Upstream `@worker_ready`.
+    fn watched_workers(s: Self) -> Vec<str> { [] }
+    /// A job with a route.
+    fn on_job(mut s: Self, request: JobRequest, mut core: WorkerCore) -> JobFlow fails { JobFailed } { .Done }
+    /// A job with no name or no route.
+    fn on_job_request(mut s: Self, request: JobRequest, mut core: WorkerCore) -> JobFlow fails { JobFailed } { .Done }
+    fn on_event(mut s: Self, move event: WorkerEvent, mut core: WorkerCore) {}
+    /// The behaviour of a child named in `WorkerCore.add_workers`.
+    fn make_worker(mut s: Self, name: str) -> Option<Self> { .None }
+    /// When `on_timer` is due, on `WorkerCore.now`'s clock. `on_timer` must move it on or clear it.
+    fn deadline(s: Self) -> Option<u64> { .None }
+    fn on_timer(mut s: Self, mut core: WorkerCore) {}
+}
+
+/// What a worker asks of its runner.
+enum WorkerOp {
+    Send { message: BusMessage },
+    Watch { name: str },
+    AddWorker { options: WorkerOptions },
+    Request { wait: JobWait },
+}
+
+/// The state every worker has, and what it can do. What it sends leaves when the running hook returns.
+pub struct WorkerCore {
+    pub name: str,
+    pub bridged: bool,
+    active: bool,
+    pending_activation: bool,
+    activation_args: std.json.Value,
+    parent: Option<str>,
+    children: Vec<str>,
+    started_at: Option<f64>,
+    finished: bool,
+    active_jobs: Map<str, JobRequest>,
+    groups: Map<str, JobGroup>,
+    contexts: Map<str, JobContext>,
+    waits: Vec<JobWait>,
+    ops: Vec<WorkerOp>,
+    ended_jobs: Vec<(str, Option<str>)>,
+    news: Vec<WorkerEvent>,
+    now_ns: u64,
+    wall_ms: u64,
+    rng: std.rand.Rng,
+}
+
+fn WorkerCore.new(options: WorkerOptions) -> WorkerCore {
+    WorkerCore {
+        name: options.name.clone(), bridged: options.bridged, active: options.active,
+        pending_activation: options.active, activation_args: .Null, parent: .None, children: [], started_at: .None,
+        finished: false, active_jobs: Map.new(), groups: Map.new(), contexts: Map.new(), waits: [], ops: [],
+        ended_jobs: [], news: [], now_ns: 0, wall_ms: 0, rng: std.rand.seeded(0),
+    }
+}
+
+pub fn WorkerCore.active(c: WorkerCore) -> bool { c.active }
+
+/// The arguments of the last activation, until deactivated.
+pub fn WorkerCore.activation_args(c: WorkerCore) -> std.json.Value { c.activation_args.clone() }
+
+pub fn WorkerCore.parent(c: WorkerCore) -> Option<str> { c.parent.clone() }
+
+pub fn WorkerCore.children(c: WorkerCore) -> Vec<str> { c.children.clone() }
+
+/// Unix seconds, or `.None` before the start.
+pub fn WorkerCore.started_at(c: WorkerCore) -> Option<f64> { c.started_at }
+
+pub fn WorkerCore.finished(c: WorkerCore) -> bool { c.finished }
+
+/// Monotonic virtual time in nanoseconds.
+pub fn WorkerCore.now(c: WorkerCore) -> u64 { c.now_ns }
+
+/// Unix time in milliseconds.
+pub fn WorkerCore.wall_time_ms(c: WorkerCore) -> u64 { c.wall_ms }
+
+/// Ids of the jobs this worker has yet to answer.
+pub fn WorkerCore.active_jobs(c: WorkerCore) -> Vec<str> { c.active_jobs.keys() }
+
+pub fn WorkerCore.active_job(c: WorkerCore, job_id: str) -> Option<JobRequest> { c.active_jobs.lookup(job_id) }
+
+/// Ids of the groups this worker launched that are still running.
+pub fn WorkerCore.job_groups(c: WorkerCore) -> Vec<str> { c.groups.keys() }
+
+pub fn WorkerCore.job_group(c: WorkerCore, job_id: str) -> Option<JobGroup> { c.groups.lookup(job_id) }
+
+/// Send any message.
+pub fn WorkerCore.send_bus_message(mut c: WorkerCore, move message: BusMessage) { c.ops.push(.Send(move message)) }
+
+fn WorkerCore.tell(mut c: WorkerCore, target: str, move body: BusBody) {
+    c.send_bus_message(BusMessage.to(c.name, target, move body))
+}
+
+/// Report an error to the parent, or to everyone from a root worker.
+pub fn WorkerCore.send_bus_error_message(mut c: WorkerCore, error: str) {
+    let body: BusBody = if c.parent.is_some() { .WorkerLocalError(error.clone()) } else { .WorkerError(error.clone()) }
+    c.send_bus_message(BusMessage.broadcast(c.name, move body))
+}
+
+/// Ask the runner to end the session gracefully.
+pub fn WorkerCore.end(mut c: WorkerCore, move reason: Option<str>) {
+    c.send_bus_message(BusMessage.broadcast(c.name, .End(move reason)))
+}
+
+/// Ask the runner to cancel the session.
+pub fn WorkerCore.cancel(mut c: WorkerCore, move reason: Option<str>) {
+    c.send_bus_message(BusMessage.broadcast(c.name, .Cancel(move reason)))
+}
+
+/// Add children, which `JobHandler.make_worker` builds. A name it does not build is a worker of the runner with no
+/// parent yet, which becomes a child. With `watch`, `WorkerReady` follows for each.
+pub fn WorkerCore.add_workers(mut c: WorkerCore, move children: Vec<WorkerOptions>, watch: bool) {
+    let names = [o.name.clone() for o in children]
+    for options in move children { c.ops.push(.AddWorker(move options)) }
+    if watch { c.watch_workers(names) }
+}
+
+/// Get `WorkerReady` when each worker registers, at once for those that have.
+pub fn WorkerCore.watch_workers(mut c: WorkerCore, names: Vec<str>) {
+    for name in names { c.ops.push(.Watch(name.clone())) }
+}
+
+/// Activate a worker. `.Null` args are none. With `deactivate_self` this one stops hearing the bus at once.
+pub fn WorkerCore.activate_worker(mut c: WorkerCore, worker_name: str, args: std.json.Value, deactivate_self: bool) {
+    if c.active && deactivate_self {
+        c.active = false
+        let own = c.name.clone()
+        c.deactivate_worker(own)
+    }
+    c.tell(worker_name, .ActivateWorker(args.clone()))
+}
+
+pub fn WorkerCore.deactivate_worker(mut c: WorkerCore, worker_name: str) { c.tell(worker_name, .DeactivateWorker) }
+
+fn WorkerCore.new_job_id(mut c: WorkerCore) -> str {
+    let hi = c.rng.next() & 0xffff_ffff_ffff_0fff | 0x4000
+    let lo = c.rng.next() & 0x3fff_ffff_ffff_ffff | 0x8000_0000_0000_0000
+    let hex = hex_u64(hi)
+    let rest = hex_u64(lo)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${rest[0..4]}-${rest[4..16]}"
+}
+
+/// Sixteen lower-case hex digits.
+fn hex_u64(x: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(x, 16, .Lower)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Send a job to one worker, once it is ready, and return the job's id.
+pub fn WorkerCore.request_job(mut c: WorkerCore, worker_name: str, params: JobParams) -> str {
+    c.request_job_group([worker_name.clone()], params)
+}
+
+/// Send a job to several workers, once all are ready, and return the group's id. The answers come as events.
+pub fn WorkerCore.request_job_group(mut c: WorkerCore, worker_names: Vec<str>, params: JobParams) -> str {
+    let job_id = c.new_job_id()
+    c.ops.push(.Request(JobWait {
+        job_id: job_id.clone(),
+        worker_names: worker_names.clone(),
+        missing: [],
+        params: params.clone(),
+        deadline_ns: match params.timeout_ns { .Some(t) => .Some(c.now_ns + t), .None => .None },
+    }))
+    job_id
+}
+
+/// Upstream `async with self.job(...)`: like `request_job`, keeping the outcome for `close_job`.
+pub fn WorkerCore.open_job(mut c: WorkerCore, worker_name: str, params: JobParams) -> str {
+    c.open_job_group([worker_name.clone()], params)
+}
+
+/// Upstream `async with self.job_group(...)`: like `request_job_group`, keeping events for `next_job_event` and the
+/// outcome for `close_job_group`. `JobContextDone` says when there is one.
+pub fn WorkerCore.open_job_group(mut c: WorkerCore, worker_names: Vec<str>, params: JobParams) -> str {
+    let job_id = c.request_job_group(worker_names, params)
+    c.contexts.insert(job_id.clone(), JobContext {
+        events: std.VecDeque.new<JobEvent>(), responses: Map.new(), done: false, error: .None,
+    })
+    job_id
+}
+
+/// The next update or stream event of an open context.
+pub fn WorkerCore.next_job_event(mut c: WorkerCore, job_id: str) -> Option<JobEvent> {
+    let out: Option<JobEvent> = .None
+    let _ = c.contexts.modify(job_id, { mut x => out = x.events.pop_front() })
+    out
+}
+
+/// Leave a context normally: every worker's answer, `{}` for one that gave none. Fails when the group was
+/// cancelled for a reason, and when it is still running, which leaves the context open.
+pub fn WorkerCore.close_job_group(mut c: WorkerCore, job_id: str) -> Map<str, std.json.Value> fails { JobGroupError } {
+    let done = match c.contexts.get_view(job_id) { .Some(x) => x.done, .None => true }
+    if !done { fail JobGroupError { message: "job group is still running" } }
+    let .Some(x) = c.contexts.shift_remove(job_id) else { fail JobGroupError { message: "Job group has not been started" } }
+    if x.error is .Some(message) { fail JobGroupError { message: message.clone() } }
+    x.responses
+}
+
+/// `close_job_group` for a job sent to one worker.
+pub fn WorkerCore.close_job(mut c: WorkerCore, job_id: str) -> std.json.Value fails { JobGroupError } {
+    let responses = c.close_job_group(job_id)?
+    for v in responses.values_view() { return v.clone() }
+    std.json.object().finish()
+}
+
+/// Leave a context because of an error of your own. A group still running is cancelled.
+pub fn WorkerCore.abandon_job_group(mut c: WorkerCore, job_id: str) {
+    let _ = c.contexts.shift_remove(job_id)
+    c.cancel_job_group(job_id, .Some("context exited with error"))
+}
+
+/// Cancel a running group: every worker in it gets a cancel message.
+pub fn WorkerCore.cancel_job_group(mut c: WorkerCore, job_id: str, reason: Option<str>) {
+    c.waits.retain { w => w.job_id != job_id }
+    c.ops.retain { op => !(op is .Request(w) && w.job_id == job_id) }
+    if c.groups.shift_remove(job_id) is .Some(group) {
+        for name in group.worker_names { c.tell(name, .JobCancel { job_id: job_id.clone(), reason: reason.clone() }) }
+        c.settle_context(job_id, group.responses, reason)
+    } else {
+        c.settle_context(job_id, Map.new(), reason)
+    }
+}
+
+/// Cancel a group on someone else's behalf. False if there is no such group or it must not be cancelled.
+pub fn WorkerCore.request_cancel_job_group(mut c: WorkerCore, job_id: str, reason: Option<str>) -> bool {
+    let allowed = match c.groups.get_view(job_id) { .Some(g) => g.cancellable, .None => false }
+    if allowed { c.cancel_job_group(job_id, reason) }
+    allowed
+}
+
+fn WorkerCore.settle_context(mut c: WorkerCore, job_id: str, responses: Map<str, std.json.Value>, error: Option<str>) {
+    let open = false
+    let _ = c.contexts.modify(job_id, { mut x =>
+        if !x.done {
+            open = true
+            x.done = true
+            x.responses = responses.clone()
+            x.error = if error is .Some(e) && !e.is_empty() { .Some(e.clone()) } else { .None }
+        }
+    })
+    if open { c.news.push(.JobContextDone(job_id.clone())) }
+}
+
+/// Ask a worker how a job is going.
+pub fn WorkerCore.request_job_update(mut c: WorkerCore, job_id: str, worker_name: str) {
+    c.tell(worker_name, .JobUpdateRequest(job_id.clone()))
+}
+
+fn WorkerCore.requester(c: WorkerCore, job_id: str, purpose: str) -> str fails { NoActiveJob } {
+    if c.active_jobs.get_view(job_id) is .Some(r) { return r.source.clone() }
+    fail NoActiveJob { message: "Worker '${c.name}': no active job '$job_id' to $purpose" }
+}
+
+/// Answer a job, which ends it. `urgent` gives the message system priority.
+pub fn WorkerCore.send_job_response(
+    mut c: WorkerCore, job_id: str, response: std.json.Value, status: JobStatus, urgent: bool,
+) fails { NoActiveJob } {
+    let to = c.requester(job_id, "respond to")?
+    let id = job_id.clone()
+    c.tell(to, if urgent {
+        .JobResponseUrgent { job_id: move id, status, response: response.clone() }
+    } else {
+        .JobResponse { job_id: move id, status, response: response.clone() }
+    })
+    let _ = c.active_jobs.shift_remove(job_id)
+}
+
+/// Answer a job with status `Completed`.
+pub fn WorkerCore.complete_job(mut c: WorkerCore, job_id: str, response: std.json.Value) fails { NoActiveJob } {
+    c.send_job_response(job_id, response, .Completed, false)?
+}
+
+/// Tell the requester how a job is going.
+pub fn WorkerCore.send_job_update(
+    mut c: WorkerCore, job_id: str, update: std.json.Value, urgent: bool,
+) fails { NoActiveJob } {
+    let to = c.requester(job_id, "update")?
+    let id = job_id.clone()
+    c.tell(to, if urgent {
+        .JobUpdateUrgent { job_id: move id, update: update.clone() }
+    } else {
+        .JobUpdate { job_id: move id, update: update.clone() }
+    })
+}
+
+/// Begin streaming results to the requester.
+pub fn WorkerCore.send_job_stream_start(mut c: WorkerCore, job_id: str, data: std.json.Value) fails { NoActiveJob } {
+    let to = c.requester(job_id, "stream")?
+    c.tell(to, .JobStreamStart { job_id: job_id.clone(), data: data.clone() })
+}
+
+pub fn WorkerCore.send_job_stream_data(mut c: WorkerCore, job_id: str, data: std.json.Value) fails { NoActiveJob } {
+    let to = c.requester(job_id, "stream")?
+    c.tell(to, .JobStreamData { job_id: job_id.clone(), data: data.clone() })
+}
+
+/// End the stream. `data` is the job's answer, and the job is over.
+pub fn WorkerCore.send_job_stream_end(mut c: WorkerCore, job_id: str, data: std.json.Value) fails { NoActiveJob } {
+    let to = c.requester(job_id, "stream")?
+    c.tell(to, .JobStreamEnd { job_id: job_id.clone(), data: data.clone() })
+    let _ = c.active_jobs.shift_remove(job_id)
+}
+
+/// A job handler that answered `JobFlow.Running` has returned.
+pub fn WorkerCore.finish_job(mut c: WorkerCore, job_id: str) { c.ended_jobs.push((job_id.clone(), .None)) }
+
+/// A job handler that answered `JobFlow.Running` has failed.
+pub fn WorkerCore.fail_job(mut c: WorkerCore, job_id: str, message: str) {
+    c.ended_jobs.push((job_id.clone(), .Some(message.clone())))
+}
+
+/// Where a worker is in its run.
+@derive(Copy, Eq, Show) enum RunState { Added, Running, Done }
+
+/// A worker: what upstream's `BaseWorker` does, around a `JobHandler`.
+pub struct Worker<H> {
+    pub core: WorkerCore,
+    pub handler: H,
+    routes: Vec<JobRoute>,
+    watched: Vec<str>,
+    tasks: Map<str, JobTask>,
+    turns: Map<str, Vec<str>>,
+    ending: Option<BusMessage>,
+    state: RunState,
+}
+
+/// Build a worker. Fails when the handler has two jobs, or two watches, of one name.
+pub fn Worker.new<H: JobHandler>(options: WorkerOptions, move handler: H) -> Worker<H> fails { DuplicateRoute } {
+    let routes = handler.job_routes()
+    let watched = handler.watched_workers()
+    for i in 0..routes.len() {
+        for j in 0..i { if routes[i].name == routes[j].name { fail DuplicateRoute { name: routes[i].name.clone() } } }
+    }
+    for i in 0..watched.len() {
+        for j in 0..i { if watched[i] == watched[j] { fail DuplicateRoute { name: watched[i].clone() } } }
+    }
+    Worker {
+        core: WorkerCore.new(options), handler: move handler, routes: move routes, watched: move watched,
+        tasks: Map.new(), turns: Map.new(), ending: .None, state: .Added,
+    }
+}
+
+/// Whether the bus may deliver a message: an inactive worker takes only lifecycle messages.
+pub fn WorkerCore.accepts_bus_message(c: WorkerCore, message: BusMessage) -> bool { reaches(c.active, message) }
+
+fn reaches(active: bool, message: BusMessage) -> bool {
+    active || message.body is .ActivateWorker { .. } | .DeactivateWorker | .EndWorker { .. } | .CancelWorker { .. }
+}
+
+fn Worker.emit<H: JobHandler>(mut w: Worker<H>, move event: WorkerEvent) {
+    w.handler.on_event(move event, mut w.core)
+}
+
+/// Pass on what the last hook left to do: contexts to announce and handlers that ended.
+fn Worker.follow_up<H: JobHandler>(mut w: Worker<H>) {
+    while !w.core.news.is_empty() || !w.core.ended_jobs.is_empty() {
+        for event in move std.mem.take(mut w.core.news) { w.emit(move event) }
+        for (job_id, error) in move std.mem.take(mut w.core.ended_jobs) {
+            if !w.tasks.contains(job_id) { continue }
+            if error is .Some(message) { w.report_failure(job_id, message) }
+            w.release(job_id)
+        }
+    }
+}
+
+fn Worker.maybe_activate<H: JobHandler>(mut w: Worker<H>) {
+    if w.core.started_at.is_none() || !w.core.pending_activation { return }
+    w.core.active = true
+    w.core.pending_activation = false
+    let args = w.core.activation_args.clone()
+    w.emit(.Activated(move args))
+}
+
+/// Handle one message from the bus. Upstream `BaseWorker.on_bus_message`.
+fn Worker.on_bus_message<H: JobHandler>(mut w: Worker<H>, move message: BusMessage) {
+    if message.body is .Frame { .. } { return }
+    if message.target is .Some(target) && !target.is_empty() && target != w.core.name { return }
+    let source = message.source.clone()
+    match message.body.clone() {
+        .WorkerError(error) | .WorkerLocalError(error) => {
+            if w.core.children.contains(source) { w.emit(.WorkerFailed(WorkerErrorData { worker_name: source, error })) }
+        }
+        .ActivateWorker(args) => {
+            w.core.activation_args = args
+            w.core.pending_activation = true
+            w.maybe_activate()
+        }
+        .DeactivateWorker => {
+            w.core.active = false
+            w.core.activation_args = .Null
+            w.emit(.Deactivated)
+        }
+        .EndWorker(reason) => {
+            for child in w.core.children.clone() { w.core.tell(child, .EndWorker(reason.clone())) }
+            w.ending = .Some(move message)
+            return
+        }
+        .CancelWorker(reason) => {
+            for child in w.core.children.clone() { w.core.tell(child, .CancelWorker(reason.clone())) }
+            w.stop()
+        }
+        .JobRequest { job_id, job_name, payload } => w.on_job_request(JobRequest { job_id, job_name, payload, source })
+        .JobResponse { job_id, status, response } | .JobResponseUrgent { job_id, status, response } => {
+            w.on_job_response(JobResponse { job_id, source, status, response })
+        }
+        .JobUpdate { job_id, update } | .JobUpdateUrgent { job_id, update } => {
+            let news = JobNews { job_id, source, data: update }
+            w.emit(.JobUpdate(news.clone()))
+            w.push_job_event(.Update, news)
+        }
+        .JobUpdateRequest(job_id) => {
+            if w.core.active_jobs.contains(job_id) { w.emit(.JobUpdateRequested { job_id, source }) }
+        }
+        .JobCancel { job_id, reason } => {
+            if w.core.active_jobs.contains(job_id) {
+                w.cancel_task(job_id)
+                w.emit(.JobCancelled { job_id: job_id.clone(), reason })
+                w.answer(job_id, .Null, .Cancelled)
+            }
+        }
+        .JobStreamStart { job_id, data } => {
+            let news = JobNews { job_id, source, data }
+            w.emit(.JobStreamStart(news.clone()))
+            w.push_job_event(.StreamStart, news)
+        }
+        .JobStreamData { job_id, data } => {
+            let news = JobNews { job_id, source, data }
+            w.emit(.JobStreamData(news.clone()))
+            w.push_job_event(.StreamData, news)
+        }
+        .JobStreamEnd { job_id, data } => {
+            let news = JobNews { job_id, source, data }
+            w.mark_terminated(news.job_id, news.source)
+            w.emit(.JobStreamEnd(news.clone()))
+            w.push_job_event(.StreamEnd, news)
+            w.track_response(news.job_id, news.source, news.data)
+        }
+        _ => {}
+    }
+    w.emit(.Message(move message))
+}
+
+/// Finish a graceful end, once the children are done.
+fn Worker.complete_end<H: JobHandler>(mut w: Worker<H>) {
+    let .Some(message) = w.ending.take() else { return }
+    w.stop()
+    w.emit(.Message(move message))
+}
+
+/// Upstream `BaseWorker.stop`: cancel what this worker asked for, and answer `Cancelled` to what it was asked.
+fn Worker.stop<H: JobHandler>(mut w: Worker<H>) {
+    let reason = "worker '${w.core.name}' stopped"
+    for job_id in w.core.groups.keys() { w.core.cancel_job_group(job_id, .Some(reason.clone())) }
+    for job_id in w.core.active_jobs.keys() { w.answer(job_id, .Null, .Cancelled) }
+    for job_id in w.tasks.keys() { w.cancel_task(job_id) }
+    if w.core.finished { return }
+    w.core.finished = true
+    w.emit(.Stopped)
+}
+
+/// Answer a job if it is still active.
+fn Worker.answer<H: JobHandler>(mut w: Worker<H>, job_id: str, response: std.json.Value, status: JobStatus) {
+    try { w.core.send_job_response(job_id, response, status, false)? } catch { _ => {} }
+}
+
+fn Worker.on_job_request<H: JobHandler>(mut w: Worker<H>, request: JobRequest) {
+    let id = request.job_id.clone()
+    w.core.active_jobs.insert(id.clone(), request.clone())
+    let turn: Option<str> = .None
+    if request.job_name is .Some(name) {
+        for r in w.routes { if r.sequential && r.name == name { turn = .Some(name.clone()) } }
+    }
+    w.tasks.insert(id.clone(), JobTask { request: request.clone(), sequential: turn.is_some(), began: false })
+    if turn is .Some(name) {
+        w.turns.push_entry(name.clone(), id.clone())
+        w.take_turn(name)
+    } else {
+        w.begin(id)
+    }
+}
+
+/// Start the job at the head of a sequential route, if it has not begun.
+fn Worker.take_turn<H: JobHandler>(mut w: Worker<H>, name: str) {
+    let line = w.turns.lookup(name) ?? []
+    if line.is_empty() { return }
+    let id = line[0].clone()
+    let waiting = match w.tasks.get_view(id) { .Some(t) => !t.began, .None => false }
+    if waiting { w.begin(id) }
+}
+
+fn Worker.begin<H: JobHandler>(mut w: Worker<H>, job_id: str) {
+    let .Some(task) = w.tasks.lookup(job_id) else { return }
+    let _ = w.tasks.modify(job_id, { mut t => t.began = true })
+    let request = task.request
+    let routed = false
+    if request.job_name is .Some(name) { for r in w.routes { if r.name == name { routed = true } } }
+    let flow: JobFlow = .Done
+    try {
+        flow = if routed { w.handler.on_job(request, mut w.core)? } else { w.handler.on_job_request(request, mut w.core)? }
+    } catch { e => w.report_failure(job_id, e.message) }
+    if flow == .Done { w.release(job_id) }
+}
+
+fn Worker.report_failure<H: JobHandler>(mut w: Worker<H>, job_id: str, message: str) {
+    let o = std.json.object()
+    o.push("error", .Str(message.clone()))
+    w.answer(job_id, o.finish(), .Error)
+}
+
+/// Forget a handler that ended, and let the next in line begin.
+fn Worker.release<H: JobHandler>(mut w: Worker<H>, job_id: str) {
+    let .Some(task) = w.tasks.shift_remove(job_id) else { return }
+    if !task.sequential { return }
+    let .Some(name) = task.request.job_name else { return }
+    let _ = w.turns.modify(name, { mut line => line.retain { id => id != job_id } })
+    w.take_turn(name)
+}
+
+fn Worker.cancel_task<H: JobHandler>(mut w: Worker<H>, job_id: str) {
+    let .Some(task) = w.tasks.get_view(job_id) else { return }
+    if task.began { w.emit(.JobInterrupted(job_id.clone())) }
+    w.release(job_id)
+}
+
+fn Worker.on_job_response<H: JobHandler>(mut w: Worker<H>, r: JobResponse) {
+    w.mark_terminated(r.job_id, r.source)
+    w.emit(.JobResponse(r.clone()))
+    let cancels = r.status is .Error | .Failed
+        && (match w.core.groups.get_view(r.job_id) { .Some(g) => g.cancel_on_error, .None => false })
+    if !cancels {
+        w.track_response(r.job_id, r.source, r.response)
+        return
+    }
+    let _ = w.core.groups.modify(r.job_id, { mut g => g.responses.insert(r.source.clone(), or_empty(r.response)) })
+    w.emit(.JobError(r.clone()))
+    w.core.cancel_job_group(r.job_id, .Some("worker '${r.source}' errored"))
+}
+
+/// Python's `response or {}`, for the `None` and empty objects a response can be.
+fn or_empty(v: std.json.Value) -> std.json.Value { if v is .Null { std.json.object().finish() } else { v.clone() } }
+
+fn Worker.mark_terminated<H: JobHandler>(mut w: Worker<H>, job_id: str, worker_name: str) {
+    let _ = w.core.groups.modify(job_id, { mut g =>
+        if !g.terminated.contains(worker_name) { g.terminated.push(worker_name.clone()) }
+    })
+}
+
+fn Worker.push_job_event<H: JobHandler>(mut w: Worker<H>, kind: JobEventType, news: JobNews) {
+    if !w.core.groups.contains(news.job_id) { return }
+    let _ = w.core.contexts.modify(news.job_id, { mut x =>
+        x.events.push_back(JobEvent { kind, worker_name: news.source.clone(), data: news.data.clone() })
+    })
+}
+
+/// Record an answer, and complete the group when it was the last.
+fn Worker.track_response<H: JobHandler>(mut w: Worker<H>, job_id: str, source: str, response: std.json.Value) {
+    let complete = false
+    let _ = w.core.groups.modify(job_id, { mut g =>
+        g.responses.insert(source.clone(), or_empty(response))
+        complete = true
+        for name in g.worker_names { if !g.responses.contains(name) { complete = false } }
+    })
+    if !complete { return }
+    let .Some(group) = w.core.groups.shift_remove(job_id) else { return }
+    w.emit(.JobCompleted(JobGroupResponse { job_id: job_id.clone(), responses: group.responses.clone() }))
+    w.core.settle_context(job_id, group.responses, .None)
+}
+
+/// A request whose workers are all ready goes out.
+fn Worker.send_request<H: JobHandler>(mut w: Worker<H>, wait: JobWait) {
+    let p = wait.params
+    w.core.groups.insert(wait.job_id.clone(), JobGroup {
+        job_id: wait.job_id.clone(), worker_names: wait.worker_names.clone(), cancel_on_error: p.cancel_on_error,
+        label: p.label.clone(), cancellable: p.cancellable, deadline_ns: wait.deadline_ns,
+    })
+    w.emit(.JobGroupCreated(wait.job_id.clone()))
+    for name in wait.worker_names {
+        w.core.tell(name, .JobRequest {
+            job_id: wait.job_id.clone(), job_name: p.name.clone(), payload: p.payload.clone(),
+        })
+    }
+}
+
+/// A worker that request `job_id` waits for is ready.
+fn Worker.on_awaited_ready<H: JobHandler>(mut w: Worker<H>, job_id: str, worker_name: str) {
+    for i in 0..w.core.waits.len() {
+        if w.core.waits[i].job_id != job_id { continue }
+        w.core.waits[i].missing.retain { name => name != worker_name }
+        if w.core.waits[i].missing.is_empty() {
+            if w.core.waits.try_remove(i) is .Some(wait) { w.send_request(wait) }
+        }
+        return
+    }
+}
+
+/// When something in this worker is next due.
+fn Worker.next_deadline<H: JobHandler>(w: Worker<H>) -> Option<u64> {
+    let best = w.handler.deadline()
+    for g in w.core.groups.values_view() { best = sooner(best, g.deadline_ns) }
+    for x in w.core.waits { best = sooner(best, x.deadline_ns) }
+    best
+}
+
+fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.None, _) => b,
+        (_, .None) => a,
+    }
+}
+
+fn is_due(deadline: Option<u64>, now: u64) -> bool { deadline is .Some(d) && d <= now }
+
+/// Act on every deadline that has passed.
+fn Worker.on_time<H: JobHandler>(mut w: Worker<H>) {
+    let now = w.core.now_ns
+    for x in [x.clone() for x in w.core.waits if is_due(x.deadline_ns, now)] {
+        w.core.waits.retain { y => y.job_id != x.job_id }
+        let error = JobGroupError { message: "workers not ready within timeout" }
+        if w.core.contexts.contains(x.job_id) {
+            w.core.settle_context(x.job_id, Map.new(), .Some(error.message))
+        } else {
+            w.emit(.JobRequestFailed { job_id: x.job_id.clone(), error })
+        }
+    }
+    for job_id in [g.job_id.clone() for g in w.core.groups.values_view() if is_due(g.deadline_ns, now)] {
+        w.core.cancel_job_group(job_id, .Some("timeout"))
+    }
+    if is_due(w.handler.deadline(), now) { w.handler.on_timer(mut w.core) }
+}

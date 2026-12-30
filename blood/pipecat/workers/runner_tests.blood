@@ -1,0 +1,236 @@
+// Ports the parts of tests/test_runner.py, test_base_worker.py and test_job_group.py that scenario_tests.blood, which
+// replays upstream itself, does not reach.
+namespace pipecat.workers
+
+/// Answers every job with its own name, and tells what happens to it.
+struct Echo { log: Vec<str> = [], routes: Vec<JobRoute> = [], watches: Vec<str> = [], ring_at: Option<u64> = .None }
+
+impl JobHandler for Echo {
+    fn job_routes(s: Echo) -> Vec<JobRoute> { s.routes.clone() }
+    fn watched_workers(s: Echo) -> Vec<str> { s.watches.clone() }
+    fn on_job_request(mut s: Echo, request: JobRequest, mut core: WorkerCore) -> JobFlow fails { JobFailed } {
+        s.log.push("job from ${request.source}")
+        try { core.complete_job(request.job_id, .Str(core.name.clone()))? } catch { e => fail JobFailed { message: e.message } }
+        .Done
+    }
+    fn on_event(mut s: Echo, move event: WorkerEvent, mut core: WorkerCore) {
+        match event {
+            .WorkerReady(d) => s.log.push("ready ${d.worker_name} on ${d.runner}"),
+            .JobCompleted(r) => s.log.push("completed ${object_of(r.responses).encode()}"),
+            .WorkerFailed(d) => s.log.push("failed ${d.worker_name} ${d.error}"),
+            .JobRequestFailed { error, .. } => s.log.push(error.message.clone()),
+            .Stopped => s.log.push("stopped"),
+            _ => {}
+        }
+    }
+    fn deadline(s: Echo) -> Option<u64> { s.ring_at }
+    fn on_timer(mut s: Echo, mut core: WorkerCore) {
+        s.ring_at = .None
+        s.log.push("ring at ${core.now()} ${core.wall_time_ms()}")
+    }
+}
+
+fn echo_worker(name: str, handler: Echo) -> Worker<Echo> fails { DuplicateRoute } {
+    Worker.new(WorkerOptions { name: name.clone() }, handler.clone())?
+}
+
+fn log_of(r: WorkerRunner<Echo>, name: str) -> str {
+    if r.get_worker(name) is .Some(w) { std.text.join(w.handler.log, ", ") } else { "no such worker" }
+}
+
+test "two handlers of one name are refused" {
+    let twice = Echo { routes: [JobRoute { name: "a" }, JobRoute { name: "b" }, JobRoute { name: "a", sequential: true }] }
+    let refused = ""
+    try { let _ = echo_worker("w", twice)? } catch { e => refused = e.name }
+    assert refused == "a"
+    try { let _ = echo_worker("w", Echo { watches: ["x", "x"] })? } catch { e => refused = e.name }
+    assert refused == "x"
+}
+
+/// Carry messages between two runners as a network would.
+fn exchange(mut a: WorkerRunner<Echo>, mut b: WorkerRunner<Echo>) fails { std.json.Bad } {
+    let busy = true
+    while busy {
+        let wire: Vec<str> = []
+        for m in a.bus.take_outbox() { if serialize_message(m) is .Some(s) { wire.push(s.clone()) } }
+        for m in b.bus.take_outbox() { if serialize_message(m) is .Some(s) { wire.push(s.clone()) } }
+        busy = !wire.is_empty()
+        for line in wire {
+            let .Some(m) = deserialize_message(line)? else { continue }
+            a.bus.on_message_received(m)
+            b.bus.on_message_received(m)
+        }
+        a.settle()
+        b.settle()
+    }
+}
+
+test "runners on one network bus discover each other's workers" {
+    let a: WorkerRunner<Echo> = WorkerRunner.new(.Some("ra"), WorkerBus.networked(), 1, 0)
+    let b: WorkerRunner<Echo> = WorkerRunner.new(.Some("rb"), WorkerBus.networked(), 2, 0)
+    a.add_worker(echo_worker("wa", Echo { watches: ["wb"] })?)
+    b.add_worker(echo_worker("wb", Echo {})?)
+    a.watch("wb", "app")
+    b.bus.observe(true)
+    a.run(false)
+    exchange(mut a, mut b)?
+    let params = JobParams { payload: .Bool(true) }
+    let _ = a.with_worker("wa", { mut _h, mut core => { let _ = core.request_job("wb", params) } })
+    exchange(mut a, mut b)?
+    assert log_of(a, "wa") == ""
+    // The second runner is late, so the first one's announcement is lost. It hears of it from the reply.
+    b.run(false)
+    exchange(mut a, mut b)?
+    assert a.registry.remote_workers() == ["wb"] && b.registry.remote_workers() == ["wa"]
+    assert log_of(a, "wa") == "ready wb on rb, completed {\"wb\":\"wb\"}"
+    assert log_of(b, "wb") == "job from wa"
+    let events = a.take_events()
+    assert events[events.len() - 1]
+        == .WorkerReady { label: "app", data: WorkerReadyData { worker_name: "wb", runner: "rb" } }
+    // One announcement of its own and one reply, although the reply was answered in turn.
+    let announced: u64 = 0
+    for m in b.bus.take_sent() { if m.body is .WorkerRegistry { .. } { announced += 1 } }
+    assert announced == 2
+    // Ending the session from one side ends both.
+    let _ = b.with_worker("wb", { mut _h, mut core => core.end(.None) })
+    exchange(mut a, mut b)?
+    assert !a.is_running() && !b.is_running()
+    assert log_of(a, "wa").ends_with("stopped") && log_of(b, "wb").ends_with("stopped")
+}
+
+test "one worker on two runners is warned about" {
+    let a: WorkerRunner<Echo> = WorkerRunner.new(.Some("ra"), WorkerBus.networked(), 1, 0)
+    let b: WorkerRunner<Echo> = WorkerRunner.new(.Some("rb"), WorkerBus.networked(), 2, 0)
+    a.add_worker(echo_worker("w", Echo {})?)
+    b.add_worker(echo_worker("w", Echo {})?)
+    a.run(false)
+    b.run(false)
+    exchange(mut a, mut b)?
+    assert a.take_events() == [
+        .Ready, .Warning("Worker 'w' already registered on 'ra', now also on 'rb'"),
+    ]
+}
+
+test "a runner names itself, tells when it is ready and when it is finished" {
+    let r: WorkerRunner<Echo> = WorkerRunner.new(.None, WorkerBus.local(), 3, 0)
+    assert r.name.starts_with("runner-") && r.name.len() == 15
+    r.add_worker(echo_worker("w", Echo {})?)
+    r.add_worker(echo_worker("w", Echo {})?)
+    r.run(true)
+    r.run(true)
+    assert r.is_running() && r.worker_names() == ["w"]
+    assert r.take_events() == [.Warning("WorkerRunner '${r.name}': worker 'w' already exists, skipping"), .Ready]
+    r.cancel(.Some("enough"))
+    r.cancel(.None)
+    r.end(.None)
+    assert !r.is_running() && !r.bus.is_running()
+    assert r.take_events() == [.Finished]
+    assert log_of(r, "w") == "stopped"
+    assert !r.with_worker("nobody", { mut _h, mut _core => {} })
+}
+
+test "a runner with no workers runs until told to end" {
+    let r: WorkerRunner<Echo> = WorkerRunner.new(.Some("r"), WorkerBus.local(), 3, 0)
+    r.run(true)
+    r.advance(1_000_000_000)
+    assert r.is_running()
+    r.end(.None)
+    assert !r.is_running()
+}
+
+test "workers have timers, on the runner's clock" {
+    let r: WorkerRunner<Echo> = WorkerRunner.new(.Some("r"), WorkerBus.local(), 3, 1_000)
+    r.add_worker(echo_worker("w", Echo { ring_at: .Some(2_000_000_000) })?)
+    r.run(false)
+    assert r.deadline() == .Some(2_000_000_000)
+    r.advance(1_999_999_999)
+    assert log_of(r, "w") == ""
+    r.advance(5_000_000_000)
+    assert log_of(r, "w") == "ring at 2000000000 3000"
+    assert r.now() == 6_999_999_999
+    assert r.get_worker("w") is .Some(w) && w.core.started_at() == .Some(1.0)
+}
+
+test "an existing root worker can be adopted, once" {
+    let r: WorkerRunner<Echo> = WorkerRunner.new(.Some("r"), WorkerBus.local(), 3, 0)
+    for name in ["p", "q", "c"] { r.add_worker(echo_worker(name, Echo {})?) }
+    r.run(false)
+    let _ = r.take_events()
+    let _ = r.with_worker("p", { mut _h, mut core => core.add_workers([WorkerOptions { name: "c" }], false) })
+    let _ = r.with_worker("q", { mut _h, mut core => core.add_workers([WorkerOptions { name: "c" }], false) })
+    let _ = r.with_worker("q", { mut _h, mut core => core.add_workers([WorkerOptions { name: "new" }], false) })
+    assert r.take_events() == [
+        .Warning("WorkerRunner 'r': worker 'c' already exists, skipping"),
+        .Warning("Worker 'c' already has parent 'p', skipping"),
+        .Warning("Worker 'q': cannot make a worker 'new', skipping"),
+    ]
+    let _ = r.with_worker("c", { mut _h, mut core => core.send_bus_error_message("oops") })
+    assert log_of(r, "p") == "failed c oops" && log_of(r, "q") == ""
+}
+
+test "only cancellable groups can be cancelled for someone else" {
+    let r: WorkerRunner<Script> = WorkerRunner.new(.Some("r"), WorkerBus.local(), 3, 0)
+    for name in ["a", "b"] { r.add_worker(Worker.new(WorkerOptions { name: name.clone() }, Script { name: name.clone() })?) }
+    r.run(false)
+    let fixed = ""
+    let loose = ""
+    let work = JobParams { name: .Some("work"), label: .Some("long"), cancellable: false }
+    let _ = r.with_worker("a", { mut _h, mut core =>
+        fixed = core.request_job("b", work)
+        loose = core.request_job("b", JobParams { name: .Some("work") })
+    })
+    assert fixed.len() == 36 && fixed != loose && fixed.byte(14) == 52
+    let answers: Vec<bool> = []
+    let _ = r.with_worker("a", { mut _h, mut core =>
+        assert core.job_group(fixed) is .Some(g) && g.label == .Some("long")
+        answers.push(core.request_cancel_job_group(fixed, .None))
+        answers.push(core.request_cancel_job_group(loose, .Some("asked")))
+        answers.push(core.request_cancel_job_group("unknown", .None))
+        assert core.job_groups() == [fixed.clone()]
+    })
+    assert answers == [false, true, false]
+}
+
+test "answering a job that is over fails" {
+    let r: WorkerRunner<Echo> = WorkerRunner.new(.Some("r"), WorkerBus.local(), 3, 0)
+    r.add_worker(echo_worker("w", Echo {})?)
+    r.run(false)
+    let errors: Vec<str> = []
+    let _ = r.with_worker("w", { mut _h, mut core =>
+        try { core.complete_job("x", .Null)? } catch { e => errors.push(e.message) }
+        try { core.send_job_update("x", .Null, false)? } catch { e => errors.push(e.message) }
+        try { core.send_job_stream_end("x", .Null)? } catch { e => errors.push(e.message) }
+        try { let _ = core.close_job_group("x")? } catch { e => errors.push(e.message) }
+    })
+    assert errors == [
+        "Worker 'w': no active job 'x' to respond to", "Worker 'w': no active job 'x' to update",
+        "Worker 'w': no active job 'x' to stream", "Job group has not been started",
+    ]
+}
+
+test "a context is closed once, and not before its job is done" {
+    let r: WorkerRunner<Echo> = WorkerRunner.new(.Some("r"), WorkerBus.local(), 3, 0)
+    r.add_worker(echo_worker("a", Echo {})?)
+    r.add_worker(echo_worker("b", Echo {})?)
+    r.run(false)
+    let id = ""
+    let out: Vec<str> = []
+    let _ = r.with_worker("a", { mut _h, mut core =>
+        id = core.open_job("b", JobParams {})
+        try { let _ = core.close_job(id)? } catch { e => out.push(e.message) }
+    })
+    let _ = r.with_worker("a", { mut _h, mut core =>
+        try { out.push(core.close_job(id)?.encode()) } catch { e => out.push(e.message) }
+        try { let _ = core.close_job(id)? } catch { e => out.push(e.message) }
+    })
+    assert out == ["job group is still running", "\"b\"", "Job group has not been started"]
+}
+
+test "activation arguments keep the fields that are known and set" {
+    let metadata = std.json.Value.parse("{\"a\":1}")?
+    let args = WorkerActivationArgs { metadata }
+    assert args.to_dict().encode() == "{\"metadata\":{\"a\":1}}"
+    assert WorkerActivationArgs {}.to_dict().encode() == "{}"
+    let read = WorkerActivationArgs.from_dict(std.json.Value.parse("{\"other\":2,\"metadata\":[3]}")?)
+    assert read.metadata.encode() == "[3]"
+}
