@@ -38,6 +38,11 @@ takes `full` for 800 cases instead of the 55 kept here. `live_tests.blood` runs 
   function's `name` is text and its `args` a mapping. The details of YAML and regular expression errors are worded otherwise.
 - A file with a simulation that `pipecat.simulations` would refuse still loads here, so a suite gives it a run of that name,
   and the harness reports what is wrong.
+- A value of YAML's own, such as a date without quotes, is its text wherever upstream would keep the Python object: in the
+  arguments of a call, a client function's result, the context, the blocks of the services and `runner_body: {data: …}`.
+- An explainer's answer with a bare `NaN` or `Infinity` in its JSON counts as plain text.
+- `user.speech.sample_rate` must be from 1000 to 384000, or the run does not start.
+- What cannot be read of an image or a recording is worded otherwise in the failure's reason.
 - A manifest's numbers must be whole; upstream passes them to `int()`. Paths given to `EvalManifest.load` are absolute.
 - The bot is waited for with plain connections, and the WebSocket is opened once there is one. Reasons for a failure to
   connect use the names of Python's exceptions for a refusal, a timeout and an unknown host, and `OSError` for the rest.

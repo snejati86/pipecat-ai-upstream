@@ -177,7 +177,7 @@ for f in [
     "event: response, text_matches: [a, '(b|c)$']", "event: response, text_matches: 3", "event: response, text_matches: [3]", "event: response, text_matches: '(a'",
     "event: response, text_matches: '[z-a]'", "event: response, text_matches: 'a**'", "event: response, text_matches: '(?P<n>a)(?P<n>b)'", "event: response, text_matches: '*a'",
     "event: response, text_matches: 'a{3,1}'", "event: response, text_matches: '\\\\'", "event: response, text_matches: 'x)'", "event: response, text_excludes: foo, text_contains: bar, within_ms: 250",
-    "event: tts_response", "event: llm_response, eval: a", "event: user_transcription, text_contains: a", "event: user_transcription, eval: a, text_contains: b",
+    "event: response, eval: 2024-01-02", "event: function_call, name: a, args: {n: [1, 1.50]}", "event: tts_response", "event: llm_response, eval: a", "event: user_transcription, text_contains: a", "event: user_transcription, eval: a, text_contains: b",
     "event: vad_user_started_speaking", "event: image", "event: expression, eval: calm", "event: bot_started_speaking, eval: odd",
 ]:
     expect(f)
@@ -188,7 +188,7 @@ expect("event: response", "judge: {modality: audio, transcription: {}}\n")
 expect("event: response", "judge: {modality: audio, transcription: {service: 7}}\n")
 for f in [
     "user: a", "user: 3", "user: null", "user: ''", "user: []", "user: [a, b]", "user: ['  a ', {pause_ms: 5}, b]", "user: [{pause_ms: 5}]", "user: [a, {pause_ms: 0}]",
-    "user: [a, {pause_ms: -1}]", "user: [a, {pause_ms: 1.5}]", "user: [a, {pause_ms: true}]", "user: [a, {pause_ms: 5, x: 1}]", "user: [a, '  ']", "user: [a, {pause_ms: 60000}, {pause_ms: 1}]",
+    "user: [a, {pause_ms: -1}]", "user: [a, {pause_ms: 1.5}]", "user: [a, {pause_ms: true}]", "user: [a, {pause_ms: 5, x: 1}]", "user: [a, '  ']", "user: [a, {pause_ms: 60000}, {pause_ms: 1}]", "user: [a, {pause_ms: 9223372036854775807}]", "user: a, send_after: {event: x, delay_ms: 9223372036854775807}",
     "user: {a: 1}", "dtmf: 123", "dtmf: '1#*'", "dtmf: 0123", "dtmf: 0x1F", "dtmf: 1_000", "dtmf: 1.5", "dtmf: ''", "dtmf: 12a", "dtmf: true", "dtmf: -5", "dtmf: [1]", "user: a, dtmf: '1'",
     "expect: null", "expect: {}", "expect: []", "expect: [a]", "send_after: {delay_ms: 5}", "user: a, send_after: {}", "user: a, send_after: null", "user: a, send_after: {delay_ms: 5}",
     "user: a, send_after: {event: x, delay_ms: -1}", "user: a, send_after: {event: 5}", "user: a, send_after: {event: vad_user_stopped_speaking}", "user: a, send_after: {delay_ms: 1.0}",
@@ -219,7 +219,7 @@ for text in [
 ]:
     own(text)
 
-budget = 45_000
+budget = 10_000
 for path in sorted(p for p in checkout.glob("evals/**/*.yaml") if "manifest" not in p.name):
     if "scenarios:" not in path.read_text() and "turns:" not in path.read_text():
         continue

@@ -82,6 +82,15 @@ MANIFESTS = [
     ({"suite": [entry(scenarios=["book"])]}, {"repeat": 1}),
     ({"repeat": 1, "suite": [entry(scenarios=["book"])]}, {}),
     ({"repeat": 0, "suite": []}, {}),
+    ({"suite": [entry(scenarios=["scripted/../greet", "./greet", ])]}, {}),
+    ({"suite": [entry(scenarios=["x.y", ".yaml", "a/.yml", "other/special.yml", "/abs/z.yaml", 3])]}, {}),
+    ({"suite": [entry(bot="../b/é.py", name="a/b c", scenarios=["ü"])], "bots_dir": "q/x"}, {}),
+    ({"suite": [entry(bot="/abs/b.py", runner_body={"path": "/abs/q.yaml"})]}, {}),
+    ({"suite": [entry(name="bot.py"), entry()]}, {}),
+    ({"suite": [entry(concurrency=None, name=None, runner_body=None)], "cache_dir": None, "python": "", "runs_dir": "", "record": "no"}, {}),
+    ({"suite": [entry(scenarios=["book"]), entry(name="z", scenarios=["mixed", "greet"])]}, {"repeat": 3, "concurrency": 1}),
+    ({"suite": [entry(scenarios=[])]}, {}),
+    ({"suite": [entry(runner_body={"data": {}})]}, {}),
     ({"suite": [entry(scenarios=["scripted/greet", "nope", "broken", "old", "deep/nope"])]}, {}),
     ({"suite": [entry(scenarios=["greet", "mixed", "gone/away.yaml"]), {"bot": "b.py", "name": "groq/llama", "scenarios": ["mixed"]}]}, {}),
     ({"suite": [entry(), entry()]}, {}),
@@ -236,7 +245,7 @@ def cache():
     for cfg, text in [
         ({"service": "Kokoro", "voice": "af_heart"}, "Hello"), ({"service": "kokoro", "voice": "af_heart", "speed": 1.0}, "hello"),
         ({"service": "kokoro", "voice": "v", "speed": 1.3, "language": "zh", "model": "m"}, "\u4f60\u597d \u00c9"), ({"service": "cartesia", "voice": "v", "language": "", "sample_rate": 24000}, ""),
-        ({"factory": "a.b", "voice": 3, "speed": "1.50"}, "x"),
+        ({"factory": "a.b", "voice": 3, "speed": "1.50"}, "x"), ({"service": "ΟΔΟΣ", "voice": None, "model": True}, "ΟΔΟΣ ΣΑΣ Σ İstanbul ẞ"), ({"service": 3, "voice": [1, "a"], "speed": 1e22}, "Ǆ ꭰ"), ({"speed": 1e-7, "voice": 1.0}, "a\nb"), ({"speed": 0}, "Σ."), ({"speed": 100000}, "ΑΣ'ΑΣ"), ({"speed": True}, " x "),
     ]:
         key = tts_cache_key(cfg)
         tts = CachingTTSService.__new__(CachingTTSService)
@@ -247,7 +256,7 @@ def cache():
 
 def commands():
     out = []
-    for spawn in (S.DEFAULT_SPAWN, "uv run '{bot}' --p={port} \"a \\\" b\" c\\ d", "x {{y}} ''", "a 'b", "x \"q\\z\" '\\'", "", "x {nope}", "x \\"):
+    for spawn in (S.DEFAULT_SPAWN, "uv run '{bot}' --p={port} \"a \\\" b\" c\\ d", "x {{y}} ''", "a 'b", "x \"q\\z\" '\\'", "", "x {nope}", "x \\", "é{python}ü --naïve {bot} 日本 {{x}} {port}", "a # b", "a\x0bb\u00a0c", "'é'\"ü\"\\ñ", "{bot", "a}b", "}}{{", "x\n\ny", "'a\\'", "\"a\\$b\"", "{{bot}}"):
         m = S.EvalManifest(runs=[], spawn=spawn, python="/usr/bin/py thon", concurrency=1, repeat=1, base_port=1, runs_dir=None, record=False, cache_dir=None)
         try:
             argv = S.EvalSuite(m)._spawn_argv(Path("/a b/bot.py"), 7, Path("/body.json"))
