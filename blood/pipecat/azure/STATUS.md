@@ -29,13 +29,16 @@ against a server of our own by `tools/oracle/azure_wire.py`. `azure_http_tts` us
 - `tools/oracle/azure_tts.py`: upstream's TTS services with a stub for the SDK's synthesizer. SSML, languages, output
   formats, HD markers and every frame (`testdata/azure/tts.json`, `tts_tables.json`). Takes some minutes.
 - `tools/oracle/azure_wire.py`: upstream's STT and TTS services with the real SDK and a local server. Messages and frames
-  (`wire.json`). Takes about two minutes.
+  (`wire.json`). Takes about two minutes. It needs `azure-cognitiveservices-speech` 1.53.2. What a misbehaving service can
+  send is in it: failures in every status, lost connections, answers without a place, out of order or beyond all bounds, and
+  bodies that are no JSON.
 - `tools/oracle/azure_image.py`: requests, waits and frames (`image.json`).
 - `tools/oracle/azure_voice_live.py`: upstream's service against a fake server on a virtual clock. Every message and frame
   of the scenarios of upstream's `test_azure_voice_live_*.py`, others, and random conversations, and what the session's
-  models make of JSON (`voice_live.json`). Given a number and a seed, the script prints more random ones: with seeds 101 and
-  202, 996 of 1000 agree in every step. The other four edit a context that has two alike messages or that the test wrote to
-  between copies; `openai_realtime/STATUS.md` says why those differ.
+  models make of JSON (`voice_live.json`), and which events the models refuse, for one of each kind with every value in it
+  changed. Given a number and a seed, the script prints more random conversations. With seeds 9001 and 9002, 998 of 1000
+  agree in every step when contexts tell of their edits, and 993 when they do not. In the others the context was edited or
+  written to between two copies of it; `openai_realtime/STATUS.md` says why those differ.
 
 ## Different by design
 
@@ -48,7 +51,7 @@ Speech:
 - Interrupting a text that may not be interrupted lets it go on. Upstream stops the SDK and then waits for the text for ever.
 - Audio that Azure never answers is kept for another connection for 60 seconds, then dropped. The SDK's own limit is not
   documented.
-- A settings change starts a new recognition, as upstream does. Results of the old one that are still on their way are lost.
+- A settings change starts a new recognition. Results of the old one that are still on their way are lost, as in upstream.
 - An unknown `profanity` makes the service unusable with an error. Upstream raises. An unknown `post_processing_option`
   counts as `PostRefinement`.
 
@@ -66,7 +69,10 @@ Voice Live:
 - Values the API's models would refuse, such as an unknown turn detection, are not refused when settings are JSON. The
   typed `VoiceLiveSession` leaves no room for the structural ones.
 - Errors of invalid JSON arguments do not have Python's wording. Edits of the context: see `openai_realtime/STATUS.md`.
-- `reset_conversation` starts from the last context a frame brought.
+- `reset_conversation` starts from the last context a frame brought. After `EndFrame` or `CancelFrame` it does nothing;
+  upstream connects once more, and nothing closes that connection.
+- Audio that names no item is played, but not truncated when interrupted. In upstream the truncation raises, and the
+  `InterruptionFrame` is lost.
 
 ## Not ported
 

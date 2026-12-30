@@ -2,6 +2,7 @@
 
 Run with upstream's Python environment, from anywhere:  python azure_voice_live.py [random-cases [seed]]
 With no arguments it writes `testdata/azure/voice_live.json`. With them it prints that many random cases.
+`events` there says what the models make of an event as it is, and with one value of it another: "known", "unknown" or "fault".
 Steps are as in `realtime_harness.py`. In an event from the server, "@request" stands for the id of the last
 `response.create`. The scripted cases are named after the upstream tests they go through, from
 `test_azure_voice_live_*.py`, or else after what they show.
@@ -16,7 +17,7 @@ from pathlib import Path
 import realtime_harness
 from realtime_harness import World, play, schema
 
-from pipecat.services.azure.voice_live.events import SessionProperties, SessionUpdateEvent
+from pipecat.services.azure.voice_live.events import SessionProperties, SessionUpdateEvent, parse_server_event
 from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
 
 warnings.simplefilter("ignore")
@@ -147,6 +148,10 @@ def scripted():
     # test_azure_voice_live_frames.py
     c["audio deltas are bracketed by tts frames"] = dict(script=[*TALKING, CREATED, added("a", "assistant"), audio("a", 4), audio("a", 4), DONE])
     c["a second audio item stays in the open tts turn"] = dict(script=[*TALKING, CREATED, audio("a", 4), audio("b", 4), DONE])
+    c["arguments of no call are for no call"] = dict(tools=["quick"], script=[
+        *TALKING, CREATED, server("response.output_item.added", item={"id": "f", "type": "function_call", "call_id": "", "name": "quick"}),
+        server("response.function_call_arguments.done", call_id=None, arguments="{}"), server("response.function_call_arguments.done", arguments="{}"), DONE,
+    ])
     c["audio items in one response share one tts turn"] = dict(script=[*TALKING, CREATED, audio("a", 4), delta("response.audio.done", "a", "r"), audio("b", 4), delta("response.audio.done", "b", "r"), DONE])
     c["audio frames carry the configured output rate"] = dict(setup={"audio_out_sample_rate": 16000}, script=[*TALKING, audio("a", 3200), ["wait", 200], STARTED])
     c["an interruption reports a tts stop only when one started"] = dict(script=[*TALKING, CREATED, added("a", "assistant"), INTERRUPT, done("cancelled")])
@@ -398,6 +403,60 @@ SESSIONS = [
 ]
 
 
+# One event of each kind upstream has a model for, but `response.audio.done`, which upstream reads and does nothing with.
+AUDIO = {"response_id": "r", "item_id": "i", "output_index": 0, "content_index": 0, "delta": "d"}
+EVENTS = [
+    {"type": "error", "event_id": "e", "error": {"type": "t", "code": "c", "message": "m", "param": "p", "event_id": "x"}},
+    {"type": "session.created", "session": {}},
+    {"type": "session.updated", "session": {}},
+    {"type": "conversation.item.created", "previous_item_id": "p", "item": {
+        "id": "i", "object": "realtime.item", "type": "message", "status": "completed", "role": "user", "call_id": "c", "name": "n",
+        "arguments": "{}", "output": "o", "content": [{"type": "input_text", "text": "x", "audio": None, "transcript": "t"}]}},
+    {"type": "response.output_item.added", "response_id": "r", "output_index": 0, "item": {"id": "i", "type": "function_call"}},
+    {"type": "conversation.item.input_audio_transcription.delta", "item_id": "i", "content_index": 0, "delta": "d"},
+    {"type": "conversation.item.input_audio_transcription.completed", "item_id": "i", "content_index": 0, "transcript": "d"},
+    {"type": "conversation.item.input_audio_transcription.failed", "item_id": "i", "content_index": 0, "error": {"message": "m"}},
+    {"type": "input_audio_buffer.speech_started", "audio_start_ms": 1, "item_id": "i"},
+    {"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 1, "item_id": "i"},
+    {"type": "response.created", "response": {"id": "r"}},
+    {"type": "response.done", "response": {"id": "r"}},
+    {"type": "response.text.delta", **AUDIO},
+    {"type": "response.audio.delta", **AUDIO},
+    {"type": "response.audio_transcript.delta", **AUDIO},
+    {"type": "response.function_call_arguments.done", "response_id": "r", "item_id": "i", "output_index": 0, "call_id": "c", "name": "n", "arguments": "{}"},
+    {"type": "session.avatar.connecting"},
+]
+OTHER_VALUES = [None, "s", 5, 1.5, 1.0, [], [1], {}, [{"type": "output_text"}], [{"type": "audio", "transcript": 5}]]
+
+
+def paths(v, at=()):
+    for key, inner in v.items() if isinstance(v, dict) else enumerate(v):
+        yield (*at, key)
+        if isinstance(inner, (dict, list)):
+            yield from paths(inner, (*at, key))
+
+
+def verdict(event):
+    try:
+        return "unknown" if parse_server_event(json.dumps(event)) is None else "known"
+    except Exception:
+        return "fault"
+
+
+def judged(event):
+    """The event, what upstream makes of it, and what of it with one value changed."""
+    changed = []
+    for path in paths(event):
+        for value in OTHER_VALUES:
+            other = json.loads(json.dumps(event))
+            inner = other
+            for key in path[:-1]:
+                inner = inner[key]
+            inner[path[-1]] = value
+            changed.append([path, value, verdict(other)])
+    return [event, verdict(event), changed]
+
+
 def main():
     if len(sys.argv) > 1:
         cases = list(random_cases(int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 0))
@@ -405,7 +464,7 @@ def main():
         cases = [{"name": k, **v} for k, v in scripted().items()] + list(random_cases(11, 7))
     lines = [json.dumps({**c, "want": record(c)}, ensure_ascii=False, separators=(",", ":")) for c in cases]
     sessions = [[s, SessionUpdateEvent(session=SessionProperties(**s)).model_dump(exclude_none=True)["session"]] for s in SESSIONS]
-    out = '{"cases":[\n' + ",\n".join(lines) + '\n],"sessions":' + json.dumps(sessions) + "}\n"
+    out = '{"cases":[\n' + ",\n".join(lines) + '\n],"sessions":' + json.dumps(sessions) + ',"events":' + json.dumps([judged(e) for e in EVENTS], separators=(",", ":")) + "}\n"
     if len(sys.argv) > 1:
         print(out)
     else:

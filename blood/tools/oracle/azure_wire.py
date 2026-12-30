@@ -3,7 +3,7 @@
 Run with upstream and its `azure` extra installed: python tools/oracle/azure_wire.py [scenario-name-prefix]
 The SDK connects to a server on this machine that plays the service; nothing leaves the machine. A scenario is a list of
 steps, which the Blood tests replay: frames for the service (`audio`, `vad_start`, `vad_stop`, `speak`, `settings`, `end`),
-and what the server does with the latest connection (`text`, `sound`, `close`). `refusals` are the statuses the first
+and what the server does with the latest connection (`text`, `raw` for a body that is no JSON, `sound`, `close`). `refusals` are the statuses the first
 connections are refused with, 0 for one that is accepted. A `connects` entry of the wire is a new connection.
 Left out are the SDK's telemetry messages and its description of itself and the system.
 """
@@ -36,6 +36,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSTextFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -102,6 +103,8 @@ class Play:
                 if entry["metric"] == "STTUsageMetricsData":
                     entry["value"] = round(data.value.audio_seconds if hasattr(data.value, "audio_seconds") else data.value, 6)
                 self.note(self.frames, entry)
+        elif isinstance(frame, TTSTextFrame):
+            self.note(self.frames, {"word": frame.text})
         elif isinstance(frame, TTSAudioRawFrame):
             self.note(self.frames, {"sound": len(frame.audio), "rate": frame.sample_rate})
         elif isinstance(frame, EndFrame):
@@ -176,7 +179,9 @@ class Play:
     async def step(self, worker, step):
         kind, *args = step
         if kind == "text":
-            await self.serving(self.connection.send(self.message(args[0]) + "\r\n" + json.dumps(args[1])))
+            await self.serving(self.connection.send(self.message(args[0]) + "\r\n" + json.dumps(args[1], separators=(",", ":"))))
+        elif kind == "raw":
+            await self.serving(self.connection.send(self.message(args[0]) + "\r\n" + args[1]))
         elif kind == "sound":
             head = f"X-RequestId:{self.requests[-1]}\r\nContent-Type:audio/x-wav\r\nX-StreamId:1\r\nPath:audio\r\n".encode()
             await self.serving(self.connection.send(struct.pack(">H", len(head)) + head + tone(args[0])))
@@ -268,6 +273,19 @@ def scenarios():
         {"name": "removed", "settings": {"profanity": "removed", "post_processing_option": "TrueText"}, "steps": [["audio", 1600]]},
         {"name": "everything", "settings": {"model": "azure-transcribe-streaming", "profanity": "raw", "segmentation_silence_timeout_ms": 300, "post_processing_option": "PostRefinement"}, "options": {"endpoint_id": "EP"}, "steps": [
             ["audio", 1600], ["settings", {"model": None, "profanity": None}], ["settings", {"profanity": None}], ["settings", {"segmentation_silence_timeout_ms": 700, "language": None}], ["audio", 1600], phrase("Hi.")]},
+        # What a service that misbehaves can send.
+        {"name": "the connection is lost again and again", "steps": [["audio", 1600], *[s for _ in range(5) for s in (["close", 1011, "why"], ["audio", 1600])]]},
+        {"name": "answers between losses", "steps": [["audio", 1600], *[s for _ in range(5) for s in (["close", 1000, "why"], ["audio", 1600], phrase("x", 0, 1_000_000))]]},
+        *({"name": f"reports {status}", "steps": [["audio", 1600], *[s for _ in range(5) for s in (phrase(None, 0, 10, status), ["audio", 1600])]]}
+          for status in ("Error", "TooManyRequests", "BadRequest", "Forbidden", "ServiceUnavailable", "Odd")),
+        {"name": "results that are none", "steps": [["audio", 1600], ["raw", "speech.phrase", "oops"], ["audio", 1600], ["text", "speech.phrase", {"DisplayText": "x"}], ["audio", 1600], ["raw", "speech.hypothesis", "oops"], ["raw", "turn.end", "oops"], ["audio", 1600]]},
+        {"name": "a result without a place", "steps": [["audio", 3200], ["text", "speech.phrase", {"RecognitionStatus": "Success", "DisplayText": "x"}], ["close", 1011, "why"], ["audio", 1600]]},
+        {"name": "a result before the start", "steps": [["audio", 3200], phrase("x", -500_000, 1_000_000), ["close", 1011, "why"], ["audio", 1600]]},
+        {"name": "a result past the audio", "steps": [["audio", 3200], phrase("x", 0, 30_000_000), ["close", 1011, "why"], ["audio", 1600], phrase("y", 0, 1_000_000), ["close", 1011, "why"], ["audio", 1600]]},
+        {"name": "a result out of all bounds", "steps": [["audio", 3200], phrase("x", 9 * 10**18, 1_000_000), ["audio", 1600], ["close", 1011, "why"], ["audio", 1600]]},
+        {"name": "a result out of order", "steps": [["audio", 3200], phrase("x", 1_000_000, 500_000), phrase("y", 0, 500_000), ["close", 1011, "why"], ["audio", 1600]]},
+        {"name": "a result amid a message", "steps": [["audio", 3300], phrase("x", 0, 1_234_567), ["audio", 50], ["close", 1011, "why"], ["audio", 1600]]},
+        {"name": "late settings", "late": "Too late.", "steps": [["audio", 1600], ["settings", {"language": "de"}], ["audio", 1600]]},
     ]
     tts = [
         {"name": "two texts", "steps": [["speak", "Hi & bye."], word("Hi", 500_000), ["sound", 4800], *END_OF_TEXT, ["speak", "Again."], ["sound", 100], *END_OF_TEXT, ["end"]]},
@@ -278,6 +296,9 @@ def scenarios():
         {"name": "no key", "refusals": [401], "steps": [["speak", "Hi."]]},
         {"name": "a wrong request", "steps": [["speak", "Hi."], ["close", 1007, "why"]]},
         {"name": "closed before audio", "steps": [["speak", "Hi."], ["close", 1011, "why"], ["close", 1011, "why"]]},
+        {"name": "closed after a word", "steps": [["speak", "Hi you."], word("Hi", 500_000), word("you", 900_000), ["close", 1011, "why"], word("Hi", 500_000), word("you", 900_000), ["sound", 4800], *END_OF_TEXT]},
+        {"name": "a wrong request after a word", "steps": [["speak", "Hi you."], word("Hi", 500_000), ["close", 1007, "why"]]},
+        {"name": "words that are none", "steps": [["speak", "Hi you."], ["raw", "audio.metadata", "oops"], ["sound", 100], *END_OF_TEXT]},
         {"name": "closed after audio", "steps": [["speak", "Hi."], ["sound", 2400], ["close", 1011, "why"]]},
     ]
     return [{"service": "stt", **c} for c in stt] + [{"service": "tts", **c} for c in tts]

@@ -52,8 +52,8 @@ priv fn RecognitionConfig.apply(mut c: RecognitionConfig, settings: pipecat.stt.
 }
 
 /// The message that starts a recognition. `resume` says where to go on after an earlier one: the audio answered so far, in
-/// ticks. As the SDK writes it.
-priv fn recognition_context(c: RecognitionConfig, resume: Option<u64>) -> str {
+/// ticks, if there was an answer. As the SDK writes it.
+priv fn recognition_context(c: RecognitionConfig, resume: Option<Option<u64>>) -> str {
     let detection: Vec<(str, std.json.Value)> = [("mode", .Str("CONVERSATION")), ("language", .Str(c.language.clone()))]
     let enrichment: Vec<(str, std.json.Value)> = []
     if c.profanity is .Some(p) { enrichment.push(("profanity", .Str(p.clone()))) }
@@ -73,10 +73,10 @@ priv fn recognition_context(c: RecognitionConfig, resume: Option<u64>) -> str {
     let all: Vec<(str, std.json.Value)> = [("phraseDetection", pipecat.context.object_value(move detection))]
     if c.model is .Some(m) { all.push(("model", pipecat.context.object_value([("name", .Str(m.clone()))]))) }
     all.push(("audio", streams(.Null)))
-    if resume is .Some(ticks) {
-        all.push(("continuation", if ticks == 0 { pipecat.context.object_value([]) } else {
+    if resume is .Some(answered) {
+        all.push(("continuation", if answered is .Some(ticks) {
             pipecat.context.object_value([("audio", streams(pipecat.context.object_value([("offset", .Str("$ticks"))])))])
-        }))
+        } else { pipecat.context.object_value([]) }))
     }
     pipecat.context.object_value(move all).encode()
 }
@@ -132,12 +132,14 @@ priv struct Recognizer {
     request_from: u64 = 0,
     /// How much of the audio was answered, in ticks, now and when the request began.
     answered: u64 = 0,
+    /// Whether any was.
+    has_answer: bool = false,
     request_ticks: u64 = 0,
     ids: std.rand.Rng,
 }
 
 /// The audio sent in a second.
-priv fn Recognizer.bytes_per_sec(r: Recognizer) -> u64 { r.rate * 2 }
+priv fn Recognizer.bytes_per_sec(r: Recognizer) -> u64 { std.num.max(r.rate, CHUNKS_PER_SEC) * 2 }
 
 /// Start anew with `config`.
 priv fn Recognizer.begin(mut r: Recognizer, resource: AzureSpeechResource, endpoint_id: Option<str>, mut ctx: pipecat.Ctx) {
@@ -146,6 +148,7 @@ priv fn Recognizer.begin(mut r: Recognizer, resource: AzureSpeechResource, endpo
     r.sent_to = 0
     r.heard_to = 0
     r.answered = 0
+    r.has_answer = false
     r.attempts = 0
     r.resumed = false
     r.request_id = ""
@@ -169,7 +172,8 @@ priv fn Recognizer.dial(mut r: Recognizer, resource: AzureSpeechResource, mut ct
 priv fn Recognizer.request(mut r: Recognizer, mut ctx: pipecat.Ctx) {
     r.request_id = hex_id(mut r.ids)
     r.request_over = false
-    let resume: Option<u64> = if r.resumed { .Some(r.answered) } else { .None }
+    let answered: Option<u64> = if r.has_answer { .Some(r.answered) } else { .None }
+    let resume: Option<Option<u64>> = if r.resumed { .Some(answered) } else { .None }
     ctx.start_io(.WsSendText { op: r.op, text: speech_text("speech.context", "", r.request_id, recognition_context(r.config, resume), ctx) })
     ctx.start_io(.WsSendBinary { op: r.op, data: speech_audio("audio/x-wav", r.request_id, r.stream_id, stream_header(r.rate), ctx) })
     r.resumed = true
@@ -178,17 +182,17 @@ priv fn Recognizer.request(mut r: Recognizer, mut ctx: pipecat.Ctx) {
     r.sent_to = r.kept_from
 }
 
-/// Send the full messages there is audio for.
+/// Send the full messages there is audio for. They end where they would have if all the audio had gone to one request.
 priv fn Recognizer.send_ready(mut r: Recognizer, mut ctx: pipecat.Ctx) {
     if r.phase != .Open { return }
     let size = r.bytes_per_sec() / CHUNKS_PER_SEC
     let end = r.kept_from + r.kept.len()
     if r.request_id == "" && end >= r.heard_to + size { r.request(mut ctx) }
     if r.request_id == "" || r.request_over { return }
-    while end >= r.sent_to + size {
-        let from = r.sent_to - r.kept_from
-        ctx.start_io(.WsSendBinary { op: r.op, data: speech_audio("", r.request_id, r.stream_id, r.kept[from..from + size], ctx) })
-        r.sent_to += size
+    while end >= (r.sent_to / size + 1) * size {
+        let to = (r.sent_to / size + 1) * size
+        ctx.start_io(.WsSendBinary { op: r.op, data: speech_audio("", r.request_id, r.stream_id, r.kept[r.sent_to - r.kept_from..to - r.kept_from], ctx) })
+        r.sent_to = to
     }
     r.heard_to = std.num.max(r.heard_to, r.sent_to)
 }
@@ -201,7 +205,11 @@ priv fn Recognizer.forget(mut r: Recognizer, position: u64) {
     rest.push_bytes(r.kept[gone..])
     r.kept = move rest
     r.kept_from += gone
-    r.answered = std.num.max(r.answered, r.kept_from * 10_000_000 / r.bytes_per_sec())
+    let ticks = r.kept_from * 10_000_000 / r.bytes_per_sec()
+    if ticks > r.answered {
+        r.answered = ticks
+        r.has_answer = true
+    }
     r.sent_to = std.num.max(r.sent_to, r.kept_from)
 }
 
@@ -242,6 +250,21 @@ priv fn Recognizer.lost(mut r: Recognizer, why: str, final: bool, mut ctx: pipec
     .Some(.Canceled("$why SessionId: ${r.session}"))
 }
 
+/// The statuses of a result. Any other says that the service failed.
+priv const RESULT_STATUSES: [str; 5] = ["Success", "NoMatch", "InitialSilenceTimeout", "BabbleTimeout", "EndOfDictation"]
+
+/// What the SDK says of a failure the service reports.
+priv fn status_text(status: str) -> str {
+    match status {
+        "Error" => "The speech service encountered an internal error and could not continue.",
+        "TooManyRequests" => "The number of parallel requests exceeded the number of allowed concurrent transcriptions. For more information and next steps, see https://aka.ms/csspeech-concurrent-limit",
+        "BadRequest" => "Invalid parameter or unsupported audio format in the request.",
+        "Forbidden" => "The recognizer is using a free subscription that ran out of quota.",
+        "ServiceUnavailable" => "The service is currently unavailable.",
+        _ => "Invalid response.",
+    }
+}
+
 /// A result or the end of a request.
 priv fn Recognizer.receive(mut r: Recognizer, m: SpeechMessage, mut ctx: pipecat.Ctx) -> Option<RecognizerEvent> {
     if r.request_id == "" || m.request_id != r.request_id { return .None }
@@ -254,15 +277,18 @@ priv fn Recognizer.receive(mut r: Recognizer, m: SpeechMessage, mut ctx: pipecat
         "speech.phrase" => {
             let body = m.content()
             let status = (pipecat.context.str_field(body, "RecognitionStatus") ?? "").to_owned()
-            if status == "Error" || status == "TooManyRequests" {
+            if !RESULT_STATUSES.any({ s => s == status }) {
                 ctx.start_io(.Close(r.op))
-                return r.lost("The speech service reported $status.", false, mut ctx)
+                let said = if body.is_null() { "" } else { std.text.from_utf8_lossy(m.body) }
+                return r.lost("${status_text(status)} Response text: $said", false, mut ctx)
             }
             r.attempts = 0
-            let ticks = number_field(body, "Offset") + number_field(body, "Duration")
-            // Whole samples: the audio goes on with the next one.
-            let position = r.request_from + ticks * r.rate / 10_000_000 * 2
-            r.answered = std.num.max(r.answered, r.request_ticks + ticks)
+            let ticks = std.u64.saturating_add(number_field(body, "Offset"), number_field(body, "Duration"))
+            // The SDK drops audio by whole milliseconds. No recording is as long as `most`.
+            let most = std.u64.MAX / 4 / std.num.max(r.rate, 1)
+            let position = r.request_from + std.num.min(ticks / 10_000, most) * r.rate / 1000 * 2
+            r.answered = std.u64.saturating_add(r.request_ticks, ticks)
+            r.has_answer = true
             r.forget(std.num.min(position, r.sent_to))
             if status != "Success" { return .None }
             let text = (pipecat.context.str_field(body, "DisplayText") ?? "").to_owned()
