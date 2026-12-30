@@ -27,6 +27,9 @@ let pipeline = pipecat.Pipeline.new(pair.around(llm_tts_and_output))
 - Read or edit the context between steps with `pipeline.stage.context()` and
   `pipeline.stage.user.inner.conversation.context`.
 - Events come from `take_user_events` and `take_assistant_events`, once `record_events` is set.
+- Where the user half is inside another stage, as between the ends of a `WebsocketTransport`, use
+  `assistant.behind(before, swap)`: a `Span` (`span.blood`) in which `swap` finds the user half. It passes the same recorded
+  conversations as a `Pair`.
 
 ## How the halves share a context
 

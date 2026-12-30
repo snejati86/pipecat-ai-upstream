@@ -1,0 +1,90 @@
+# Status: bots
+
+Complete bots, assembled from the public parts of the other areas, and the proof that those work together.
+
+| Program | Client | Hears, thinks, speaks |
+|---|---|---|
+| `pipecat.bots.cascade.main` | Twilio | Deepgram, OpenAI with two functions, Cartesia |
+| `pipecat.bots.rtvi.main` | an app, RTVI over protobuf | Deepgram, Anthropic with two functions, ElevenLabs |
+| `pipecat.bots.realtime.main` | Twilio | OpenAI Realtime with two functions |
+| `pipecat.bots.flow.main` | Twilio | the first, led through an order by `pipecat.flows` |
+
+    blood build pipecat.bots.cascade.main --release -o cascade-bot
+    DEEPGRAM_API_KEY=.. OPENAI_API_KEY=.. CARTESIA_API_KEY=.. CARTESIA_VOICE=.. TWILIO_ACCOUNT_SID=.. TWILIO_AUTH_TOKEN=.. ./cascade-bot
+
+`BotConfig.from_env` lists all variables: keys, models, and the address of every provider. A bot takes any number of
+calls at once, prints its port and then a journal of each call as JSON lines.
+
+To build one of your own, start from `cascade.blood`. `voice_stage` puts the parts in upstream's order,
+`pipecat.live.Switchboard` runs the calls, and the bot's `attend_..` function does what upstream's event handlers would.
+
+## How it is checked
+
+- `tools/oracle/fake_providers.py` stands in for all providers and for Twilio's REST API, with the standard library alone. It
+  hears which of a few lines was said by its tone, answers accordingly, and fails, stalls or disconnects when told to.
+- `tools/oracle/bots_caller.py` is the caller, with audio in real time; `bots_run.py` has the scenarios.
+- `tools/oracle/bots_upstream.py` has the same four bots written with upstream. `bots_check.py --record` runs those and keeps
+  what happened in `testdata/bots`; `integration_tests.blood` compiles the bots here, runs them through the same, and compares.
+
+Compared are the providers' requests with their bodies and order, the speech heard, the messages to an app, the frames each
+processor pushed in order, and the context at the end. The 25 scenarios:
+
+| | |
+|---|---|
+| all | a conversation of several turns, or an order in the flow, with a greeting, functions, and a goodbye by the bot |
+| cascade, rtvi, realtime | an interruption while the bot speaks; two calls at once; a permanent provider error |
+| cascade, rtvi | a passing provider error; a provider that disconnects and is connected again; a caller whose line drops |
+| cascade | Cartesia lost in the middle of a sentence; Deepgram refusing the key; hanging up |
+| realtime | OpenAI disconnecting for good, which neither bot survives: upstream's service does not connect again |
+| flow | hanging up in the middle |
+
+All agree. `bots_compare.py` leaves out what depends on the moment and differs between two runs of one bot too: ids, times,
+where an interruption cut a story off, and the order of frames across processors. A scenario that differs is tried up to
+four times, because an overloaded machine makes both bots late in real time; a retry is reported on standard error.
+
+## Differences that remain
+
+- The realtime bot's first `session.update` has the tools already. Upstream holds the `StartFrame` until the socket is open,
+  so its context may come after the session, and the tools follow in a second update. The comparison allows either.
+- The bot's goodbye and the end of the call come from the application here, after the function's result. Upstream's
+  function handler pushes both itself; a `ToolHandler` can't push frames.
+- Across processors, frames of the same moment can come in another order: `BotStartedSpeakingFrame` against the
+  first word, an error against the end of the response. Upstream's processors are tasks; ours take turns.
+
+## Found and fixed here
+
+- `pipecat.openai_realtime` ran a function call before the events that arrived with it, so that the call came
+  before the user's words in the context.
+- A `Pair` needs the stages between its halves to be separate from the transport, which is one stage around them. `Span` does
+  without.
+- Nothing ran more than one call at a time, or a `PipelineWorker` or `FlowRunner` on real sockets. `Switchboard` does.
+- `AnthropicDialect` could not be made outside its namespace.
+
+## Measured
+
+Three runs each of the release build and upstream (Python 3.12), alternating, on four shared cores with other work on them.
+Averages of all answers; the providers are fakes on the same machine, and 600 ms of each latency is the silence that ends a turn.
+
+| Cascade | Upstream | Here |
+|---|---|---|
+| From the end of the caller's words to the bot's voice, conversation | 1080 ms | 1053 ms |
+| CPU time for its 17 s | 1.67 s | 0.26 s |
+| Most memory | 132 MB | 7.3 MB |
+| Latency, two calls at once | 1103 ms | 1048 ms |
+| CPU time for their 16 s | 2.35 s | 0.35 s |
+| Most memory | 134 MB | 8.0 MB |
+
+One run each of the others, CPU and memory: rtvi 2.9 s and 164 MB against 0.17 s and 7.2 MB; realtime 0.8 s and 167 MB
+against 0.16 s and 5.8 MB; flow 1.5 s and 132 MB against 0.26 s and 7.0 MB. Upstream's memory is mostly its imports. Start-up is
+not in any of this.
+
+## Not done
+
+| What | Why |
+|---|---|
+| A call with real providers or a real phone | No keys and no calls to providers were allowed. Everything ran over plain sockets, so TLS to providers is only as tested as `pipecat.live` has it |
+| Silero voice detection and smart-turn | No ONNX runtime in Blood; the detector goes by loudness, in both bots |
+| Audio in noise, real speech recognition | The fakes know the lines by their tone |
+| The observers of `pipecat.observers` | They implement another trait than `PipelineWorker`'s observers do, and nothing converts between the two. The bots use a `Journal` and the `RTVIObserver` |
+| Ending the calls on SIGTERM | The programs just end. Upstream's bot leaves that to its web server |
+| A common `main` loop | Blood 0.0.27 refuses a generic loop over a `Switchboard`, so that each bot repeats 30 lines, and types are spelled out |
