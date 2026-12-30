@@ -60,16 +60,23 @@ class ScriptedAnalyzer(BaseTurnAnalyzer):
 class ScriptedClassifier(BaseClassifier):
     """Answers when the scenario says so."""
 
-    def __init__(self, log):
+    def __init__(self, log, unlog):
         super().__init__()
         self.log = log
+        self.unlog = unlog
         self.pending = None
 
     async def choice(self, state, questions, **kwargs):
-        self.log(f"classify {state['user']}")
+        line = self.log(f"classify {state['user']}")
+        asked = asyncio.get_event_loop().time()
         self.pending = asyncio.get_event_loop().create_future()
         try:
             answer = await self.pending
+        except asyncio.CancelledError:
+            # Whether the task got to ask before it was cancelled is up to the event loop.
+            if asyncio.get_event_loop().time() == asked:
+                self.unlog(line)
+            raise
         finally:
             self.pending = None
         if answer == "fail":
@@ -146,18 +153,9 @@ class Host:
         self.loop = loop
         self.lines = []
         start, stop, start_mode, stop_mode, timeout = config
-        self.classifier = ScriptedClassifier(self.log)
-        # The controller runs its strategies' handlers inline, but this event has none.
-        self.starts = [make_start(s) for s in start.split(",")]
-        for s in self.starts:
-            for event in ("on_wake_phrase_detected", "on_wake_phrase_timeout"):
-                if event in s._event_handlers:
-                    s._event_handlers[event].is_sync = True
-                    s.add_event_handler(event, self.wake)
+        self.classifier = ScriptedClassifier(self.log, self.unlog)
         self.c = UserTurnController(
-            user_turn_strategies=UserTurnStrategies(
-                start=self.starts, stop=[make_stop(s, self.classifier) for s in stop.split(",")]
-            ),
+            user_turn_strategies=self.strategies(start, stop),
             user_turn_strategies_params=UserTurnStrategiesParams(
                 start_mode=StrategyMode(start_mode), stop_mode=StrategyMode(stop_mode)
             ),
@@ -178,8 +176,25 @@ class Host:
         self.unanswered = False
         self.context_id = None
 
+    def strategies(self, start, stop):
+        starts = [make_start(s) for s in start.split(",")]
+        # The controller runs its strategies' handlers inline, but these events have none.
+        for s in starts:
+            for event in ("on_wake_phrase_detected", "on_wake_phrase_timeout"):
+                if event in s._event_handlers:
+                    s._event_handlers[event].is_sync = True
+                    s.add_event_handler(event, self.wake)
+        return UserTurnStrategies(
+            start=starts, stop=[make_stop(s, self.classifier) for s in stop.split(",")]
+        )
+
     def log(self, text):
-        self.lines.append(f"<{round(self.loop.now * 1000)}|{text}")
+        line = f"<{round(self.loop.now * 1000)}|{text}"
+        self.lines.append(line)
+        return line
+
+    def unlog(self, line):
+        del self.lines[len(self.lines) - 1 - self.lines[::-1].index(line)]
 
     async def wake(self, strategy, *phrase):
         self.log(f"wake {phrase[0]}" if phrase else "sleep")
@@ -241,6 +256,13 @@ class Host:
         if op == "answer":
             self.classifier.answer(arg)
             return
+        if op == "update":
+            start, stop = arg.split(";")
+            await self.c.update_strategies(self.strategies(start, stop))
+            return
+        if op == "end":
+            await self.c.stop()
+            return
         if op in ("tr", "trf", "trs") and arg.strip():
             self.unanswered = True
         for frame in self.frames(op, arg):
@@ -257,6 +279,10 @@ class Host:
             t = f.TranscriptionFrame(arg, "u", "t", finalized=op == "trf")
             t.includes_inter_frame_spaces = op == "trs"
             return [t]
+        if op == "vadlate":
+            # A stop that reaches the controller some time after VAD made it.
+            secs, late = map(float, arg.split(","))
+            return [f.VADUserStoppedSpeakingFrame(stop_secs=secs, timestamp=wall - late)]
         return [
             {
                 "vad+": lambda: f.VADUserStartedSpeakingFrame(start_secs=0.2, timestamp=wall),
@@ -274,6 +300,8 @@ class Host:
                 "bot-": f.BotStoppedSpeakingFrame,
                 "botspk": f.BotSpeakingFrame,
                 "audio": lambda: f.InputAudioRawFrame(bytes([int(arg), 0]), 16000, 1),
+                "uaudio": lambda: f.UserAudioRawFrame(bytes([int(arg), 0]), 16000, 1, user_id="u"),
+                "eagercancel": f.EagerEndOfTurnCancelFrame,
                 "stt": lambda: f.STTMetadataFrame(service_name="s", ttfs_p99_latency=float(arg)),
                 "start": lambda: f.StartFrame(),
             }[op]()
@@ -372,7 +400,7 @@ CONFIGS = [
 
 def main():
     rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 20260)
-    count = int(sys.argv[1]) if len(sys.argv) > 1 else 6
+    count = int(sys.argv[1]) if len(sys.argv) > 1 else 3
     out = []
     for starts, stops, ops in CONFIGS:
         for start in starts:
@@ -389,4 +417,5 @@ def main():
     print("\n".join(out))
 
 
-main()
+if __name__ == "__main__":
+    main()
