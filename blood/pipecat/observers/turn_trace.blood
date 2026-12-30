@@ -1,0 +1,206 @@
+/// Trace spans for a conversation and its turns, as plain records.
+/// Ports `utils/tracing/turn_trace_observer.py` and `tracing_context.py`.
+namespace pipecat.observers
+
+/// Identifies a span, with OpenTelemetry's lower-case hex ids. Ports `SpanContext`.
+@derive(Eq, Show, std.Json) pub struct SpanContext { pub trace_id: str, pub span_id: str }
+
+@derive(Eq, Show) pub enum AttributeValue { Text { value: str }, Int { value: u64 }, Float { value: f64 }, Bool { value: bool } }
+
+@derive(Eq, Show) pub struct Attribute { pub key: str, pub value: AttributeValue }
+
+/// A finished span. Times are Unix seconds.
+@derive(Show) pub struct SpanRecord {
+    pub name: str,
+    pub context: SpanContext,
+    pub parent: Option<SpanContext> = .None,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub attributes: Vec<Attribute> = [],
+}
+
+pub fn SpanRecord.attribute(s: SpanRecord, key: str) -> Option<AttributeValue> {
+    for a in s.attributes { if a.key == key { return .Some(a.value.clone()) } }
+    .None
+}
+
+/// Set an attribute, replacing one of the same key.
+priv fn SpanRecord.set(mut s: SpanRecord, key: str, move value: AttributeValue) {
+    s.attributes.retain { a => a.key != key }
+    s.attributes.push(Attribute { key: key.clone(), value: move value })
+}
+
+/// The conversation and turn spans now open, for services to parent their own spans under.
+/// Ports `TracingContext`.
+@derive(Show) pub struct TracingContext {
+    pub conversation: Option<SpanContext> = .None,
+    pub turn: Option<SpanContext> = .None,
+    pub conversation_id: Option<str> = .None,
+}
+
+/// Creates a span for each turn, under a span for the conversation.
+///
+/// Holds its own turn and latency trackers; `take_turn_events` and `take_latency_events` pass their
+/// events on. The driver calls `end_conversation` when the pipeline is done.
+pub struct TurnTraceObserver {
+    pub clock: WallClock,
+    pub turns: TurnTrackingObserver,
+    pub latency: UserBotLatencyObserver,
+    /// Generated when the conversation starts, if not given.
+    pub conversation_id: Option<str> = .None,
+    /// Added to the conversation span. Ports `additional_span_attributes`.
+    pub additional_attributes: Vec<Attribute> = [],
+    priv ids: std.rand.Rng,
+    priv context: TracingContext = TracingContext {},
+    priv conversation: Option<SpanRecord> = .None,
+    priv turn: Option<SpanRecord> = .None,
+    priv turn_number: u64 = 0,
+    priv turn_contexts: Map<u64, SpanContext> = Map.new(),
+    priv spans: Vec<SpanRecord> = [],
+    priv turn_events: Vec<TurnEvent> = [],
+    priv latency_events: Vec<LatencyEvent> = [],
+}
+
+/// `seed` determines every generated id, so give each session a different, random one.
+pub fn TurnTraceObserver.new(clock: WallClock, seed: u64) -> TurnTraceObserver {
+    TurnTraceObserver {
+        clock, turns: TurnTrackingObserver.new(), latency: UserBotLatencyObserver.new(clock), ids: std.rand.seeded(seed),
+    }
+}
+
+/// Spans that have ended, in the order they did.
+pub fn TurnTraceObserver.take_spans(mut o: TurnTraceObserver) -> Vec<SpanRecord> { std.mem.take(mut o.spans) }
+
+pub fn TurnTraceObserver.take_turn_events(mut o: TurnTraceObserver) -> Vec<TurnEvent> { std.mem.take(mut o.turn_events) }
+
+pub fn TurnTraceObserver.take_latency_events(mut o: TurnTraceObserver) -> Vec<LatencyEvent> { std.mem.take(mut o.latency_events) }
+
+pub fn TurnTraceObserver.tracing_context(o: TurnTraceObserver) -> view TracingContext { o.context }
+
+/// Ports `get_current_turn_context`.
+pub fn TurnTraceObserver.current_turn(o: TurnTraceObserver) -> Option<SpanContext> {
+    if o.turn is .Some(s) { .Some(s.context.clone()) } else { .None }
+}
+
+/// The span of any turn so far. Ports `get_turn_context`.
+pub fn TurnTraceObserver.turn_context(o: TurnTraceObserver, number: u64) -> Option<SpanContext> { o.turn_contexts.lookup(number) }
+
+/// When `tick` is next wanted, for the turn timeout.
+pub fn TurnTraceObserver.deadline(o: TurnTraceObserver) -> Option<u64> { o.turns.deadline() }
+
+/// End the turn if its timeout has passed.
+pub fn TurnTraceObserver.tick(mut o: TurnTraceObserver, now_ns: u64) {
+    o.turns.tick(now_ns)
+    o.apply(now_ns)
+}
+
+priv fn TurnTraceObserver.hex_id(mut o: TurnTraceObserver, words: u64) -> str {
+    let id = ""
+    for _ in 0..words { id.push(std.text.fmt_hex_u64(o.ids.next(), 16)) }
+    id
+}
+
+/// A random version 4 UUID. Ports `generate_conversation_id`.
+priv fn TurnTraceObserver.uuid(mut o: TurnTraceObserver) -> str {
+    let hi = (o.ids.next() & 0xffff_ffff_ffff_0fff) | 0x4000
+    let lo = (o.ids.next() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    let a = std.text.fmt_hex_u64(hi, 16)
+    let b = std.text.fmt_hex_u64(lo, 16)
+    "${a[0..8]}-${a[8..12]}-${a[12..16]}-${b[0..4]}-${b[4..16]}"
+}
+
+/// Open a span. Without a parent it begins a trace of its own.
+priv fn TurnTraceObserver.open(mut o: TurnTraceObserver, name: str, move parent: Option<SpanContext>, at_ns: u64) -> SpanRecord {
+    let trace_id = if parent is .Some(p) { p.trace_id.clone() } else { o.hex_id(2) }
+    let context = SpanContext { trace_id: move trace_id, span_id: o.hex_id(1) }
+    let at = o.clock.at(at_ns)
+    SpanRecord { name: name.clone(), context: move context, parent: move parent, start_time: at, end_time: at }
+}
+
+priv fn TurnTraceObserver.close(mut o: TurnTraceObserver, move span: SpanRecord, at_ns: u64) {
+    span.end_time = o.clock.at(at_ns)
+    o.spans.push(move span)
+}
+
+/// Open the conversation span, with `conversation_id` or a generated one.
+/// Ports `start_conversation_tracing`.
+pub fn TurnTraceObserver.start_conversation(mut o: TurnTraceObserver, at_ns: u64) {
+    let id = o.conversation_id.clone() ?? o.uuid()
+    let span = o.open("conversation", .None, at_ns)
+    span.set("conversation.id", .Text(id.clone()))
+    span.set("conversation.type", .Text("voice"))
+    for a in o.additional_attributes { span.set(a.key, a.value.clone()) }
+    o.context.conversation = .Some(span.context.clone())
+    o.context.conversation_id = .Some(id.clone())
+    o.conversation_id = .Some(move id)
+    o.conversation = .Some(move span)
+}
+
+/// Close any open turn, then the conversation. Ports `end_conversation_tracing`.
+pub fn TurnTraceObserver.end_conversation(mut o: TurnTraceObserver, at_ns: u64) {
+    if std.mem.replace(mut o.turn, .None) is .Some(span) {
+        let open = span.clone()
+        open.set("turn.was_interrupted", .Bool(true))
+        open.set("turn.ended_by_conversation_end", .Bool(true))
+        o.close(move open, at_ns)
+        o.context.turn = .None
+    }
+    if std.mem.replace(mut o.conversation, .None) is .Some(span) {
+        o.close(span.clone(), at_ns)
+        o.context.conversation = .None
+        o.context.conversation_id = .None
+        o.conversation_id = .None
+    }
+}
+
+priv fn TurnTraceObserver.turn_started(mut o: TurnTraceObserver, number: u64, at_ns: u64) {
+    if number == 1 && o.conversation.is_none() { o.start_conversation(at_ns) }
+    let span = o.open("turn", o.context.conversation.clone(), at_ns)
+    span.set("turn.number", .Int(number))
+    span.set("turn.type", .Text("conversation"))
+    if o.conversation_id is .Some(id) && !id.is_empty() { span.set("conversation.id", .Text(id.clone())) }
+    o.turn_number = number
+    o.turn_contexts.insert(number, span.context.clone())
+    o.context.turn = .Some(span.context.clone())
+    o.turn = .Some(move span)
+}
+
+priv fn TurnTraceObserver.turn_ended(mut o: TurnTraceObserver, number: u64, duration_secs: f64, was_interrupted: bool, at_ns: u64) {
+    if number != o.turn_number { return }
+    let .Some(span) = std.mem.replace(mut o.turn, .None) else { return }
+    span.set("turn.duration_seconds", .Float(duration_secs))
+    span.set("turn.was_interrupted", .Bool(was_interrupted))
+    o.close(move span, at_ns)
+    o.context.turn = .None
+}
+
+/// Act on what the trackers have reported.
+priv fn TurnTraceObserver.apply(mut o: TurnTraceObserver, at_ns: u64) {
+    for e in move o.turns.take_events() {
+        match e {
+            .Started(number) => o.turn_started(number, at_ns),
+            .Ended { number, duration_secs, was_interrupted } => o.turn_ended(number, duration_secs, was_interrupted, at_ns),
+        }
+        o.turn_events.push(e)
+    }
+    for e in move o.latency.take_events() {
+        if e is .Measured(secs) && std.mem.replace(mut o.turn, .None) is .Some(span) {
+            let open = span.clone()
+            open.set("turn.user_bot_latency_seconds", .Float(secs))
+            o.turn = .Some(move open)
+        }
+        o.latency_events.push(move e)
+    }
+}
+
+impl Observer for TurnTraceObserver {
+    fn on_event(mut o: TurnTraceObserver, event: pipecat.FrameEvent) {
+        // A timeout already due happened then, not now.
+        if o.turns.deadline() is .Some(due) && due <= event.at_ns { o.tick(due) }
+        // Early, so that spans made before the first turn belong to the conversation.
+        if event.frame.kind is .Start(_) && is_push(event) && o.conversation.is_none() { o.start_conversation(event.at_ns) }
+        o.turns.on_event(event)
+        o.latency.on_event(event)
+        o.apply(event.at_ns)
+    }
+}

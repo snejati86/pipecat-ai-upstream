@@ -1,0 +1,245 @@
+/// Every measurement a processor can report, and the collector that takes them.
+/// Ports `metrics/metrics.py` and `processors/metrics/frame_processor_metrics.py`.
+namespace pipecat.observers
+
+/// Tokens one inference used. Services differ in whether `prompt_tokens` includes the cache counts;
+/// `total_tokens` always does. Ports `LLMTokenUsage`.
+@derive(Copy, Eq, Show, std.Json) pub struct LLMTokenUsage {
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub cache_read_input_tokens: Option<u64> = .None,
+    pub cache_creation_input_tokens: Option<u64> = .None,
+    pub reasoning_tokens: Option<u64> = .None,
+    pub input_audio_tokens: Option<u64> = .None,
+    pub output_audio_tokens: Option<u64> = .None,
+    pub cache_read_input_audio_tokens: Option<u64> = .None,
+}
+
+pub fn LLMTokenUsage.from_usage(u: pipecat.TokenUsage) -> LLMTokenUsage {
+    LLMTokenUsage {
+        prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens, total_tokens: u.total_tokens,
+        cache_read_input_tokens: u.cache_read_input_tokens, cache_creation_input_tokens: u.cache_creation_input_tokens,
+        reasoning_tokens: u.reasoning_tokens,
+    }
+}
+
+/// Upstream's `MetricsData` subclasses. The kernel's `MetricsValue` covers only some of them.
+@derive(Copy, Show) pub enum Measured {
+    /// `TTFBMetricsData`: from the request to the service's first output of any kind.
+    Ttfb { secs: f64 },
+    /// `TTFAMetricsData`: `ttfb` plus the silence that leads the audio.
+    Ttfa { ttfa: f64, ttfb: f64, leading_silence: f64 },
+    /// `TTFATMetricsData`: `ttfb` plus what the model streamed before its answer.
+    Ttfat { ttfat: f64, ttfb: f64, thinking_time: f64 },
+    /// `ProcessingMetricsData`.
+    Processing { secs: f64 },
+    /// `LLMUsageMetricsData`.
+    LlmUsage { usage: LLMTokenUsage },
+    /// `STTUsageMetricsData`: audio submitted since the last report.
+    SttUsage { audio_seconds: f64 },
+    /// `TTSUsageMetricsData`.
+    TtsUsage { characters: u64 },
+    /// `TextAggregationMetricsData`: from the first LLM token to the first complete sentence.
+    TextAggregation { secs: f64 },
+    /// `TurnMetricsData`: a turn detector's prediction.
+    Turn { is_complete: bool, probability: f64, e2e_processing_time_ms: f64 },
+}
+
+/// One measurement and who reported it. Ports `MetricsData`.
+@derive(Show) pub struct Measurement { pub processor: str, pub model: Option<str> = .None, pub value: Measured }
+
+pub fn Measurement.from_data(d: pipecat.MetricsData) -> Measurement {
+    let value: Measured = match d.value {
+        .Ttfb(secs) => .Ttfb(secs),
+        .Processing(secs) => .Processing(secs),
+        .LlmUsage(u) => .LlmUsage(LLMTokenUsage.from_usage(u)),
+        .TtsUsage(n) => .TtsUsage(n),
+        .TextAggregation(secs) => .TextAggregation(secs),
+    }
+    Measurement { processor: d.processor.clone(), model: d.model.clone(), value }
+}
+
+/// What a `MetricsFrame` can carry of this measurement. `.None` for kinds `MetricsValue` lacks; audio
+/// token counts are dropped.
+pub fn Measurement.to_data(m: Measurement) -> Option<pipecat.MetricsData> {
+    let value: pipecat.MetricsValue = match m.value {
+        .Ttfb(secs) => .Ttfb(secs),
+        .Processing(secs) => .Processing(secs),
+        .LlmUsage(u) => .LlmUsage(pipecat.TokenUsage {
+            prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens, total_tokens: u.total_tokens,
+            cache_read_input_tokens: u.cache_read_input_tokens, cache_creation_input_tokens: u.cache_creation_input_tokens,
+            reasoning_tokens: u.reasoning_tokens,
+        }),
+        .TtsUsage(n) => .TtsUsage(n),
+        .TextAggregation(secs) => .TextAggregation(secs),
+        .Ttfa { .. } | .Ttfat { .. } | .SttUsage(_) | .Turn { .. } => return .None,
+    }
+    .Some(pipecat.MetricsData { processor: m.processor.clone(), model: m.model.clone(), value: move value })
+}
+
+/// Audio buffered while waiting for speech onset, so an all-silent response stays bounded.
+pub const TTFA_MAX_BUFFER_SECONDS: f64 = 3.0
+
+/// Times a processor's work and counts what it consumed. Ports `FrameProcessorMetrics`.
+///
+/// Times are seconds on whichever clock the caller chooses, as long as it is always the same one.
+/// Every `stop_*` returns `.None` when nothing was being measured.
+pub struct FrameProcessorMetrics {
+    pub processor: str,
+    pub model: Option<str> = .None,
+    priv ttfb_start: Option<f64> = .None,
+    priv last_ttfb: f64 = 0.0,
+    priv report_ttfb: bool = true,
+    priv processing_start: Option<f64> = .None,
+    priv aggregation_start: Option<f64> = .None,
+    /// Both extend TTFB, so `stop_ttfb` arms them.
+    priv ttfa_audio: Option<Vec<u8>> = .None,
+    priv ttfat_start: Option<f64> = .None,
+}
+
+pub fn FrameProcessorMetrics.new(processor: str) -> FrameProcessorMetrics { FrameProcessorMetrics { processor: processor.clone() } }
+
+priv fn FrameProcessorMetrics.measurement(m: FrameProcessorMetrics, value: Measured) -> Measurement {
+    Measurement { processor: m.processor.clone(), model: m.model.clone(), value }
+}
+
+/// The last TTFB, or the time so far if one is being measured. Ports the `ttfb` property.
+pub fn FrameProcessorMetrics.ttfb(m: FrameProcessorMetrics, now: f64) -> Option<f64> {
+    if m.last_ttfb > 0.0 { return .Some(m.last_ttfb) }
+    if m.ttfb_start is .Some(at) { .Some(now - at) } else { .None }
+}
+
+/// Start measuring from `at`. After a start with `report_only_initial`, later starts do nothing.
+pub fn FrameProcessorMetrics.start_ttfb(mut m: FrameProcessorMetrics, at: f64, report_only_initial: bool) {
+    // A response interrupted before its first answer token leaves TTFAT armed.
+    m.ttfat_start = .None
+    if m.report_ttfb {
+        m.ttfb_start = .Some(at)
+        m.last_ttfb = 0.0
+        m.report_ttfb = !report_only_initial
+    }
+}
+
+/// Abandon the measurement: no response is coming.
+pub fn FrameProcessorMetrics.cancel_ttfb(mut m: FrameProcessorMetrics) { m.ttfb_start = .None }
+
+/// The service produced its first output of any kind. Output older than the request is no answer
+/// to it: the measurement closes without a report.
+pub fn FrameProcessorMetrics.stop_ttfb(mut m: FrameProcessorMetrics, at: f64) -> Option<Measurement> {
+    let .Some(start) = m.ttfb_start else { return .None }
+    m.ttfb_start = .None
+    if at < start { return .None }
+    m.last_ttfb = at - start
+    m.ttfa_audio = .Some([])
+    m.ttfat_start = .Some(start)
+    .Some(m.measurement(.Ttfb(at - start)))
+}
+
+/// Scan 16-bit PCM for the start of speech, and report TTFB plus the silence before it.
+/// Give the audio of a response in order; it is buffered until an onset is confirmed.
+pub fn FrameProcessorMetrics.process_ttfa(
+    mut m: FrameProcessorMetrics, audio: [u8], sample_rate: u64, num_channels: u64,
+) -> Option<Measurement> {
+    if sample_rate == 0 { return .None }
+    let .Some(buffer) = std.mem.replace(mut m.ttfa_audio, .None) else { return .None }
+    buffer.push_bytes(audio)
+    if detect_speech_onset(buffer, sample_rate, num_channels) is .Some(onset) {
+        let leading_silence = onset.to_f64() / sample_rate.to_f64()
+        return .Some(m.measurement(.Ttfa { ttfa: m.last_ttfb + leading_silence, ttfb: m.last_ttfb, leading_silence }))
+    }
+    let limit = (TTFA_MAX_BUFFER_SECONDS * sample_rate.to_f64() * std.num.max(num_channels, 1).to_f64() * 2.0).to_u64()
+    if buffer.len() < limit { m.ttfa_audio = .Some(move buffer) }
+    .None
+}
+
+/// The service produced the first token of its answer, text or tool call.
+pub fn FrameProcessorMetrics.stop_ttfat(mut m: FrameProcessorMetrics, at: f64) -> Option<Measurement> {
+    let .Some(start) = m.ttfat_start else { return .None }
+    m.ttfat_start = .None
+    let ttfat = at - start
+    .Some(m.measurement(.Ttfat { ttfat, ttfb: m.last_ttfb, thinking_time: ttfat - m.last_ttfb }))
+}
+
+pub fn FrameProcessorMetrics.start_processing(mut m: FrameProcessorMetrics, at: f64) { m.processing_start = .Some(at) }
+
+pub fn FrameProcessorMetrics.stop_processing(mut m: FrameProcessorMetrics, at: f64) -> Option<Measurement> {
+    let .Some(start) = m.processing_start else { return .None }
+    m.processing_start = .None
+    .Some(m.measurement(.Processing(at - start)))
+}
+
+/// The first token to aggregate arrived.
+pub fn FrameProcessorMetrics.start_text_aggregation(mut m: FrameProcessorMetrics, at: f64) { m.aggregation_start = .Some(at) }
+
+/// The first sentence is complete.
+pub fn FrameProcessorMetrics.stop_text_aggregation(mut m: FrameProcessorMetrics, at: f64) -> Option<Measurement> {
+    let .Some(start) = m.aggregation_start else { return .None }
+    m.aggregation_start = .None
+    .Some(m.measurement(.TextAggregation(at - start)))
+}
+
+pub fn FrameProcessorMetrics.llm_usage(m: FrameProcessorMetrics, usage: LLMTokenUsage) -> Measurement {
+    m.measurement(.LlmUsage(usage))
+}
+
+pub fn FrameProcessorMetrics.stt_usage(m: FrameProcessorMetrics, audio_seconds: f64) -> Measurement {
+    m.measurement(.SttUsage(audio_seconds))
+}
+
+/// Counts the characters of text sent for synthesis.
+pub fn FrameProcessorMetrics.tts_usage(m: FrameProcessorMetrics, text: str) -> Measurement {
+    m.measurement(.TtsUsage(text.char_count()))
+}
+
+/// Interleaved 16-bit PCM as mono samples in [-1, 1], averaging channels as upstream's `mix_channels`.
+priv fn mono_samples(pcm: [u8], num_channels: u64) -> Vec<f64> {
+    let channels = std.num.max(num_channels, 1)
+    let frames = pcm.len() / 2 / channels
+    let out: Vec<f64> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let sum: i64 = 0
+        for c in 0..channels {
+            let at = 2 * (i * channels + c)
+            let raw = pcm[at].to_i64() + pcm[at + 1].to_i64() * 256
+            sum += if raw >= 32768 { raw - 65536 } else { raw }
+        }
+        out.push((sum / channels.to_i64()).to_f64() / 32768.0)
+    }
+    out
+}
+
+/// The per-channel sample at which sustained speech begins in 16-bit PCM, if it has.
+/// Ports `audio.utils.detect_speech_onset` with its defaults: windows of 10 ms every 1 ms whose RMS,
+/// mean removed, stays above -40 dBFS for 50 ms.
+pub fn detect_speech_onset(pcm: [u8], sample_rate: u64, num_channels: u64) -> Option<u64> {
+    if sample_rate == 0 { return .None }
+    let mono = mono_samples(pcm, num_channels)
+    let window = std.num.max(std.f64.round_ties_even(sample_rate.to_f64() * 10.0 / 1000.0).to_u64(), 1)
+    let hop = std.num.max(std.f64.round_ties_even(sample_rate.to_f64() / 1000.0).to_u64(), 1)
+    if mono.len() < window { return .None }
+    let gate = 0.01
+    let min_windows: u64 = 50
+    // The signal is edge-padded by half a window so that each window is centred on its hop.
+    let pad = window / 2
+    let last = mono.len() - 1
+    let run: u64 = 0
+    for i in 0..=((mono.len() + 2 * pad - window) / hop) {
+        let sum: f64 = 0.0
+        let squares: f64 = 0.0
+        for k in (i * hop)..(i * hop + window) {
+            let x = mono[std.num.min(if k < pad { 0 } else { k - pad }, last)]
+            sum += x
+            squares += x * x
+        }
+        let mean = sum / window.to_f64()
+        let variance = squares / window.to_f64() - mean * mean
+        if variance > gate * gate {
+            run += 1
+            if run >= min_windows { return .Some((i + 1 - min_windows) * hop) }
+        } else {
+            run = 0
+        }
+    }
+    .None
+}
