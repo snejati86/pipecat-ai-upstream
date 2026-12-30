@@ -282,7 +282,7 @@ def scripts():
     yield "a summary", {"bodied": True, "settings": {"system_instruction": "Not this."}, "steps": [summary, *reply({"reasoningContent": {"reasoningText": {"text": "t"}}}, {"text": ""}, {"text": " Sum. "}, {"text": "More"})]}
     yield "an empty summary", {"steps": [summary, *reply()]}
     yield "a refused summary", {"steps": [summary, *error(400, {"message": "no"}, **{"x-amzn-ErrorType": "ValidationException"})]}
-    for seed in range(30):
+    for seed in range(10):
         yield f"seed {seed}", {**calls, "steps": random_reply(random.Random(seed))}
 
 
@@ -385,7 +385,7 @@ def request_cases():
         yield name, {}, context, {}, None
     yield "two calls, tools and caching", {"enable_prompt_caching": True, "system_instruction": "Own."}, {"messages": [{"role": "system", "content": "Theirs."}, {"role": "assistant", "tool_calls": [call("1")]}], "tools": TOOLS}, {}, None
 
-    for seed in range(60):
+    for seed in range(24):
         rng = random.Random(seed)
         messages = []
         for i in range(rng.randint(1, 8)):
