@@ -1,0 +1,514 @@
+/// OpenAI's Responses API over one WebSocket for the whole session.
+/// Ports `OpenAIResponsesLLMService` of `services/openai/responses/llm.py`, and `WebsocketLLMService`.
+namespace pipecat.llm_providers
+
+/// How many responses a connection runs at once, abandoned ones included.
+const LANE_COUNT: u64 = 16
+
+/// The event that stands for a response this side gave up on. A server's event of this type is ignored.
+const SOCKET_FAILED: str = "pipecat.failed"
+
+/// Above every id that a `Ctx` gives out, so that the connection and an HTTP request never share one.
+const SOCKET_OPS: u64 = 1 << 48
+
+/// Something the socket has for the service, in the order it happened.
+priv enum SocketNews {
+    /// An event of the response, as JSON.
+    Event { op: u64, json: str },
+    /// The request went out.
+    Sent,
+    /// The attempt is over, whatever it brought is void, and another follows or an error does.
+    Reset,
+    /// The connection is about to be replaced or closed.
+    StopMetrics,
+    Problem { message: str, category: pipecat.ErrorCategory, permanent: bool },
+}
+
+/// The latest response, which the next request can continue from.
+priv struct Previous { id: str, input: Vec<std.json.Value>, output: Vec<std.json.Value>, lane: u64 }
+
+@derive(Eq) priv enum FlightStage {
+    /// The request goes out once the connection is open.
+    Connecting,
+    /// The connection ended for `cause` before the response did.
+    Recovering { cause: str },
+    Receiving,
+}
+
+/// A request and its response.
+priv struct Flight {
+    op: u64,
+    lane: u64,
+    stage: FlightStage,
+    /// The request's fields, with the whole input.
+    params: std.OrderedMap<str, std.json.Value>,
+    input: Vec<std.json.Value>,
+    /// The message to send, which may continue from the previous response.
+    message: str,
+    is_retry: bool = false,
+    /// When to give up on a response that brings nothing.
+    give_up_at: Option<u64> = .None,
+}
+
+/// A session's connection, the response on it, and those abandoned.
+pub struct ResponsesSocket {
+    priv link: pipecat.stt.WsLink,
+    priv url: str,
+    priv api_key: str,
+    priv retry_after: Option<f64>,
+    /// Whether the service can still work, as it last said.
+    priv is_usable: bool,
+    priv flight: Option<Flight>,
+    priv previous: Option<Previous>,
+    /// The lanes still bringing a response that nobody waits for.
+    priv draining: std.Set<u64>,
+    /// Messages that came while no response was awaited. The next one reads them first.
+    priv backlog: Vec<str>,
+    priv news: Vec<SocketNews>,
+    /// Whether the connection ended while no response was awaited, which goes unreported.
+    priv is_quiet: bool,
+}
+
+priv fn ResponsesSocket.new(move name: str, move url: str, move api_key: str, retry_after: Option<f64>, move options: pipecat.stt.WsLinkOptions) -> ResponsesSocket {
+    // Upstream makes no first attempts here beyond the one at setup, and watches for no quick failures.
+    options.retry_first = false
+    options.max_quick_failures = 1 << 48
+    options.ops_after = SOCKET_OPS
+    ResponsesSocket {
+        link: pipecat.stt.WsLink.new(move name, move options), url: move url, api_key: move api_key, retry_after, is_usable: true, flight: .None,
+        previous: .None, draining: std.Set.new<u64>(), backlog: [], news: [], is_quiet: false,
+    }
+}
+
+/// Forget what belongs to a connection. Ports the end of `_disconnect_websocket`.
+priv fn ResponsesSocket.forget(mut s: ResponsesSocket) {
+    s.news.push(.StopMetrics)
+    s.previous = .None
+    s.draining.clear()
+    s.backlog = []
+}
+
+priv fn ResponsesSocket.disconnect(mut s: ResponsesSocket, mut ctx: pipecat.Ctx) {
+    s.link.disconnect(mut ctx)
+    s.forget()
+}
+
+/// The lane for the next response: one that is not busy with an abandoned response, nor holds the previous one, which
+/// an abandoned response would push out. Ports `_choose_next_response_lane`.
+priv fn ResponsesSocket.choose_lane(mut s: ResponsesSocket, mut ctx: pipecat.Ctx) -> u64 {
+    for lane in 0..LANE_COUNT {
+        let is_previous = s.previous is .Some(p) && p.lane == lane
+        if !is_previous && !s.draining.contains(lane) { return lane }
+    }
+    // Closing the connection ends the abandoned responses.
+    s.disconnect(mut ctx)
+    0
+}
+
+/// Send a request, and expect its response as events of `op`. `body` is the request's fields as JSON.
+priv fn ResponsesSocket.request(mut s: ResponsesSocket, op: u64, body: str, mut ctx: pipecat.Ctx) {
+    let lane = s.choose_lane(mut ctx)
+    let fields = std.json.Value.parse(body) catch { std.json.Bad {..} => .Null }
+    let params = std.OrderedMap.new<str, std.json.Value>()
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() { params.insert(keys[i].clone(), values[i].clone()) }
+    }
+    let input = items_of(fields, "input")
+    let flight = Flight { op, lane, stage: .Connecting, params: move params, input: move input, message: "" }
+    flight.message = s.short_message(flight)
+    s.flight = .Some(move flight)
+    s.connect_and_send(mut ctx)
+}
+
+/// A request's message. Ports the `response.create` of `send_and_receive`.
+priv fn Flight.write(f: Flight, input: Option<(str, Vec<std.json.Value>)>) -> str {
+    let out = std.OrderedMap.new<str, std.json.Value>()
+    out.insert("type", str_at("response.create"))
+    out.insert("stream_id", str_at("lane-${f.lane}"))
+    for e in f.params.entries() { out.insert(e.0.clone(), e.1.clone()) }
+    if input is .Some((previous, items)) {
+        out.insert("input", pipecat.context.list_value(items))
+        out.insert("previous_response_id", str_at(previous))
+    }
+    pipecat.context.object_value(out.entries()).encode()
+}
+
+/// The message, with only the new input when the rest is what the previous response knows.
+/// Ports `_apply_previous_response_optimization`.
+priv fn ResponsesSocket.short_message(s: ResponsesSocket, f: Flight) -> str {
+    let .Some(p) = s.previous else { return f.write(.None) }
+    let known = p.input.len()
+    if f.input.len() <= known || f.input.len() < known + p.output.len() { return f.write(.None) }
+    for i in 0..known {
+        if !pipecat.context.values_equal(f.input[i], p.input[i]) { return f.write(.None) }
+    }
+    for i in 0..p.output.len() {
+        if !is_same_item(p.output[i], f.input[known + i]) { return f.write(.None) }
+    }
+    let rest = [f.input[i].clone() for i in known + p.output.len()..f.input.len()]
+    f.write(.Some((p.id.clone(), move rest)))
+}
+
+/// Whether an input item is an item of a response's output, come back from the context.
+/// Ports a step of `_starts_with_response_output`.
+priv fn is_same_item(output: std.json.Value, input: std.json.Value) -> bool {
+    match text_of(output, "type") {
+        "message" => {
+            let role = if output.get_view("role").is_some() { text_of(output, "role") } else { "assistant" }
+            pipecat.context.field_is(input, "role", role) && joined_text(output, "output_text") == joined_text(input, "input_text")
+        },
+        "function_call" => pipecat.context.field_is(input, "type", "function_call") && is_same_field(output, input, "call_id"),
+        "reasoning" => pipecat.context.field_is(input, "type", "reasoning") && is_same_field(output, input, "id"),
+        _ => false,
+    }
+}
+
+priv fn is_same_field(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    pipecat.context.values_equal(a.get(key) ?? .Null, b.get(key) ?? .Null)
+}
+
+/// The text of an item, whose parts have type `kind`.
+priv fn joined_text(item: std.json.Value, kind: str) -> str {
+    let .Some(content) = item.get_view("content") else { return "" }
+    if !content.is_array() { return pipecat.context.python_str(content) }
+    let out = ""
+    for part in items_of(item, "content") {
+        if pipecat.context.field_is(part, "type", kind) { out.push(text_of(part, "text")) }
+    }
+    out
+}
+
+/// Send the message, connecting first if there is no connection. Ports `_ensure_connected` and `_ws_send`.
+priv fn ResponsesSocket.connect_and_send(mut s: ResponsesSocket, mut ctx: pipecat.Ctx) {
+    if s.link.is_open() { return s.transmit(mut ctx) }
+    let events = s.link.reconnect(s.is_usable, mut ctx)
+    s.handle(move events, mut ctx)
+}
+
+/// Ports the start of `_receive_response_events` too.
+priv fn ResponsesSocket.transmit(mut s: ResponsesSocket, mut ctx: pipecat.Ctx) {
+    let .Some(f) = s.flight.take() else { return }
+    f.stage = .Receiving
+    if !f.is_retry && s.retry_after is .Some(limit) && limit > 0.0 { f.give_up_at = .Some(ctx.now() + pipecat.stt.nanos(limit)) }
+    s.news.push(.Sent)
+    let _ = s.link.send_text(f.message.clone(), mut ctx)
+    s.flight = .Some(move f)
+    for text in move std.mem.take(mut s.backlog) { s.receive(move text, mut ctx) }
+}
+
+/// Send the whole context, once more. Ports the second attempt of `_process_context`.
+priv fn ResponsesSocket.retry(mut s: ResponsesSocket, reconnect: bool, mut ctx: pipecat.Ctx) {
+    let .Some(f) = s.flight.take() else { return }
+    s.previous = .None
+    s.news.push(.Reset)
+    f.is_retry = true
+    f.give_up_at = .None
+    f.stage = .Connecting
+    f.message = f.write(.None)
+    s.flight = .Some(move f)
+    if !reconnect { return s.connect_and_send(mut ctx) }
+    let events = s.link.reconnect(s.is_usable, mut ctx)
+    s.handle(move events, mut ctx)
+}
+
+/// Give up on the response.
+priv fn ResponsesSocket.fail_response(mut s: ResponsesSocket, message: str, is_connectivity: bool) {
+    let .Some(f) = s.flight.take() else { return }
+    s.previous = .None
+    s.news.push(.Reset)
+    let event: Vec<(str, std.json.Value)> = [("type", str_at(SOCKET_FAILED)), ("message", str_at(message))]
+    if is_connectivity { event.push(("connectivity", .Bool(true))) }
+    s.news.push(.Event { op: f.op, json: pipecat.context.object_value(move event).encode() })
+}
+
+/// Nobody waits for the response any more. The API cannot stop one, so it runs dry on its lane.
+priv fn ResponsesSocket.abandon(mut s: ResponsesSocket, op: u64, mut ctx: pipecat.Ctx) {
+    if !(s.flight is .Some(f) && f.op == op) { return }
+    let .Some(f) = s.flight.take() else { return }
+    if f.stage == .Receiving { let _ = s.draining.insert(f.lane) } else { s.link.disconnect(mut ctx) }
+}
+
+/// Take a message of the server's.
+priv fn ResponsesSocket.receive(mut s: ResponsesSocket, move text: str, mut ctx: pipecat.Ctx) {
+    if !(s.flight is .Some(f) && f.stage == .Receiving) { return s.backlog.push(move text) }
+    let .Some(f) = s.flight.take() else { return }
+    let event = std.json.Value.parse(text) catch { std.json.Bad {..} => .Null }
+    if !event.is_object() {
+        // What else the lane brings has lost its place.
+        s.draining.insert(f.lane)
+        s.flight = .Some(move f)
+        return s.fail_response("The server sent a message that is not a JSON object", false)
+    }
+    let kind = text_of(event, "type")
+    let ends = match kind { "response.completed" | "response.failed" | "response.incomplete" | "error" => true, _ => false }
+    // An event without a lane concerns the connection, and so the response in flight.
+    if present(event, "stream_id") is .Some(id) && id.as_str() != .Some("lane-${f.lane}") {
+        if ends && lane_number(id.as_str() ?? "") is .Some(lane) { let _ = s.draining.remove(lane) }
+        s.flight = .Some(move f)
+        return
+    }
+    // The model has not produced anything yet at a `created`.
+    if kind != "response.created" { f.give_up_at = .None }
+    if kind == "error" {
+        let cause = event.get("error") ?? .Null
+        let code = text_of(cause, "code")
+        if code == "previous_response_not_found" || code == "websocket_connection_limit_reached" {
+            let is_retry = f.is_retry
+            s.flight = .Some(move f)
+            if is_retry {
+                let message = if cause.get_view("message").is_some() { text_of(cause, "message") } else { "Unknown error" }
+                return s.fail_response(message, false)
+            }
+            return s.retry(code == "websocket_connection_limit_reached", mut ctx)
+        }
+    }
+    if kind != SOCKET_FAILED { s.news.push(.Event { op: f.op, json: event.encode() }) }
+    if !ends {
+        s.flight = .Some(move f)
+        return
+    }
+    if kind != "response.completed" { return }
+    let response = event.get("response") ?? .Null
+    let id = text_of(response, "id")
+    if !id.is_empty() { s.previous = .Some(Previous { id: move id, input: move f.input, output: items_of(response, "output"), lane: f.lane }) }
+}
+
+priv fn lane_number(id: str) -> Option<u64> {
+    if !id.starts_with("lane-") { return .None }
+    let n = std.num.parse_u64(id[5..id.len()]) catch { std.Malformed {..} | std.Overflow {..} => return .None }
+    .Some(n)
+}
+
+/// Act on the connection's events, and on those that follow from them.
+priv fn ResponsesSocket.handle(mut s: ResponsesSocket, move events: Vec<pipecat.stt.LinkEvent>, mut ctx: pipecat.Ctx) {
+    for event in move events {
+        match move event {
+            .Dial => {
+                s.is_quiet = false
+                s.forget()
+                let headers: Vec<pipecat.Header> = [pipecat.Header { name: "Authorization", value: "Bearer ${s.api_key}" }]
+                s.link.dial(pipecat.stt.WsEndpoint { url: s.url.clone(), headers: move headers }, mut ctx)
+            },
+            .Opened { .. } => s.connected(mut ctx),
+            .ConnectFailed { error } => s.news.push(.Problem {
+                message: "Error connecting to WebSocket: ${error.message}", category: error.category, permanent: false,
+            }),
+            .Text { text } => s.receive(move text, mut ctx),
+            .Binary { data } => s.receive(std.text.from_utf8_lossy(data), mut ctx),
+            .Dropped { .. } => { s.is_quiet = s.flight.is_none() },
+            .Error { message, category, permanent } => if !s.is_quiet { s.news.push(.Problem { message: move message, category, permanent }) },
+            .Stopped => {
+                // An unusable service keeps an open connection, and may still send on it.
+                if s.link.is_open() { s.connected(mut ctx) } else { s.stopped() }
+            },
+        }
+    }
+}
+
+priv fn ResponsesSocket.connected(mut s: ResponsesSocket, mut ctx: pipecat.Ctx) {
+    let .Some(f) = s.flight else { return }
+    if !(f.stage is .Recovering { .. }) { return s.transmit(mut ctx) }
+    // Upstream's exception for a connection lost and recovered has no text.
+    if f.is_retry { s.fail_response("", false) } else { s.retry(false, mut ctx) }
+}
+
+/// There is no connection, and no attempt at one.
+priv fn ResponsesSocket.stopped(mut s: ResponsesSocket) {
+    let .Some(f) = s.flight else { return }
+    if f.stage is .Recovering { cause } {
+        let own = cause.clone()
+        return s.fail_response(own, false)
+    }
+    s.fail_response("${s.link.name} failed to establish WebSocket connection", true)
+}
+
+priv fn ResponsesSocket.on_io(mut s: ResponsesSocket, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    // Only a response that waits is worth a new connection. The next request opens one otherwise.
+    s.link.options.reconnect_on_error = s.flight.is_some()
+    if s.link.is_open() {
+        let cause: Option<str> = match event {
+            .WsClosed { code, reason, .. } => .Some(close_reason(code, reason)),
+            .Failed { message, .. } => .Some(message.clone()),
+            _ => .None,
+        }
+        if cause is .Some(c) && s.flight.take() is .Some(f) {
+            f.stage = .Recovering(c.clone())
+            s.flight = .Some(move f)
+        }
+    }
+    let events = s.link.on_io(move event, s.is_usable, mut ctx)
+    s.handle(move events, mut ctx)
+}
+
+/// What the `websockets` library says of a connection that ended.
+priv fn close_reason(code: u64, reason: str) -> str {
+    if code == 0 || code == 1006 { return "no close frame received or sent" }
+    let text = pipecat.stt.close_text(code, reason)
+    "received $text; then sent $text"
+}
+
+priv fn ResponsesSocket.deadline(s: ResponsesSocket) -> Option<u64> {
+    let own: Option<u64> = if s.flight is .Some(f) { f.give_up_at } else { .None }
+    let .Some(at) = s.link.deadline() else { return own }
+    .Some(if own is .Some(o) && o < at { o } else { at })
+}
+
+priv fn ResponsesSocket.on_timer(mut s: ResponsesSocket, mut ctx: pipecat.Ctx) {
+    if s.flight is .Some(f) && f.give_up_at is .Some(at) && at <= ctx.now() { s.retry(true, mut ctx) }
+    let events = s.link.on_timer(s.is_usable, mut ctx)
+    s.handle(move events, mut ctx)
+}
+
+/// The Responses API as a dialect that sends its streaming requests over a `ResponsesSocket`. One-shot inferences go
+/// over HTTP. It works only inside a `ResponsesService`.
+pub struct ResponsesSocketDialect {
+    pub responses: ResponsesDialect,
+    priv socket: ResponsesSocket,
+}
+
+impl pipecat.llm.Dialect for ResponsesSocketDialect {
+    /// The body holds the fields of a message rather than of an HTTP request.
+    fn stream_request(d: ResponsesSocketDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let params = d.responses.params(context, tools, settings)?
+        let _ = params.remove("stream")
+        pipecat.HttpRequest { body: std.bytes.of_str(pipecat.context.object_value(params.entries()).encode()) }
+    }
+    fn begin_response(mut d: ResponsesSocketDialect) { d.responses.begin_response() }
+    fn map_event(mut d: ResponsesSocketDialect, event: pipecat.llm.SseEvent) -> Vec<pipecat.llm.LlmDelta> { d.responses.map_event(event) }
+    fn inference_request(d: ResponsesSocketDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, options: pipecat.llm.InferenceOptions) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        d.responses.inference_request(context, settings, options)?
+    }
+    fn inference_text(d: ResponsesSocketDialect, body: std.json.Value) -> Option<str> { d.responses.inference_text(body) }
+    fn classify(d: ResponsesSocketDialect, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> { d.responses.classify(status, body) }
+    fn end_response(mut d: ResponsesSocketDialect, completed: bool) -> Vec<pipecat.llm.LlmDelta> { d.responses.end_response(completed) }
+    fn error_prefix(d: ResponsesSocketDialect) -> str { d.responses.error_prefix() }
+    fn conversion_message(d: ResponsesSocketDialect, e: pipecat.llm.ConversionError) -> str { d.responses.conversion_message(e) }
+    fn policy(d: ResponsesSocketDialect) -> pipecat.llm.ClientPolicy { d.responses.policy() }
+    fn send(mut d: ResponsesSocketDialect, op: u64, move request: pipecat.HttpRequest, mut ctx: pipecat.Ctx) -> Option<pipecat.HttpRequest> {
+        d.socket.request(op, std.text.from_utf8_lossy(request.body), mut ctx)
+        .None
+    }
+    fn abandon(mut d: ResponsesSocketDialect, op: u64, mut ctx: pipecat.Ctx) { d.socket.abandon(op, mut ctx) }
+}
+
+/// What a `ResponsesService` needs beside the options of its API.
+pub struct SocketOptions {
+    pub url: str = "wss://api.openai.com/v1/responses",
+    pub link: pipecat.stt.WsLinkOptions = pipecat.stt.WsLinkOptions {},
+}
+
+/// A service for OpenAI's Responses API over a WebSocket, upstream's recommended one: the connection stays open, and a
+/// request sends only what the last response does not know. Ports `OpenAIResponsesLLMService`.
+pub struct ResponsesService<H> {
+    /// The service proper. Register functions with it, and take one-shot inferences from it.
+    pub inner: pipecat.llm.LLMService<ResponsesSocketDialect, H>,
+    /// Connecting began in `setup`, ahead of `StartFrame`.
+    priv early: bool,
+    /// `StartFrame` waits for the first connect.
+    priv starting: bool,
+}
+
+/// Ports constructing `OpenAIResponsesLLMService`. `options.base_url` is for one-shot inferences only.
+pub fn responses_service<H: pipecat.llm.ToolHandler>(
+    options: ProviderOptions, settings: pipecat.llm.LLMSettings, move socket: SocketOptions, move handler: H, move service: pipecat.llm.ServiceOptions,
+) -> ResponsesService<H> {
+    let SocketOptions { url, link } = move socket
+    let retry_after: Option<f64> = if service.retry_on_timeout { .Some(service.retry_timeout_secs) } else { .None }
+    let dialect = ResponsesSocketDialect {
+        responses: responses_dialect(options, "https://api.openai.com/v1", false, true),
+        socket: ResponsesSocket.new(service.name.clone(), move url, options.api_key.clone(), retry_after, move link),
+    }
+    let inner = pipecat.llm.LLMService.new(move dialect, move handler, starting_settings(RESPONSES_DEFAULT_MODEL, settings), move service)
+    ResponsesService<H> { inner: move inner, early: false, starting: false }
+}
+
+/// Whether the connection is open.
+pub fn ResponsesService.is_connected<H: pipecat.llm.ToolHandler>(p: ResponsesService<H>) -> bool { p.inner.dialect.socket.link.is_open() }
+
+/// Hand the service what the socket has for it.
+priv fn ResponsesService.pump<H: pipecat.llm.ToolHandler>(mut p: ResponsesService<H>, mut ctx: pipecat.Ctx) {
+    while !p.inner.dialect.socket.news.is_empty() {
+        for n in move std.mem.take(mut p.inner.dialect.socket.news) {
+            match move n {
+                .Event { op, json } => p.inner.on_io(.HttpChunk { op, data: std.bytes.of_str("data: $json\n\n") }, mut ctx),
+                .Sent => p.inner.start_ttfb(ctx),
+                .Reset => {
+                    p.inner.dialect.responses.begin_response()
+                    p.inner.stop_ttfb(mut ctx)
+                },
+                .StopMetrics => p.inner.stop_metrics(mut ctx),
+                .Problem { message, category, permanent } => p.inner.report_error(message, category, permanent, mut ctx),
+            }
+        }
+    }
+    p.inner.dialect.socket.is_usable = p.inner.is_usable()
+    if p.starting && (p.inner.dialect.socket.link.is_down() || p.is_connected()) {
+        p.starting = false
+        ctx.release_frames()
+    }
+}
+
+/// Ports `_connect`.
+priv fn ResponsesService.connect<H: pipecat.llm.ToolHandler>(mut p: ResponsesService<H>, mut ctx: pipecat.Ctx) {
+    let events = p.inner.dialect.socket.link.connect(p.inner.is_usable(), mut ctx)
+    p.inner.dialect.socket.handle(move events, mut ctx)
+    p.pump(mut ctx)
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for ResponsesService<H> {
+    fn name(p: ResponsesService<H>) -> str { p.inner.name() }
+
+    /// Connect before the pipeline starts, and let `StartFrame` wait until that has worked or failed.
+    fn setup(mut p: ResponsesService<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        p.early = true
+        p.starting = true
+        ctx.hold_frames()
+        p.connect(mut ctx)
+    }
+
+    fn process(mut p: ResponsesService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let is_start = frame.kind is .Start(_)
+        let is_cancel = frame.kind is .Cancel(_)
+        if frame.kind is .End(_) {
+            p.starting = false
+            p.inner.dialect.socket.disconnect(mut ctx)
+            p.pump(mut ctx)
+        }
+        p.inner.process(move frame, dir, mut ctx)
+        p.pump(mut ctx)
+        if is_start && !p.early { p.connect(mut ctx) }
+        if is_cancel {
+            p.starting = false
+            p.inner.dialect.socket.disconnect(mut ctx)
+            p.pump(mut ctx)
+        }
+    }
+
+    fn on_io(mut p: ResponsesService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let op: u64 = match event {
+            .HttpHead { op, .. } => op,
+            .HttpChunk { op, .. } => op,
+            .HttpDone { op } => op,
+            .Failed { op, .. } => op,
+            .WsOpen { op, .. } => op,
+            .WsRefused { op, .. } => op,
+            .WsText { op, .. } => op,
+            .WsBinary { op, .. } => op,
+            .WsClosed { op, .. } => op,
+        }
+        if op > SOCKET_OPS { p.inner.dialect.socket.on_io(move event, mut ctx) } else { p.inner.on_io(move event, mut ctx) }
+        p.pump(mut ctx)
+    }
+
+    fn on_timer(mut p: ResponsesService<H>, mut ctx: pipecat.Ctx) {
+        p.inner.dialect.socket.on_timer(mut ctx)
+        p.pump(mut ctx)
+        p.inner.on_timer(mut ctx)
+        p.pump(mut ctx)
+    }
+
+    fn deadline(p: ResponsesService<H>) -> Option<u64> {
+        let .Some(own) = p.inner.dialect.socket.deadline() else { return p.inner.deadline() }
+        .Some(if p.inner.deadline() is .Some(other) && other < own { other } else { own })
+    }
+}

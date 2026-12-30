@@ -423,3 +423,117 @@ test "query parameters are written as the SDKs write them" {
     std.test.assert_eq_str("all kinds", query_string(parse_json(source)?), "?t=true&x=100000.0&l%5B%5D=1&l%5B%5D%5B%5D=b+c&o%5Bk%5D%5Bz%5D=~%2A&e=")
     for empty in ["{}", "{\"n\":null,\"l\":[]}", "null"] { std.test.assert_eq_str(empty, query_string(parse_json(empty)?), "") }
 }
+
+/// A wire format that uses everything a `Dialect` may override. Its requests leave by a channel of the owner's.
+priv struct Odd { base: OpenAIDialect = OpenAIDialect {}, sent: Vec<u64> = [], abandoned: Vec<u64> = [], ends: Vec<bool> = [] }
+
+impl Dialect for Odd {
+    fn stream_request(d: Odd, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: LLMSettings) -> pipecat.HttpRequest fails { ConversionError } {
+        if settings.model() == "refused" { fail ConversionError { cause: "It would say no", refused: true } }
+        d.base.stream_request(context, tools, settings)?
+    }
+    fn begin_response(mut d: Odd) {}
+    fn map_event(mut d: Odd, event: SseEvent) -> Vec<LlmDelta> {
+        match event.data {
+            "billed" => [.Billed { usage: pipecat.TokenUsage { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } }],
+            "calls" => [
+                .Answer, .Call { call: pipecat.FunctionCall { function_name: "sum", tool_call_id: "a", arguments: json_object([]) } },
+                .Call { call: pipecat.FunctionCall { function_name: "hidden", tool_call_id: "b", arguments: json_object([]) } },
+            ],
+            "trouble" => [.Error { message: "Trouble", category: .Unknown }],
+            _ => [.Text { text: event.data.clone() }],
+        }
+    }
+    fn inference_request(d: Odd, context: pipecat.LLMContext, settings: LLMSettings, options: InferenceOptions) -> pipecat.HttpRequest fails { ConversionError } {
+        d.base.inference_request(context, settings, options)?
+    }
+    fn inference_text(d: Odd, body: std.json.Value) -> Option<str> { d.base.inference_text(body) }
+    fn classify(d: Odd, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> { .None }
+    fn end_response(mut d: Odd, completed: bool) -> Vec<LlmDelta> {
+        d.ends.push(completed)
+        [.Text { text: "tail" }]
+    }
+    fn keeps_call(d: Odd, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> bool { call.function_name != "hidden" }
+    fn check_settings(d: Odd, settings: LLMSettings) -> Option<str> { if settings.model().is_empty() { .Some("No model") } else { .None } }
+    fn error_prefix(d: Odd) -> str { "Odd: " }
+    fn send(mut d: Odd, op: u64, move request: pipecat.HttpRequest, mut ctx: pipecat.Ctx) -> Option<pipecat.HttpRequest> {
+        d.sent.push(op)
+        .None
+    }
+    fn abandon(mut d: Odd, op: u64, mut ctx: pipecat.Ctx) { d.abandoned.push(op) }
+}
+
+priv fn odd() -> pipecat.Pipeline<pipecat.Node<LLMService<Odd, Immediate>>> {
+    let service = LLMService.new(Odd {}, Immediate {}, openai_settings("m"), ServiceOptions {})
+    service.register_function("sum", FunctionOptions {}) catch { RegisterError {..} => assert false }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    let _ = p.take_down()
+    let _ = p.take_up()
+    p
+}
+
+/// Text, usage and errors among `frames`.
+priv fn heard(frames: Vec<pipecat.Frame>) -> str {
+    let out: Vec<str> = []
+    for f in frames {
+        match f.kind {
+            .LLMText(t) => out.push(t.text.clone()),
+            .Error(e) => out.push("error ${e.error}"),
+            .Metrics(m) => for d in m.data { if d.value is .LlmUsage { usage } { out.push("tokens ${usage.total_tokens}") } },
+            _ => {},
+        }
+    }
+    std.text.join(out, " | ")
+}
+
+test "a dialect can send a request itself, and hold things back" {
+    let p = odd()
+    p.send_kind(hello())
+    // No request of the service's own, and no limit on the dialect's.
+    assert p.take_io().is_empty() && p.stage.inner.dialect.sent.len() == 1
+    let op = p.stage.inner.dialect.sent[0]
+    for e in ["a", "billed", "calls", "trouble"] { p.deliver(1, .HttpChunk { op, data: std.bytes.of_str("data: $e\n\n") }) }
+    // The usage did not wait for the end.
+    let first = p.take_down()
+    std.test.assert_eq_str("before the end", heard(first), "a | tokens 3")
+    std.test.assert_eq_str("error", heard(p.take_up()), "error Trouble")
+    p.deliver(1, .HttpDone { op })
+    let rest = p.take_down()
+    std.test.assert_eq_str("after the end", heard(rest), "tail")
+    // The call that the dialect does not keep never ran.
+    std.test.assert_eq_str("calls", outcomes(rest), "a=3")
+    assert p.stage.inner.dialect.ends == [true] && p.stage.inner.dialect.abandoned.is_empty()
+}
+
+test "a dialect hears that a response it sent for is not wanted" {
+    let p = odd()
+    p.send_kind(hello())
+    p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    let d = p.stage.inner.dialect
+    assert d.sent.len() == 1 && d.abandoned == d.sent && d.ends == [false]
+    assert p.take_io().is_empty()
+}
+
+test "a dialect words its failures and refusals, and checks settings" {
+    let p = odd()
+    p.send_kind(hello())
+    p.deliver(1, .Failed { op: p.stage.inner.dialect.sent[0], message: "gone" })
+    assert heard(p.take_up()).starts_with("error Odd: ")
+    for (model, want) in [("refused", ""), ("", "error No model")] {
+        let delta = json_object([("model", json_str(model))])
+        p.send_kind(frame_of(json_object([("frame", json_str("settings")), ("delta", move delta)])))
+        assert heard(p.take_up()).ends_with(want)
+        if model == "refused" {
+            p.send_kind(hello())
+            std.test.assert_eq_str("refusal", heard(p.take_up()), "error It would say no")
+        }
+    }
+}
+
+test "a setting can be forgotten" {
+    let s = openai_settings("m").with_i64("seed", 5)
+    s.unset("seed")
+    s.unset("never there")
+    assert s.get("seed").is_none() && s.model() == "m"
+}

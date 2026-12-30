@@ -1,0 +1,146 @@
+/// Compares the Chat Completions providers with upstream's, as recorded by `tools/oracle/llm_providers.py`.
+namespace pipecat.llm_providers
+
+priv fn load(file: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = std.json.Value.parse(std.sys.Fs.read_text("testdata/llm_providers/$file.json")?)?
+    // What the recorder wrote once, for the places that refer to it.
+    let shared: Vec<std.json.Value> = []
+    for v in items_of(all, "shared") {
+        let whole = expand(v, shared)
+        shared.push(move whole)
+    }
+    expand(at(all, "value"), shared)
+}
+
+/// Put the shared values back where a `{"$": n}` stands for one.
+priv fn expand(v: std.json.Value, shared: Vec<std.json.Value>) -> std.json.Value {
+    match v {
+        .List { items } => pipecat.context.list_value([expand(x, shared) for x in items.view_of()]),
+        .Object { keys, values } => {
+            if keys.len() == 1 && keys[0] == "$" { return shared[values[0].as_u64() ?? 0].clone() }
+            let o = std.json.object()
+            for i in 0..keys.len() { o.push(keys[i], expand(values[i], shared)) }
+            o.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+priv fn provider_named(name: str) -> ChatProvider {
+    for p in CHAT_PROVIDERS {
+        if "$p" == name || "$p".ends_with(".$name") { return p }
+    }
+    .Azure
+}
+
+/// The id upstream's `uuid4` was made to return.
+const RECORDED_SESSION: str = "11111111-2222-4333-8444-555555555555"
+
+priv fn options_of(c: std.json.Value) -> ProviderOptions {
+    let v = at(c, "options")
+    let o = ProviderOptions { api_key: "sk-test", session_id: .Some(RECORDED_SESSION.clone()) }
+    // Only Ollama has a key of its own, so the recorder leaves it to that.
+    if text_of(c, "provider") == "Ollama" { o.api_key = "" }
+    if v.get_view("api_key").is_some() { o.api_key = text_of(v, "api_key") }
+    if v.get_view("base_url").is_some() { o.base_url = .Some(text_of(v, "base_url")) }
+    if v.get_view("organization").is_some() { o.organization = .Some(text_of(v, "organization")) }
+    if v.get_view("project").is_some() { o.project = .Some(text_of(v, "project")) }
+    if v.get_view("service_tier").is_some() { o.service_tier = .Some(text_of(v, "service_tier")) }
+    if v.get_view("api_version").is_some() { o.api_version = text_of(v, "api_version") }
+    if v.get_view("entra_token").is_some() {
+        o.entra_token = .Some(text_of(v, "entra_token"))
+        o.api_key = ""
+    }
+    o.endpoint = text_of(v, "endpoint")
+    o.mip_opt_out = at(v, "mip_opt_out").as_bool()
+    if at(v, "default_headers") is .Object { keys, values } {
+        for i in 0..keys.len() { o.default_headers.push(pipecat.Header { name: keys[i].clone(), value: values[i].as_str() ?? "" }) }
+    }
+    o
+}
+
+/// The headers the recorder keeps, when upstream sends them.
+const RECORDED_HEADERS: [str; 10] = [
+    "authorization", "api-key", "api-subscription-key", "x-session-affinity", "modal-routing-affinity-key", "x-source", "openai-organization",
+    "openai-project", "x-own", "x-extra",
+]
+
+/// Every difference between a request and the recorded one.
+priv fn differences(label: str, got: pipecat.HttpRequest, want: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if got.url != text_of(want, "url") { out.push("$label: url ${got.url}, want ${text_of(want, "url")}") }
+    if at(want, "headers") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let sent = pipecat.stt.header_value(got.headers, keys[i]) ?? "<none>"
+            if sent != (values[i].as_str() ?? "") { out.push("$label: ${keys[i]} is $sent, want ${values[i].encode()}") }
+        }
+    }
+    for name in RECORDED_HEADERS {
+        if at(want, "headers").get_view(name).is_none() && pipecat.stt.header_value(got.headers, name).is_some() { out.push("$label: unexpected $name") }
+    }
+    let body = std.json.Value.parse(std.text.from_utf8_lossy(got.body)) catch { std.json.Bad {..} => .Null }
+    if !pipecat.context.values_equal(body, at(want, "body")) { out.push("$label:\n got  ${body.encode()}\n want ${at(want, "body").encode()}") }
+    out
+}
+
+priv fn request_for(
+    service: pipecat.llm.LLMService<ChatDialect, pipecat.llm.NoTools>, context: pipecat.LLMContext, inference: std.json.Value,
+) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+    if inference.is_null() { return service.dialect.stream_request(context, context.tools, service.settings())? }
+    service.inference_request(context, pipecat.llm.InferenceOptions {
+        max_tokens: at(inference, "max_tokens").as_u64(), system_instruction: at(inference, "system_instruction").as_str(),
+        response_schema: at(inference, "response_schema"),
+    })?
+}
+
+priv fn check_chat_requests(file: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = load(file)?
+    let wrong: Vec<str> = []
+    for c in items_of(all, "cases") {
+        let label = "${text_of(c, "provider")} ${text_of(c, "context")} ${at(c, "settings").encode()} ${at(c, "options").encode()} ${at(c, "inference").encode()}"
+        let service = chat_service(
+            provider_named(text_of(c, "provider")), options_of(c), pipecat.llm.LLMSettings.from_json(at(c, "settings")),
+            pipecat.llm.NoTools {}, pipecat.llm.ServiceOptions {},
+        ) catch { e => {
+            wrong.push("$label: ${e.message}")
+            continue
+        } }
+        let context = pipecat.llm.context_of(at(at(all, "contexts"), text_of(c, "context")))
+        let want = c.get("request") ?? .Null
+        let got = request_for(service, context, at(c, "inference")) catch {
+            e => {
+                if !want.is_null() || e.message() != text_of(c, "error") { wrong.push("$label: ${e.message()}, want ${text_of(c, "error")}") }
+                continue
+            },
+        }
+        wrong.append_move(differences(label, got, want))
+    }
+    std.test.assert_eq_str("differences", std.text.join(wrong, "\n"), "")
+}
+
+test "every provider's requests match upstream's" {
+    provide { std.sys.Host } { check_chat_requests("chat_requests")? }
+}
+
+priv fn check_chat_streams(file: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let wrong: Vec<str> = []
+    let all = load(file)?
+    let .List { items } = all else { return }
+    for c in items.view_of() {
+        let (dialect, settings) = connect(provider_named(text_of(c, "provider")), options_of(c), pipecat.llm.LLMSettings.from_json(at(c, "settings"))) catch {
+            e => {
+                wrong.push(e.message)
+                continue
+            },
+        }
+        let difference = pipecat.llm.replay_with(c, move dialect, move settings)
+        if !difference.is_empty() { wrong.push(move difference) }
+    }
+    std.test.assert_eq_str("differences", std.text.join(wrong, "\n\n"), "")
+}
+
+test "every provider's responses match upstream's step by step" {
+    provide { std.sys.Host } { check_chat_streams("chat_streams")? }
+}
