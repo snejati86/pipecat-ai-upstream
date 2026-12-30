@@ -1,0 +1,171 @@
+/// What a service does at its edges: odd regions and names, tools that are gone, and answers that make no sense.
+/// tools/oracle/aws_edges.py records what upstream does.
+namespace pipecat.aws
+
+/// The address of the first plain request that `service` makes of `kind`.
+priv fn address_of<P: pipecat.Processor>(move service: P, move kind: pipecat.FrameKind) -> str {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.set_time(0, EXAMPLE_TIME)
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    p.send_kind(move kind)
+    for r in p.take_io() { if r.command is .Http { request, .. } { return request.url.clone() } }
+    ""
+}
+
+priv fn a_question() -> pipecat.FrameKind { .LLMContext(pipecat.LLMContextFrame { context: pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Hi")] } }) }
+
+priv fn a_sentence() -> pipecat.FrameKind { .TTSSpeak(pipecat.TTSSpeakFrame { text: "Hi." }) }
+
+/// Each service's address in `region_name`, by botocore's name for the service.
+priv fn addresses(region_name: str) -> Vec<(str, str)> {
+    let credentials = example_credentials(region_name, "")
+    let bedrock = pipecat.llm.LLMService.new(BedrockDialect { credentials: credentials.clone() }, pipecat.llm.NoTools {}, bedrock_settings(), pipecat.llm.ServiceOptions {})
+    let place = SageMakerOptions { endpoint_name: "e", credentials: credentials.clone() }
+    [
+        ("polly", address_of(polly_tts(PollyOptions { credentials: credentials.clone() }), a_sentence())),
+        ("bedrock-runtime", address_of(move bedrock, a_question())),
+        ("bedrock-agentcore", address_of(agent_core(AgentCoreOptions { agent_arn: "arn", credentials: credentials.clone() }), a_question())),
+        ("sagemaker-runtime", address_of(nvidia_sagemaker_http_tts(NvidiaSageMakerTtsOptions { sagemaker: move place }), a_sentence())),
+    ]
+}
+
+test "each region has the address that botocore gives it" {
+    provide { std.sys.Host } {
+        let endpoints = at(recorded("edges")?, "endpoints")
+        for r in pairs_at(endpoints, "polly") {
+            for a in addresses(r.0) { 
+                let want = "${text_at(at(endpoints, a.0), r.0)}/"
+                std.test.assert_eq_str("${a.0} in ${r.0}", a.1[0..std.num.min(want.len(), a.1.len())], want)
+            }
+        }
+    }
+}
+
+test "the name of an endpoint is escaped in its address" {
+    provide { std.sys.Host } {
+        for n in pairs_at(recorded("edges")?, "names") {
+            let place = SageMakerOptions { endpoint_name: n.0.clone(), credentials: example_credentials("us-east-1", "") }
+            std.test.assert_eq_str(n.0, address_of(nvidia_sagemaker_http_tts(NvidiaSageMakerTtsOptions { sagemaker: move place }), a_sentence()), n.1)
+        }
+    }
+}
+
+/// Bedrock gets a placeholder for a tool when the history has calls and nothing is offered any more. Upstream then runs
+/// no call at all, also none of a tool from the history. Otherwise the placeholder's name is one as any other.
+test "calls of tools that are no longer offered are not run" {
+    provide { std.sys.Host } {
+        let cases = list_at(recorded("edges")?, "streams")
+        assert cases.len() == 4
+        let wrong: Vec<str> = []
+        for c in cases {
+            let difference = pipecat.llm.replay_with(c, BedrockDialect { credentials: example_credentials("us-east-1", "") }, bedrock_settings())
+            if !difference.is_empty() { wrong.push(move difference) }
+        }
+        for l in wrong { std.sys.Stdio.eprintln(l) }
+        assert wrong.is_empty()
+    }
+}
+
+test "Nova Sonic is told of a conversation what upstream tells it" {
+    provide { std.sys.Host } {
+        let cases = list_at(recorded("edges")?, "histories")
+        assert cases.len() == 14
+        for c in cases {
+            let a = NovaSonicAdapter {}
+            let own = a.invocation_params(pipecat.llm.context_of(c), at(c, "instruction").as_str(), pipecat.context.ToolsSchema {})
+            let told = list([list([text(m.role), text(m.text)]) for m in own.messages])
+            std.test.assert_eq_str(at(c, "messages").encode(), told.encode(), at(c, "told").encode())
+            assert own.system_instruction == at(c, "system").as_str()
+        }
+    }
+}
+
+test "an error with an odd name is still an error" {
+    let m = EventMessage.new([(":message-type", "exception"), (":exception-type", "\u{e9}rreur")], std.bytes.of_str("{\"message\":\"gone\"}"))
+    assert stream_failure(m, "exception").message == "gone"
+    assert stream_failure(EventMessage.new([(":exception-type", "modelError")], []), "exception").id == "ModelError"
+}
+
+test "counts of tokens beyond all reason do not end the conversation" {
+    let most = std.json.Value.from_u64(std.u64.MAX)
+    let side = object([("speechTokens", most.clone()), ("textTokens", most.clone())])
+    assert token_count(side) == std.u64.MAX
+    let service = NovaSonic.new(pipecat.llm.NoTools {}, pipecat.llm.LLMSettings.from_json(.Null), NovaSonicOptions { credentials: example_credentials("us-east-1", "") })
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    p.setup(pipecat.Setup { enable_metrics: true, enable_usage_metrics: true })
+    p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    p.send_kind(a_question())
+    let op: u64 = 0
+    for r in p.take_io() { if r.command is .WsConnect { op: own, .. } { op = own } }
+    let event = wrapped("usageEvent", wrapped("details", wrapped("delta", object([("input", side.clone()), ("output", move side)]))))
+    p.deliver(1, .WsOpen { op, headers: [] })
+    p.deliver(1, .WsBinary { op, data: nova_event(wrapped("event", event).encode()).encode() })
+    let totals: Vec<u64> = []
+    for f in p.take_down() {
+        let .Metrics(m) = f.kind else { continue }
+        for d in m.data { if d.value is .LlmUsage(u) { totals.push(u.total_tokens) } }
+    }
+    assert totals == [std.u64.MAX]
+}
+
+test "a position beyond all reason does not end Flux's speech" {
+    let e = pipecat.Pipeline.new(pipecat.Node.new(flux_voice_service(FluxSageMakerTtsOptions {}, pipecat.tts.TtsOptions {}, pipecat.tts.tts_link_options())))
+    e.send_kind(.Start(pipecat.StartFrame {}))
+    let op: u64 = 0
+    for r in e.take_io() { if r.command is .WsConnect { op: own, .. } { op = own } }
+    e.deliver(1, .WsOpen { op, headers: [] })
+    for played in ["1e300", "-1e300", "-5"] {
+        e.send_kind(a_sentence())
+        e.deliver(1, .WsText { op, text: "{\"type\":\"SpeechInterrupted\",\"audio_played_ms\":$played}" })
+        e.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    }
+    let sent: u64 = 0
+    for r in e.take_io() { if r.command is .WsSendText { text, .. } && text.contains("Interrupt") { sent += 1 } }
+    assert sent == 3
+}
+
+/// Upstream's `_reset_audio_buffer` at every interruption. NVIDIA's audio is held until there is enough to play.
+test "audio that was held before an interruption is not played after it" {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(magpie_service(.Null, pipecat.tts.TtsOptions { sample_rate: .Some(8000) }, pipecat.tts.tts_link_options())))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let op: u64 = 0
+    for r in p.take_io() { if r.command is .WsConnect { op: own, .. } { op = own } }
+    p.deliver(1, .WsOpen { op, headers: [] })
+    // No context waits for these bytes.
+    p.deliver(1, .WsBinary { op, data: Vec.filled(100, 7u8) })
+    p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    p.send_kind(a_sentence())
+    p.deliver(1, .WsBinary { op, data: Vec.filled(16_000, 1u8) })
+    let heard: Vec<u8> = []
+    for f in p.take_down() { if f.kind is .TTSAudioRaw(a) { heard.append_copy(a.audio) } }
+    assert heard.len() == 16_000 && !heard.contains(7u8)
+}
+
+/// Drops its connection at an interruption.
+priv struct Abrupt { op: u64 = 0 }
+
+impl pipecat.Processor for Abrupt {
+    fn name(a: Abrupt) -> str { "Abrupt" }
+    fn process(mut a: Abrupt, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.kind is .Start(_) {
+            a.op = ctx.next_id()
+            ctx.start_io(.WsConnect { op: a.op, url: sagemaker_url("v1", ""), headers: [], protocol: .None })
+        }
+        if frame.kind is .Interruption(_) { ctx.start_io(.Abort(a.op)) }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut a: Abrupt, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut a: Abrupt, mut ctx: pipecat.Ctx) {}
+    fn deadline(a: Abrupt) -> Option<u64> { .None }
+}
+
+test "a session that its service drops is closed" {
+    let options = SageMakerOptions { endpoint_name: "e", credentials: example_credentials("us-east-1", "") }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(SageMaker.new(Abrupt {}, move options)))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let op: u64 = 0
+    for r in p.take_io() { if r.command is .WsConnect { op: own, .. } { op = own } }
+    p.deliver(1, .WsOpen { op, headers: [] })
+    p.send_kind(.Interruption(pipecat.InterruptionFrame {}))
+    assert p.take_io().any({ r => r.command is .Close { op: own } && own == op })
+}
