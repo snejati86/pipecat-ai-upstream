@@ -1,4 +1,4 @@
-"""Record what upstream Pipecat does with context inputs, as expected values for context_oracle_tests.blood.
+"""Record what upstream Pipecat does with context inputs, as expected values for context/oracle_tests.blood.
 
 Usage: python tools/oracle/context.py > testdata/context/cases.json
 Run it with an interpreter that has upstream Pipecat (see PORTING.md) installed.
