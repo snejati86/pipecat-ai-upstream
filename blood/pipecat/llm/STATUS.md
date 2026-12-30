@@ -6,7 +6,8 @@ Ported from upstream: `services/ai_service.py` and `services/settings.py` (the L
 behaviour of the OpenAI Python SDK that upstream relies on.
 
 `tools/oracle/llm.py` records upstream's behaviour in `testdata/llm`: request bodies, step scripts, and generated
-scripts. `oracle_tests.blood` replays them and compares every frame, request and usability flag, step by step.
+scripts. `tools/oracle/llm_edges.py` does the same for hostile streams, odd headers, damaged contexts, and pipelines in
+which contexts queue, requests fail and frames are uninterruptible. `oracle_tests.blood` replays them and compares every frame, request and usability flag, step by step.
 
 ## Using it
 
@@ -22,7 +23,7 @@ scripts. `oracle_tests.blood` replays them and compares every frame, request and
 - Settings are one name-to-JSON map, the shape an `LLMUpdateSettings` frame carries. An absent name is `NOT_GIVEN`,
   and unknown names, upstream's `extra`, sit beside the known ones. `apply_update` returns names without old values.
 - Retries wait the full backoff; the SDK shortens each by a random 0 to 25%, which would make a pipeline unrepeatable.
-- A `Retry-After` header holding an HTTP date gets the usual backoff.
+- A `Retry-After` date is read in the standard form (`Fri, 31 Dec 1999 23:59:59 GMT`); other forms get the usual backoff.
 - The SDK's 5 second connect timeout is the driver's to apply. The 600 second read timeout is applied here.
 - After `[DONE]` the response is left to run dry, and later events are ignored.
 - An update addressed to another service is forwarded once. Upstream pushes it twice.
@@ -30,7 +31,14 @@ scripts. `oracle_tests.blood` replays them and compares every frame, request and
   so it raises instead.
 - A failed call's `error` is the handler's message; upstream puts the exception's class name in front.
 - Group ids are derived from the service's name and a frame id instead of a UUID.
-- An event that is not JSON is reported in different words.
+- An event that is not JSON, not an object or not UTF-8 ends the response as upstream, but is reported in different words.
+- Usage without its three counts is left out. Upstream ends the response with an error.
+- `NaN` and `Infinity` in a call's arguments are not JSON here, so the call is dropped. Python accepts them.
+- `timeout` among the extra settings is taken for the SDK's argument and not sent, but has no effect.
+- Calls start as soon as their response ends, before anything queued behind it is handled. Upstream runs them in tasks, so the
+  event loop decides the order, and with it whether a speculation queued behind the response holds their frames.
+- When one response cancels the same call twice, the results come in the order of the requests. Upstream's order varies.
+- In a summary's transcript, message content that is an object is written as JSON, not as Python prints it.
 - Tools' handlers get the context the model saw last. Upstream keeps the context of each call's own response, which differs
   only for calls still queued in a sequential service when another response arrives.
 
