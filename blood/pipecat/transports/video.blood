@@ -1,0 +1,151 @@
+/// The images of an output transport: which to write, and when.
+namespace pipecat.transports
+
+/// How far live video may be from its schedule before the schedule starts over, in images.
+priv const LIVE_RESET_IMAGES: u64 = 5
+
+/// An image that waits for its moment.
+struct Waiting { image: pipecat.Frame, at_ns: u64 }
+
+/// Upstream's `_video_task_handler` as data. Unless live, the last image or sprite set is written at
+/// the frame rate, cycling. Live, each image is written once, in time with the first.
+struct Video {
+    enabled: bool,
+    live: bool,
+    size: pipecat.ImageSize,
+    period_ns: u64,
+    images: Vec<pipecat.Frame>,
+    /// Index of the image to write next.
+    next: u64,
+    /// When to look for an image again. The write of the last one is still going on while `.None`.
+    look_at: Option<u64>,
+    queue: std.VecDeque<pipecat.Frame>,
+    waiting: Option<Waiting>,
+    live_since: Option<u64>,
+    live_index: u64,
+}
+
+fn Video.new(params: TransportParams) -> Video {
+    Video {
+        enabled: params.video_out_enabled, live: params.video_out_is_live,
+        size: pipecat.ImageSize { width: params.video_out_width, height: params.video_out_height },
+        period_ns: 1_000_000_000 / std.num.max(params.video_out_framerate, 1),
+        images: [], next: 0, look_at: .None, queue: std.VecDeque.new<pipecat.Frame>(),
+        waiting: .None, live_since: .None, live_index: 0,
+    }
+}
+
+/// Start over at once with the same images, dropping live ones. Upstream restarts the task.
+fn Video.restart(mut v: Video, now: u64) {
+    v.look_at = .Some(now)
+    v.queue.clear()
+    v.waiting = .None
+    v.live_since = .None
+}
+
+/// Show an image or a sprite from the next tick on.
+fn Video.show(mut v: Video, frame: pipecat.Frame, now: u64) {
+    v.next = 0
+    if v.look_at is .Some(at) && at < now && v.images.is_empty() {
+        // Nothing was written meanwhile, but the clock went on ticking.
+        v.look_at = .Some(at + (now - at + v.period_ns - 1) / v.period_ns * v.period_ns)
+    }
+    v.images = match frame.kind {
+        .Sprite(s) => [image_frame(i.clone()) for i in s.images],
+        _ => [frame.clone()],
+    }
+}
+
+/// An image downstream of `Playout`, which goes by its `sync_with_audio`.
+priv fn is_synced(frame: pipecat.Frame) -> bool {
+    match frame.kind {
+        .OutputImageRaw(v) => v.sync_with_audio,
+        .URLImageRaw(v) => v.sync_with_audio,
+        .AssistantImageRaw(v) => v.sync_with_audio,
+        _ => false,
+    }
+}
+
+/// Take an image or sprite that need not wait for audio.
+fn Video.offer(mut v: Video, frame: pipecat.Frame, now: u64) {
+    if v.live && frame.is_a(.OutputImageRaw) { v.queue.push_back(frame.clone()) } else { v.show(frame, now) }
+}
+
+/// The image to write now, if any. Call `written` once it is.
+fn Video.due(mut v: Video, now: u64) -> Option<pipecat.Frame> {
+    if !v.enabled { return .None }
+    if v.live { return v.due_live(now) }
+    let .Some(at) = v.look_at else { return .None }
+    if at > now || v.images.is_empty() { return .None }
+    let image = v.images[v.next].clone()
+    v.next = (v.next + 1) % v.images.len()
+    v.look_at = .None
+    .Some(move image)
+}
+
+fn Video.due_live(mut v: Video, now: u64) -> Option<pipecat.Frame> {
+    if v.waiting is .None {
+        let .Some(image) = v.queue.pop_front() else { return .None }
+        let since = v.live_since ?? now
+        if v.live_since is .None {
+            v.live_since = .Some(now)
+            v.live_index = 0
+        }
+        // The image's place in the schedule, and how far now is from it.
+        let place = since + (v.live_index + 1) * v.period_ns
+        let off = if place > now { place - now } else { now - place }
+        if off > LIVE_RESET_IMAGES * v.period_ns {
+            v.live_since = .Some(now)
+            v.live_index = 0
+            v.waiting = .Some(Waiting { image: move image, at_ns: now })
+        } else {
+            v.live_index += 1
+            v.waiting = .Some(Waiting { image: move image, at_ns: std.num.max(place, now) })
+        }
+    }
+    let ready = v.waiting is .Some(w) && w.at_ns <= now
+    if !ready { return .None }
+    let .Some(taken) = std.mem.replace(mut v.waiting, .None) else { return .None }
+    let Waiting { image, .. } = move taken
+    .Some(move image)
+}
+
+/// The write of the last image is over, or was never made.
+fn Video.written(mut v: Video, now: u64) {
+    if v.look_at is .None { v.look_at = .Some(now + v.period_ns) }
+}
+
+fn Video.deadline(v: Video) -> Option<u64> {
+    if !v.enabled { return .None }
+    if v.live {
+        if v.waiting is .Some(w) { return .Some(w.at_ns) }
+        return if v.queue.is_empty() { .None } else { .Some(0) }
+    }
+    if v.images.is_empty() { .None } else { v.look_at }
+}
+
+priv fn image_frame(move image: pipecat.ImageData) -> pipecat.Frame {
+    let pipecat.ImageData { image, size, format } = move image
+    pipecat.Frame.new(.OutputImageRaw(pipecat.OutputImageRawFrame { image: move image, size, format: move format }))
+}
+
+/// `frame` at the size of the output. An image without a format is passed as it is; `.None` if its
+/// format or data are not what Pillow could resize.
+priv fn fit_image(move frame: pipecat.Frame, to: pipecat.ImageSize) -> Option<pipecat.Frame> {
+    let fitted = match frame.kind {
+        .OutputImageRaw(v) => fit(v.image, v.size, v.format, to),
+        .URLImageRaw(v) => fit(v.image, v.size, v.format, to),
+        .AssistantImageRaw(v) => fit(v.image, v.size, v.format, to),
+        _ => return .Some(move frame),
+    }
+    let .Some(resized) = fitted else { return .None }
+    if resized.image.is_empty() { .Some(move frame) } else { .Some(image_frame(move resized)) }
+}
+
+/// The resized image; an empty one if there is nothing to do.
+priv fn fit(image: Vec<u8>, size: pipecat.ImageSize, format: Option<str>, to: pipecat.ImageSize) -> Option<pipecat.ImageData> {
+    let .Some(mode) = format else { return .Some(pipecat.ImageData {}) }
+    if size == to { return .Some(pipecat.ImageData {}) }
+    let .Some(out) = resize_image(image, size, mode, to) else { return .None }
+    .Some(pipecat.ImageData { image: move out, size: to, format: .Some(mode.clone()) })
+}

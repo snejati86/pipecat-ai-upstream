@@ -7,6 +7,11 @@ Runs a kernel `Pipeline` against real sockets and the real clock. Every other na
 - `Resolver` looks names up in other tasks; `Resolver.in_place()` blocks and suits literals and tests.
 - `Session` is upstream's `SingleClientWebsocketServerTransport`; give it any `pipecat.serializers.FrameSerializer`. It
   sets the serializer's clock, performs the requests it asks for, and ends the call when reading a message fails.
+- `Reception` listens, learns from a client's first messages which telephony provider is calling, and hands the
+  connection over to `Runtime.adopt`. `Runtime.finish` runs a call to its end.
+- `Runtime` also serves `pipecat.transports.WebsocketTransport`, the full port of upstream's WebSocket transports. Its
+  requests name two addresses of ours: `WsConnect` to `listen://host:port` opens a server that reports each client to the
+  node that asked, and `accepted://client` takes over a client that is connected already.
 - `Runtime.request` performs an HTTP request of the driver's own.
 - `Playout` is the part of upstream's `BaseOutputTransport` that chunks and paces audio and tracks bot speech.
 
@@ -36,10 +41,7 @@ Recorded behaviour, in `testdata/live/`:
 | `wss` on the server side | Upstream serves plaintext too; put a TLS proxy in front |
 | WebSocket compression | `http.WsClient` does not offer it, and our server declines it |
 | Trying IPv4 and IPv6 addresses in parallel | Addresses are tried in turn, each with a share of the timeout |
-| Output resampling, filters, mixers, volume, video and DTMF tones | They belong to a media transport port; audio at another rate is refused with an `ErrorFrame` |
-| Several audio destinations | Same |
-| `BaseInputTransport`'s input filter, pause on `StopFrame`, `audio_in_stream_on_start` and audio timeout | They belong to a media transport port; `Session` passes a client's audio straight to the pipeline |
-| FastAPI and client WebSocket transports | Only the server transport was in scope |
+| `Session`: output resampling, filters, mixers, volume, video, DTMF tones, several destinations, and `BaseInputTransport` | They are in `pipecat.transports`. `Session` stays the small server for plain audio |
 | Deprecated `WebsocketServer*` aliases | Deprecated upstream |
 
 ## Differences

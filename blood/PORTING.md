@@ -70,6 +70,8 @@ a default: a literal works only inside its own namespace, so give yours one.
 | The audio before and during a stretch of speech | `pipecat.audio.SpeechSegmentBuffer` |
 | A wire format | Implement `pipecat.serializers.FrameSerializer`, with `serialize_all` and `deserialize_all` when one frame or message can become several. `Wire` is the message type everywhere; `pipecat.audio.WireAudio` converts the rates; events wait in a `take_events` of your own |
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
+| A transport | `pipecat.transports.WebsocketTransport` (server, accepted client, client, RTVI client) between two ends of a pipeline; implement `pipecat.transports.FrameWriter` for another kind of connection |
+| Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt` |
 | A WebSocket service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals. `pipecat.stt.SttStream` runs a streaming speech-to-text provider, `SegmentedStt` one with a request per utterance, and `pipecat.stt.multipart_body` writes an upload |
 | An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect`; `pipecat.llm.SseParser` for server-sent events |
 | A speech service | `pipecat.tts.tts_websocket` with a `TtsWsDialect`, `pipecat.tts.tts_http` with a `TtsHttpDialect`; worked examples in its STATUS.md |
