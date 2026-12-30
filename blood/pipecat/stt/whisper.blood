@@ -1,0 +1,204 @@
+/// OpenAI's transcription API, and the providers that copy it. Ports `OpenAISTTService` and
+/// `GroqSTTService` on `BaseWhisperSTTService`.
+namespace pipecat.stt
+
+/// Seconds from the end of speech to the final transcript, at the 99th percentile.
+pub const OPENAI_TTFS_P99: f64 = 2.01
+pub const GROQ_TTFS_P99: f64 = 1.54
+
+/// The longest server-asked wait the client honours before it gives up instead.
+priv const MAX_RETRY_AFTER: f64 = 120.0
+
+pub struct WhisperOptions {
+    pub api_key: str = "",
+    /// The API's base URL. Empty takes the provider's.
+    pub base_url: str = "",
+    /// Whether to ask for the probabilities `whisper_probability` and `openai_probability` read.
+    pub include_prob_metrics: bool = false,
+    /// Whether to push a transcript when nothing was heard, so that the bot can stop waiting.
+    pub push_empty_transcripts: bool = false,
+    /// Settings that differ from the defaults, by upstream's names.
+    pub settings: std.json.Value = .Null,
+}
+
+/// What the providers do differently.
+@derive(Copy, Eq) pub enum WhisperProvider { OpenAi, Groq }
+
+pub struct WhisperDialect { pub provider: WhisperProvider, pub options: WhisperOptions }
+
+/// OpenAI's service, with `gpt-transcribe` by default.
+pub fn openai_stt(move options: WhisperOptions, move stt: SttOptions = SttOptions {}) -> SegmentedStt<WhisperDialect> {
+    let settings = SttSettings.new([
+        ("model", .Str("gpt-transcribe")), ("language", .Str("en")), ("prompt", .Null), ("temperature", .Null),
+        ("keywords", .Null), ("speaker_format", .Null),
+    ])
+    let _ = settings.apply(options.settings)
+    if options.base_url == "" { options.base_url = "https://api.openai.com/v1" }
+    SegmentedStt.new(WhisperDialect { provider: .OpenAi, options: move options }, move stt, move settings, OPENAI_TTFS_P99)
+}
+
+/// Groq's service, with `whisper-large-v3-turbo` by default. It needs a key.
+pub fn groq_stt(move options: WhisperOptions, move stt: SttOptions = SttOptions {}) -> SegmentedStt<WhisperDialect> fails { SttConfigError } {
+    if options.api_key == "" { fail .Bad("GroqSTTService requires an api_key.") }
+    let settings = SttSettings.new([
+        ("model", .Str("whisper-large-v3-turbo")), ("language", .Str("en")), ("prompt", .Null), ("temperature", .Null),
+    ])
+    let _ = settings.apply(options.settings)
+    if options.base_url == "" { options.base_url = "https://api.groq.com/openai/v1" }
+    SegmentedStt.new(WhisperDialect { provider: .Groq, options: move options }, move stt, move settings, GROQ_TTFS_P99)
+}
+
+/// The form fields sent with the audio, in order. Ports `_transcribe`.
+pub fn WhisperDialect.fields(d: WhisperDialect, core: SttCore) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    let s = core.settings
+    let model = s.text("model") ?? ""
+    fields.push(("model", model.clone()))
+    let format = ""
+    let logprobs = false
+    match d.provider {
+        .Groq => { format = if d.options.include_prob_metrics { "verbose_json" } else { "json" } }
+        .OpenAi => {
+            // Only this format has speakers. Diarization models give no probabilities.
+            let diarizes = std.text.contains(model, "diarize")
+            if diarizes {
+                format = "diarized_json"
+                fields.push(("chunking_strategy", "auto"))
+            }
+            if d.options.include_prob_metrics {
+                if std.text.starts_with(model, "whisper") {
+                    format = "verbose_json"
+                } else if !diarizes {
+                    format = "json"
+                    logprobs = true
+                }
+            }
+        }
+    }
+    if logprobs { fields.push(("include[]", "logprobs")) }
+    // Without a language, the API detects it from the audio.
+    let language = s.text("language") ?? ""
+    if language != "" { fields.push(("language", move language)) }
+    if s.text("prompt") is .Some(p) { fields.push(("prompt", p.clone())) }
+    if format != "" { fields.push(("response_format", move format)) }
+    let temperature = s.value("temperature")
+    if !temperature.is_null() { fields.push(("temperature", query_text(temperature))) }
+    if d.provider == .OpenAi {
+        for k in s.items("keywords") { fields.push(("keywords[]", query_text(k))) }
+    }
+    fields
+}
+
+/// A `multipart/form-data` body: the fields, then the file.
+pub fn multipart_body(boundary: str, fields: Vec<(str, str)>, filename: str, mime: str, file: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(file.len() + 1024)
+    for f in fields {
+        b.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n")
+    }
+    b.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\nContent-Type: $mime\r\n\r\n")
+    let out = std.bytes.Bytes.into_vec(move b)
+    push_bytes(mut out, file)
+    push_bytes(mut out, std.bytes.of_str("\r\n--$boundary--\r\n"))
+    out
+}
+
+/// A diarized response's segments with their speakers, or `.None` when it has none.
+priv fn segment_words(response: std.json.Value) -> Option<Vec<Word>> {
+    let .Some(first) = first_member(response, "segments") else { return .None }
+    if member_text(first, "speaker").is_none() { return .None }
+    let words: Vec<Word> = []
+    if response.get_view("segments") is .Some(segments) {
+        for s in json_items(segments) {
+            words.push(Word { text: strip(member_text(s, "text") ?? ""), speaker: member_text(s, "speaker") })
+        }
+    }
+    .Some(move words)
+}
+
+/// The message in an error response, or empty. OpenAI's client shows no more of the body than this.
+priv fn openai_error_message(body: str) -> str {
+    let v = std.json.Value.parse(strip(body)) catch { std.json.Bad { .. } => return "" }
+    member_text(if v.get_view("error") is .Some(e) { e.to_owned() } else { v.clone() }, "message") ?? ""
+}
+
+/// A header's number, or -1 when it has none. The word "infinity" is not one, where a number too big
+/// to hold is an endless wait.
+priv fn header_number(value: str) -> f64 {
+    if std.text.contains(std.text.lower(value), "inf") { return -1.0 }
+    std.num.parse_f64(strip(value)) catch { std.Malformed { .. } => -1.0 }
+}
+
+/// The seconds a failed response asks to wait. OpenAI also sends milliseconds.
+priv fn asked_wait(headers: Vec<pipecat.Header>) -> Option<f64> {
+    if header_value(headers, "retry-after-ms") is .Some(ms) {
+        let n = header_number(ms)
+        if n > 0.0 { return .Some(n / 1000.0) }
+    }
+    let .Some(text) = header_value(headers, "retry-after") else { return .None }
+    let n = header_number(text)
+    if n > 0.0 { .Some(n) } else { .None }
+}
+
+/// The retries of OpenAI's client: two, for a lost connection, a timeout, a rate limit or a server
+/// error, after half a second and then a second, less up to a quarter.
+priv fn openai_retry(failure: SegmentFailure, attempt: u64, draw: f64) -> Option<f64> {
+    if attempt > 2 { return .None }
+    let asked = asked_wait(failure.headers)
+    if failure.status is .Some(status) {
+        let told = header_value(failure.headers, "x-should-retry") ?? ""
+        if told == "false" || (asked ?? 0.0) > MAX_RETRY_AFTER { return .None }
+        if told != "true" && status != 408 && status != 409 && status != 429 && status < 500 { return .None }
+    }
+    .Some(asked ?? std.f64.min(0.5 * std.f64.exp2(attempt.to_f64() - 1.0), 8.0) * (1.0 - 0.25 * draw))
+}
+
+impl SegmentDialect for WhisperDialect {
+    fn label(d: WhisperDialect) -> str { if d.provider == .Groq { "GroqSTTService" } else { "OpenAISTTService" } }
+
+    fn language(d: WhisperDialect, code: str) -> str { whisper_language(code) }
+
+    fn timeout(d: WhisperDialect) -> f64 { 600.0 }
+
+    fn request(mut d: WhisperDialect, audio: Vec<u8>, nonce: u64, core: SttCore) -> pipecat.HttpRequest {
+        let low = std.rand.splitmix_mix(nonce)
+        let boundary = "${std.text.fmt_hex_u64(nonce, 16)}${std.text.fmt_hex_u64(low, 16)}"
+        let headers: Vec<pipecat.Header> = [
+            pipecat.Header { name: "Content-Type", value: "multipart/form-data; boundary=$boundary" },
+            pipecat.Header { name: "Accept", value: "application/json" },
+        ]
+        if d.options.api_key != "" { headers.push(pipecat.Header { name: "Authorization", value: "Bearer ${d.options.api_key}" }) }
+        let base = d.options.base_url.clone()
+        while std.text.ends_with(base, "/") { base = base[0..base.len() - 1].clone() }
+        pipecat.HttpRequest {
+            method: "POST", url: "$base/audio/transcriptions", headers: move headers,
+            body: multipart_body(boundary, d.fields(core), "audio.wav", "audio/wav", audio),
+        }
+    }
+
+    fn parse(mut d: WhisperDialect, body: str, language: Option<str>, core: SttCore) -> SegmentOutcome {
+        let response = std.json.Value.parse(body) catch { std.json.Bad { .. } => return .Failed("Unknown error occurred: the response is not JSON") }
+        let .Some(raw) = member_text(response, "text") else { return .Failed("Unknown error occurred: the response has no text") }
+        let text = strip(raw)
+        if text == "" && !d.options.push_empty_transcripts { return .Empty }
+        let words: Option<Vec<Word>> = if d.provider == .OpenAi && std.text.contains(core.settings.text("model") ?? "", "diarize") { segment_words(response) } else { .None }
+        .Transcript(Heard { text: move text, words: move words, language: frame_language(language), result: move response })
+    }
+
+    /// Upstream reports the error without its exception, so it has no category and even a rejected
+    /// key leaves the service usable.
+    fn describe(d: WhisperDialect, failure: SegmentFailure) -> (str, pipecat.ErrorCategory) {
+        let why = if failure.status is .Some(status) {
+            let detail = openai_error_message(failure.detail)
+            if detail == "" { "Error code: $status" } else { "Error code: $status - $detail" }
+        } else if failure.timed_out {
+            "Request timed out."
+        } else {
+            "Connection error."
+        }
+        ("Unknown error occurred: $why", .Unknown)
+    }
+
+    fn retry_wait(d: WhisperDialect, failure: SegmentFailure, attempt: u64, draw: f64) -> Option<f64> {
+        openai_retry(failure, attempt, draw)
+    }
+}
