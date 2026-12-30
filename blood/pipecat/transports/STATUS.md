@@ -47,8 +47,8 @@ recorded from upstream's WebSocket output, are also played through `WebsocketTra
 - `ws_close_timeout` is `pipecat.live.NetConfig.peer_close_timeout_ns`.
 - When a server ends, `ClientDisconnectedFrame` may come after the `EndFrame`.
 - A client that cannot connect during setup is a permanent `ErrorFrame`; upstream raises.
-- One `Runtime` serves one call, and one `Reception` admits one. A process that takes several calls needs a listener for
-  each: a connection cannot move from one `Net` to another.
+- One `Runtime` serves one call, and one `Reception` admits one. A process that takes several calls moves each connection to
+  a `Net` of its own (`Net.take_client`), as `pipecat.runner` does.
 - With a mixer and a writer that sets no pace, or refuses, the mixer's audio is made once per chunk interval.
   Upstream's loop then runs as fast as it can.
 - Only images with one byte per channel (`channels_of` in `resize.blood` lists the modes) are resized; others are dropped

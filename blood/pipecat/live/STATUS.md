@@ -12,6 +12,9 @@ Runs a kernel `Pipeline` against real sockets and the real clock. Every other na
 - `Runtime` also serves `pipecat.transports.WebsocketTransport`, the full port of upstream's WebSocket transports. Its
   requests name two addresses of ours: `WsConnect` to `listen://host:port` opens a server that reports each client to the
   node that asked, and `accepted://client` takes over a client that is connected already.
+- `WorkerRuntime.adopt` does what `Runtime` does for a `pipecat.flow_control.PipelineWorker`.
+- `Net.take_client` moves an accepted WebSocket to a `Net` of its own, such as for another thread. `Reception.over` goes on
+  from there.
 - `Runtime.request` performs an HTTP request of the driver's own.
 - `Playout` is the part of upstream's `BaseOutputTransport` that chunks and paces audio and tracks bot speech.
 

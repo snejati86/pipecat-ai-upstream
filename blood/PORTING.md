@@ -115,6 +115,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
 | A transport | `pipecat.transports.WebsocketTransport` (server, accepted client, client, RTVI client) between two ends of a pipeline; implement `FrameWriter` for `InputTransport` and `OutputTransport` on another kind of connection |
 | Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt` |
+| A server that runs a bot for each caller | `pipecat.runner`: implement `Bot`, call `run_bot`. `Session.open` and `Talk.run` do the transport, RTVI, recording and the transcript; `voice_aggregators` finds the user's turns. `pipecat init` (`pipecat.cli`) writes such a program |
 | Files by URL, with checks of the host | `pipecat.extensions.FileResolver` |
 
 ### Small things
