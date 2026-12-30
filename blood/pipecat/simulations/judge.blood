@@ -1,0 +1,470 @@
+/// A judge that decides with a classifier and gives an LLM's reasons: the part of `pipecat.evals.judge` that judges a
+/// whole run (`evaluate_run`).
+namespace pipecat.simulations
+
+/// How long the explainer has to answer before it is asked again.
+priv const EXPLAINER_TIMEOUT_S: f64 = 60.0
+
+priv const EXPLAIN_INSTRUCTION: str = "You explain the verdicts a judge gave on a conversation between a user and a bot under test. The 'user' messages are the user; the 'assistant' messages are the bot's replies. The judge's verdicts are final. For each verdict you are asked about, say in one short sentence what the bot said or did that makes it right, naming it; never just restate the verdict, and never argue for a different verdict. When a criterion does not apply to a reply, say what the reply does instead and why that is outside what the criterion covers. When the bot spoke its replies, its text is an automatic speech-to-text transcription, so it may contain homophones, misspellings, split or merged words, and missing punctuation; read it by its intended spoken meaning. Respond ONLY with the JSON object the question describes, on a single line, with no other text or markdown."
+
+priv const GOAL_QUESTION: str = "Does the conversation as a whole achieve this goal?"
+priv const GOAL_NOTE: str = "A `tool` entry is a function the bot called at that point; a completed call is stronger evidence of an action than the bot saying it did it."
+priv const TURN_QUESTION: str = "`latest_bot_reply` is the bot's reply following `conversation`. How does it stand against this criterion?"
+priv const TRANSCRIPTION_NOTE: str = "The bot's text may be an automatic speech-to-text transcription: judge its intended spoken meaning, never its spelling ('for' may mean 'four', 'to' may mean 'two')."
+
+/// What a turn can be. "Doesn't apply" is an outcome of its own, as a classifier can't tell by itself whether a
+/// criterion is only for some situations.
+priv fn turn_outcomes() -> Vec<(str, str)> {
+    [
+        ("meets", "The reply does what the criterion asks."),
+        ("fails", "The criterion applies to this reply, and the reply does not do what it asks."),
+        ("not_applicable", "The criterion only asks something of replies in a particular situation (it says 'when', 'if', or similar), and that situation does not arise in this reply."),
+    ]
+}
+
+/// Settings of an `EvalJudge`.
+@derive(Copy) pub struct JudgeOptions {
+    /// A yes less sure than this is explained too. Above 1, every verdict is; at 0, only the noes.
+    pub explain_below: f64 = 0.75,
+    /// Cap on the explainer's answer. It always gets room for each reason it is asked for.
+    pub max_tokens: u64 = 200,
+}
+
+/// A bot turn is a run of replies with nothing else between them.
+priv struct Entry { speaker: str, turn: Option<u64>, text: str }
+
+/// One question to the classifier.
+priv struct Ask {
+    id: u64,
+    state: std.json.Value,
+    questions: Vec<(str, pipecat.classifiers.Question)>,
+    attempts: u64 = 0,
+    answers: Option<pipecat.classifiers.Answers> = .None,
+    over: bool = false,
+}
+
+/// What the explainer is asked, and its reasons so far.
+priv struct Explaining {
+    ask: str,
+    schema: std.json.Value,
+    max_tokens: u64,
+    asks_goal: bool,
+    goal: str = "",
+    /// Criterion, turn from 1, reason.
+    turns: Vec<(str, u64, str)>,
+    attempts: u64 = 0,
+    /// The request in flight, if any.
+    inference: Vec<pipecat.llm.Inference> = [],
+    until: u64 = 0,
+}
+
+/// Judges with the classifier `B`, and has the LLM behind the dialect `D` say why. Ports `EvalJudge`.
+///
+/// The goal is one question over the whole conversation, and each bot turn one over what came before it, all asked at
+/// once. A question that fails is asked once more, and then has no verdict. Every no and every unsure yes is explained,
+/// all in one call. The explainer never decides: it is told the verdicts.
+pub struct EvalJudge<B, D> {
+    pub classifier: pipecat.classifiers.Classifier<B>,
+    /// Without one, a verdict's reason is the classifier's probabilities.
+    pub explainer: Option<pipecat.llm.LLMService<D, pipecat.llm.NoTools>>,
+    pub options: JudgeOptions,
+    priv is_set_up: bool,
+    priv run: Option<JudgedRun>,
+    priv asks: Vec<Ask>,
+    /// Why the latest question failed.
+    priv call_error: str,
+    priv verdicts: Option<RunVerdicts>,
+    /// The explaining going on, if any.
+    priv explaining: Vec<Explaining>,
+    priv done: Option<RunVerdicts>,
+}
+
+pub fn EvalJudge.new<B: pipecat.classifiers.Backend, D: pipecat.llm.Dialect>(move classifier: pipecat.classifiers.Classifier<B>, move explainer: Option<pipecat.llm.LLMService<D, pipecat.llm.NoTools>>, options: JudgeOptions) -> EvalJudge<B, D> {
+    EvalJudge<B, D> {
+        classifier: move classifier, explainer: move explainer, options, is_set_up: false, run: .None, asks: [], call_error: "",
+        verdicts: .None, explaining: [], done: .None,
+    }
+}
+
+// The questions
+
+priv fn numbered_turns(lines: Vec<(str, str)>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let turn: u64 = 0
+    for line in lines {
+        if line.0 != "assistant" {
+            out.push(Entry { speaker: line.0.clone(), turn: .None, text: line.1.clone() })
+        } else if !out.is_empty() && out[out.len() - 1].speaker == "bot" {
+            let last = out.len() - 1
+            out[last].text = "${out[last].text} ${line.1}"
+        } else {
+            turn += 1
+            out.push(Entry { speaker: "bot", turn: .Some(turn), text: line.1.clone() })
+        }
+    }
+    out
+}
+
+/// The first `n` entries as the questions' state holds them.
+priv fn conversation_state(entries: Vec<Entry>, n: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..n {
+        let o = std.json.object()
+        o.push("speaker", .Str(entries[i].speaker.clone()))
+        if entries[i].turn is .Some(t) { o.push("turn", std.json.Value.from_u64(t)) }
+        o.push("text", .Str(entries[i].text.clone()))
+        out.push(o.finish())
+    }
+    pipecat.context.list_value(out)
+}
+
+/// A question's instructions: the question, the labelled criterion as a sentence, and the notes.
+priv fn instructions_for(question: str, label: str, criterion: str, note: str) -> str {
+    let text = pipecat.text.strip(criterion).to_owned()
+    if !(text.ends_with(".") || text.ends_with("!") || text.ends_with("?")) { text.push(".") }
+    "$question $label: $text ${if note.is_empty() { "" } else { "$note " }}$TRANSCRIPTION_NOTE"
+}
+
+/// The goal's question first, then each bot turn's.
+priv fn questions_of(run: JudgedRun) -> Vec<Ask> {
+    let entries = numbered_turns(run.lines)
+    let goal = pipecat.classifiers.Question.yes_no(instructions_for(GOAL_QUESTION, "Goal", run.success, GOAL_NOTE))
+    let out = [Ask {
+        id: 0, state: pipecat.context.object_value([("conversation", conversation_state(entries, entries.len()))]), questions: [("answer", move goal)],
+    }]
+    if run.criteria.is_empty() { return out }
+    for i in 0..entries.len() {
+        if entries[i].turn.is_none() { continue }
+        out.push(Ask {
+            id: 0,
+            state: pipecat.context.object_value([
+                ("conversation", conversation_state(entries, i)), ("latest_bot_reply", .Str(entries[i].text.clone())),
+            ]),
+            questions: [(c.0.clone(), pipecat.classifiers.Question.choice(instructions_for(TURN_QUESTION, "Criterion", c.1, ""), turn_outcomes())) for c in run.criteria],
+        })
+    }
+    out
+}
+
+/// Ask question `i`, or ask it again. One that can't even be asked twice is over.
+priv fn EvalJudge.submit<B: pipecat.classifiers.Backend, D: pipecat.llm.Dialect>(mut j: EvalJudge<B, D>, i: u64, mut ctx: pipecat.Ctx) {
+    while j.asks[i].attempts < 2 {
+        j.asks[i].attempts += 1
+        let state = j.asks[i].state.clone()
+        let questions = [(q.0.clone(), q.1.clone()) for q in j.asks[i].questions]
+        let refused = ""
+        let id = j.classifier.ask(state, questions, [], mut ctx) catch { pipecat.classifiers.ClassifierError { message } => {
+            refused = message
+            0
+        } }
+        if refused.is_empty() {
+            j.asks[i].id = id
+            return
+        }
+        j.call_error = pipecat.security.redact_secrets(refused)
+    }
+    j.asks[i].over = true
+}
+
+priv fn EvalJudge.answered<B: pipecat.classifiers.Backend, D: pipecat.llm.Dialect>(mut j: EvalJudge<B, D>, reply: pipecat.classifiers.ClassifierReply, mut ctx: pipecat.Ctx) {
+    let .Some(i) = j.asks.find_index({ a => !a.over && a.id == reply.id }) else { return }
+    let error = ""
+    try {
+        let answers = reply.answers()?
+        // An answer of the wrong kind is no answer.
+        for q in j.asks[i].questions {
+            if q.1 is .YesNo(_) { let _ = answers.yes_no(q.0)? } else { let _ = answers.choice(q.0)? }
+        }
+        j.asks[i].answers = .Some(answers.to_owned())
+        j.asks[i].over = true
+    } catch { pipecat.classifiers.ClassifierError { message } => error = message }
+    if !error.is_empty() {
+        j.call_error = pipecat.security.redact_secrets(error)
+        j.submit(i, mut ctx)
+    }
+}
+
+// The verdicts
+
+priv fn probability_of(probabilities: Vec<(str, f64)>, name: str) -> f64 {
+    for p in probabilities { if p.0 == name { return p.1 } }
+    0.0
+}
+
+priv fn yes_no_verdict(probability: f64) -> Verdict {
+    Verdict {
+        decision: if probability >= 0.5 { .Yes } else { .No }, reason: "P(yes)=${fixed(probability, 2)}",
+        confidence: .Some(std.f64.max(probability, 1.0 - probability)), probabilities: [("yes", probability), ("no", 1.0 - probability)],
+    }
+}
+
+/// A no only when the criterion applies to the turn and fails. The confidence of a pass is that of either way to pass.
+priv fn turn_verdict(r: pipecat.classifiers.ChoiceResult) -> Verdict {
+    let fails = probability_of(r.probabilities, "fails")
+    let passed = r.choice != "fails"
+    Verdict {
+        decision: if passed { .Yes } else { .No },
+        reason: std.text.join(["P(${p.0})=${fixed(p.1, 2)}" for p in r.probabilities], ", "),
+        confidence: .Some(if passed { 1.0 - fails } else { fails }),
+        probabilities: [(p.0.clone(), p.1) for p in r.probabilities],
+    }
+}
+
+/// Once every question is over, note the verdicts, and have the explainer say why.
+priv fn EvalJudge.conclude<B: pipecat.classifiers.Backend, D: pipecat.llm.Dialect>(mut j: EvalJudge<B, D>, mut ctx: pipecat.Ctx) {
+    if j.asks.is_empty() || j.asks.any({ a => !a.over }) { return }
+    let .Some(run) = std.mem.replace(mut j.run, .None) else { return }
+    let asks = std.mem.take(mut j.asks)
+    // Questions that ran at once share the latest error: they ask the same provider.
+    let failed = Verdict { reason: "judge call failed: ${j.call_error}" }
+    let goal = failed.clone()
+    if asks[0].answers is .Some(a) && a.get("answer") is .Some(x) && x is .YesNo(r) { goal = yes_no_verdict(r.probability) }
+    let turns: Vec<(str, Vec<Verdict>)> = []
+    for c in run.criteria {
+        let verdicts: Vec<Verdict> = []
+        for i in 1..asks.len() {
+            let v = failed.clone()
+            if asks[i].answers is .Some(a) {
+                if a.get(c.0) is .Some(x) && x is .Choice(r) { v = turn_verdict(r) }
+            }
+            verdicts.push(move v)
+        }
+        turns.push((c.0.clone(), move verdicts))
+    }
+    let verdicts = RunVerdicts { goal: move goal, turns: move turns }
+    let .Some(explaining) = j.explanation_of(run, verdicts) else {
+        j.done = .Some(move verdicts)
+        return
+    }
+    j.explaining = [move explaining]
+    j.verdicts = .Some(move verdicts)
+    j.explain(mut ctx)
+}
+
+// The explainer
+
+/// Whether a verdict is worth explaining: a no, or an unsure yes.
+priv fn needs_reason(v: Verdict, below: f64) -> bool { v.decision == .No || (v.confidence is .Some(c) && c < below) }
+
+priv fn turn_outcome(v: Verdict) -> str {
+    if v.decision != .Yes { return "fails the criterion" }
+    if probability_of(v.probabilities, "not_applicable") > probability_of(v.probabilities, "meets") { return "passes because the criterion does not apply to it" }
+    "meets the criterion"
+}
+
+/// A schema for an object with exactly these properties, all required.
+priv fn closed_object(move properties: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let required = [std.json.Value.Str(p.0.clone()) for p in properties]
+    pipecat.context.object_value([
+        ("type", .Str("object")), ("properties", pipecat.context.object_value(move properties)),
+        ("required", pipecat.context.list_value(required)), ("additionalProperties", .Bool(false)),
+    ])
+}
+
+/// The question about the verdicts that need a reason, or `.None` when there is nothing to ask. Ports `explain_run`.
+priv fn EvalJudge.explanation_of<B: pipecat.classifiers.Backend, D: pipecat.llm.Dialect>(j: EvalJudge<B, D>, run: JudgedRun, verdicts: RunVerdicts) -> Option<Explaining> {
+    if j.explainer.is_none() { return .None }
+    let below = j.options.explain_below
+    let reason = pipecat.context.object_value([("type", .Str("string"))])
+    let listed: Vec<str> = []
+    let turns: Vec<(str, u64, str)> = []
+    let properties: Vec<(str, std.json.Value)> = []
+    let asks_goal = needs_reason(verdicts.goal, below)
+    if asks_goal {
+        listed.push("- goal: ${if verdicts.goal.decision == .Yes { "achieved" } else { "not achieved" }}")
+        properties.push(("goal", reason.clone()))
+    }
+    let asked: Vec<(str, std.json.Value)> = []
+    for t in verdicts.turns {
+        let numbers: Vec<(str, std.json.Value)> = []
+        for i in 0..t.1.len() {
+            if !needs_reason(t.1[i], below) { continue }
+            listed.push("- ${t.0}, bot turn ${i + 1}: ${turn_outcome(t.1[i])}")
+            turns.push((t.0.clone(), i + 1, ""))
+            numbers.push(("${i + 1}", reason.clone()))
+        }
+        if !numbers.is_empty() { asked.push((t.0.clone(), closed_object(move numbers))) }
+    }
+    if listed.is_empty() { return .None }
+    if !asked.is_empty() { properties.push(("turns", closed_object(move asked))) }
+    let lines: Vec<str> = []
+    for e in numbered_turns(run.lines) {
+        lines.push(match e.speaker {
+            "bot" => "Bot turn ${e.turn ?? 0}: ${e.text}",
+            "tool" => "[tool call] ${e.text}",
+            _ => "User: ${e.text}",
+        })
+    }
+    let transcript = if lines.is_empty() { "(nothing was said)" } else { std.text.join(lines, "\n") }
+    let criteria = if run.criteria.is_empty() { "(none)" } else { std.text.join(["- ${c.0}: ${c.1}" for c in run.criteria], "\n") }
+    let parts: Vec<str> = [
+        "Transcript:\n$transcript", "A line marked '[tool call]' is a function the bot called at that point.",
+        "Criteria every bot reply was judged on:\n$criteria", "Goal the conversation as a whole was judged on: ${run.success}",
+        "The judge's verdicts to explain:\n${std.text.join(listed, "\n")}",
+        "Answer with {\"goal\": \"<reason>\", \"turns\": {\"<criterion name>\": {\"<bot turn number>\": \"<reason>\"}}}, a reason for each verdict listed and nothing else.",
+    ]
+    .Some(Explaining {
+        ask: std.text.join(parts, "\n\n"), schema: closed_object(move properties), asks_goal, turns: move turns,
+        // Room for a reason per verdict: a budget sized for one cuts it short.
+        max_tokens: std.num.max(std.num.max(300, 50 * listed.len() + 80), j.options.max_tokens),
+    })
+}
+
+/// Ask the explainer, or ask again for what it left out. After two tries, go with what there is.
+priv fn EvalJudge.explain<B: pipecat.classifiers.Backend, D: pipecat.llm.Dialect>(mut j: EvalJudge<B, D>, mut ctx: pipecat.Ctx) {
+    let x = j.explaining.pop() catch { NotFound => return }
+    let missing = (x.asks_goal && x.goal.is_empty()) || x.turns.any({ t => t.2.is_empty() })
+    if missing && j.explainer is .Some(llm) {
+        while x.attempts < 2 {
+            x.attempts += 1
+            let context = pipecat.LLMContext { messages: [pipecat.context.text_message("user", x.ask)] }
+            let options = pipecat.llm.InferenceOptions {
+                max_tokens: .Some(x.max_tokens), system_instruction: .Some(EXPLAIN_INSTRUCTION), response_schema: x.schema.clone(),
+            }
+            let request = llm.inference_request(context, options) catch { pipecat.llm.ConversionError { .. } => continue }
+            x.inference = [llm.start_inference(move request, mut ctx)]
+            x.until = ctx.now() + nanos(EXPLAINER_TIMEOUT_S)
+            j.explaining.push(move x)
+            return
+        }
+    }
+    let .Some(verdicts) = std.mem.replace(mut j.verdicts, .None) else { return }
+    if !x.goal.is_empty() { verdicts.goal.reason = x.goal.clone() }
+    for t in x.turns {
+        if t.2.is_empty() { continue }
+        for i in 0..verdicts.turns.len() {
+            if verdicts.turns[i].0 == t.0 { verdicts.turns[i].1[t.1 - 1].reason = t.2.clone() }
+        }
+    }
+    j.done = .Some(move verdicts)
+}
+
+/// The explainer's request came to an end, with an answer if it gave one.
+priv fn EvalJudge.explained<B: pipecat.classifiers.Backend, D: pipecat.llm.Dialect>(mut j: EvalJudge<B, D>, move progress: pipecat.llm.InferenceProgress, mut ctx: pipecat.Ctx) {
+    let answer = ""
+    match move progress {
+        .Pending => return,
+        .Answered { body } => if j.explainer is .Some(llm) { answer = llm.inference_text(body) ?? "" },
+        .Failed { .. } => {}
+    }
+    if !j.explaining.is_empty() {
+        j.explaining[0].inference = []
+        j.explaining[0].take_reasons(answer)
+    }
+    j.explain(mut ctx)
+}
+
+/// Fill in the reasons still missing from an answer. Criteria match in any case, and a turn is the number in its key,
+/// so "bot turn 2" reads as turn 2. Ports `_parse_run_reasons`.
+priv fn Explaining.take_reasons(mut x: Explaining, answer: str) {
+    let given = json_object_in(answer)
+    if x.asks_goal && x.goal.is_empty() {
+        let goal = field(given, "goal")
+        if goal.is_object() { goal = field(goal, "reason") }
+        if pipecat.context.python_truth(goal) { x.goal = pipecat.text.strip(pipecat.context.python_str(goal)).to_owned() }
+    }
+    let .Object { keys, values } = field(given, "turns") else { return }
+    for t in 0..x.turns.len() {
+        if !x.turns[t].2.is_empty() { continue }
+        let reason = ""
+        for i in 0..keys.len() {
+            let .Object { keys: numbers, values: reasons } = values[i] else { continue }
+            if pipecat.text.lower(x.turns[t].0) != pipecat.text.lower(keys[i]) { continue }
+            // Of two names that differ in case only, the last counts.
+            reason = ""
+            for k in 0..numbers.len() {
+                if first_number(numbers[k]) == .Some(x.turns[t].1) { reason = pipecat.text.strip(pipecat.context.python_str(reasons[k])).to_owned() }
+            }
+        }
+        x.turns[t].2 = move reason
+    }
+}
+
+/// The first run of digits in `text`.
+priv fn first_number(text: str) -> Option<u64> {
+    let from = 0
+    while from < text.len() && !(text.byte(from) >= '0' && text.byte(from) <= '9') { from += 1 }
+    let to = from
+    while to < text.len() && text.byte(to) >= '0' && text.byte(to) <= '9' { to += 1 }
+    if from == to { return .None }
+    .Some(std.num.parse_u64(text[from..to]) catch { std.Malformed {..} | std.Overflow {..} => return .None })
+}
+
+/// The first JSON object in an answer, whatever stands around it, or an empty one.
+priv fn json_object_in(answer: str) -> std.json.Value {
+    let from = answer.find("{") catch { NotFound => return empty_object() }
+    let depth: u64 = 0
+    let quoted = false
+    let i = from
+    while i < answer.len() {
+        let c = answer.byte(i)
+        if quoted {
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true }
+        else if c == '{' { depth += 1 }
+        else if c == '}' {
+            depth -= 1
+            if depth == 0 { return std.json.Value.parse(answer[from..i + 1]) catch { std.json.Bad { .. } => empty_object() } }
+        }
+        i += 1
+    }
+    empty_object()
+}
+
+/// Whether a request to the explainer is in flight.
+priv fn EvalJudge.is_explaining<B, D>(j: EvalJudge<B, D>) -> bool { !j.explaining.is_empty() && !j.explaining[0].inference.is_empty() }
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool { if at is .Some(t) { t <= now } else { false } }
+
+impl<B: pipecat.classifiers.Backend, D: pipecat.llm.Dialect> Judge for EvalJudge<B, D> {
+    fn start(mut j: EvalJudge<B, D>, move run: JudgedRun, mut ctx: pipecat.Ctx) {
+        if !j.is_set_up {
+            j.is_set_up = true
+            j.classifier.setup(mut ctx)
+        }
+        j.call_error = ""
+        j.done = .None
+        j.asks = questions_of(run)
+        j.run = .Some(move run)
+        // The goal last, as upstream comes to it.
+        for i in 1..j.asks.len() { j.submit(i, mut ctx) }
+        j.submit(0, mut ctx)
+        j.conclude(mut ctx)
+    }
+    fn on_io(mut j: EvalJudge<B, D>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if j.is_explaining() && j.explaining[0].inference[0].op() == event.op() {
+            j.explained(j.explaining[0].inference[0].on_event(move event, mut ctx), mut ctx)
+            return
+        }
+        if j.classifier.on_io(move event, mut ctx) is .Some(reply) {
+            j.answered(reply, mut ctx)
+            j.conclude(mut ctx)
+        }
+    }
+    fn on_timer(mut j: EvalJudge<B, D>, mut ctx: pipecat.Ctx) {
+        for reply in move j.classifier.on_timer(mut ctx) { j.answered(reply, mut ctx) }
+        j.conclude(mut ctx)
+        if !j.is_explaining() { return }
+        if j.explaining[0].until <= ctx.now() {
+            j.explaining[0].inference[0].close(mut ctx)
+            j.explained(.Answered([]), mut ctx)
+        } else if is_due(j.explaining[0].inference[0].deadline(), ctx.now()) {
+            j.explained(j.explaining[0].inference[0].on_timer(mut ctx), mut ctx)
+        }
+    }
+    fn deadline(j: EvalJudge<B, D>) -> Option<u64> {
+        let at = j.classifier.deadline()
+        if j.is_explaining() { at = pipecat.earlier(at, pipecat.earlier(j.explaining[0].inference[0].deadline(), .Some(j.explaining[0].until))) }
+        at
+    }
+    fn take_verdicts(mut j: EvalJudge<B, D>) -> Option<RunVerdicts> { std.mem.replace(mut j.done, .None) }
+    fn close(mut j: EvalJudge<B, D>, mut ctx: pipecat.Ctx) {
+        if j.is_explaining() { j.explaining[0].inference[0].close(mut ctx) }
+        j.explaining = []
+        j.asks = []
+        j.run = .None
+        j.verdicts = .None
+        j.classifier.stop(mut ctx)
+        j.is_set_up = false
+    }
+}

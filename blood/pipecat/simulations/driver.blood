@@ -1,0 +1,404 @@
+/// Watching a simulation's conversation until it ends. Ports `pipecat.evals.simulation_driver`.
+///
+/// `Driver` is a state machine over the events of an `EventStream`: `start` it, `pump` it whenever events were
+/// appended or its `deadline` passed, and tell it what the judge said once `wants_verdicts` is true.
+namespace pipecat.simulations
+
+/// How long the run waits, after the persona hangs up on its own last line, for the bot's reply to it. The wait only
+/// runs while neither side is speaking, and starts over when one stops.
+pub const CLOSING_REPLY_WAIT_S: f64 = 15.0
+/// How long the run waits, after the bot hangs up, for what it said last to be transcribed.
+pub const BOT_ENDED_WAIT_S: f64 = 5.0
+/// How long the persona's LLM has to finish a reply. The wait is the harness's, so it isn't silence.
+pub const PERSONA_REPLY_TIMEOUT_S: f64 = 60.0
+
+/// Later than any other time.
+priv const NEVER: u64 = std.u64.MAX
+
+@derive(Copy) priv enum Phase {
+    Idle,
+    Watching,
+    /// The bot hung up, and its last words are still being transcribed.
+    LastWords { until: u64 },
+    /// The conversation is over and unjudged.
+    Judging,
+    Done,
+}
+
+/// Lets the persona hold the conversation, then scores the whole of it. Ports `EvalSimulationDriver`.
+pub struct Driver {
+    pub scenario: Scenario,
+    /// The conversation as the events told it.
+    pub conversation: EvalConversation,
+    /// How many turns the persona took.
+    pub turns: u64,
+    /// How the run ended, once it has.
+    pub ended_by: Option<Ending>,
+    /// The persona's own claim, once it hung up.
+    pub end_call: Option<EndCallClaim>,
+    pub failures: Vec<Failure>,
+    priv phase: Phase,
+    priv has_judge: bool,
+    priv started_at: u64,
+    priv duration_s: f64,
+    /// When the run ended, on the stream's clock.
+    priv ended_at: Option<f64>,
+    /// When the wait for the bot's closing reply runs out, once the persona hung up on its own last line.
+    priv closing_ends: Option<u64>,
+    /// Whether the bot hears the persona speaking, by its own reports.
+    priv bot_hears_persona: bool,
+    /// How many of the stream's events the conversation holds.
+    priv observed: u64,
+    priv goal: Verdict,
+    priv metrics: Vec<MetricScore>,
+    priv progress: Vec<Progress>,
+}
+
+/// A driver of one run. Without a judge, the run reports no verdict.
+pub fn Driver.new(move scenario: Scenario, has_judge: bool) -> Driver {
+    Driver {
+        scenario: move scenario, conversation: EvalConversation.new(), turns: 0, ended_by: .None, end_call: .None, failures: [],
+        phase: .Idle, has_judge, started_at: 0, duration_s: 0.0, ended_at: .None, closing_ends: .None, bot_hears_persona: false,
+        observed: 0, goal: Verdict {}, metrics: [], progress: [],
+    }
+}
+
+/// Start watching, at `now`. Events already in the stream count.
+pub fn Driver.start(mut d: Driver, mut stream: EventStream, now: u64) {
+    d.phase = .Watching
+    d.started_at = now
+    stream.touch(now)
+    let s = d.scenario.max_duration_s
+    stream.trace.log(now, "persona: listening (up to ${d.scenario.max_turns} turn(s), ${general(s)}s, ${general(d.scenario.max_silence_s)}s of silence)")
+}
+
+/// The persona called `end_call`. The driver ends the run when the stream's `end_call` event says that the reply which
+/// made the call has gone out.
+pub fn Driver.claim(mut d: Driver, claim: EndCallClaim) { d.end_call = .Some(claim.clone()) }
+
+/// Whether the conversation is being watched.
+pub fn Driver.is_watching(d: Driver) -> bool { d.phase is .Watching }
+
+/// Whether the conversation is over and waits for `judged`.
+pub fn Driver.wants_verdicts(d: Driver) -> bool { d.phase is .Judging }
+
+/// Whether the run is over.
+pub fn Driver.is_done(d: Driver) -> bool { d.phase is .Done }
+
+/// The lines of the conversation since the last call, in order.
+pub fn Driver.take_progress(mut d: Driver) -> Vec<Progress> { std.mem.take(mut d.progress) }
+
+/// When to `pump` next if nothing happens.
+pub fn Driver.deadline(d: Driver, stream: EventStream) -> Option<u64> {
+    let at = match d.phase {
+        .Watching => std.num.min(d.time_limit(), std.num.min(d.lull_ends(stream), d.closing_ends ?? NEVER)),
+        .LastWords { until } => until,
+        _ => NEVER,
+    }
+    if at == NEVER { .None } else { .Some(at) }
+}
+
+priv fn Driver.time_limit(d: Driver) -> u64 { std.u64.saturating_add(d.started_at, nanos(d.scenario.max_duration_s)) }
+
+/// `secs` in nanoseconds. Longer than the clock can count is as long as it can.
+priv fn nanos(secs: f64) -> u64 { if secs >= 1.0e10 { NEVER } else { pipecat.stt.nanos(secs) } }
+
+/// When a lull ends the run: a token or a spoken sentence refreshes it without making an event, so a reply in progress
+/// is never silence. While the persona's LLM owes a reply, its own limit applies instead.
+priv fn Driver.lull_ends(d: Driver, stream: EventStream) -> u64 {
+    if stream.persona_asked_at is .Some(at) { return at + nanos(PERSONA_REPLY_TIMEOUT_S) }
+    std.u64.saturating_add(stream.last_activity, nanos(d.scenario.max_silence_s))
+}
+
+/// Take in what has happened. True when the conversation ended just now: the persona must then answer nothing more,
+/// and a reply it is still writing be cut off.
+pub fn Driver.pump(mut d: Driver, mut stream: EventStream, now: u64) -> bool {
+    let ended = false
+    if d.phase is .Watching {
+        while d.ended_by.is_none() {
+            if (d.deadline(stream) ?? NEVER) <= now {
+                d.time_out(mut stream, now)
+            } else {
+                let .Some(event) = stream.next() else { return false }
+                d.observe(stream)
+                d.take_event(event, mut stream, now)
+            }
+        }
+        let by = d.ended_by ?? .Error
+        d.ended_at = .Some(stream.elapsed(now))
+        d.duration_s = millis(pipecat.stt.seconds(now - d.started_at))
+        stream.trace.log(now, "persona: ended by ${by.name()} after ${d.turns} turn(s)")
+        d.phase = .LastWords(if by == .Bot { now + nanos(BOT_ENDED_WAIT_S) } else { now })
+        ended = true
+    }
+    if d.phase is .LastWords { until } && (until <= now || stream.bot_transcribed()) { d.close(mut stream, now) }
+    ended
+}
+
+/// The earliest wait ran out.
+priv fn Driver.time_out(mut d: Driver, mut stream: EventStream, now: u64) {
+    if d.closing_ends.is_some() {
+        // The persona already hung up. The bot's reply was a courtesy.
+        stream.trace.log(now, "persona: no closing reply from the bot; ending the call")
+        d.ended_by = .Some(.EndCall)
+    } else if d.time_limit() <= now {
+        d.ended_by = .Some(.MaxDuration)
+    } else if stream.persona_asked_at.is_some() {
+        d.ended_by = .Some(.Error)
+        d.harness_failure("the persona's LLM gave no reply within ${general(PERSONA_REPLY_TIMEOUT_S)}s", mut stream, now)
+    } else {
+        d.ended_by = .Some(.Silence)
+    }
+}
+
+priv fn Driver.harness_failure(mut d: Driver, text: str, mut stream: EventStream, now: u64) {
+    stream.trace.log(now, "error: harness pipeline: $text")
+    d.failures.push(Failure { turn_index: d.turns.to_i64(), event_name: "<harness>", reason: text.clone(), kind: "error" })
+}
+
+/// The event that brings a finished response: a transcription of what the bot said, or its LLM's text.
+priv fn Driver.bot_said(d: Driver) -> str { if d.scenario.modalities.bot_audio { "response" } else { "llm_response" } }
+
+priv fn Driver.closing_deadline(d: Driver, stream: EventStream, now: u64) -> u64 {
+    if d.bot_hears_persona || stream.bot_speaking { NEVER } else { now + nanos(CLOSING_REPLY_WAIT_S) }
+}
+
+priv fn Driver.take_event(mut d: Driver, event: std.json.Value, mut stream: EventStream, now: u64) {
+    let type = type_of(event)
+    let text = text_in(event)
+    if type == d.bot_said() {
+        if text.is_empty() { return }
+        d.progress.push(.Bot { text: move text, turn: d.turns })
+        // What an interruption cut the bot off in is not its reply.
+        if d.closing_ends.is_some() && !has_key(event, "stale") { d.ended_by = .Some(.EndCall) }
+        return
+    }
+    if type == END_CALL_EVENT {
+        if d.conversation.user_spoke_last() {
+            // The bot still gets its turn: a flow makes its final calls in it.
+            stream.trace.log(now, "persona: hung up; waiting for the bot's closing turn")
+            d.closing_ends = .Some(d.closing_deadline(stream, now))
+        } else {
+            d.ended_by = .Some(.EndCall)
+        }
+    } else if type.ends_with("ed_speaking") && !type.starts_with("vad_") {
+        if type.starts_with("user") { d.bot_hears_persona = type == "user_started_speaking" }
+        if d.closing_ends.is_some() { d.closing_ends = .Some(d.closing_deadline(stream, now)) }
+    } else if type == BOT_ENDED_EVENT {
+        d.ended_by = .Some(.Bot)
+    } else if type == HARNESS_ERROR_EVENT {
+        d.ended_by = .Some(.Error)
+        d.harness_failure(text, mut stream, now)
+    } else if type == PERSONA_TURN_EVENT {
+        d.turns += 1
+        d.progress.push(.User { text: move text, turn: d.turns })
+        // A persona that hung up on this turn has its `end_call` event next, which leaves the bot its closing turn.
+        if d.turns >= d.scenario.max_turns && d.end_call.is_none() { d.ended_by = .Some(.MaxTurns) }
+    }
+}
+
+/// Read the stream's events not yet read into the conversation.
+priv fn Driver.observe(mut d: Driver, stream: EventStream) {
+    let said = d.bot_said()
+    while d.observed < stream.events_seen.len() {
+        let event = stream.events_seen[d.observed].clone()
+        d.observed += 1
+        let name = field(event, "name").as_str() ?? ""
+        if name.is_empty() { name = "?" }
+        let type = type_of(event)
+        if type == said { d.conversation.add_assistant_message(text_in(event)) }
+        else if type == PERSONA_TURN_EVENT { d.conversation.add_user_message(text_in(event)) }
+        else if type == "function_call" { d.conversation.add_tool_call(name, or_empty(field(event, "args"))) }
+        else if type == "function_call_stopped" && pipecat.context.python_truth(field(field(event, "args"), "cancelled")) {
+            d.conversation.cancel_tool_call(name)
+        }
+    }
+}
+
+/// Close the conversation, with whatever the bot said last.
+priv fn Driver.close(mut d: Driver, mut stream: EventStream, now: u64) {
+    let by = d.ended_by ?? .Error
+    if by == .Bot {
+        for i in d.observed..stream.events_seen.len() {
+            let event = stream.events_seen[i].clone()
+            if type_of(event) == d.bot_said() && !text_in(event).is_empty() { d.progress.push(.Bot { text: text_in(event), turn: d.turns }) }
+        }
+    }
+    d.observe(stream)
+    d.conversation.end_bot_turn()
+    d.progress.push(.Ended { by, turn: d.turns })
+    if !d.failures.is_empty() {
+        d.phase = .Done
+        return
+    }
+    let measured: Vec<MetricScore> = []
+    for i in 0..d.scenario.metrics.len() {
+        if d.measure(d.scenario.metrics[i], stream) is .Some(score) {
+            stream.trace.log(now, "measure: ${score.name} = ${score_text(score.score)}${if score.passed { "" } else { " (failed)" }}: ${score.reason}")
+            measured.push(move score)
+        }
+    }
+    d.metrics = move measured
+    d.phase = if d.has_judge { .Judging } else { .Done }
+    if !d.has_judge { d.goal.reason = "no judge configured" }
+}
+
+/// What the judge decided about the conversation. No verdict on the goal is the run's error, not the bot's.
+pub fn Driver.judged(mut d: Driver, move judgement: Judgement, mut stream: EventStream, now: u64) {
+    if !(d.phase is .Judging) { return }
+    d.phase = .Done
+    let Judgement { goal, metrics } = move judgement
+    let measured = std.mem.take(mut d.metrics)
+    for m in d.scenario.metrics {
+        for s in measured { if s.name == m.name { d.metrics.push(s.clone()) } }
+        for s in metrics { if s.name == m.name { d.metrics.push(s.clone()) } }
+    }
+    d.goal = move goal
+    let reason = d.goal.reason.clone()
+    if d.goal.decision == .NoVerdict {
+        stream.trace.log(now, "judge: no verdict on the goal: $reason")
+        d.failures.push(Failure { turn_index: d.turns.to_i64(), event_name: "<judge>", reason: move reason, kind: "judge_no_verdict" })
+    } else {
+        stream.trace.log(now, "judge: goal ${if d.goal.decision == .Yes { "achieved" } else { "not achieved" }}: $reason")
+    }
+}
+
+/// The run's result. A failure of the run makes it an error, not a goal missed.
+pub fn Driver.result(d: Driver, stream: EventStream, failures: Vec<Failure>, duration_ms: u64) -> SimulationResult {
+    let error: Option<str> = if failures.is_empty() { .None } else { .Some(std.text.join([f.reason.clone() for f in failures], "; ")) }
+    let messages = d.conversation.messages()
+    SimulationResult {
+        simulation_name: d.scenario.name.clone(),
+        succeeded: d.goal.decision == .Yes && error.is_none(),
+        reason: error.clone() ?? d.goal.reason.clone(),
+        error: error.clone(),
+        metrics: d.metrics.clone(),
+        messages: [m.clone() for m in messages if role_of(m) != "tool_call"],
+        conversation: messages.to_owned(),
+        turns: d.turns,
+        ended_by: d.ended_by ?? .Error,
+        end_call: d.end_call.clone(),
+        duration_ms,
+        events_seen: stream.events_seen.clone(),
+        debug_log: stream.trace.lines.clone(),
+        confidence: d.goal.confidence,
+        probabilities: d.goal.probabilities.clone(),
+        success: d.scenario.success.clone(),
+        failure_kind: if failures.is_empty() { .None } else { .Some(failures[0].kind.clone()) },
+        bot_metrics: [pipecat.context.object_value([("at", field(m, "at")), ("data", field(m, "data"))]) for m in stream.metrics],
+    }
+}
+
+// The measured metrics
+
+/// A measured metric's outcome, or `.None` for a judged one. Ports `_measure`.
+priv fn Driver.measure(d: Driver, metric: Metric, stream: EventStream) -> Option<MetricScore> {
+    match metric.kind {
+        .Judged { .. } => .None,
+        .Calls { calls } => {
+            let (made, matches, reason) = d.compare_calls(calls)
+            .Some(MetricScore {
+                name: metric.name.clone(), score: .Some(if matches { 1.0 } else { 0.0 }), passed: matches, reason: move reason,
+                value: .Some(made.to_f64()), failure_kind: if matches { .None } else { .Some("function_calls") },
+            })
+        }
+        .Range { measure, min_value, max_value } => {
+            let (value, described) = d.measurement(measure, stream)
+            let bound = match (min_value, max_value) {
+                (.Some(low), .Some(high)) => "between ${general(low)} and ${general(high)}",
+                (.None, .Some(high)) => "at most ${general(high)}",
+                (.Some(low), .None) => "at least ${general(low)}",
+                (.None, .None) => "unbounded",
+            }
+            let reason = "$described, $bound"
+            let .Some(v) = value else {
+                return .Some(MetricScore { name: metric.name.clone(), passed: false, reason: move reason, failure_kind: .Some("error") })
+            }
+            let inside = v >= (min_value ?? v) && v <= (max_value ?? v)
+            .Some(MetricScore {
+                name: metric.name.clone(), score: .Some(if inside { 1.0 } else { 0.0 }), passed: inside, reason: move reason, value,
+                failure_kind: if inside { .None } else { .Some("out_of_range") },
+            })
+        }
+    }
+}
+
+/// A measure's value for this run, and the phrase that reports it. Ports `_measurement`.
+priv fn Driver.measurement(d: Driver, measure: Measure, stream: EventStream) -> (Option<f64>, str) {
+    match measure {
+        .Turns => (.Some(d.turns.to_f64()), "${d.turns} persona turn(s)"),
+        .FunctionCalls => (.None, "function calls are compared with a list"),
+        .Duration => (.Some(d.duration_s), "${fixed(d.duration_s, 1)} s"),
+        .Words => {
+            let longest: Option<u64> = .None
+            for m in d.conversation.messages() {
+                if role_of(m) == "assistant" { longest = .Some(std.num.max(longest ?? 0, pipecat.text.count_spoken_words(content_of(m)))) }
+            }
+            let .Some(n) = longest else { return (.None, "no reply to measure") }
+            (.Some(n.to_f64()), "longest reply $n words")
+        }
+        .Latency => {
+            let (latencies, unanswered) = d.reply_latencies(stream)
+            let slowest = unanswered
+            for x in latencies { if x > (slowest ?? -1.0) { slowest = .Some(x) } }
+            let .Some(worst) = slowest else { return (.None, "no reply to time") }
+            let from = if d.scenario.modalities.user_audio { "the persona stopping" } else { "the persona's send" }
+            let to = if d.scenario.modalities.bot_audio { "the bot starting to speak" } else { "the first token" }
+            let reason = "slowest reply ${fixed(worst, 2)} s from $from to $to"
+            if unanswered == slowest { reason.push(", the last turn unanswered when the run ended by ${(d.ended_by ?? .Error).name()}") }
+            (slowest, reason)
+        }
+    }
+}
+
+/// Seconds from each persona turn to the start of the bot's reply, and the wait of a turn still unanswered when the run
+/// ended by silence or its time limit, which is a lower bound on its latency. After any other end no reply was owed.
+///
+/// Each end follows its own side's modality. The start is the persona's send for text, and for speech the bot noticing
+/// the persona stop, which leaves the bot's end-of-turn wait out. The end is the first token of a response that has
+/// text, or the bot starting to speak. Ports `_reply_latencies`.
+priv fn Driver.reply_latencies(d: Driver, stream: EventStream) -> (Vec<f64>, Option<f64>) {
+    let sent = if d.scenario.modalities.user_audio { "user_stopped_speaking" } else { PERSONA_TURN_EVENT }
+    let replied = if d.scenario.modalities.bot_audio { "bot_started_speaking" } else { "llm_response" }
+    let latencies: Vec<f64> = []
+    let sent_at: Option<f64> = .None
+    for event in stream.events_seen {
+        let type = type_of(event)
+        let at = field(event, "at").as_f64()
+        if type == sent {
+            sent_at = at
+        } else if type == replied && sent_at is .Some(from) && (d.scenario.modalities.bot_audio || !text_in(event).is_empty()) {
+            let first = if has_key(event, "started_at") { field(event, "started_at").as_f64() } else { at }
+            if first is .Some(t) { latencies.push(millis(std.f64.max(0.0, t - from))) }
+            sent_at = .None
+        }
+    }
+    let owed = d.ended_by == .Some(.Silence) || d.ended_by == .Some(.MaxDuration)
+    if owed && sent_at is .Some(from) && d.ended_at is .Some(end) { return (latencies, .Some(millis(std.f64.max(0.0, end - from)))) }
+    (latencies, .None)
+}
+
+/// Whether a call the bot made is the one an entry describes: the same name, and the entry's arguments among its own.
+priv fn call_matches(spec: FunctionCall, call: FunctionCall) -> bool {
+    if spec.name != call.name { return false }
+    let .Some(wanted) = spec.args else { return true }
+    let actual = call.args.clone() ?? std.json.Value.Null
+    let .Object { keys, values } = wanted else { return true }
+    for i in 0..keys.len() { if !pipecat.context.values_equal(field(actual, keys[i]), values[i]) { return false } }
+    true
+}
+
+/// How many calls the bot made, whether they are the expected ones, and a reason naming both. Ports `_calls_outcome`.
+priv fn Driver.compare_calls(d: Driver, expected: Vec<FunctionCall>) -> (u64, bool, str) {
+    let made: Vec<FunctionCall> = []
+    for m in d.conversation.messages() {
+        if role_of(m) == "tool_call" && !is_cancelled(m) {
+            made.push(FunctionCall { name: field(m, "name").as_str() ?? "", args: .Some(field(m, "arguments")) })
+        }
+    }
+    let missing = expected.any({ spec => !made.any({ c => call_matches(spec, c) }) })
+    let unlisted = made.any({ c => !expected.any({ spec => call_matches(spec, c) }) })
+    let described = if made.is_empty() { "no calls" } else { std.text.join([c.signature() for c in made], ", ") }
+    let wanted = if expected.is_empty() { "none" } else { std.text.join([c.signature() for c in expected], ", ") }
+    (made.len(), !missing && !unlisted, "$described, expected $wanted")
+}

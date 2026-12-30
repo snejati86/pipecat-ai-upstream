@@ -100,6 +100,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 |---|---|
 | Collecting a conversation: user turns, replies, function calls, context edits | `pipecat.aggregators`: `LLMContextAggregatorPair.new(..).around(llm_and_the_rest)`, with `PairOptions.realtime_service_mode` for a speech-to-speech service |
 | A conversation as a graph of nodes | `pipecat.flows`: `FlowManager` with a `FlowHandler`, `FlowRunner` to run it on a `PipelineWorker`, `FlowConfig` and `Flow` for one written in JSON or YAML. An action of the app is a `FunctionActionFrame` |
+| Evals: a simulated caller, judged | `pipecat.simulations`: `Scenario.from_json`, `SimulationSession.new` with the persona's LLM and an `EvalJudge`, and `run_simulation` to hold the call with a live bot. Text mode. `SimulationJudge` scores a recorded conversation |
 | Talking to a client | `pipecat.rtvi`: `RTVIProcessor` first in the pipeline and an `RTVIObserver` on its `PipelineWorker`. Push an `RTVIServerMessageFrame` to tell the client something, and an `RTVIBotReadyFrame` when the bot is ready if `auto_bot_ready` is off. RTVI frames are kinds like all others |
 | Running a pipeline as upstream's worker does | `pipecat.flow_control.PipelineWorker`; `pipecat.workers` for several on a bus |
 | Cutting streamed text into sentences | `pipecat.text`: `SimpleTextAggregator`, `SkipTagsAggregator`, `PatternPairAggregator`, `match_endofsentence` |
