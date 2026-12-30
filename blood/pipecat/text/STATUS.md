@@ -8,6 +8,8 @@ Ports `utils/string.py` and `utils/text/*.py`. Offsets are UTF-8 bytes, where up
 results in `testdata/text/`. Sentence splitting covers every language sentencex has rules for; aggregators get
 each text whole, by character and in random chunks. More cases can be checked by passing a larger count and
 another seed to a script, then running its test. The upstream tests of these modules are ported too.
+`text_hostile.py` adds random characters instead of plausible text: every kind of separator, overlapping
+delimiters, and texts over sentencex's 10 KB limit.
 
 ## Not ported
 
@@ -30,7 +32,8 @@ another seed to a script, then running its test. The upstream tests of these mod
 - Lowercasing and normalisation use the standard library's Unicode 18 tables; upstream's Python has Unicode 15. The
   results differ only for characters added since. Character classes are generated from Unicode 15.
 - The Markdown filter includes the part of Python-Markdown 3.11 it uses: the core and the `tables` extension.
-  Attributes are left out, as the filter removes all tags. Lists and quotes nest at most 200 deep, where Python
+  Attributes are left out, as the filter removes all tags. So one case differs: when a link's address takes in raw
+  HTML left open at the end of the text (`[a]\n<??>[a]:<!`), upstream speaks the link's `<a href=..>` tag. Lists and quotes nest at most 200 deep, where Python
   stops at its recursion limit.
 
 `tools/gen_text_data.py` generates `sentence_data.blood` and `unicode_data.blood`.
