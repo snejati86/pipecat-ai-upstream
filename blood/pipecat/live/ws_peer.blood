@@ -1,0 +1,304 @@
+/// The server side of one WebSocket connection, as a state machine over bytes. Ports what
+/// `websockets.asyncio.server` does for upstream's `transports/websocket/server.py`.
+namespace pipecat.live
+
+/// Longest accepted handshake request, as in `websockets`: a request line and 128 headers of 8 KiB is
+/// far more than any client sends, so this bounds the whole head instead.
+priv const MAX_REQUEST_HEAD: u64 = 65_536
+
+/// A complete WebSocket message.
+@derive(Eq, Show) pub enum WsMessage { Text { text: str }, Binary { data: Vec<u8> } }
+
+@derive(Eq, Show) pub enum PeerEvent {
+    /// The handshake was accepted.
+    Opened,
+    Message { message: WsMessage },
+    Pong,
+    /// The connection is over; `code` is 1005 when the peer gave none, 1006 when it just vanished.
+    Closed { code: u64, reason: str },
+}
+
+@derive(Copy, Eq, Show) pub enum PeerPhase { Handshaking, Open, Closing, Closed }
+
+pub struct WsPeer {
+    priv phase: PeerPhase = .Handshaking,
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Bytes for the client.
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Opcode and payload so far of a fragmented message.
+    priv part_op: Option<u8> = .None,
+    priv part: Vec<u8> = [],
+    priv max_message: u64 = 1_048_576,
+    priv allowed_origins: Vec<str> = [],
+}
+
+/// A connection that has not sent its handshake yet. `allowed_origins` empty admits every origin.
+pub fn WsPeer.new(max_message: u64, allowed_origins: Vec<str>) -> WsPeer {
+    WsPeer { max_message, allowed_origins: allowed_origins.clone() }
+}
+
+pub fn WsPeer.phase(p: WsPeer) -> PeerPhase { p.phase }
+
+/// `pipecat.utils.security.allowed_origins.default_allowed_origins`: the comma-separated `PIPECAT_ALLOWED_ORIGINS`.
+pub fn default_allowed_origins() -> Vec<str> needs { std.sys.Env } {
+    parse_origins(std.sys.Env.var("PIPECAT_ALLOWED_ORIGINS") ?? "")
+}
+
+/// Split a comma-separated origin list, dropping blanks.
+pub fn parse_origins(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in value.split(",") {
+        let t = part.trim()
+        if t != "" { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Bytes arrived from the client.
+pub fn WsPeer.receive(mut p: WsPeer, data: [u8], mut events: Vec<PeerEvent>) {
+    if p.phase is .Closed { return }
+    p.rx.push_bytes(data)
+    if p.phase is .Handshaking && !p.handshake(mut events) { return }
+    let at: u64 = 0
+    while p.phase is .Open | .Closing {
+        let decoded = http.ws_decode_frame(p.rx.view_of()[at..], p.max_message)
+        match move decoded {
+            .Incomplete => break,
+            .TooLarge { len, max } => p.fail_with(1009, "frame with $len bytes exceeds limit of $max bytes", mut events),
+            .Malformed => {
+                let (code, why) = malformed_reason(p.rx.view_of()[at..])
+                p.fail_with(code, why, mut events)
+            },
+            .Frame { frame, consumed } => {
+                at += consumed
+                p.accept_frame(move frame, mut events)
+            },
+        }
+    }
+    p.rx.consume(at)
+}
+
+/// The client's side of the TCP connection ended.
+pub fn WsPeer.on_eof(mut p: WsPeer, mut events: Vec<PeerEvent>) {
+    let was_open = p.phase is .Open | .Closing
+    p.phase = .Closed
+    if was_open { events.push(.Closed { code: 1006, reason: "" }) }
+}
+
+/// Queue a message. False when the connection is not open.
+pub fn WsPeer.send(mut p: WsPeer, message: WsMessage) -> bool {
+    if p.phase != .Open { return false }
+    match message {
+        .Text(text) => http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_TEXT, text, .None),
+        .Binary(data) => http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_BINARY, data, .None),
+    }
+    true
+}
+
+pub fn WsPeer.ping(mut p: WsPeer, data: [u8]) {
+    if p.phase is .Open { http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_PING, data, .None) }
+}
+
+/// Start the closing handshake. The connection stays up until the client answers or leaves.
+pub fn WsPeer.close(mut p: WsPeer, code: u64, reason: str) {
+    if p.phase != .Open { return }
+    p.push_close(code, reason)
+    p.phase = .Closing
+}
+
+priv fn WsPeer.push_close(mut p: WsPeer, code: u64, reason: str) {
+    let body: Vec<u8> = []
+    body.push_u16_be(code.to_u16())
+    body.push_bytes(reason[0..reason.floor_char_boundary(123)])
+    http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_CLOSE, body, .None)
+}
+
+/// The client broke the protocol: say why, and stop listening.
+priv fn WsPeer.fail_with(mut p: WsPeer, code: u64, why: str, mut events: Vec<PeerEvent>) {
+    if p.phase is .Open { p.push_close(code, why) }
+    p.phase = .Closed
+    events.push(.Closed { code: 1006, reason: why.clone() })
+}
+
+/// Tell bad UTF-8 (1007) from a bad frame (1002): the frame decoder reports both alike.
+priv fn malformed_reason(rx: [u8]) -> (u64, str) {
+    let op = rx[0] & 0x0f
+    if (rx[0] & 0x70) != 0 { return (1002, "reserved bits must be 0") }
+    if op > 0x0a || (op >= 0x03 && op <= 0x07) { return (1002, "invalid opcode") }
+    let len7 = rx[1] & 0x7f
+    if op >= 0x08 && (rx[0] & 0x80) == 0 { return (1002, "fragmented control frame") }
+    if op >= 0x08 && len7 > 125 { return (1002, "control frame too long") }
+    if op == 0x08 {
+        if len7 < 2 { return (1002, "close frame too short") }
+        let code = (rx[6] ^ rx[2]).to_u16() << 8 | (rx[7] ^ rx[3]).to_u16()
+        if !http.WsClose.is_valid_send_code(code) { return (1002, "invalid close code") }
+        return (1007, "invalid UTF-8")
+    }
+    // The decoder insists on the shortest length encoding, as RFC 6455 section 5.2 does.
+    if len7 == 126 && rx[2] == 0 && rx[3] < 126 { return (1002, "invalid length encoding") }
+    if len7 == 127 && std.bytes.load_u64_be(rx, 2) <= 0xffff { return (1002, "invalid length encoding") }
+    if len7 == 127 && rx[2] >= 0x80 { return (1002, "invalid length encoding") }
+    (1007, "invalid UTF-8")
+}
+
+priv fn WsPeer.accept_frame(mut p: WsPeer, move f: http.WsFrame, mut events: Vec<PeerEvent>) {
+    let http.WsFrame { fin, opcode, payload, masked } = move f
+    if !masked {
+        p.fail_with(1002, "incorrect masking", mut events)
+        return
+    }
+    if opcode == http.WS_OPCODE_PING {
+        // A pong may still answer a ping while closing.
+        http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_PONG, payload, .None)
+    } else if opcode == http.WS_OPCODE_PONG {
+        events.push(.Pong)
+    } else if opcode == http.WS_OPCODE_CLOSE {
+        if p.part_op.is_some() {
+            p.fail_with(1002, "incomplete fragmented message", mut events)
+            return
+        }
+        if p.phase is .Open { http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_CLOSE, payload, .None) }
+        p.phase = .Closed
+        let code = if payload.len() >= 2 { payload[0].to_u64() << 8 | payload[1].to_u64() } else { 1005 }
+        let reason = if payload.len() > 2 { std.text.from_utf8_lossy(payload.view_of()[2..]) } else { "" }
+        events.push(.Closed { code, reason })
+    } else {
+        p.accept_data(fin, opcode, move payload, mut events)
+    }
+}
+
+priv fn WsPeer.accept_data(mut p: WsPeer, fin: bool, opcode: u8, move payload: Vec<u8>, mut events: Vec<PeerEvent>) {
+    let first = opcode != http.WS_OPCODE_CONTINUATION
+    if first && p.part_op.is_some() {
+        p.fail_with(1002, "expected a continuation frame", mut events)
+        return
+    }
+    if !first && p.part_op.is_none() {
+        p.fail_with(1002, "unexpected continuation frame", mut events)
+        return
+    }
+    let total = p.part.len() + payload.len()
+    if total > p.max_message {
+        p.fail_with(1009, "message with $total bytes exceeds limit of ${p.max_message} bytes", mut events)
+        return
+    }
+    let op = p.part_op ?? opcode
+    if first && fin {
+        p.deliver(op, move payload, mut events)
+        return
+    }
+    p.part_op = .Some(op)
+    p.part.push_bytes(payload)
+    if fin {
+        p.part_op = .None
+        let whole = std.mem.take(mut p.part)
+        p.deliver(op, move whole, mut events)
+    }
+}
+
+priv fn WsPeer.deliver(mut p: WsPeer, op: u8, move data: Vec<u8>, mut events: Vec<PeerEvent>) {
+    // Data that crosses our own close frame has no reader left.
+    if p.phase != .Open { return }
+    if op == http.WS_OPCODE_BINARY {
+        events.push(.Message(.Binary(move data)))
+        return
+    }
+    let text = std.text.from_utf8(data) catch {
+        std.Malformed { .. } => {
+            p.fail_with(1007, "invalid UTF-8", mut events)
+            return
+        },
+    }
+    events.push(.Message(.Text(move text)))
+}
+
+/// Answer the opening request once it is complete. True when the connection is open.
+priv fn WsPeer.handshake(mut p: WsPeer, mut events: Vec<PeerEvent>) -> bool {
+    let end = std.bytes.find(p.rx, 0, p.rx.len(), b"\r\n\r\n")
+    if end == p.rx.len() {
+        if end > MAX_REQUEST_HEAD { p.refuse(431, "Request Header Fields Too Large", "", "request head too long") }
+        return false
+    }
+    let rx = p.rx.view_of()[0..end + 4].to_vec()
+    p.rx.consume(end + 4)
+    let limits = http.ConnLimits { max_head: MAX_REQUEST_HEAD, max_headers: 128 }
+    let head = http.parse_head(rx, rx.len(), limits) catch {
+        http.Rejected { .. } => {
+            p.refuse(400, "Bad Request", "", "did not receive a valid HTTP request")
+            return false
+        },
+    }
+    if !(head.method is .Get) {
+        p.refuse(405, "Method Not Allowed", "Allow: GET\r\n", "unsupported HTTP method: ${http.method_name(head.method)}")
+        return false
+    }
+    if head.minor != 1 {
+        p.refuse(505, "HTTP Version Not Supported", "", "unsupported HTTP version: HTTP/1.${head.minor}")
+        return false
+    }
+    if !lists_token(field(rx, head, "Connection") ?? "", "upgrade") {
+        p.refuse_upgrade("Connection", field(rx, head, "Connection"))
+        return false
+    }
+    if std.text.ascii_lower_str(field(rx, head, "Upgrade") ?? "") != "websocket" {
+        p.refuse_upgrade("Upgrade", field(rx, head, "Upgrade"))
+        return false
+    }
+    let .Some(key) = field(rx, head, "Sec-WebSocket-Key") else {
+        p.refuse(400, "Bad Request", "", "missing Sec-WebSocket-Key header")
+        return false
+    }
+    if http.websocket_accept_key(key) == "" {
+        p.refuse(400, "Bad Request", "", "invalid Sec-WebSocket-Key header: $key")
+        return false
+    }
+    let .Some(version) = field(rx, head, "Sec-WebSocket-Version") else {
+        p.refuse(400, "Bad Request", "", "missing Sec-WebSocket-Version header")
+        return false
+    }
+    if version != "13" {
+        p.refuse(400, "Bad Request", "", "invalid Sec-WebSocket-Version header: $version")
+        return false
+    }
+    let origin = field(rx, head, "Origin")
+    // `websockets` compares origins exactly.
+    if !p.allowed_origins.is_empty() && !p.allowed_origins.contains(origin ?? "") {
+        let why = if origin is .Some(o) { "invalid Origin header: $o" } else { "missing Origin header" }
+        p.refuse(403, "Forbidden", "", why)
+        return false
+    }
+    p.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    p.tx.push_str(http.websocket_accept_key(key))
+    p.tx.push_str("\r\n\r\n")
+    p.phase = .Open
+    events.push(.Opened)
+    true
+}
+
+priv fn field(rx: Vec<u8>, head: http.RequestHead, name: str) -> Option<str> {
+    let span = http.header(rx, head, name) catch { std.NotFound {} => return .None }
+    .Some(std.text.from_utf8_lossy(rx.view_of()[span.off..span.off + span.len]))
+}
+
+/// Whether the comma-separated `list` names `token`, ignoring case.
+priv fn lists_token(list: str, token: str) -> bool {
+    for part in list.split(",") {
+        if std.text.ascii_lower_str(part.trim()) == token { return true }
+    }
+    false
+}
+
+priv fn WsPeer.refuse_upgrade(mut p: WsPeer, name: str, value: Option<str>) {
+    let why = if value is .Some(v) { "invalid $name header: $v" } else { "missing $name header" }
+    let hint = "\n\nYou cannot access a WebSocket server directly with a browser. You need a WebSocket client"
+    p.refuse(426, "Upgrade Required", "Upgrade: websocket\r\n", "$why.$hint")
+}
+
+/// Reject the handshake with a plain HTTP response.
+priv fn WsPeer.refuse(mut p: WsPeer, status: u64, phrase: str, headers: str, why: str) {
+    let body = "Failed to open a WebSocket connection: $why.\n"
+    p.tx.push_str("HTTP/1.1 $status $phrase\r\n${headers}Connection: close\r\nContent-Length: ${body.len()}\r\n")
+    p.tx.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n")
+    p.tx.push_str(body)
+    p.phase = .Closed
+}

@@ -1,0 +1,250 @@
+/// A WebSocket server around a pipeline, serving one client at a time, after upstream's
+/// `SingleClientWebsocketServerTransport`. The client's messages become frames at the top of the
+/// pipeline; frames leaving the bottom become messages.
+namespace pipecat.live
+
+/// Turns frames into messages and back.
+pub trait FrameCodec {
+    /// Called with the `StartFrame` before any frame is encoded.
+    fn setup(mut c: Self, start: pipecat.StartFrame)
+    fn encode(mut c: Self, frame: pipecat.Frame) -> Vec<WsMessage>
+    fn decode(mut c: Self, message: WsMessage) -> Vec<pipecat.Frame>
+}
+
+pub struct SessionParams {
+    /// An address, or `localhost` for 127.0.0.1.
+    pub host: str = "localhost",
+    /// 0 picks a free port; see `Session.port`.
+    pub port: u16 = 8765,
+    /// Send every chunk of audio as a WAV file.
+    pub add_wav_header: bool = false,
+    /// Report `SessionEvent.TimedOut` this long after a client connects.
+    pub session_timeout_secs: Option<u64> = .None,
+    /// Origins allowed to connect; empty allows all. `default_allowed_origins` reads the environment.
+    pub allowed_origins: Vec<str> = [],
+    pub audio_out_enabled: bool = true,
+    /// Overrides the rate in the `StartFrame`.
+    pub audio_out_sample_rate: Option<u64> = .None,
+    pub playout: PlayoutParams = PlayoutParams {},
+}
+
+pub enum SessionEvent {
+    ClientConnected,
+    ClientDisconnected,
+    /// The client has been connected for `session_timeout_secs`. It stays connected.
+    TimedOut,
+    /// A frame left the top of the pipeline, such as an `ErrorFrame`.
+    Upstream { frame: pipecat.Frame },
+    /// The pipeline has ended, its last output is sent, and the server is gone.
+    Ended,
+}
+
+@derive(Copy, Eq) priv enum SessionPhase { Serving, Closing, Over }
+
+pub struct Session<S, C> {
+    pub runtime: Runtime<S>,
+    pub codec: C,
+    pub params: SessionParams,
+    priv playout: Playout,
+    priv client: Option<u64>,
+    priv timeout_at: Option<u64>,
+    priv phase: SessionPhase,
+    priv port: u16,
+    priv rate_complaint: bool,
+}
+
+/// Start listening. Send the pipeline its `StartFrame` with `session.runtime.send`.
+pub fn Session.open<S: pipecat.Stage, C: FrameCodec>(move runtime: Runtime<S>, move codec: C, params: SessionParams) -> Session<S, C>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { NetError } {
+    let s = Session<S, C> {
+        runtime: move runtime, codec: move codec, params: params.clone(), playout: Playout.new(params.playout),
+        client: .None, timeout_at: .None, phase: .Serving, port: 0, rate_complaint: false,
+    }
+    let bound = try s.bind()
+    if bound is .Err(e) {
+        s.close()
+        fail e
+    }
+    s
+}
+
+priv fn Session.bind<S: pipecat.Stage, C: FrameCodec>(mut s: Session<S, C>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { NetError } {
+    let host = if s.params.host == "localhost" { "127.0.0.1" } else { s.params.host.clone() }
+    let ip = std.sys.IpAddr.parse(host) catch { _ => fail net_error("${s.params.host} is not an address to listen on") }
+    s.port = s.runtime.net.listen(std.sys.SocketAddr.from_ip(ip, s.params.port), s.params.allowed_origins)?
+}
+
+/// The port clients connect to.
+pub fn Session.port<S: pipecat.Stage, C: FrameCodec>(s: Session<S, C>) -> u16 { s.port }
+
+/// Drop every connection at once.
+pub fn Session.close<S: pipecat.Stage, C: FrameCodec>(move s: Session<S, C>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Session { runtime, .. } = move s
+    let _ = runtime.close()
+}
+
+/// Wait up to `max_wait_ns` for something to happen, and handle it. Call it until `SessionEvent.Ended`.
+pub fn Session.turn<S: pipecat.Stage, C: FrameCodec>(mut s: Session<S, C>, dns: Resolver, max_wait_ns: u64) -> Vec<SessionEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
+    fails { NetError } {
+    let events: Vec<SessionEvent> = []
+    s.play(mut events)
+    let wait = if events.is_empty() { max_wait_ns } else { 0 }
+    let now = std.sys.Clock.now()
+    for at in [s.playout.deadline(), s.timeout_at] {
+        if at is .Some(t) { wait = std.num.min(wait, if t > now { t - now } else { 0 }) }
+    }
+    for e in move s.runtime.turn(dns, wait)? {
+        match move e {
+            .Connected { client } => s.welcome(client, mut events),
+            .Message { client, message } => if s.client == .Some(client) {
+                for f in move s.codec.decode(message) { s.runtime.send(move f, .Downstream) }
+            },
+            .Disconnected { client, .. } => if s.client == .Some(client) {
+                s.client = .None
+                s.timeout_at = .None
+                s.runtime.send(pipecat.Frame.new(.ClientDisconnected(pipecat.ClientDisconnectedFrame {})), .Downstream)
+                events.push(.ClientDisconnected)
+            },
+        }
+    }
+    if s.timeout_at is .Some(at) && at <= std.sys.Clock.now() {
+        s.timeout_at = .None
+        events.push(.TimedOut)
+    }
+    s.play(mut events)
+    if s.phase is .Closing && s.runtime.net.busy() == 0 {
+        s.phase = .Over
+        events.push(.Ended)
+    }
+    events
+}
+
+/// Take turns until the pipeline has ended and the client has been let go.
+pub fn Session.run<S: pipecat.Stage, C: FrameCodec>(mut s: Session<S, C>, dns: Resolver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
+    fails { NetError } {
+    while !(s.phase is .Over) { let _ = s.turn(dns, SECOND_NS)? }
+}
+
+priv fn Session.welcome<S: pipecat.Stage, C: FrameCodec>(mut s: Session<S, C>, client: u64, mut events: Vec<SessionEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if s.phase != .Serving {
+        s.runtime.net.close_client(client, 1001, "")
+        return
+    }
+    if s.client.is_some() {
+        s.runtime.net.close_client(client, 1013, "Server already has a connected client")
+        return
+    }
+    s.client = .Some(client)
+    if s.params.session_timeout_secs is .Some(secs) { s.timeout_at = .Some(std.sys.Clock.now() + secs * SECOND_NS) }
+    s.runtime.send(pipecat.Frame.new(.ClientConnected(pipecat.ClientConnectedFrame {})), .Downstream)
+    events.push(.ClientConnected)
+}
+
+/// Encode a frame and send it to the client, if there is one.
+priv fn Session.write<S: pipecat.Stage, C: FrameCodec>(mut s: Session<S, C>, frame: pipecat.Frame)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    for m in s.codec.encode(frame) {
+        if s.client is .Some(c) { let _ = s.runtime.net.send_client(c, m) }
+    }
+}
+
+/// Take what the pipeline has put out and send what is due.
+priv fn Session.play<S: pipecat.Stage, C: FrameCodec>(mut s: Session<S, C>, mut events: Vec<SessionEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    while true {
+        for f in move s.runtime.pipeline.take_up() { events.push(.Upstream { frame: move f }) }
+        let frames = s.runtime.pipeline.take_down()
+        let played: Vec<Played> = []
+        for f in move frames { s.take(move f, mut played) }
+        if s.phase is .Serving { s.playout.poll(s.runtime.pipeline.now(), s.client.is_some(), mut played) }
+        if played.is_empty() { return }
+        for p in move played {
+            match move p {
+                .Write { frame } => s.write(s.dress(move frame)),
+                .Announce { kind } => {
+                    s.write(pipecat.Frame.new(kind.clone()))
+                    // The pipeline ends here, so upstream is the only way to go.
+                    s.runtime.send(pipecat.Frame.new(move kind), .Upstream)
+                },
+                .Ended => {
+                    s.write(pipecat.Frame.new(.End(pipecat.EndFrame {})))
+                    s.shut()
+                },
+            }
+        }
+    }
+}
+
+/// Wrap audio in a WAV container if the client wants that.
+priv fn Session.dress<S: pipecat.Stage, C: FrameCodec>(s: Session<S, C>, move frame: pipecat.Frame) -> pipecat.Frame {
+    if !s.params.add_wav_header { return frame }
+    match frame.kind {
+        .OutputAudioRaw(v) => {
+            let audio = wav_file(v.audio, v.sample_rate, v.num_channels)
+            pipecat.Frame.new(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio, sample_rate: v.sample_rate, num_channels: v.num_channels }))
+        },
+        _ => frame.clone(),
+    }
+}
+
+/// Stop the server, telling the client that it is going away.
+priv fn Session.shut<S: pipecat.Stage, C: FrameCodec>(mut s: Session<S, C>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    s.phase = .Closing
+    s.timeout_at = .None
+    s.runtime.net.stop_listening()
+    if s.client is .Some(c) { s.runtime.net.close_client(c, 1001, "") }
+    s.client = .None
+}
+
+/// Route one frame that left the pipeline.
+priv fn Session.take<S: pipecat.Stage, C: FrameCodec>(mut s: Session<S, C>, move frame: pipecat.Frame, mut played: Vec<Played>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if s.phase != .Serving { return }
+    let rate = s.playout.params.sample_rate
+    let resend = false
+    match frame.kind {
+        .Start(v) => {
+            s.playout.params.sample_rate = s.params.audio_out_sample_rate ?? v.audio_out_sample_rate
+            s.codec.setup(v)
+            return
+        },
+        .End(_) => {
+            s.playout.end()
+            return
+        },
+        .Cancel(_) => {
+            s.write(frame)
+            s.shut()
+            return
+        },
+        .Interruption(_) => {
+            s.playout.interrupt(mut played)
+            played.push(.Write { frame: move frame })
+            return
+        },
+        .OutputImageRaw(_) | .URLImageRaw(_) | .Sprite(_) | .AssistantImageRaw(_) => return,
+        _ => { resend = frame.is_a(.OutputAudioRaw) },
+    }
+    if resend {
+        if !s.params.audio_out_enabled { return }
+        if frame.audio_format() is .Some((r, _)) && r != rate {
+            if !s.rate_complaint {
+                s.rate_complaint = true
+                let error = "cannot play $r Hz audio on a $rate Hz output"
+                s.runtime.send(pipecat.Frame.new(.Error(pipecat.ErrorFrame { error, processor: .Some("Session"), category: .Some(.Unknown) })), .Upstream)
+            }
+            return
+        }
+        s.playout.offer(move frame)
+    } else if frame.is_a(.Input) || frame.is_a(.MixerControl) || frame.is_a(.FilterControl) || frame.is_a(.Volume) || frame.is_a(.VolumeGain) {
+        return
+    } else if frame.is_system() || frame.is_a(.Heartbeat) {
+        played.push(.Write { frame: move frame })
+    } else {
+        s.playout.offer(move frame)
+    }
+}

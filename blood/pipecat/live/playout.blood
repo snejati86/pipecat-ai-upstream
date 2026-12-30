@@ -1,0 +1,316 @@
+/// The output side of a transport as data: audio cut into chunks and released at the speed it plays,
+/// other frames in order between them. The caller supplies the time and does the sending.
+namespace pipecat.live
+
+/// Silence in a speech stream that ends the bot's turn.
+priv const BOT_VAD_STOP_NS: u64 = 350_000_000
+/// Time without anything to play that ends the bot's turn.
+priv const BOT_IDLE_STOP_NS: u64 = 3_000_000_000
+priv const BOT_SPEAKING_PERIOD_NS: u64 = 200_000_000
+/// Loudest sample still counted as silence.
+priv const SILENCE_LEVEL: i32 = 20
+
+@derive(Copy) pub struct PlayoutParams {
+    pub sample_rate: u64 = 24_000,
+    pub channels: u64 = 1,
+    /// Length of a chunk, in units of 10 ms.
+    pub chunk_10ms: u64 = 4,
+    /// Release audio as soon as it is offered.
+    pub skip_pacing: bool = false,
+    /// Silence sent after the last frame, so that words do not cut out.
+    pub end_silence_secs: u64 = 2,
+}
+
+@derive(Copy, Eq) priv enum Voice { Plain, Tts, Speech }
+
+/// Audio from one or more frames, used up to `at`.
+priv struct Run { audio: Vec<u8>, at: u64 = 0, voice: Voice, interruptible: bool }
+
+priv enum Item { Sound { run: Run }, Other { frame: pipecat.Frame }, End }
+
+pub enum Played {
+    /// Send this frame to the client.
+    Write { frame: pipecat.Frame },
+    /// Send this frame to the client, and tell the pipeline.
+    Announce { kind: pipecat.FrameKind },
+    /// Everything before the `EndFrame` has played.
+    Ended,
+}
+
+pub struct Playout {
+    pub params: PlayoutParams,
+    /// Audio short of a full chunk.
+    priv partial: Vec<Run>,
+    priv queue: std.VecDeque<Item>,
+    /// Frames with a presentation time.
+    priv timed: Vec<pipecat.Frame>,
+    /// The timed frame whose moment is awaited. As upstream, no other overtakes it.
+    priv awaited: Option<pipecat.Frame>,
+    /// Nothing leaves the queue before this.
+    priv gate: u64,
+    /// When the audio sent so far will have played, less one chunk.
+    priv next_send: u64,
+    priv idle_since: u64,
+    priv speaking: bool,
+    priv heard_tts: bool,
+    priv last_speech: u64,
+    priv last_announced: Option<u64>,
+    priv ending: bool,
+}
+
+pub fn Playout.new(params: PlayoutParams) -> Playout {
+    Playout {
+        params, partial: [], queue: std.VecDeque.new<Item>(), timed: [], awaited: .None, gate: 0, next_send: 0, idle_since: 0,
+        speaking: false, heard_tts: false, last_speech: 0, last_announced: .None, ending: false,
+    }
+}
+
+/// Bytes in one chunk.
+pub fn Playout.chunk_size(p: Playout) -> u64 { p.params.sample_rate / 100 * p.params.channels * 2 * p.params.chunk_10ms }
+
+/// Time one chunk plays for.
+pub fn Playout.interval_ns(p: Playout) -> u64 {
+    p.chunk_size() * 1_000_000_000 / std.num.max(p.params.sample_rate * p.params.channels * 2, 1)
+}
+
+/// Add a frame that waits its turn. Interruptions, system frames and `EndFrame` have their own ways in.
+pub fn Playout.offer(mut p: Playout, move frame: pipecat.Frame) {
+    let voice: Option<Voice> = match frame.kind {
+        .OutputAudioRaw(_) => .Some(.Plain),
+        .TTSAudioRaw(_) => .Some(.Tts),
+        .SpeechOutputAudioRaw(_) => .Some(.Speech),
+        _ => .None,
+    }
+    if voice is .Some(v) {
+        if frame.audio_of() is .Some(audio) { p.buffer(audio.view_of(), v, frame.meta.interruptible) }
+        while p.buffered() >= p.chunk_size() { p.queue_chunk() }
+        for i in 0..p.partial.len() {
+            // What has been cut off is no longer needed.
+            p.partial[i].audio = p.partial[i].audio.view_of()[p.partial[i].at..].to_vec()
+            p.partial[i].at = 0
+        }
+        return
+    }
+    if frame.kind is .TTSStopped(_) {
+        p.flush()
+        p.queue.push_back(.Other { frame: move frame })
+    } else if frame.meta.pts is .Some(at) && at > 0 {
+        p.timed.push(move frame)
+    } else {
+        p.queue.push_back(.Other { frame: move frame })
+    }
+}
+
+/// Play out what is queued, then report `Played.Ended`.
+pub fn Playout.end(mut p: Playout) { p.queue.push_back(.End) }
+
+priv fn Playout.buffered(p: Playout) -> u64 {
+    let n: u64 = 0
+    for r in p.partial { n += r.audio.len() - r.at }
+    n
+}
+
+priv fn Playout.buffer(mut p: Playout, audio: [u8], voice: Voice, interruptible: bool) {
+    if audio.len() == 0 { return }
+    let n = p.partial.len()
+    // The last frame's type names every chunk cut from here on.
+    for i in 0..n { p.partial[i].voice = voice }
+    if n > 0 && p.partial[n - 1].interruptible == interruptible {
+        p.partial[n - 1].audio.push_bytes(audio)
+    } else {
+        p.partial.push(Run { audio: audio.to_vec(), voice, interruptible })
+    }
+}
+
+/// Move up to a chunk to the queue, padding it with silence if it is short.
+priv fn Playout.queue_chunk(mut p: Playout) {
+    let size = p.chunk_size()
+    let audio: Vec<u8> = []
+    let interruptible = true
+    let voice: Voice = .Plain
+    while audio.len() < size && !p.partial.is_empty() {
+        voice = p.partial[0].voice
+        interruptible = interruptible && p.partial[0].interruptible
+        let from = p.partial[0].at
+        let to = std.num.min(from + size - audio.len(), p.partial[0].audio.len())
+        audio.push_bytes(p.partial[0].audio.view_of()[from..to])
+        p.partial[0].at = to
+        if to == p.partial[0].audio.len() { let _ = try p.partial.remove(0) }
+    }
+    while audio.len() < size { audio.push(0) }
+    p.queue.push_back(.Sound { run: Run { audio: move audio, voice, interruptible } })
+}
+
+priv fn Playout.flush(mut p: Playout) {
+    while p.buffered() > 0 { p.queue_chunk() }
+}
+
+/// Drop what an interruption drops: queued frames, partial and timed ones, unless uninterruptible.
+pub fn Playout.interrupt(mut p: Playout, mut out: Vec<Played>) {
+    let kept = std.VecDeque.new<Item>()
+    let sound = false
+    while p.queue.pop_front() is .Some(item) {
+        let keep = match item {
+            .Sound { run } => !run.interruptible,
+            .Other { frame } => !frame.meta.interruptible,
+            .End => true,
+        }
+        if !keep { continue }
+        sound = sound || item is .Sound { .. }
+        kept.push_back(move item)
+    }
+    p.queue = move kept
+    p.partial = [r for r in move std.mem.take(mut p.partial) if !r.interruptible]
+    p.timed = [f for f in move std.mem.take(mut p.timed) if !f.meta.interruptible]
+    if p.awaited is .Some(f) && f.meta.interruptible { p.awaited = .None }
+    if !sound && p.partial.is_empty() { p.stop_speaking(mut out) }
+    p.next_send = 0
+}
+
+/// When `poll` next has something to do.
+pub fn Playout.deadline(p: Playout) -> Option<u64> {
+    let best = std.u64.MAX
+    if p.awaited is .Some(f) { best = f.meta.pts ?? 0 }
+    if p.awaited is .None && !p.timed.is_empty() { best = 0 }
+    if p.ending {
+        // Only timed frames are left to wait for, and after them the last of the audio.
+        if best == std.u64.MAX { best = p.gate }
+    } else if !p.queue.is_empty() {
+        best = std.num.min(best, p.gate)
+    } else if p.speaking {
+        best = std.num.min(best, std.num.max(p.gate, p.idle_since) + BOT_IDLE_STOP_NS)
+    }
+    if best == std.u64.MAX { .None } else { .Some(best) }
+}
+
+/// Release everything due at `now`. Without a client audio is dropped at once.
+pub fn Playout.poll(mut p: Playout, now: u64, connected: bool, mut out: Vec<Played>) {
+    p.release_timed(now, mut out)
+    while p.gate <= now && !p.ending {
+        let .Some(item) = p.queue.pop_front() else { break }
+        p.idle_since = now
+        match move item {
+            .Sound { run } => {
+                p.note_speech(run, now, mut out)
+                if connected { p.play(run.audio, now, mut out) }
+            },
+            .Other { frame } => {
+                let stopped = frame.kind is .TTSStopped(_)
+                out.push(.Write { frame: move frame })
+                if stopped && p.heard_tts { p.stop_speaking(mut out) }
+            },
+            .End => {
+                p.ending = true
+                let bytes = p.params.sample_rate * 2 * p.params.end_silence_secs
+                if connected && bytes > 0 { p.play(Vec.filled(bytes, 0u8), now, mut out) }
+            },
+        }
+    }
+    if p.ending {
+        if p.gate <= now && p.timed.is_empty() && p.awaited is .None {
+            p.ending = false
+            p.speaking = false
+            out.push(.Ended)
+        }
+    } else if p.speaking && p.queue.is_empty() && now >= std.num.max(p.gate, p.idle_since) + BOT_IDLE_STOP_NS {
+        p.stop_speaking(mut out)
+    }
+}
+
+priv fn Playout.release_timed(mut p: Playout, now: u64, mut out: Vec<Played>) {
+    while true {
+        if p.awaited is .None { p.awaited = p.take_earliest() }
+        let due = p.awaited is .Some(f) && (f.meta.pts ?? 0) <= now
+        if !due { return }
+        if std.mem.replace(mut p.awaited, .None) is .Some(frame) { out.push(.Write { frame: move frame }) }
+    }
+}
+
+priv fn Playout.take_earliest(mut p: Playout) -> Option<pipecat.Frame> {
+    if p.timed.is_empty() { return .None }
+    let first: u64 = 0
+    for i in 1..p.timed.len() {
+        if (p.timed[i].meta.pts ?? 0) < (p.timed[first].meta.pts ?? 0) { first = i }
+    }
+    let frame = p.timed.remove(first) catch { std.NotFound {} => return .None }
+    .Some(move frame)
+}
+
+/// Write audio and hold the queue back as an audio device would.
+priv fn Playout.play(mut p: Playout, audio: Vec<u8>, now: u64, mut out: Vec<Played>) {
+    let (sample_rate, num_channels) = (p.params.sample_rate, p.params.channels)
+    out.push(.Write { frame: pipecat.Frame.new(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: audio.clone(), sample_rate, num_channels })) })
+    if p.params.skip_pacing { return }
+    let interval = p.interval_ns()
+    if p.next_send > now {
+        p.gate = p.next_send
+        p.next_send += interval
+    } else {
+        p.gate = now
+        p.next_send = now + interval
+    }
+}
+
+priv fn Playout.note_speech(mut p: Playout, run: Run, now: u64, mut out: Vec<Played>) {
+    match run.voice {
+        .Plain => return,
+        .Tts => { p.heard_tts = true },
+        .Speech => if is_silence(run.audio) {
+            if p.speaking && now - p.last_speech > BOT_VAD_STOP_NS { p.stop_speaking(mut out) }
+            return
+        },
+    }
+    if !p.speaking {
+        p.speaking = true
+        out.push(.Announce { kind: .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}) })
+    }
+    if p.last_announced is .None || p.last_announced is .Some(at) && now - at >= BOT_SPEAKING_PERIOD_NS {
+        out.push(.Announce { kind: .BotSpeaking(pipecat.BotSpeakingFrame {}) })
+        p.last_announced = .Some(now)
+    }
+    p.last_speech = now
+}
+
+priv fn Playout.stop_speaking(mut p: Playout, mut out: Vec<Played>) {
+    if !p.speaking { return }
+    p.speaking = false
+    p.heard_tts = false
+    p.partial.clear()
+    out.push(.Announce { kind: .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}) })
+}
+
+/// No 16-bit sample is louder than room noise.
+priv fn is_silence(pcm: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 1 < pcm.len() {
+        let raw = pcm[i].to_i32() + pcm[i + 1].to_i32() * 256
+        let sample = if raw >= 32_768 { raw - 65_536 } else { raw }
+        if sample > SILENCE_LEVEL || sample < -SILENCE_LEVEL { return false }
+        i += 2
+    }
+    true
+}
+
+/// 16-bit PCM in a WAV container. Bytes short of a full frame are dropped.
+pub fn wav_file(pcm: [u8], sample_rate: u64, channels: u64) -> Vec<u8> {
+    let block = 2 * std.num.max(channels, 1)
+    let size = pcm.len() - pcm.len() % block
+    let out: Vec<u8> = []
+    out.push_bytes(b"RIFF")
+    push_le(mut out, 36 + size, 4)
+    out.push_bytes(b"WAVEfmt ")
+    for (v, n) in [(16u64, 4u64), (1, 2), (channels, 2), (sample_rate, 4), (sample_rate * block, 4), (block, 2), (16, 2)] { push_le(mut out, v, n) }
+    out.push_bytes(b"data")
+    push_le(mut out, size, 4)
+    out.push_bytes(pcm[0..size])
+    out
+}
+
+/// Append the low `bytes` bytes of `v`, lowest first.
+priv fn push_le(mut out: Vec<u8>, v: u64, bytes: u64) {
+    let rest = v
+    for _ in 0..bytes {
+        out.push((rest % 256).to_u8())
+        rest /= 256
+    }
+}
