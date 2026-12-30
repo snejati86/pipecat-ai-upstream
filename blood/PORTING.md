@@ -85,13 +85,14 @@ a default: a literal works only inside its own namespace, so give yours one.
 | An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect`: `OpenAIDialect`, `pipecat.anthropic.AnthropicDialect`, `pipecat.google.GeminiDialect`; `SseParser` reads server-sent events. For what is compatible with OpenAI, `pipecat.llm_providers.chat_service`; for the Responses API, `responses_service` and `responses_http_service` |
 | Functions the model calls | A `pipecat.llm.ToolHandler`, given to any LLM service; `register_function` with `FunctionOptions` |
 | A speech-to-speech provider with OpenAI's protocol | `RealtimeDialect` for `pipecat.openai_realtime.RealtimeLLMService`: only `label` and `endpoint` have no default |
-| One with a protocol of its own | `pipecat.openai_realtime.RealtimeBase` (connection, prompt, settings, functions, metrics), or `pipecat.llm.Output` and `Calls` by themselves, as `pipecat.gemini_live` does. Ask `Output.watch_calls` and `take_call_news` for the calls to report |
+| One with a protocol of its own | `pipecat.openai_realtime.RealtimeBase` (connection, prompt, settings, functions, metrics), as `pipecat.azure.AzureVoiceLiveLLMService` does with a context sync, or `pipecat.llm.Output` and `Calls` by themselves, as `pipecat.gemini_live` does. Ask `Output.watch_calls` and `take_call_news` for the calls to report |
 | A provider that keeps the conversation itself | `pipecat.context.RealtimeContextSync` with a `SyncTarget`: seeds the session, and makes edits, results and cancellations there. `SyncOptions` says what the provider can do |
 | A WebSocket for any service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals |
 | Contexts and tools in a provider's format | `pipecat.context`: `LLMAdapter`, `OpenAIAdapter`, `provider_tools`, `tool_to_json`, `FileCache` |
+| Azure's speech services, which speak the Speech SDK's protocol | `pipecat.azure`: `azure_tts`, `azure_http_tts`, `azure_stt`, `AzureSpeechResource`, `construct_ssml` |
 | Reaching Google with an API key, or Vertex AI with a token | `pipecat.google.GoogleClient` |
 | An addition to an LLM service (turn completion, an MCP server's tools, web search) | `pipecat.extensions.ExtendedLLM` with an `LLMExtension`; `MCPTools` over HTTP, SSE or a child process (`MCPServer.stdio`) |
-| Images and vision | `pipecat.extensions`: `ImageGenerator`, `VisionModel` |
+| Images and vision | `pipecat.extensions`: `ImageGenerator`, `VisionModel`. For an image that is made while you ask again, `GeneratedImage.Later` |
 | Expression tags and readings of how the user spoke | `pipecat.expressive`: `strip_expression_tags`, `ToneTagger`, `merge_perception` |
 
 ### Pipeline

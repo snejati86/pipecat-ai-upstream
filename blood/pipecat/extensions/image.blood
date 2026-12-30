@@ -11,6 +11,8 @@ pub enum GeneratedImage {
     File { bytes: Vec<u8> },
     /// Where to download it.
     Hosted { url: str },
+    /// Nothing yet: `request`, or the last one of these again, may tell more after a wait.
+    Later { request: Option<pipecat.HttpRequest>, secs: f64 },
     Failed { message: str },
     /// The response is not what the service should send.
     Unreadable { message: str },
@@ -24,6 +26,8 @@ pub trait ImageGenerator {
     fn request(g: Self, prompt: str) -> pipecat.HttpRequest
     /// Read a whole response of any status.
     fn read(g: Self, status: u64, body: Vec<u8>) -> GeneratedImage
+    /// The same for a service that needs the headers, or answers `.Later`, which it did `asked` times for this prompt.
+    fn read_answer(g: Self, status: u64, headers: Vec<pipecat.Header>, body: Vec<u8>, asked: u64) -> GeneratedImage { g.read(status, body) }
     /// Whether a request that fails is tried again as the OpenAI SDK does. `read` then only gets successes.
     fn retries(g: Self) -> bool { false }
     /// Whether frames keep the image's own pixel format, grayscale or alpha included. Transports render RGB.
@@ -31,12 +35,16 @@ pub trait ImageGenerator {
     fn reports_metrics(g: Self) -> bool { false }
 }
 
-priv enum ImagePhase { Idle, Asking { fetch: Fetch }, Trying { exchange: pipecat.llm.Exchange }, Downloading { fetch: Fetch, url: str } }
+priv enum ImagePhase { Idle, Asking { fetch: Fetch }, Trying { exchange: pipecat.llm.Exchange }, Waiting { until: u64 }, Downloading { fetch: Fetch, url: str } }
 
 /// Passes text frames on, and follows each with a `URLImageRawFrame` of the image its text asks for. Later frames wait for it.
 pub struct ImageGenService<G> {
     pub generator: G,
     priv phase: ImagePhase = .Idle,
+    /// How often the generator had nothing yet.
+    priv asked: u64 = 0,
+    /// What to ask it again.
+    priv follow_up: Option<pipecat.HttpRequest> = .None,
     priv started: u64 = 0,
     priv metrics_enabled: bool = false,
 }
@@ -66,6 +74,7 @@ fn decoded_image(bytes: Vec<u8>, own_format: bool) -> pipecat.ImageData fails { 
 priv fn ImageGenService.generate<G: ImageGenerator>(mut s: ImageGenService<G>, prompt: str, mut ctx: pipecat.Ctx) {
     ctx.hold_frames()
     s.started = ctx.now()
+    s.asked = 0
     let request = s.generator.request(prompt)
     s.phase = if s.generator.retries() { .Trying(pipecat.llm.start_exchange(move request, .None, true, pipecat.llm.ClientPolicy {}, mut ctx)) } else { .Asking(start_fetch(move request, MEDIA_TIMEOUT, mut ctx)) }
 }
@@ -99,12 +108,17 @@ priv fn ImageGenService.show<G: ImageGenerator>(mut s: ImageGenService<G>, bytes
     }
 }
 
-priv fn ImageGenService.take_in<G: ImageGenerator>(mut s: ImageGenService<G>, status: u64, body: Vec<u8>, mut ctx: pipecat.Ctx) {
-    match s.generator.read(status, body) {
+priv fn ImageGenService.take_in<G: ImageGenerator>(mut s: ImageGenService<G>, status: u64, headers: Vec<pipecat.Header>, body: Vec<u8>, mut ctx: pipecat.Ctx) {
+    match s.generator.read_answer(status, headers, body, s.asked) {
         .File { bytes } => s.show(bytes, .None, mut ctx),
         .Hosted { url } => {
             let fetch = start_fetch(pipecat.HttpRequest { method: "GET", url: url.clone() }, MEDIA_TIMEOUT, mut ctx)
             s.phase = .Downloading { fetch: move fetch, url: url.clone() }
+        },
+        .Later { request, secs } => {
+            s.asked += 1
+            if request is .Some(r) { s.follow_up = .Some(r.clone()) }
+            s.phase = .Waiting { until: seconds_after(ctx.now(), secs) }
         },
         .Failed { message } => {
             ctx.push_error(message, .Unknown)
@@ -114,17 +128,17 @@ priv fn ImageGenService.take_in<G: ImageGenerator>(mut s: ImageGenService<G>, st
     }
 }
 
-priv fn ImageGenService.fetched<G: ImageGenerator>(mut s: ImageGenService<G>, answer: Fetched, url: Option<str>, mut ctx: pipecat.Ctx) {
+priv fn ImageGenService.fetched<G: ImageGenerator>(mut s: ImageGenService<G>, answer: Fetched, headers: Vec<pipecat.Header>, url: Option<str>, mut ctx: pipecat.Ctx) {
     match answer {
         .Lost { message } => s.break_off(message, mut ctx),
         // Upstream does not look at the status of a download.
-        .Response { status, body } => if url.is_some() { s.show(body, url, mut ctx) } else { s.take_in(status, body, mut ctx) },
+        .Response { status, body } => if url.is_some() { s.show(body, url, mut ctx) } else { s.take_in(status, headers, body, mut ctx) },
     }
 }
 
 priv fn ImageGenService.progress<G: ImageGenerator>(mut s: ImageGenService<G>, progress: pipecat.llm.Progress, body: Vec<u8>, mut ctx: pipecat.Ctx) {
     match progress {
-        .Finished => s.take_in(200, body, mut ctx),
+        .Finished => s.take_in(200, [], body, mut ctx),
         .Failed { failure } => s.break_off(failure.message, mut ctx),
         _ => {},
     }
@@ -138,7 +152,7 @@ priv fn ImagePhase.close(move p: ImagePhase, mut ctx: pipecat.Ctx) {
             let x = move exchange
             x.close(mut ctx)
         },
-        .Idle => {},
+        .Waiting { .. } | .Idle => {},
     }
 }
 
@@ -166,14 +180,15 @@ impl<G: ImageGenerator + std.Storable> pipecat.Processor for ImageGenService<G> 
             .Asking { fetch } => {
                 let f = move fetch
                 let done: Option<Fetched> = if f.op == op { f.on_io(move event) } else { .None }
+                let headers = f.headers.clone()
                 s.phase = .Asking(move f)
-                if done is .Some(answer) { s.fetched(answer, .None, mut ctx) }
+                if done is .Some(answer) { s.fetched(answer, headers, .None, mut ctx) }
             },
             .Downloading { fetch, url } => {
                 let f = move fetch
                 let done: Option<Fetched> = if f.op == op { f.on_io(move event) } else { .None }
                 s.phase = .Downloading { fetch: move f, url: url.clone() }
-                if done is .Some(answer) { s.fetched(answer, .Some(url), mut ctx) }
+                if done is .Some(answer) { s.fetched(answer, [], .Some(url), mut ctx) }
             },
             .Trying { exchange } => {
                 let x = move exchange
@@ -182,6 +197,7 @@ impl<G: ImageGenerator + std.Storable> pipecat.Processor for ImageGenService<G> 
                 s.phase = .Trying(move x)
                 s.progress(progress, body, mut ctx)
             },
+            .Waiting { until } => { s.phase = .Waiting { until } },
             .Idle => {},
         }
     }
@@ -190,18 +206,22 @@ impl<G: ImageGenerator + std.Storable> pipecat.Processor for ImageGenService<G> 
             .Asking { fetch } => {
                 let done = fetch.on_timer(mut ctx)
                 s.phase = .Asking(move fetch)
-                if done is .Some(answer) { s.fetched(answer, .None, mut ctx) }
+                if done is .Some(answer) { s.fetched(answer, [], .None, mut ctx) }
             },
             .Downloading { fetch, url } => {
                 let done = fetch.on_timer(mut ctx)
                 s.phase = .Downloading { fetch: move fetch, url: url.clone() }
-                if done is .Some(answer) { s.fetched(answer, .Some(url), mut ctx) }
+                if done is .Some(answer) { s.fetched(answer, [], .Some(url), mut ctx) }
             },
             .Trying { exchange } => {
                 let x = move exchange
                 let progress = x.on_timer(mut ctx)
                 s.phase = .Trying(move x)
                 s.progress(progress, [], mut ctx)
+            },
+            .Waiting { until } => {
+                s.phase = .Waiting { until }
+                if ctx.now() >= until && s.follow_up is .Some(r) { s.phase = .Asking(start_fetch(r.clone(), MEDIA_TIMEOUT, mut ctx)) }
             },
             .Idle => {},
         }
@@ -211,6 +231,7 @@ impl<G: ImageGenerator + std.Storable> pipecat.Processor for ImageGenService<G> 
             .Asking { fetch } => .Some(fetch.give_up_at),
             .Downloading { fetch, .. } => .Some(fetch.give_up_at),
             .Trying { exchange } => exchange.deadline(),
+            .Waiting { until } => .Some(until),
             .Idle => .None,
         }
     }
