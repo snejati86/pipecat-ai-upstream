@@ -121,6 +121,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt`; for many at once `pipecat.live.Switchboard` |
 | A complete bot to start from | `pipecat.bots`: phone, app, realtime and flow |
 | Files by URL, with checks of the host | `pipecat.extensions.FileResolver` |
+| Testing a bot with scenario files | `pipecat.evals`: `EvalScenarioFile.load`, `run_script`, `EvalJudge`, `EvalSuite`. Another way to play a conversation is an `EvalPlayer` in an `EvalCall` |
 
 ### Small things
 

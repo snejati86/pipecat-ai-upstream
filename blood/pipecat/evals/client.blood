@@ -1,0 +1,589 @@
+/// The harness's connection to the bot under test. Ports `evals/client.py`.
+namespace pipecat.evals
+
+pub const DEFAULT_EVENT_TIMEOUT_MS: u64 = 60_000
+/// How long a bot may take to become ready. It builds its pipeline when the harness connects, models and all.
+pub const DEFAULT_BOT_READY_TIMEOUT_S: f64 = 60.0
+
+/// How a run behaves, whatever its scenario. Ports `EvalSessionParams`.
+pub struct EvalSessionParams {
+    /// How long the bot may take to accept connections.
+    pub connect_timeout_s: f64 = 5.0,
+    /// How long it may then take to be ready.
+    pub bot_ready_timeout_s: f64 = DEFAULT_BOT_READY_TIMEOUT_S,
+    /// The budget of expectations without their own.
+    pub default_timeout_ms: u64 = DEFAULT_EVENT_TIMEOUT_MS,
+    /// Where to save the conversation's audio. Only a run with a bot that speaks has any.
+    pub record_path: Option<str> = .None,
+    /// Where synthesized audio is kept; `.None` for `tts_cache_dir`'s default.
+    pub cache_dir: Option<str> = .None,
+    pub use_cache: bool = true,
+    /// Refuse a bot that reports that its transport is off for audio the run uses.
+    pub audio_support_check: bool = false,
+    /// The least that the bot is to report of its function calls, `Name` or `Full`.
+    pub function_call_report_level: Option<pipecat.rtvi.ReportLevel> = .None,
+}
+
+/// What a scenario asks of the bot. Ports `EvalClientParams`.
+pub struct EvalClientParams {
+    pub bot_audio: bool = false,
+    pub user_audio: bool = false,
+    /// The voice of the user's text.
+    pub user_speech: Option<std.json.Value> = .None,
+    pub capture_bot_audio: bool = false,
+    pub capture_bot_images: bool = false,
+    pub report_level: Option<pipecat.rtvi.ReportLevel> = .None,
+    pub vad_events: bool = false,
+    pub marker_events: bool = false,
+    /// Messages for the bot's context to start from. None sends nothing.
+    pub context: Vec<std.json.Value> = [],
+    pub client_functions: Vec<EvalClientFunction> = [],
+}
+
+/// What a script asks of the bot.
+pub fn EvalScriptScenario.client_params(s: EvalScriptScenario, session: EvalSessionParams) -> EvalClientParams {
+    let (needed, asked) = (s.required_report_level(), session.function_call_report_level)
+    EvalClientParams {
+        bot_audio: s.media.bot_audio, user_audio: s.media.user_audio, user_speech: s.media.user_speech.clone(), capture_bot_audio: s.wants_response(),
+        capture_bot_images: s.needs_bot_images(), report_level: if needed.is_none() || asked == .Some(.Full) { asked } else { needed },
+        vad_events: s.needs_vad_events(), marker_events: s.needs_marker_events(), context: s.context.clone(), client_functions: s.client_functions.clone(),
+    }
+}
+
+/// What this connection asks of the bot, at connect.
+pub fn EvalClientParams.flags(p: EvalClientParams, session: EvalSessionParams) -> EvalConnectionFlags {
+    EvalConnectionFlags {
+        skip_tts: !p.bot_audio, capture_bot_audio: p.capture_bot_audio || (session.record_path.is_some() && p.bot_audio), capture_bot_images: p.capture_bot_images,
+    }
+}
+
+/// The bot's URL with the flags in its query, for a bot that reads them there. Ports `_connect_url`.
+pub fn eval_connect_url(url: str, flags: EvalConnectionFlags) -> str {
+    let asked: Vec<str> = []
+    if flags.skip_tts { asked.push("skip_tts=true") }
+    if flags.capture_bot_audio { asked.push("capture_bot_audio=true") }
+    if flags.capture_bot_images { asked.push("capture_bot_images=true") }
+    if asked.is_empty() { return url.clone() }
+    "$url${if url.contains("?") { "&" } else { "?" }}${std.text.join(asked, "&")}"
+}
+
+/// A file a scenario sends, read before the run: the pipeline does no file I/O.
+pub enum EvalFile { Image { bytes: Vec<u8> }, Audio { audio: UserAudio }, Unreadable { error: str } }
+
+/// Read the images and recordings of a script. One that cannot be read fails the run when its turn comes.
+pub fn EvalScriptScenario.load_files(s: EvalScriptScenario) -> Map<str, EvalFile> needs { std.sys.Fs } {
+    let files: Map<str, EvalFile> = Map.new()
+    for t in s.turns {
+        if t.image is .Some(path) {
+            files.insert(path.clone(), match try std.sys.Fs.read(path) { .Ok(bytes) => .Image { bytes: bytes.clone() }, .Err(e) => .Unreadable { error: "Could not read image ${repr_str(path)}: ${e.kind}" } })
+        }
+        if t.audio is .Some(path) {
+            files.insert(path.clone(), match try load_user_audio(path) { .Ok(audio) => .Audio { audio: audio.clone() }, .Err(e) => .Unreadable { error: e.message.clone() } })
+        }
+    }
+    files
+}
+
+/// `mimetypes.guess_type`, for images.
+priv fn image_mime(path: str) -> str {
+    let kind = std.text.ascii_lower_str((std.path.extension_view_in(.Posix, path) ?? "").to_owned())
+    match kind {
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "ico" => "image/vnd.microsoft.icon",
+        _ => "image/jpeg",
+    }
+}
+
+/// Plays the user of a run: it says what comes next and scores what the bot does. `EvalScriptPlayer` plays a script.
+/// Its I/O runs on the conductor's node.
+pub trait EvalPlayer {
+    /// Go as far as what has arrived allows. Asked whenever something has, at the time it waits for, and after `sent`.
+    fn step(mut p: Self, mut stream: EvalEventStream, mut ctx: pipecat.Ctx) -> DriverStep
+    /// The input that `step` gave is on its way.
+    fn sent(mut p: Self, mut stream: EvalEventStream, now: u64)
+    fn on_io(mut p: Self, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx)
+    fn on_timer(mut p: Self, mut ctx: pipecat.Ctx)
+    fn deadline(p: Self) -> Option<u64>
+    /// What has failed so far.
+    fn failures(p: Self) -> Vec<EvalAssertionFailure>
+    /// Score a failure of the run itself.
+    fn record_failure(mut p: Self, f: EvalAssertionFailure)
+    fn take_progress(mut p: Self) -> Vec<EvalProgress>
+    /// The run is over: let go of connections.
+    fn close(mut p: Self, mut ctx: pipecat.Ctx)
+}
+
+/// Plays a script, with a judge or without.
+pub struct EvalScriptPlayer<B, E> { pub driver: EvalScriptDriver, pub judges: Vec<EvalJudge<B, E>> }
+
+/// Play `scenario`. `judges` holds the judge of its `eval:` criteria, or nothing, and `speaks` tells whether the user has a
+/// voice.
+pub fn EvalScriptPlayer.new<B: pipecat.classifiers.Backend, E: Explainer>(move scenario: EvalScriptScenario, params: EvalSessionParams, speaks: bool, move judges: Vec<EvalJudge<B, E>>) -> EvalScriptPlayer<B, E> {
+    EvalScriptPlayer<B, E> { driver: EvalScriptDriver.new(move scenario, params.default_timeout_ms, speaks), judges: move judges }
+}
+
+impl<B: pipecat.classifiers.Backend, E: Explainer> EvalPlayer for EvalScriptPlayer<B, E> {
+    fn step(mut p: EvalScriptPlayer<B, E>, mut stream: EvalEventStream, mut ctx: pipecat.Ctx) -> DriverStep { p.driver.step(mut stream, mut p.judges, mut ctx) }
+    fn sent(mut p: EvalScriptPlayer<B, E>, mut stream: EvalEventStream, now: u64) { p.driver.sent(mut stream, mut p.judges, now) }
+    fn on_io(mut p: EvalScriptPlayer<B, E>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) { if !p.judges.is_empty() { p.judges[0].on_io(move event, mut ctx) } }
+    fn on_timer(mut p: EvalScriptPlayer<B, E>, mut ctx: pipecat.Ctx) { if !p.judges.is_empty() { p.judges[0].on_timer(mut ctx) } }
+    fn deadline(p: EvalScriptPlayer<B, E>) -> Option<u64> { if p.judges.is_empty() { .None } else { p.judges[0].deadline() } }
+    fn failures(p: EvalScriptPlayer<B, E>) -> Vec<EvalAssertionFailure> { p.driver.failures.clone() }
+    fn record_failure(mut p: EvalScriptPlayer<B, E>, f: EvalAssertionFailure) { p.driver.record_failure(f) }
+    fn take_progress(mut p: EvalScriptPlayer<B, E>) -> Vec<EvalProgress> { p.driver.take_progress() }
+    fn close(mut p: EvalScriptPlayer<B, E>, mut ctx: pipecat.Ctx) { if !p.judges.is_empty() { p.judges[0].close(mut ctx) } }
+}
+
+/// The answer to one of the bot's calls to a client function, on its way.
+priv struct ClientAnswer { due: u64, name: str, tool_call_id: str, arguments: std.json.Value, result: std.json.Value }
+
+/// What `EvalCall` saw happen around the conductor.
+priv enum CallNews { Error { error: str, connection: Option<str> }, Left { how: str } }
+
+@derive(Copy, Eq) priv enum CallPhase { Handshake, Talking, Over }
+
+/// Where the bot's output stops and the user's turns start: what the bot reports becomes events, the player reads them,
+/// and what it sends goes downstream from here. Ports `_BotFrameSink` and the driving half of `EvalClient`.
+pub struct EvalConductor<P> {
+    pub stream: EvalEventStream,
+    pub player: P,
+    /// What failed of the run, the player's failures included, once it is over.
+    pub failures: Vec<EvalAssertionFailure> = [],
+    priv params: EvalClientParams,
+    priv session: EvalSessionParams,
+    priv files: Map<str, EvalFile>,
+    /// Whether the stage before this one hears the bot, and the one behind it speaks for the user.
+    priv hears: bool,
+    priv speaks: bool,
+    priv phase: CallPhase = .Handshake,
+    /// When the bot has to be ready.
+    priv ready_by: Option<u64> = .None,
+    /// When the player wants to go on.
+    priv until: Option<u64> = .None,
+    priv answers: Vec<ClientAnswer> = [],
+    priv next_id: u64 = 0,
+    /// The harness is taking the call down.
+    priv stopping: bool = false,
+    /// What the listener has been told of `stream.talked_over_until`.
+    priv told_until: u64 = 0,
+    priv news: Vec<CallNews> = [],
+}
+
+/// Whether nothing is left to do but to end the call.
+pub fn EvalConductor.is_over<P>(c: EvalConductor<P>) -> bool { c.phase == .Over }
+
+priv fn EvalConductor.message<P>(mut c: EvalConductor<P>, kind: str, data: std.json.Value) -> pipecat.FrameKind {
+    c.next_id += 1
+    .OutputTransportMessageUrgent(pipecat.OutputTransportMessageUrgentFrame { message: rtvi_message(kind, .Str("${c.next_id}"), data) })
+}
+
+/// Send one of the eval transport's own messages.
+priv fn EvalConductor.send_eval<P>(mut c: EvalConductor<P>, t: str, data: std.json.Value, mut ctx: pipecat.Ctx) {
+    ctx.down(c.message("client-message", pipecat.context.object_value([("t", .Str(t.clone())), ("d", data.clone())])))
+}
+
+/// A failure of the run itself rather than of an expectation.
+priv fn EvalConductor.run_failure<P>(c: EvalConductor<P>, event: str, reason: str, kind: str) -> EvalAssertionFailure {
+    EvalAssertionFailure { turn_index: c.stream.trace.turn, expectation_index: -1, event_name: event.clone(), reason: reason.clone(), kind: kind.clone() }
+}
+
+/// The bot is not to be talked to. `kind` is that of the failure.
+priv fn EvalConductor.refuse<P: EvalPlayer>(mut c: EvalConductor<P>, kind: str, reason: str, mut ctx: pipecat.Ctx) {
+    if c.phase != .Handshake { return }
+    let now = ctx.now()
+    c.stream.log(now, if kind == "handshake_timeout" { "handshake: failed (bot-ready not received)" } else { "handshake: failed ($reason)" })
+    let place = match kind { "connect_failed" => "<connect>", "error" => "<harness>", _ => "<bot-ready>" }
+    c.failures = [c.run_failure(place, reason, kind)]
+    c.finish(mut ctx)
+}
+
+priv fn EvalConductor.finish<P: EvalPlayer>(mut c: EvalConductor<P>, mut ctx: pipecat.Ctx) {
+    c.phase = .Over
+    c.ready_by = .None
+    c.until = .None
+    c.player.close(mut ctx)
+}
+
+/// The bot is ready: see that it can do its part, and send it what the scenario asks. Ports `handshake`.
+priv fn EvalConductor.shake_hands<P: EvalPlayer>(mut c: EvalConductor<P>, message: std.json.Value, mut ctx: pipecat.Ctx) {
+    if c.phase != .Handshake { return }
+    let capabilities = object_of(object_of(message, "data"), "capabilities")
+    if c.session.audio_support_check {
+        let off: Vec<str> = []
+        if (c.speaks || c.params.user_audio) && field(capabilities, "audio_in").as_bool() == .Some(false) { off.push("receive the caller's audio (audio_in_enabled)") }
+        if c.params.bot_audio && field(capabilities, "audio_out").as_bool() == .Some(false) { off.push("send its audio (audio_out_enabled)") }
+        if !off.is_empty() {
+            c.refuse("audio_unsupported", "The bot's eval transport is set not to ${std.text.join(off, " or ")}", mut ctx)
+            return
+        }
+    }
+    let config: Vec<(str, std.json.Value)> = []
+    if c.params.report_level is .Some(level) {
+        config.push(("function_call_report_level", pipecat.context.object_value([("*", .Str(if level == .Full { "full" } else { "name" }))])))
+    }
+    if c.params.vad_events { config.push(("vad_user_speaking", .Bool(true))) }
+    if c.params.marker_events { config.push(("llm_markers", .Bool(true))) }
+    if !config.is_empty() { c.send_eval(EVAL_CONFIGURE_MESSAGE_TYPE, pipecat.context.object_value(config), mut ctx) }
+    // An empty context would wipe what the bot sets up as its client connects.
+    if !c.params.context.is_empty() {
+        c.send_eval(EVAL_CONTEXT_MESSAGE_TYPE, pipecat.context.object_value([("messages", pipecat.context.list_value(c.params.context))]), mut ctx)
+    }
+    c.stream.log(ctx.now(), "handshake: ok (bot-ready)")
+    c.phase = .Talking
+    c.ready_by = .None
+}
+
+/// Before a send that talks over the bot, drop its speech held in the open turn: closed after the send, it would pass for
+/// the reply.
+priv fn EvalConductor.talk_over<P>(mut c: EvalConductor<P>, mut ctx: pipecat.Ctx) {
+    if !c.hears || !c.stream.bot_speaking { return }
+    c.stream.log(ctx.now(), "discard: bot speech held in its open turn before the interrupting send")
+    ctx.push(note_frame("reset", []), .Upstream)
+}
+
+/// Send something of the user's. False if that cannot be done, and the run is over.
+priv fn EvalConductor.send<P: EvalPlayer>(mut c: EvalConductor<P>, input: EvalInput, mut ctx: pipecat.Ctx) -> bool {
+    if !(input is .Image { .. }) { c.talk_over(mut ctx) }
+    match input {
+        .Text { text } => {
+            let options = pipecat.context.object_value([("run_immediately", .Bool(true)), ("audio_response", .Bool(c.params.bot_audio))])
+            ctx.down(c.message("send-text", pipecat.context.object_value([("content", .Str(text.clone())), ("options", move options)])))
+        },
+        .Keys { keys } => {
+            let buttons: Vec<std.json.Value> = [std.json.Value.Str(k.clone()) for k in letters_of(keys)]
+            ctx.down(c.message("dtmf", pipecat.context.object_value([("buttons", pipecat.context.list_value(buttons))])))
+        },
+        .Speak { text } => ctx.down(.TTSSpeak(pipecat.TTSSpeakFrame { text: text.clone() })),
+        .SpeakParts { parts } => ctx.down(speak_parts_frame(parts)),
+        .Image { path } | .Play { path } => {
+            let error = "Could not read ${repr_str(path)}"
+            match c.files.lookup(path) {
+                .Some(.Image { bytes }) => {
+                    let (name, mime) = (base_name(path), image_mime(path))
+                    let data = pipecat.context.object_value([("image", .Str(std.enc.base64_str(bytes, .Standard))), ("format", .Str(mime.clone()))])
+                    c.stream.log(ctx.now(), "send: image $name ($mime)")
+                    c.send_eval(EVAL_IMAGE_MESSAGE_TYPE, data, mut ctx)
+                    return true
+                },
+                .Some(.Audio { audio }) => {
+                    for kind in move speech_frames(audio.pcm, audio.sample_rate) { ctx.down(move kind) }
+                    return true
+                },
+                .Some(.Unreadable { error: why }) => error = why.clone(),
+                .None => {},
+            }
+            c.stream.log(ctx.now(), "error: $error")
+            let failure = c.run_failure("<error>", error, "error")
+            c.player.record_failure(failure)
+            c.failures = [move failure]
+            c.finish(mut ctx)
+            return false
+        },
+    }
+    true
+}
+
+/// Let the player go on, and send what it wants sent.
+priv fn EvalConductor.go_on<P: EvalPlayer>(mut c: EvalConductor<P>, mut ctx: pipecat.Ctx) {
+    while c.phase == .Talking && !c.stopping {
+        match c.player.step(mut c.stream, mut ctx) {
+            .Waiting { until } => {
+                c.until = until
+                break
+            },
+            .Send { input } => {
+                if !c.send(input, mut ctx) { break }
+                c.player.sent(mut c.stream, ctx.now())
+            },
+            .Done => {
+                c.failures = c.player.failures()
+                c.finish(mut ctx)
+            },
+        }
+    }
+    let until = c.stream.talked_over_until ?? 0
+    if c.hears && until != c.told_until {
+        c.told_until = until
+        ctx.push(note_frame("talked-over", [("until", std.json.Value.from_u64(until))]), .Upstream)
+    }
+}
+
+/// Answer the bot's call to one of the scenario's functions, as its client would.
+priv fn EvalConductor.take_call<P>(mut c: EvalConductor<P>, message: std.json.Value, now: u64) {
+    if text_of(message, "type") != "llm-function-call-in-progress" { return }
+    let data = object_of(message, "data")
+    let name = text_of(data, "function_name")
+    for f in c.params.client_functions {
+        if f.name != name { continue }
+        c.answers.push(ClientAnswer {
+            due: std.u64.saturating_add(now, millis(f.delay_ms)), name: name.clone(), tool_call_id: shown(data, "tool_call_id"), arguments: object_of(data, "arguments"), result: f.result.clone(),
+        })
+        return
+    }
+}
+
+priv fn EvalConductor.answer_calls<P>(mut c: EvalConductor<P>, mut ctx: pipecat.Ctx) {
+    let now = ctx.now()
+    let rest: Vec<ClientAnswer> = []
+    for a in move std.mem.take(mut c.answers) {
+        if a.due > now {
+            rest.push(move a)
+            continue
+        }
+        let id: std.json.Value = .Str(a.tool_call_id.clone())
+        ctx.down(c.message("llm-function-call-result", pipecat.context.object_value([
+            ("function_name", .Str(a.name.clone())), ("tool_call_id", id.clone()), ("arguments", a.arguments.clone()), ("result", a.result.clone()),
+        ])))
+        c.stream.append(pipecat.context.object_value([
+            ("type", .Str("client_function_result")), ("name", .Str(a.name.clone())), ("tool_call_id", move id), ("result", a.result.clone()),
+        ]), now)
+    }
+    c.answers = move rest
+}
+
+/// Take a note of the listener's.
+priv fn EvalConductor.take_note<P>(mut c: EvalConductor<P>, kind: str, frame: pipecat.Frame, now: u64) {
+    let text = if frame.kind is .InputTransportMessage(f) { text_of(f.message, "text") } else { "" }
+    if kind != "log" { c.stream.touch(now) }
+    match kind {
+        "segment-started" => c.stream.bot_segment_started(),
+        "segment-ended" => c.stream.bot_segment_ended(),
+        "segment-transcribed" => c.stream.bot_segment_transcribed(),
+        "turn-started" => c.stream.bot_turn_started(),
+        "turn-stopped" => c.stream.bot_turn_stopped(text, now),
+        "log" => c.stream.log(now, text),
+        _ => {},
+    }
+}
+
+/// The bot closed the connection, saying `how`.
+priv fn EvalConductor.bot_left<P: EvalPlayer>(mut c: EvalConductor<P>, how: str, mut ctx: pipecat.Ctx) {
+    if c.stopping { return }
+    c.refuse("closed_before_ready", "the bot closed the connection before bot-ready$how", mut ctx)
+    c.stream.bot_ended()
+    c.stream.append(eval_event("bot_ended"), ctx.now())
+}
+
+/// Something of the harness's own failed, or its connection did.
+priv fn EvalConductor.harness_failed<P: EvalPlayer>(mut c: EvalConductor<P>, error: str, connection: Option<str>, mut ctx: pipecat.Ctx) {
+    if connection is .Some(why) { c.refuse("connect_failed", why, mut ctx) } else { c.refuse("error", error, mut ctx) }
+    c.stream.harness_failed(error)
+    c.stream.append(text_event("harness_error", error), ctx.now())
+}
+
+impl<P: EvalPlayer> pipecat.Processor for EvalConductor<P> {
+    fn name(c: EvalConductor<P>) -> str { "EvalConductor" }
+    fn setup(mut c: EvalConductor<P>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        c.stream.log(ctx.now(), "connected")
+        c.ready_by = .Some(std.u64.saturating_add(ctx.now(), nanos_of(c.session.bot_ready_timeout_s)))
+    }
+    fn process(mut c: EvalConductor<P>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        // What travels upstream is the user side's own.
+        if dir == .Upstream {
+            ctx.push(move frame, dir)
+            return
+        }
+        let now = ctx.now()
+        let kind = noted_kind(frame)
+        if !kind.is_empty() {
+            c.take_note(kind, frame, now)
+            c.go_on(mut ctx)
+            return
+        }
+        match frame.kind {
+            .InputTransportMessage(f) => {
+                if text_of(f.message, "type") == "bot-ready" { c.shake_hands(f.message, mut ctx) }
+                if c.stream.rtvi_event(f.message, now) is .Some(event) { c.stream.append(event, now) }
+                c.take_call(f.message, now)
+                c.answer_calls(mut ctx)
+            },
+            // The bot speaking would cut the user's audio off.
+            .Interruption(_) | .LLMContext(_) => c.stream.touch(now),
+            .End(_) | .Cancel(_) => {
+                c.stopping = true
+                if c.phase != .Over { c.finish(mut ctx) }
+                // The bot's session ends, whatever it does about a client that leaves.
+                c.send_eval(EVAL_CANCEL_MESSAGE_TYPE, pipecat.context.object_value([]), mut ctx)
+                ctx.push(move frame, dir)
+                return
+            },
+            _ => {
+                c.stream.touch(now)
+                ctx.push(move frame, dir)
+            },
+        }
+        c.go_on(mut ctx)
+    }
+    fn on_io(mut c: EvalConductor<P>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        // `EvalCall` nudges with an event of no operation.
+        if event.op() != CALL_NUDGE { c.player.on_io(move event, mut ctx) }
+        for n in move std.mem.take(mut c.news) {
+            match n {
+                .Error { error, connection } => c.harness_failed(error, connection, mut ctx),
+                .Left { how } => c.bot_left(how, mut ctx),
+            }
+        }
+        c.go_on(mut ctx)
+    }
+    fn on_timer(mut c: EvalConductor<P>, mut ctx: pipecat.Ctx) {
+        if c.ready_by is .Some(at) && at <= ctx.now() {
+            c.refuse("handshake_timeout", "bot-ready not received within ${(c.session.bot_ready_timeout_s * 1000.0).to_u64()}ms", mut ctx)
+        }
+        c.answer_calls(mut ctx)
+        if c.phase == .Talking { c.player.on_timer(mut ctx) }
+        c.go_on(mut ctx)
+    }
+    fn deadline(c: EvalConductor<P>) -> Option<u64> {
+        let at = pipecat.earlier(c.ready_by, c.until)
+        if c.phase == .Talking { at = pipecat.earlier(at, c.player.deadline()) }
+        for a in c.answers { at = pipecat.earlier(at, .Some(a.due)) }
+        at
+    }
+}
+
+priv const CALL_NUDGE: u64 = std.u64.MAX
+
+/// The pipeline of a run, an RTVI client of the bot: input, `EvalFill`, the listener, the conductor, the speaker,
+/// `EvalPacer`, output. `L` hears the bot and `V` speaks for the user; either may be `eval_silent()`.
+pub struct EvalCall<P, L, V> {
+    pub transport: pipecat.transports.WebsocketTransport<pipecat.Chain<pipecat.Node<EvalFill>, pipecat.Chain<L, pipecat.Chain<pipecat.Node<EvalConductor<P>>, pipecat.Chain<V, pipecat.Node<EvalPacer>>>>>, EvalClientSerializer, pipecat.transports.NoFilter, pipecat.transports.NoFilter, pipecat.transports.NoMixer>,
+    priv conductor_id: u64 = 0,
+    /// Why the connection failed, and how the bot closed it.
+    priv no_connection: Option<str> = .None,
+    priv closed: str = "",
+    /// The rate of the user's audio.
+    priv out_rate: u64,
+}
+
+/// A call to the bot at `url`. `trace` has the run's lines so far.
+pub fn EvalCall.new<P: EvalPlayer, L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(
+    url: str, move params: EvalClientParams, session: EvalSessionParams, move files: Map<str, EvalFile>, move player: P, move listener: L, move speaker: V, move trace: EvalTrace, now: u64,
+) -> EvalCall<P, L, V> fails { pipecat.transports.TransportError } {
+    let flags = params.flags(session)
+    let (hears, speaks) = (listener.hears(), speaker.speaks())
+    let sends_audio = speaks || params.user_audio
+    let out_rate = if params.user_speech is .Some(v) { tts_sample_rate(v) } else { EVAL_STT_SAMPLE_RATE }
+    if out_rate < LEAST_SAMPLE_RATE || out_rate > MOST_SAMPLE_RATE {
+        fail pipecat.transports.TransportError { message: "user.speech.sample_rate must be from $LEAST_SAMPLE_RATE to $MOST_SAMPLE_RATE, not $out_rate" }
+    }
+    let recording = session.record_path.is_some() && params.bot_audio
+    let transport_params = pipecat.transports.TransportParams {
+        audio_in_enabled: params.bot_audio, audio_in_sample_rate: .Some(EVAL_STT_SAMPLE_RATE), audio_out_enabled: sends_audio,
+        audio_out_sample_rate: .Some(out_rate), audio_out_skip_pacing: true, audio_out_end_silence_secs: 0,
+    }
+    let fill = EvalFill { enabled: params.bot_audio, recording }
+    let conductor = EvalConductor<P> {
+        stream: EvalEventStream.new(params.bot_audio, move trace, now), player: move player, params: move params, session: session.clone(), files: move files, hears, speaks,
+    }
+    let body = pipecat.chain(pipecat.Node.new(move fill), pipecat.chain(move listener, pipecat.chain(
+        pipecat.Node.new(move conductor), pipecat.chain(move speaker, pipecat.Node.new(EvalPacer { enabled: sends_audio, recording })))))
+    let options = pipecat.transports.WebsocketOptions { greeting: .Some(eval_connect_message(flags)) }
+    let transport = pipecat.transports.WebsocketTransport.new(
+        .RtviClient { uri: eval_connect_url(url, flags) }, move options, transport_params, EvalClientSerializer.new(), pipecat.transports.plain_media(), move body,
+    )?
+    EvalCall<P, L, V> { transport: move transport, out_rate }
+}
+
+/// How the pipeline of the call is to be started.
+pub fn EvalCall.setup_of<P, L, V>(c: EvalCall<P, L, V>) -> pipecat.Setup {
+    pipecat.Setup { audio_in_sample_rate: EVAL_STT_SAMPLE_RATE, audio_out_sample_rate: c.out_rate }
+}
+
+pub fn EvalCall.conductor<P, L, V>(c: EvalCall<P, L, V>) -> view EvalConductor<P> from { c } { c.transport.nodes.second.first.second.second.first.inner }
+
+pub fn EvalCall.take_progress<P: EvalPlayer, L, V>(mut c: EvalCall<P, L, V>) -> Vec<EvalProgress> { c.transport.nodes.second.first.second.second.first.inner.player.take_progress() }
+
+/// Add a line to the run's trace.
+pub fn EvalCall.log<P, L, V>(mut c: EvalCall<P, L, V>, now: u64, message: str) { c.transport.nodes.second.first.second.second.first.inner.stream.log(now, message) }
+
+/// The user's voice, to teach it what is kept and to keep what it makes.
+pub fn EvalCall.learn<P, L, V: EvalSpeaker>(mut c: EvalCall<P, L, V>, text: str, pcm: Vec<u8>) { c.transport.nodes.second.first.second.second.second.first.learn(text, pcm) }
+pub fn EvalCall.take_fresh<P, L, V: EvalSpeaker>(mut c: EvalCall<P, L, V>) -> Vec<(str, Vec<u8>)> { c.transport.nodes.second.first.second.second.second.first.take_fresh() }
+
+/// The conversation as a WAV file, if it was recorded and there is anything.
+pub fn EvalCall.recording<P, L, V>(c: EvalCall<P, L, V>) -> Option<Vec<u8>> fails { pipecat.audio.AudioError } {
+    render_recording(c.transport.nodes.second.first.second.second.second.second.inner.track, c.transport.nodes.second.first.first.inner.track, c.out_rate)?
+}
+
+/// Tell the conductor what became of the connection, and of the pipeline.
+priv fn EvalCall.notice<P: EvalPlayer, L: pipecat.Stage, V: pipecat.Stage>(mut c: EvalCall<P, L, V>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges, from: u64) {
+    let left = false
+    for e in move c.transport.take_events() {
+        match e {
+            .Failed { message } => c.no_connection = .Some(message.clone()),
+            .Disconnected => left = true,
+            _ => {},
+        }
+    }
+    let errors: Vec<str> = []
+    for i in from..edges.up.len() { if edges.up[i].kind is .Error(e) { errors.push(e.error.clone()) } }
+    if !left && errors.is_empty() { return }
+    // Through the node, so that what the conductor sends goes on its way.
+    c.transport.nodes.second.first.second.second.first.inner.news.append_move([CallNews.Error { error: e.clone(), connection: c.connection_of(e) } for e in errors])
+    if left { c.transport.nodes.second.first.second.second.first.inner.news.push(.Left { how: c.closed.clone() }) }
+    let _ = c.transport.deliver(c.conductor_id, .HttpDone { op: CALL_NUDGE }, mut ctx, mut edges)
+}
+
+/// Why there is no connection, if that is what an error is about.
+priv fn EvalCall.connection_of<P, L, V>(c: EvalCall<P, L, V>, error: str) -> Option<str> {
+    if c.no_connection is .Some(why) && error.ends_with(why) { .Some(why.clone()) } else { .None }
+}
+
+impl<P: EvalPlayer, L: pipecat.Stage, V: pipecat.Stage> pipecat.Stage for EvalCall<P, L, V> {
+    fn assign(mut s: EvalCall<P, L, V>, next: u64) -> u64 {
+        // Behind the input, `EvalFill` and the listener.
+        s.conductor_id = s.transport.nodes.second.first.second.first.assign(next + 2)
+        s.transport.assign(next)
+    }
+    fn entry(s: EvalCall<P, L, V>, dir: pipecat.Direction) -> str { s.transport.entry(dir) }
+    fn feed(mut s: EvalCall<P, L, V>, move frame: pipecat.Frame, dir: pipecat.Direction) { s.transport.feed(move frame, dir) }
+    fn setup(mut s: EvalCall<P, L, V>, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+        let from = edges.up.len()
+        s.transport.setup(setup, mut ctx, mut edges)
+        s.notice(mut ctx, mut edges, from)
+    }
+    fn draining(s: EvalCall<P, L, V>) -> bool { s.transport.draining() }
+    fn take_in(mut s: EvalCall<P, L, V>) { s.transport.take_in() }
+    fn step(mut s: EvalCall<P, L, V>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let from = edges.up.len()
+        let ran = s.transport.step(system, mut ctx, mut edges)
+        s.notice(mut ctx, mut edges, from)
+        ran
+    }
+    fn tick(mut s: EvalCall<P, L, V>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let from = edges.up.len()
+        let ran = s.transport.tick(mut ctx, mut edges)
+        s.notice(mut ctx, mut edges, from)
+        ran
+    }
+    fn deadline(s: EvalCall<P, L, V>) -> Option<u64> { s.transport.deadline() }
+    fn deliver(mut s: EvalCall<P, L, V>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        if event is .WsClosed { code, reason, .. } { s.closed = if reason.is_empty() { " ($code)" } else { " ($code $reason)" } }
+        let from = edges.up.len()
+        let rest = s.transport.deliver(node, move event, mut ctx, mut edges)
+        s.notice(mut ctx, mut edges, from)
+        rest
+    }
+}
+
+/// The last part of a path.
+priv fn base_name(path: str) -> str { (std.path.file_name_view_in(.Posix, path) ?? path).to_owned() }
+
+/// The characters of `s`, each on its own.
+priv fn letters_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.chars() {
+        let one = ""
+        one.push_char(c)
+        out.push(move one)
+    }
+    out
+}

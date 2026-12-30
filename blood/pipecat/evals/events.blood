@@ -1,0 +1,435 @@
+/// The bot's output as the harness sees it. Ports `pipecat.evals.events`, whose documentation lists the events.
+///
+/// Each event is an object with its `type` and `at`, the seconds from the start of the stream.
+namespace pipecat.evals
+
+/// Until the bot starts speaking again, whenever that is.
+pub const UNTIL_BOT_SPEAKS: u64 = 18_446_744_073_709_551_615
+
+/// Times are nanoseconds of one monotonic clock, which every call is given.
+///
+/// One rule runs through the stream: what the bot produced before the user's latest send is no reply to it. An LLM response
+/// still streaming at the send, or cut by an interruption, is dropped until the bot's next `llm_started`, and a spoken turn
+/// that ends before then is `stale`: no expectation matches it, but a simulation keeps it, since the persona heard it.
+pub struct EvalEventStream {
+    /// The run's trace, where each event is logged as it arrives.
+    pub trace: EvalTrace,
+    /// Every event but the metrics, in order of arrival.
+    pub events_seen: Vec<std.json.Value> = [],
+    /// Every report of metrics. A bot sends several a turn, and they are measurements rather than behaviour.
+    pub metrics: Vec<std.json.Value> = [],
+    /// When either side last did anything, including what makes no event.
+    pub last_activity: u64,
+    /// Since when the persona's LLM owes a reply: waiting on it is the harness's wait, not a lull.
+    pub persona_asked_at: Option<u64> = .None,
+    /// When the user last spoke. The bot's speech from before it is no reply.
+    pub input_sent_at: u64 = 0,
+    /// The bot's speech that began before this belongs to the turn before, however late its transcription lands.
+    /// `UNTIL_BOT_SPEAKS` until the bot starts speaking again, and `.None` when the latest send did not talk over it.
+    pub talked_over_until: Option<u64> = .None,
+    /// Whether the bot reports itself speaking.
+    pub bot_speaking: bool = false,
+    /// Whether the bot closed the connection.
+    pub bot_has_ended: bool = false,
+    /// The first error of the harness's own pipeline.
+    pub harness_error: Option<str> = .None,
+    priv started: u64,
+    priv bot_audio: bool,
+    priv queue: std.VecDeque<std.json.Value>,
+    priv latest: Map<str, u64>,
+    /// The events popped in this turn, and whether an expectation has claimed each.
+    priv turn_log: Vec<std.json.Value> = [],
+    priv claimed: Vec<bool> = [],
+    /// The pieces of the LLM's text so far. Unlike no text, an empty piece has begun it.
+    priv text: Vec<str> = [],
+    priv text_at: Option<u64> = .None,
+    priv delivery: std.json.Value,
+    priv segments: Vec<str> = [],
+    /// Set by a send or an interruption, and cleared at the bot's next `llm_started`.
+    priv awaiting_reply: bool = false,
+    /// Whether the turn sends nothing, so that whatever the bot says next is its reply.
+    priv observing: bool = false,
+    priv segment_open: bool = false,
+    priv segments_pending: u64 = 0,
+    priv turn_open: bool = false,
+    /// Whether an expectation is waiting: it takes the event that comes before it looks at what went wrong.
+    priv parked: bool = false,
+    /// Whether it waits for the last of what the bot said, now that the bot is gone.
+    priv listening: bool = false,
+}
+
+/// What waiting for an event came to.
+pub enum EvalNext {
+    Event { event: std.json.Value },
+    /// Ask again when something has arrived, or at the deadline.
+    Waiting,
+    TimedOut,
+    /// The bot ended the call, so the event can no longer arrive.
+    BotEnded,
+    HarnessFailed { error: str },
+}
+
+/// An event of a type, with nothing else to it yet.
+pub fn eval_event(kind: str) -> std.json.Value { pipecat.context.object_value([("type", .Str(kind.clone()))]) }
+
+/// An event with `text`.
+pub fn text_event(kind: str, text: str) -> std.json.Value {
+    pipecat.context.object_value([("type", .Str(kind.clone())), ("text", .Str(text.clone()))])
+}
+
+/// The type of an event.
+pub fn event_type(e: std.json.Value) -> str { if e.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" } }
+
+/// The text an event carries: what was said, or the transcript of it.
+pub fn event_text(e: std.json.Value) -> str {
+    let text = text_of(e, "text")
+    if text.is_empty() { text_of(e, "transcript") } else { text }
+}
+
+priv fn is_stale(e: std.json.Value) -> bool { truthy(e, "stale").is_some() }
+
+/// `bot_audio` tells whether the bot speaks: `tts_response` is an event only then.
+pub fn EvalEventStream.new(bot_audio: bool, move trace: EvalTrace, now: u64) -> EvalEventStream {
+    EvalEventStream {
+        trace: move trace, last_activity: now, started: now, bot_audio, queue: std.VecDeque.new(), latest: Map.new(),
+        delivery: pipecat.context.list_value([]),
+    }
+}
+
+/// Add a line to the trace.
+pub fn EvalEventStream.log(mut s: EvalEventStream, now: u64, message: str) { s.trace.log(now, message) }
+
+/// Whether everything the bot said is transcribed and closed into a turn.
+pub fn EvalEventStream.bot_transcribed(s: EvalEventStream) -> bool { !s.segment_open && s.segments_pending == 0 && !s.turn_open }
+
+/// What of the bot's speech is not accounted for yet, for the trace.
+pub fn EvalEventStream.bot_speech_outstanding(s: EvalEventStream) -> str {
+    let parts: Vec<str> = []
+    if s.segment_open { parts.push("a segment still being heard") }
+    if s.segments_pending > 0 { parts.push("${s.segments_pending} segment(s) awaiting transcription") }
+    if s.turn_open { parts.push("a turn still open") }
+    if parts.is_empty() { "nothing" } else { std.text.join(parts, ", ") }
+}
+
+/// The harness hears the bot begin to speak.
+pub fn EvalEventStream.bot_segment_started(mut s: EvalEventStream) { s.segment_open = true }
+
+/// What was heard ended, and awaits its transcription.
+pub fn EvalEventStream.bot_segment_ended(mut s: EvalEventStream) {
+    s.segment_open = false
+    s.segments_pending += 1
+}
+
+/// It was transcribed, whether or not that gave any text.
+pub fn EvalEventStream.bot_segment_transcribed(mut s: EvalEventStream) { if s.segments_pending > 0 { s.segments_pending -= 1 } }
+
+/// The bot began a spoken turn.
+pub fn EvalEventStream.bot_turn_started(mut s: EvalEventStream) { s.turn_open = true }
+
+/// The bot closed the connection: it sends nothing more, and no longer speaks.
+pub fn EvalEventStream.bot_ended(mut s: EvalEventStream) {
+    s.bot_has_ended = true
+    s.bot_speaking = false
+}
+
+/// Something of the harness's own failed, so what the bot does next is no evidence. The first error is kept.
+pub fn EvalEventStream.harness_failed(mut s: EvalEventStream, error: str) {
+    if s.harness_error.is_none() { s.harness_error = .Some(error.clone()) }
+}
+
+/// Seconds since the stream began, the clock of an event's `at`.
+pub fn EvalEventStream.elapsed(s: EvalEventStream, now: u64) -> f64 {
+    let ns = if now > s.started { now - s.started } else { 0 }
+    let ms = ns / 1_000_000
+    let rest = ns % 1_000_000
+    // `round` takes a tie to the even neighbour.
+    if rest > 500_000 || (rest == 500_000 && ms % 2 == 1) { ms += 1 }
+    ms.to_f64() / 1000.0
+}
+
+/// Note activity that makes no event.
+pub fn EvalEventStream.touch(mut s: EvalEventStream, now: u64) { s.last_activity = now }
+
+/// The persona's LLM was asked for a reply.
+pub fn EvalEventStream.persona_asked(mut s: EvalEventStream, now: u64) { if s.persona_asked_at.is_none() { s.persona_asked_at = .Some(now) } }
+
+/// The persona's LLM finished its reply, or the reply was cut off.
+pub fn EvalEventStream.persona_answered(mut s: EvalEventStream) { s.persona_asked_at = .None }
+
+/// When an event of the type last arrived.
+pub fn EvalEventStream.latest_at(s: EvalEventStream, kind: str) -> Option<u64> { s.latest.get_cloned(kind) }
+
+/// Queue an event for the driver. It gets its time unless it has one.
+pub fn EvalEventStream.append(mut s: EvalEventStream, event: std.json.Value, now: u64) {
+    let event = if event.get_view("at").is_some() { event.clone() } else { pipecat.context.with_field(event, "at", float_value(s.elapsed(now))) }
+    s.touch(now)
+    let kind = event_type(event)
+    let preview = event_text(event)
+    if kind == "metrics" {
+        preview = std.text.join([f.0.clone() for f in fields_of(event.get("data") ?? .Null)], ", ")
+        s.metrics.push(event.clone())
+    } else {
+        if preview.is_empty() { preview = event_name(event) }
+        s.events_seen.push(event.clone())
+    }
+    s.latest.insert(kind.clone(), now)
+    s.trace.log(now, if preview.is_empty() { "event: $kind" } else { "event: $kind  ${repr_str(preview)}" })
+    s.queue.push_back(move event)
+}
+
+/// The next event of any type.
+pub fn EvalEventStream.next_any(mut s: EvalEventStream, deadline: u64, now: u64) -> EvalNext {
+    if now >= deadline { return .TimedOut }
+    if s.queue.pop_front() is .Some(event) { .Event { event } } else { .Waiting }
+}
+
+/// How many events the turn has popped: where an expectation that begins now looks from.
+pub fn EvalEventStream.turn_position(s: EvalEventStream) -> u64 { s.turn_log.len() }
+
+/// Forget the events of the previous turn.
+pub fn EvalEventStream.begin_turn(mut s: EvalEventStream) {
+    s.turn_log = []
+    s.claimed = []
+}
+
+/// The events popped from `since` on that no expectation has claimed.
+pub fn EvalEventStream.unclaimed_since(s: EvalEventStream, since: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in since..std.num.max(since, s.turn_log.len()) { if !s.claimed[i] { out.push(s.turn_log[i].clone()) } }
+    out
+}
+
+/// The next unclaimed event of a type that `accept` takes.
+///
+/// The turn's events are searched first, from `since` on unless it is `.None`, and then events are popped until there is one.
+/// Those popped on the way stay in the turn, unclaimed, since a scenario need not list every event and an expectation can
+/// look back for them. A stale event is never matched. Once the bot has ended the call, the transcription of what it said
+/// last is waited for, since that can land after the bot is gone.
+pub fn EvalEventStream.next_event(mut s: EvalEventStream, kind: str, since: Option<u64>, deadline: u64, now: u64, accept: std.json.Value -> bool) -> EvalNext {
+    if since is .Some(from) {
+        for i in from..std.num.max(from, s.turn_log.len()) {
+            let e = s.turn_log[i].clone()
+            if s.claimed[i] || event_type(e) != kind || is_stale(e) || !accept(e) { continue }
+            s.claimed[i] = true
+            s.trace.log(now, "match: ${repr_str(kind)} from earlier in the turn")
+            return .Event { event: e }
+        }
+    }
+    loop {
+        let next_is_due = s.parked && !s.queue.is_empty()
+        s.parked = false
+        if s.harness_error is .Some(error) && !next_is_due { return .HarnessFailed { error: error.clone() } }
+        if s.listening || (s.bot_has_ended && s.queue.is_empty()) {
+            s.listening = !s.bot_transcribed()
+            if s.listening {
+                if now < deadline { return .Waiting }
+                s.listening = false
+                return .TimedOut
+            }
+            if s.queue.is_empty() { return .BotEnded }
+        }
+        let event = match s.next_any(deadline, now) { .Event(event) => event.clone(), .Waiting => {
+            s.parked = true
+            return .Waiting
+        }, _ => return .TimedOut }
+        let wanted = event_type(event) == kind && !is_stale(event) && accept(event)
+        s.turn_log.push(event.clone())
+        s.claimed.push(wanted)
+        if wanted { return .Event { event } }
+    }
+}
+
+/// Drop what the bot queued, so that a later turn cannot match it. A `user_transcription` stays: a key press reports its own
+/// just before the turn starts, and that is the turn's input.
+pub fn EvalEventStream.drop_pending_bot_output(mut s: EvalEventStream, why: str, now: u64) {
+    s.text = []
+    let dropped: u64 = 0
+    let kept: std.VecDeque<std.json.Value> = std.VecDeque.new()
+    while s.queue.pop_front() is .Some(event) {
+        if event_type(event) == "user_transcription" { kept.push_back(event.clone()) } else { dropped += 1 }
+    }
+    s.queue = move kept
+    if dropped > 0 { s.trace.log(now, "discard: dropped $dropped queued event(s) $why") }
+}
+
+/// The bot's spoken turn is over: `text`, its transcription, is a `response`, or nothing when it is empty.
+pub fn EvalEventStream.bot_turn_stopped(mut s: EvalEventStream, text: str, now: u64) {
+    s.turn_open = false
+    if text.is_empty() { return }
+    let event = text_event("response", text)
+    if s.awaiting_reply {
+        s.trace.log(now, "stale: bot turn from before the reply ${repr_str(text)}")
+        event = pipecat.context.with_field(event, "stale", .Bool(true))
+    }
+    s.append(event, now)
+}
+
+/// The user's input was sent: only what the bot says from now on is its reply. If it is speaking, the input talks over it.
+pub fn EvalEventStream.input_sent(mut s: EvalEventStream, now: u64) {
+    s.awaiting_reply = true
+    s.input_sent_at = now
+    s.talked_over_until = if s.bot_speaking { .Some(UNTIL_BOT_SPEAKS) } else { .None }
+    s.observing = false
+}
+
+/// A turn that sends nothing starts: what the bot says next is its reply, even if no LLM made it.
+pub fn EvalEventStream.observing_boundary(mut s: EvalEventStream, now: u64) {
+    s.input_sent(now)
+    s.talked_over_until = .Some(UNTIL_BOT_SPEAKS)
+    s.observing = true
+}
+
+/// The event that one of the bot's RTVI messages is, if any. The caller appends it.
+///
+/// The text of an LLM is kept until its response ends. The `response` of a bot that speaks is not made here, but by
+/// `bot_turn_stopped`.
+pub fn EvalEventStream.rtvi_event(mut s: EvalEventStream, message: std.json.Value, now: u64) -> Option<std.json.Value> {
+    s.touch(now)
+    let .Some(event) = s.event_for(message, now) else { return .None }
+    match event_type(event) {
+        "user_started_speaking" | "bot_interrupted" => {
+            // The text of the interrupted response that still arrives is dropped. What is queued stays: the driver may not
+            // have read of the user's turn, which is reported just before.
+            s.text = []
+            s.awaiting_reply = true
+            s.bot_speaking = false
+        }
+        "bot_started_speaking" => {
+            s.bot_speaking = true
+            if s.talked_over_until == .Some(UNTIL_BOT_SPEAKS) { s.talked_over_until = .Some(now) }
+            if s.observing {
+                s.observing = false
+                s.awaiting_reply = false
+            }
+        }
+        "bot_stopped_speaking" => s.bot_speaking = false,
+        _ => {}
+    }
+    .Some(event.clone())
+}
+
+/// A field as it came, or null.
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+priv fn text_of(v: std.json.Value, key: str) -> str { (pipecat.context.str_field(v, key) ?? "").to_owned() }
+
+/// `dict(v.get(key) or {})`.
+priv fn object_of(v: std.json.Value, key: str) -> std.json.Value {
+    let f = field(v, key)
+    if f.is_object() { f } else { pipecat.context.object_value([]) }
+}
+
+/// The name of a function, which a bot need not report.
+priv fn called(data: std.json.Value) -> std.json.Value { truthy(data, "function_name") ?? .Null }
+
+/// The name that an event has, as text: empty for none.
+priv fn event_name(event: std.json.Value) -> str { if truthy(event, "name") is .Some(n) { pipecat.context.python_str(n) } else { "" } }
+
+priv fn EvalEventStream.event_for(mut s: EvalEventStream, message: std.json.Value, now: u64) -> Option<std.json.Value> {
+    let data = object_of(message, "data")
+    let kind = text_of(message, "type")
+    match kind {
+        "bot-started-speaking" => .Some(eval_event("bot_started_speaking")),
+        "bot-stopped-speaking" => .Some(eval_event("bot_stopped_speaking")),
+        "bot-interrupted" => .Some(eval_event("bot_interrupted")),
+        "user-started-speaking" => .Some(eval_event("user_started_speaking")),
+        "user-stopped-speaking" => .Some(eval_event("user_stopped_speaking")),
+        "vad-user-started-speaking" => .Some(eval_event("vad_user_started_speaking")),
+        "vad-user-stopped-speaking" => .Some(eval_event("vad_user_stopped_speaking")),
+        "bot-tts-text" => if s.bot_audio { .Some(text_event("tts_response", text_of(data, "text"))) } else { .None },
+        "bot-llm-started" | "bot-llm-text" | "bot-llm-marker" | "bot-llm-stopped" => s.llm_event(kind, data, now),
+        "llm-function-call-in-progress" => .Some(pipecat.context.object_value([
+            ("type", .Str("function_call")), ("name", called(data)), ("args", object_of(data, "arguments")),
+        ])),
+        "llm-function-call-stopped" => {
+            // How the call ended is among the arguments, so that a scenario asserts on it as on any call.
+            let args = pipecat.context.object_value([
+                ("tool_call_id", data.get("tool_call_id") ?? .Str("")), ("cancelled", .Bool(truthy(data, "cancelled").is_some())),
+            ])
+            if given(data, "result") is .Some(result) { args = pipecat.context.with_field(args, "result", result.to_owned()) }
+            .Some(pipecat.context.object_value([("type", .Str("function_call_stopped")), ("name", called(data)), ("args", args)]))
+        }
+        "bot-output" => {
+            if s.backchannel_event(data) is .Some(e) { return .Some(e.clone()) }
+            s.expression_event(data)
+        }
+        "user-input" => {
+            let input = text_of(data, "input_type")
+            if input == "transcription" && truthy(data, "final").is_some() {
+                return .Some(pipecat.context.object_value([("type", .Str("user_transcription")), ("transcript", data.get("text") ?? .Str(""))]))
+            }
+            if input == "backchannel" { .Some(text_event("user_backchannel", text_of(data, "text"))) } else { .None }
+        }
+        "metrics" => .Some(pipecat.context.object_value([("type", .Str("metrics")), ("data", data)])),
+        "server-message" => {
+            // The data is of the bot's own making, in any shape. Its text is what a content check reads.
+            let data = field(message, "data")
+            let text = if data is .Str(t) { t.clone() } else { pipecat.context.json_dumps(data, false) }
+            .Some(pipecat.context.object_value([("type", .Str("server_message")), ("data", data), ("text", .Str(text))]))
+        }
+        "flow-node-entered" => .Some(pipecat.context.object_value([
+            ("type", .Str("flow_node")), ("data", data.clone()), ("text", data.get("node") ?? .Str("")),
+        ])),
+        "eval-bot-image" => .Some(pipecat.context.object_value([
+            ("type", .Str("image")), ("width", field(data, "width")), ("height", field(data, "height")), ("format", field(data, "format")),
+        ])),
+        _ => .None,
+    }
+}
+
+/// The event of one of the bot's reports on its LLM.
+priv fn EvalEventStream.llm_event(mut s: EvalEventStream, kind: str, data: std.json.Value, now: u64) -> Option<std.json.Value> {
+    if kind == "bot-llm-started" {
+        s.awaiting_reply = false
+        s.text = []
+        s.text_at = .None
+        s.delivery = pipecat.context.list_value([])
+        return .Some(eval_event("llm_started"))
+    }
+    if s.awaiting_reply {
+        // What still came of a response from before.
+        if kind == "bot-llm-stopped" { s.text = [] }
+        return .None
+    }
+    if kind == "bot-llm-text" {
+        if s.text.is_empty() { s.text_at = .Some(now) }
+        s.text.push(text_of(data, "text"))
+        return .None
+    }
+    if kind == "bot-llm-marker" {
+        let markers = field(data, "markers")
+        return .Some(pipecat.context.object_value([
+            ("type", .Str("llm_marker")), ("text", .Str(text_of(data, "text"))), ("kind", field(data, "kind")), ("raw", data.get("raw") ?? .Str("")),
+            ("markers", if markers.is_array() { markers } else { pipecat.context.list_value([]) }),
+        ]))
+    }
+    // The text goes with the event alone: another end of this response would tell it again, as upstream does.
+    let event = text_event("llm_response", std.text.join(s.text, ""))
+    if s.text_at is .Some(at) { event = pipecat.context.with_field(event, "started_at", float_value(s.elapsed(at))) }
+    .Some(event)
+}
+
+/// A short acknowledgment that the bot spoke to its end.
+priv fn EvalEventStream.backchannel_event(s: EvalEventStream, data: std.json.Value) -> Option<std.json.Value> {
+    if text_of(data, "output_type") != "backchannel" || text_of(data, "spoken_status") != "completed" { return .None }
+    let spoken = text_of(object_of(data, "spoken_progress"), "accumulated_text")
+    .Some(text_event("bot_backchannel", if spoken.is_empty() { text_of(data, "text") } else { spoken }))
+}
+
+/// Expression that the bot performed, as an LLM writes it: a sound or a pause once, and a delivery where it changes.
+priv fn EvalEventStream.expression_event(mut s: EvalEventStream, data: std.json.Value) -> Option<std.json.Value> {
+    if truthy(data, "will_be_spoken").is_none() || text_of(data, "spoken_status") == "new" { return .None }
+    let kind = text_of(data, "text_type")
+    if kind is "expression_sound" | "expression_pause" {
+        let id = field(data, "segment_id").encode()
+        if s.segments.contains(id) { return .None }
+        s.segments.push(id)
+        let text = text_of(data, "text")
+        return .Some(text_event("expression", if kind == "expression_sound" { "[[$text]]" } else { "[[pause $text]]" }))
+    }
+    let .Some(delivery) = given(data, "delivery") else { return .None }
+    if pipecat.context.values_equal(delivery, s.delivery) { return .None }
+    s.delivery = delivery.to_owned()
+    let shown = std.text.join([pipecat.context.python_str(d) for d in items_of(s.delivery)], ", ")
+    .Some(text_event("expression", "<<${if shown.is_empty() { "neutral" } else { shown }}>>"))
+}

@@ -1,0 +1,259 @@
+/// The user's voice, with each utterance synthesized once and kept in a file. Ports `evals/tts.py`.
+namespace pipecat.evals
+
+/// The rate of the user's audio when a scenario does not say.
+pub const EVAL_DEFAULT_SAMPLE_RATE: u64 = 16_000
+/// The rate audio is synthesized and kept at, so that one file serves every scenario.
+pub const EVAL_CACHE_SAMPLE_RATE: u64 = 24_000
+
+/// The rate a `user.speech` block asks for. Ports `tts_sample_rate`.
+pub fn tts_sample_rate(voice: std.json.Value) -> u64 {
+    let rate = field(voice, "sample_rate")
+    if rate.as_str_view() is .Some(digits) { return std.num.parse_u64(strip(digits)) ?? EVAL_DEFAULT_SAMPLE_RATE }
+    if rate.as_u64() is .Some(n) { return n }
+    if rate.as_f64() is .Some(x) && x > 0.0 { x.to_u64() } else { EVAL_DEFAULT_SAMPLE_RATE }
+}
+
+/// The rates that the user can speak at.
+priv const LEAST_SAMPLE_RATE: u64 = 1_000
+priv const MOST_SAMPLE_RATE: u64 = 384_000
+
+/// What `str(cfg.get(key, ""))` gives.
+priv fn shown(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(f) { pipecat.context.python_str(f) } else { "" } }
+
+/// Tells apart the blocks whose audio differs, whatever their sample rate. Ports `tts_cache_key`.
+pub fn tts_cache_key(voice: std.json.Value) -> str {
+    let language = if truthy(voice, "language").is_some() { shown(voice, "language") } else { "" }
+    let speed = ""
+    // No speed and the service's own render the same.
+    if given(voice, "speed") is .Some(f) {
+        let x = f.as_f64() ?? std.num.parse_f64(f.as_str() ?? "1") ?? 1.0
+        if x != 1.0 { speed = pipecat.context.python_str(float_value(x)) }
+    }
+    std.text.join([pipecat.text.lower(shown(voice, "service")), shown(voice, "voice"), shown(voice, "model"), language, speed], "\0")
+}
+
+/// The name of the file with `text` said by the voice of `key`. Letter case makes no difference.
+pub fn tts_cache_name(key: str, text: str) -> str {
+    let bytes = std.bytes.of_str("${pipecat.text.lower(key)}\0${pipecat.text.lower(text)}\0")
+    "${std.enc.hex_str(std.crypto.sha256(bytes))}.wav"
+}
+
+/// Where utterances are kept: `given`, or `PIPECAT_EVALS_CACHE_DIR`, or the user's cache.
+pub fn tts_cache_dir(given: Option<str>) -> str needs { std.sys.Env } {
+    if given is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var_non_empty("PIPECAT_EVALS_CACHE_DIR") is .Some(dir) { return dir }
+    let base = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.cache"
+    "$base/pipecat/evals/tts"
+}
+
+/// A kept utterance. `.None` if there is none, or one that cannot be used and is to be made again.
+pub fn load_utterance(dir: str, key: str, text: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("$dir/${tts_cache_name(key, text)}") catch { _ => return .None }
+    let wav = pipecat.audio.read_wav(bytes) catch { _ => return .None }
+    if wav.num_channels != 1 || wav.sample_rate != EVAL_CACHE_SAMPLE_RATE { return .None }
+    .Some(move wav.pcm)
+}
+
+/// Keep an utterance, at `EVAL_CACHE_SAMPLE_RATE`.
+pub fn save_utterance(dir: str, key: str, text: str, pcm: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("$dir/${tts_cache_name(key, text)}", pipecat.audio.pcm_to_wav(pcm, EVAL_CACHE_SAMPLE_RATE, 1))?
+}
+
+/// The stage of a run's pipeline that speaks for the user. `pipecat.Node<pipecat.processors.IdentityFilter>` has no
+/// voice, for users who type or play recordings.
+pub trait EvalSpeaker {
+    fn speaks(s: Self) -> bool
+    /// Take over a kept utterance.
+    fn learn(mut s: Self, text: str, pcm: Vec<u8>)
+    /// The utterances made since the last call, to keep.
+    fn take_fresh(mut s: Self) -> Vec<(str, Vec<u8>)>
+}
+
+impl EvalSpeaker for pipecat.Node<pipecat.processors.IdentityFilter> {
+    fn speaks(s: pipecat.Node<pipecat.processors.IdentityFilter>) -> bool { false }
+    fn learn(mut s: pipecat.Node<pipecat.processors.IdentityFilter>, text: str, pcm: Vec<u8>) {}
+    fn take_fresh(mut s: pipecat.Node<pipecat.processors.IdentityFilter>) -> Vec<(str, Vec<u8>)> { [] }
+}
+
+/// A turn to speak.
+priv struct Utterance {
+    parts: Vec<EvalPart>,
+    /// Goes out as one stretch of audio, when it is complete.
+    whole: bool,
+    next: u64 = 0,
+    pcm: Vec<u8> = [],
+    /// The service is on the part before `next`.
+    speaking: bool = false,
+    heard: Vec<u8> = [],
+    heard_rate: u64 = 0,
+}
+
+/// Speaks `TTSSpeakFrame`s through a service that takes one text at a time, such as one over HTTP, and answers with the
+/// kept audio when it knows the text. Ports `CachingTTSService`.
+///
+/// It does no file I/O itself: `learn` gives it what was kept, and `take_fresh` returns what to keep.
+pub struct EvalVoice<B> {
+    pub inner: pipecat.tts.TtsService<B>,
+    /// Ask the service each time, and keep nothing.
+    pub use_cache: bool,
+    priv library: Map<str, Vec<u8>>,
+    priv fresh: Vec<(str, Vec<u8>)> = [],
+    priv waiting: std.VecDeque<Utterance>,
+    priv now: Option<Utterance> = .None,
+    priv out: Vec<(pipecat.Frame, pipecat.Direction)> = [],
+}
+
+pub fn EvalVoice.new<B: pipecat.tts.TtsBackend>(move inner: pipecat.tts.TtsService<B>, use_cache: bool) -> EvalVoice<B> {
+    EvalVoice<B> { inner: move inner, use_cache, library: Map.new(), waiting: std.VecDeque.new<Utterance>() }
+}
+
+impl<B: pipecat.tts.TtsBackend> EvalSpeaker for pipecat.Node<EvalVoice<B>> {
+    fn speaks(s: pipecat.Node<EvalVoice<B>>) -> bool { true }
+    fn learn(mut s: pipecat.Node<EvalVoice<B>>, text: str, pcm: Vec<u8>) { if s.inner.use_cache { s.inner.library.insert(pipecat.text.lower(text), pcm.clone()) } }
+    fn take_fresh(mut s: pipecat.Node<EvalVoice<B>>) -> Vec<(str, Vec<u8>)> { std.mem.take(mut s.inner.fresh) }
+}
+
+/// The parts of a turn with pauses, for the voice: text, or milliseconds of silence.
+priv fn speak_parts_frame(parts: Vec<EvalPart>) -> pipecat.FrameKind {
+    let items: Vec<std.json.Value> = []
+    for p in parts { items.push(match p { .Text { text } => .Str(text.clone()), .Pause { ms } => std.json.Value.from_u64(ms) }) }
+    .OutputTransportMessage(pipecat.OutputTransportMessageFrame { message: pipecat.context.object_value([("eval", .Str("speak")), ("parts", pipecat.context.list_value(items))]) })
+}
+
+priv fn silence_of(ms: u64, rate: u64) -> Vec<u8> { Vec.filled(rate * ms / 1_000 * 2, 0u8) }
+
+priv fn speech_frames(pcm: Vec<u8>, sample_rate: u64) -> Vec<pipecat.FrameKind> {
+    [
+        .TTSStarted(pipecat.TTSStartedFrame {}),
+        .TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: pcm.clone(), sample_rate, num_channels: 1 }),
+        .TTSStopped(pipecat.TTSStoppedFrame {}),
+    ]
+}
+
+priv fn EvalVoice.say<B: pipecat.tts.TtsBackend>(mut v: EvalVoice<B>, pcm: Vec<u8>) {
+    for kind in move speech_frames(pcm, EVAL_CACHE_SAMPLE_RATE) { v.out.push((pipecat.Frame.new(move kind), .Downstream)) }
+}
+
+/// Go on with the turns to speak for as long as nothing has to be waited for.
+priv fn EvalVoice.advance<B: pipecat.tts.TtsBackend>(mut v: EvalVoice<B>, mut ctx: pipecat.Ctx) {
+    while true {
+        let .Some(u) = v.now.take() else {
+            v.now = v.waiting.pop_front()
+            if v.now.is_none() { return }
+            continue
+        }
+        if u.speaking {
+            v.now = .Some(move u)
+            return
+        }
+        if u.next >= u.parts.len() {
+            if u.whole { v.say(u.pcm) }
+            continue
+        }
+        let part = u.parts[u.next].clone()
+        u.next += 1
+        match part {
+            .Pause { ms } => u.pcm.append_move(silence_of(ms, EVAL_CACHE_SAMPLE_RATE)),
+            .Text { text } => if v.library.lookup(pipecat.text.lower(text)) is .Some(kept) {
+                if u.whole { u.pcm.append_move(kept.clone()) } else { v.say(kept) }
+            } else {
+                u.speaking = true
+                u.heard = []
+                v.now = .Some(move u)
+                v.inner.process(pipecat.Frame.new(.TTSSpeak(pipecat.TTSSpeakFrame { text: text.clone(), append_to_context: false })), .Downstream, mut ctx)
+                v.collect(mut ctx)
+                continue
+            },
+        }
+        v.now = .Some(move u)
+    }
+}
+
+/// Take what the service pushed, keeping the audio of an utterance under way.
+priv fn EvalVoice.collect<B: pipecat.tts.TtsBackend>(mut v: EvalVoice<B>, mut ctx: pipecat.Ctx) {
+    for (frame, dir) in move ctx.take_frames() {
+        if v.now.take() is .Some(u) {
+            let whole = u.whole
+            if u.speaking {
+                if frame.kind is .TTSAudioRaw(f) {
+                    u.heard.append_move(f.audio.clone())
+                    u.heard_rate = f.sample_rate
+                }
+                if frame.kind is .TTSStopped(_) {
+                    u.speaking = false
+                    v.keep(mut u)
+                }
+            }
+            v.now = .Some(move u)
+            // The parts of a turn go out as one.
+            if whole && frame.kind is .TTSAudioRaw(_) | .TTSStarted(_) | .TTSStopped(_) | .TTSText(_) { continue }
+        }
+        v.out.push((move frame, dir))
+    }
+}
+
+/// The service is done with a text.
+priv fn EvalVoice.keep<B: pipecat.tts.TtsBackend>(mut v: EvalVoice<B>, mut u: Utterance) {
+    let pcm = std.mem.take(mut u.heard)
+    if pcm.is_empty() { return }
+    if u.heard_rate != EVAL_CACHE_SAMPLE_RATE {
+        let resampler = pipecat.audio.SincAudioResampler.new()
+        pcm = resampler.resample(pcm[0..pcm.len() / 2 * 2], u.heard_rate, EVAL_CACHE_SAMPLE_RATE) catch { _ => return }
+    }
+    if v.use_cache && u.parts[u.next - 1] is .Text { text } {
+        v.library.insert(pipecat.text.lower(text), pcm.clone())
+        v.fresh.push((text.clone(), pcm.clone()))
+    }
+    if u.whole { u.pcm.append_move(move pcm) }
+}
+
+priv fn EvalVoice.finish<B: pipecat.tts.TtsBackend>(mut v: EvalVoice<B>, mut ctx: pipecat.Ctx) {
+    v.collect(mut ctx)
+    v.advance(mut ctx)
+    for (frame, dir) in move std.mem.take(mut v.out) { ctx.push(move frame, dir) }
+}
+
+impl<B: pipecat.tts.TtsBackend> pipecat.Processor for EvalVoice<B> {
+    fn name(v: EvalVoice<B>) -> str { "EvalVoice" }
+    fn setup(mut v: EvalVoice<B>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        v.inner.setup(pipecat.Setup { audio_out_sample_rate: EVAL_CACHE_SAMPLE_RATE, enable_metrics: false, enable_usage_metrics: false, ..setup.clone() }, mut ctx)
+        v.finish(mut ctx)
+    }
+    fn process(mut v: EvalVoice<B>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(f) => {
+                // The service works at the rate of the kept audio, and the rest of the pipeline at its own.
+                let begin = pipecat.StartFrame { audio_out_sample_rate: EVAL_CACHE_SAMPLE_RATE, enable_metrics: false, enable_usage_metrics: false, ..f.clone() }
+                v.out.push((move frame, dir))
+                v.inner.process(pipecat.Frame.new(.Start(begin)), dir, mut ctx)
+                for (f, d) in move ctx.take_frames() { if !(f.kind is .Start(_)) { v.out.push((move f, d)) } }
+            },
+            .TTSSpeak(f) => v.waiting.push_back(Utterance { parts: [.Text { text: f.text.clone() }], whole: false }),
+            .OutputTransportMessage(f) => if text_of(f.message, "eval") == "speak" {
+                let parts: Vec<EvalPart> = []
+                for p in items_of(field(f.message, "parts")) { parts.push(if p.as_str() is .Some(t) { .Text { text: t.clone() } } else { .Pause { ms: p.as_u64() ?? 0 } }) }
+                v.waiting.push_back(Utterance { parts: move parts, whole: true })
+            } else {
+                v.out.push((move frame, dir))
+            },
+            .Interruption(_) | .End(_) | .Cancel(_) => {
+                v.waiting.clear()
+                v.now = .None
+                v.inner.process(move frame, dir, mut ctx)
+            },
+            _ => v.inner.process(move frame, dir, mut ctx),
+        }
+        v.finish(mut ctx)
+    }
+    fn on_io(mut v: EvalVoice<B>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        v.inner.on_io(move event, mut ctx)
+        v.finish(mut ctx)
+    }
+    fn on_timer(mut v: EvalVoice<B>, mut ctx: pipecat.Ctx) {
+        v.inner.on_timer(mut ctx)
+        v.finish(mut ctx)
+    }
+    fn deadline(v: EvalVoice<B>) -> Option<u64> { v.inner.deadline() }
+    fn draining(v: EvalVoice<B>) -> bool { v.inner.draining() }
+}

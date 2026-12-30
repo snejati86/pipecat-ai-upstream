@@ -1,0 +1,630 @@
+/// Runs in virtual time, with the bot and the services played by the test. Ports what `test_evals_session.py` and
+/// `test_evals_client_transport.py` say of the client and its transport.
+namespace pipecat.evals
+
+priv const MS: u64 = 1_000_000
+priv const START: u64 = 1_000_000_000
+
+priv fn json_of(s: str) -> std.json.Value { std.json.decode<std.json.Value>(s) catch { _ => .Null } }
+
+priv fn script_of(source: str) -> EvalScriptScenario needs { std.sys.Fs } fails { EvalError } {
+    let warnings: Vec<str> = []
+    parse_script(json_of(source), "s.yaml", mut warnings)?
+}
+
+/// A run without its session: the pipeline, and what has come out of it.
+priv struct Call<L, V> {
+    p: pipecat.Pipeline<EvalCall<EvalScriptPlayer<pipecat.classifiers.LocalBackend<ScriptedModel>, ScriptedExplainer>, L, V>>,
+    /// The node with the connection, and the connection's number.
+    node: u64 = 0,
+    op: u64 = 0,
+    url: str = "",
+    sent: Vec<std.json.Value> = [],
+    /// The user's audio as the bot got it, and when each chunk went out.
+    audio: Vec<u8> = [],
+    chunks: Vec<u64> = [],
+    http: Vec<(u64, u64, pipecat.HttpRequest)> = [],
+}
+
+priv fn dial<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(scenario: EvalScriptScenario, session: EvalSessionParams, move files: Map<str, EvalFile>, move listener: L, move speaker: V) -> Call<L, V> fails { pipecat.transports.TransportError } {
+    let trace = begin_trace(.Script, scenario.name, "ws://bot/ws", scenario.media, START)
+    let judges: Vec<EvalJudge<pipecat.classifiers.LocalBackend<ScriptedModel>, ScriptedExplainer>> = []
+    let player = EvalScriptPlayer.new(scenario.clone(), session, speaker.speaks(), move judges)
+    let call = EvalCall.new("ws://bot/ws", scenario.client_params(session), session, move files, move player, move listener, move speaker, move trace, START)?
+    let setup = call.setup_of()
+    let c = Call<L, V> { p: pipecat.Pipeline.new(move call) }
+    c.p.set_time(START, 0)
+    c.p.setup(setup)
+    c.p.send_kind(.Start(setup.start_frame()))
+    c.collect()
+    c
+}
+
+priv fn Call.collect<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>) {
+    for r in move c.p.take_io() {
+        match r.command {
+            .WsConnect { op, url, .. } => {
+                c.node = r.node
+                c.op = op
+                c.url = url.clone()
+            },
+            .WsSendText { text, .. } => {
+                let m = json_of(text)
+                if text_of(m, "type") == "raw-audio" {
+                    c.audio.append_move(std.enc.base64_decode_vec(std.bytes.of_str(text_of(field(m, "data"), "base64Audio")), .Standard) catch { _ => [] })
+                    c.chunks.push(c.p.now() - START)
+                } else {
+                    c.sent.push(move m)
+                }
+            },
+            .Http { op, request } => c.http.push((r.node, op, request.clone())),
+            _ => {},
+        }
+    }
+}
+
+priv fn Call.happens<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>, move event: pipecat.IoEvent) {
+    c.p.deliver(c.node, move event)
+    c.collect()
+}
+
+priv fn Call.wait<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>, ms: u64) {
+    for _ in 0..ms {
+        c.p.advance(MS)
+        c.collect()
+    }
+}
+
+/// The bot sends a message.
+priv fn Call.bot<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>, kind: str, data: str) {
+    c.happens(.WsText { op: c.op, text: "{\"label\":\"rtvi-ai\",\"type\":\"$kind\",\"data\":$data}" })
+}
+
+/// The bot answers with `text`.
+priv fn Call.replies<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>, text: str) {
+    c.bot("bot-llm-started", "{}")
+    c.bot("bot-llm-text", "{\"text\":${std.json.Value.Str(text.clone()).encode()}}")
+    c.bot("bot-llm-stopped", "{}")
+}
+
+/// What has been sent since the last call.
+priv fn Call.said<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>) -> str { std.text.join([m.encode() for m in std.mem.take(mut c.sent)], "\n") }
+
+priv fn Call.over<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(c: Call<L, V>) -> bool { c.p.stage.conductor().is_over() }
+
+priv fn Call.end<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>) -> EvalScriptResult {
+    c.p.send_kind(.End(pipecat.EndFrame {}))
+    c.collect()
+    let now = c.p.now()
+    c.p.stage.scored((now - START) / MS, now)
+}
+
+/// The trace without its times.
+priv fn trace_of(r: EvalScriptResult) -> str { std.text.join([l[10..].clone() for l in r.debug_log], "\n") }
+
+priv fn failures_of(r: EvalScriptResult) -> str { std.text.join(["${f.event_name} ${f.kind}: ${f.reason}" for f in r.failures], "; ") }
+
+test "a typed conversation, from the handshake to the goodbye" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"table\",\"context\":[{\"role\":\"user\",\"content\":\"hi\"}],\"turns\":[{\"expect\":[{\"event\":\"response\",\"text_contains\":\"Hello\"}]},{\"user\":\"A table at six\",\"expect\":[{\"event\":\"function_call\",\"calls\":[{\"name\":\"check\",\"args\":{\"time\":\"6\"}}]},{\"event\":\"response\",\"text_contains\":\"booked\"}]},{\"dtmf\":\"1#\",\"expect\":[{\"event\":\"llm_response\"}]}]}")?
+        let c = dial(s, EvalSessionParams {}, Map.new(), eval_silent(), eval_silent())?
+        std.test.assert_eq_str("url", c.url, "ws://bot/ws?skip_tts=true")
+        c.happens(.WsOpen { op: c.op })
+        let hello = c.said()
+        assert hello.starts_with(eval_connect_message(EvalConnectionFlags { skip_tts: true }))
+        assert hello.contains("\"type\":\"client-ready\"")
+        c.bot("bot-ready", "{\"version\":\"2.0.0\"}")
+        std.test.assert_eq_str("asked", c.said(), "{\"label\":\"rtvi-ai\",\"type\":\"client-message\",\"id\":\"1\",\"data\":{\"t\":\"eval-configure\",\"d\":{\"function_call_report_level\":{\"*\":\"full\"}}}}\n{\"label\":\"rtvi-ai\",\"type\":\"client-message\",\"id\":\"2\",\"data\":{\"t\":\"eval-context\",\"d\":{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}}}")
+        c.replies("Hello, how can I help?")
+        std.test.assert_eq_str("turn", c.said(), "{\"label\":\"rtvi-ai\",\"type\":\"send-text\",\"id\":\"3\",\"data\":{\"content\":\"A table at six\",\"options\":{\"run_immediately\":true,\"audio_response\":false}}}")
+        c.bot("bot-llm-started", "{}")
+        c.bot("llm-function-call-in-progress", "{\"function_name\":\"check\",\"tool_call_id\":\"1\",\"arguments\":{\"time\":\"6\"}}")
+        c.replies("It is booked.")
+        std.test.assert_eq_str("keys", c.said(), "{\"label\":\"rtvi-ai\",\"type\":\"dtmf\",\"id\":\"4\",\"data\":{\"buttons\":[\"1\",\"#\"]}}")
+        assert !c.over()
+        c.replies("Thanks.")
+        assert c.over()
+        let r = c.end()
+        std.test.assert_eq_str("goodbye", c.said(), "{\"label\":\"rtvi-ai\",\"type\":\"client-message\",\"id\":\"5\",\"data\":{\"t\":\"eval-cancel\",\"d\":{}}}")
+        assert r.passed && r.turns.len() == 3
+        let trace = trace_of(r)
+        assert trace.starts_with("[ --]  run: script 'table' -> ws://bot/ws\n") && trace.contains("connected\n[ --]  handshake: ok (bot-ready)\n[ t0]  --- turn 0: None")
+        assert trace.ends_with("done: PASS (0 failure(s))")
+    }
+}
+
+priv fn simple() -> str { "{\"name\":\"s\",\"turns\":[{\"user\":\"Hi\",\"expect\":[{\"event\":\"response\",\"within_ms\":1000}]}]}" }
+
+test "a bot that cannot be talked to is a failure of the run" {
+    provide { std.sys.MemFs } {
+        let s = script_of(simple())?
+        let session = EvalSessionParams { bot_ready_timeout_s: 2.0, audio_support_check: true }
+        let slow = dial(s, session, Map.new(), eval_silent(), eval_silent())?
+        slow.happens(.WsOpen { op: slow.op })
+        slow.wait(1_999)
+        assert !slow.over()
+        slow.wait(1)
+        assert slow.over()
+        let r = slow.end()
+        std.test.assert_eq_str("slow", failures_of(r), "<bot-ready> handshake_timeout: bot-ready not received within 2000ms")
+        assert trace_of(r).contains("handshake: failed (bot-ready not received)") && r.turns[0].status == .NotRun
+
+        let refused = dial(s, session, Map.new(), eval_silent(), eval_silent())?
+        refused.happens(.WsRefused { op: refused.op, status: 403, headers: [] })
+        assert refused.over()
+        let result = refused.end()
+        std.test.assert_eq_str("refused", failures_of(result), "<connect> connect_failed: the server refused the WebSocket with HTTP 403")
+        assert result.events_seen.len() == 1 && event_type(result.events_seen[0]) == "harness_error"
+
+        let full = dial(s, session, Map.new(), eval_silent(), eval_silent())?
+        full.happens(.WsOpen { op: full.op })
+        full.happens(.WsClosed { op: full.op, code: 1008, reason: "over the limit" })
+        assert full.over()
+        std.test.assert_eq_str("closed", failures_of(full.end()), "<bot-ready> closed_before_ready: the bot closed the connection before bot-ready (1008 over the limit)")
+
+        let speaking = script_of("{\"name\":\"s\",\"judge\":{\"modality\":\"audio\",\"transcription\":{\"service\":\"whisper\"}},\"turns\":[{\"expect\":[{\"event\":\"response\"}]}]}")?
+        let mute = dial(speaking, session, Map.new(), eval_silent(), eval_silent())?
+        std.test.assert_eq_str("url", mute.url, "ws://bot/ws?capture_bot_audio=true")
+        mute.happens(.WsOpen { op: mute.op })
+        mute.bot("bot-ready", "{\"version\":\"2.0.0\",\"capabilities\":{\"audio_in\":false,\"audio_out\":false}}")
+        std.test.assert_eq_str("mute", failures_of(mute.end()), "<bot-ready> audio_unsupported: The bot's eval transport is set not to send its audio (audio_out_enabled)")
+    }
+}
+
+test "a bot that hangs up ends the wait for what it can no longer say" {
+    provide { std.sys.MemFs } {
+        let c = dial(script_of(simple())?, EvalSessionParams {}, Map.new(), eval_silent(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        assert !c.over()
+        c.happens(.WsClosed { op: c.op, code: 1000, reason: "" })
+        assert c.over()
+        let r = c.end()
+        assert r.failures.len() == 1 && r.failures[0].kind == "bot_ended" && r.failures[0].turn_index == 0
+        assert event_type(r.events_seen[r.events_seen.len() - 1]) == "bot_ended"
+        // And one that stays silent runs into the turn's budget.
+        let quiet = dial(script_of(simple())?, EvalSessionParams {}, Map.new(), eval_silent(), eval_silent())?
+        quiet.happens(.WsOpen { op: quiet.op })
+        quiet.bot("bot-ready", "{}")
+        quiet.wait(999)
+        assert !quiet.over()
+        quiet.wait(1)
+        assert quiet.over() && !quiet.end().passed
+    }
+}
+
+test "the harness answers the calls to its client functions" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"client_functions\":{\"where\":{\"result\":{\"city\":\"Lyon\"},\"delay_ms\":300}},\"turns\":[{\"user\":\"Hi\",\"expect\":[{\"event\":\"response\"}]}]}")?
+        let c = dial(s, EvalSessionParams {}, Map.new(), eval_silent(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        let _ = c.said()
+        c.bot("llm-function-call-in-progress", "{\"function_name\":\"where\",\"tool_call_id\":\"c1\",\"arguments\":{\"a\":1}}")
+        c.bot("llm-function-call-in-progress", "{\"function_name\":\"other\",\"tool_call_id\":\"c2\",\"arguments\":{}}")
+        c.wait(299)
+        assert c.said() == ""
+        c.wait(1)
+        let answer = c.said()
+        assert answer.ends_with("\"data\":{\"function_name\":\"where\",\"tool_call_id\":\"c1\",\"arguments\":{\"a\":1},\"result\":{\"city\":\"Lyon\"}}}") && answer.contains("\"type\":\"llm-function-call-result\"")
+        c.replies("In Lyon.")
+        let r = c.end()
+        assert r.passed
+        std.test.assert_eq_str("events", std.text.join([event_type(e) for e in r.events_seen], ","), "function_call,function_call,client_function_result,llm_started,llm_response")
+    }
+}
+
+test "an image goes ahead of its turn, and one that cannot be read ends the run" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/cat.png", [1u8, 2, 3].to_vec())?
+        let source = "{\"name\":\"s\",\"turns\":[{\"user\":\"What is it?\",\"image\":\"cat.png\",\"expect\":[{\"event\":\"response\"}]}]}"
+        let s = script_of(source)?
+        let c = dial(s, EvalSessionParams {}, s.load_files(), eval_silent(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        let _ = c.said()
+        c.bot("bot-ready", "{}")
+        let said = c.said()
+        assert said.starts_with("{\"label\":\"rtvi-ai\",\"type\":\"client-message\",\"id\":\"1\",\"data\":{\"t\":\"eval-image\",\"d\":{\"image\":\"AQID\",\"format\":\"image/png\"}}}\n")
+        assert said.contains("\"type\":\"send-text\",\"id\":\"2\"")
+        std.sys.Fs.remove("/cat.png")?
+        let lost = dial(s, EvalSessionParams {}, s.load_files(), eval_silent(), eval_silent())?
+        lost.happens(.WsOpen { op: lost.op })
+        lost.bot("bot-ready", "{}")
+        assert lost.over()
+        let r = lost.end()
+        assert r.failures.len() == 1 && r.failures[0].event_name == "<error>" && r.failures[0].reason.contains("cat.png") && r.turns[0].status == .Failed
+    }
+}
+
+/// A tone that no one mistakes for silence.
+priv fn tone(ms: u64, rate: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..ms * rate / 1000 { pipecat.audio.push_sample(mut out, if i % 20 < 10 { 8000 } else { -8000 }) }
+    out
+}
+
+priv fn loud(pcm: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..pcm.len() / 2 { if pipecat.audio.sample_at(pcm, i) != 0 { n += 2 } }
+    n
+}
+
+priv fn cartesia() -> EvalVoice<pipecat.tts.HttpBackend<pipecat.tts.CartesiaHttpDialect>> {
+    EvalVoice.new(pipecat.tts.cartesia_http_tts(pipecat.tts.CartesiaHttpOptions { api_key: "k", settings: json_of("{\"voice\":\"v\"}") }), true)
+}
+
+/// The latest request is answered.
+priv fn Call.answer<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>, body: Vec<u8>) {
+    let (node, op, _) = c.http[c.http.len() - 1].clone()
+    c.p.deliver(node, .HttpHead { op, status: 200, headers: [] })
+    c.p.deliver(node, .HttpChunk { op, data: body.clone() })
+    c.p.deliver(node, .HttpDone { op })
+    c.collect()
+}
+
+test "a spoken turn is synthesized once, and paced to the bot as live audio" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"user\":{\"modality\":\"audio\",\"speech\":{\"service\":\"cartesia\",\"voice\":\"v\"}},\"turns\":[{\"user\":\"Hello\",\"expect\":[{\"event\":\"response\"}]},{\"user\":[\"Hel\",{\"pause_ms\":80},\"hello\"],\"expect\":[{\"event\":\"response\"}]}]}")?
+        let c = dial(s, EvalSessionParams {}, Map.new(), eval_silent(), pipecat.Node.new(cartesia()))?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        assert c.http.len() == 1
+        // Silence flows until there is something to hear.
+        c.wait(400)
+        assert loud(c.audio) == 0 && c.audio.len() == c.chunks.len() * 1280 && c.chunks.len() >= 10
+        for i in 2..c.chunks.len() { assert c.chunks[i] - c.chunks[i - 1] == 40 * MS }
+        c.answer(tone(200, 24_000))
+        c.audio = []
+        c.chunks = []
+        c.wait(400)
+        let heard = loud(c.audio)
+        assert heard > 6_000 && heard < 6_800
+        assert c.chunks.len() == 10
+        c.replies("Hi.")
+        // The first part is new, and the last is known by now, in whatever case.
+        c.wait(100)
+        assert c.http.len() == 2
+        c.answer(tone(40, 24_000))
+        c.audio = []
+        c.wait(1_000)
+        assert c.http.len() == 2
+        let again = loud(c.audio)
+        assert again > 7_200 && again < 8_200
+        let fresh = c.p.stage.take_fresh()
+        std.test.assert_eq_str("kept", std.text.join([f.0.clone() for f in fresh], ","), "Hello,Hel")
+        c.replies("Hi.")
+        assert c.end().passed
+    }
+}
+
+test "what the user's voice cannot say is a failure of the harness" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"user\":{\"modality\":\"audio\",\"speech\":{\"service\":\"cartesia\",\"voice\":\"v\"}},\"turns\":[{\"user\":\"Hello\",\"expect\":[{\"event\":\"response\"}]}]}")?
+        let c = dial(s, EvalSessionParams {}, Map.new(), eval_silent(), pipecat.Node.new(cartesia()))?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        let (node, op, _) = c.http[0].clone()
+        c.p.deliver(node, .Failed { op, message: "no route" })
+        assert c.over()
+        let r = c.end()
+        assert !r.passed && r.failures[0].kind == "error" && r.failures[0].reason.contains("no route")
+    }
+}
+
+priv fn bot_ears() -> pipecat.Chain<pipecat.Node<EvalBotSpeech<pipecat.stt.WhisperDialect>>, pipecat.Node<EvalBotTurns<pipecat.audio.VADAnalyzer<pipecat.audio.EnergyConfidence>, pipecat.turns.NoTurnAnalyzer, pipecat.turns.NoTurnClassifier>>> {
+    let vad = pipecat.audio.VADAnalyzer.new(pipecat.audio.EnergyConfidence.new(), .None, pipecat.VADParams { stop_secs: BOT_SPEECH_STOP_SECS })
+    let stop: Vec<pipecat.turns.StopKind<pipecat.turns.NoTurnAnalyzer>> = [.SpeechTimeout(pipecat.turns.SpeechTimeoutStop { user_speech_timeout: 0.2 })]
+    let strategies = pipecat.turns.UserTurnStrategies.new([], move stop, { => pipecat.turns.NoTurnAnalyzer {} })
+    let params = pipecat.aggregators.LLMUserAggregatorParams<pipecat.turns.NoTurnAnalyzer> { user_turn_strategies: .Some(move strategies) }
+    let turns = EvalBotTurns.new(move vad, { => pipecat.turns.NoTurnAnalyzer {} }, pipecat.turns.NoTurnClassifier {}, move params)
+    pipecat.chain(pipecat.Node.new(EvalBotSpeech.new(pipecat.stt.openai_stt(pipecat.stt.WhisperOptions { api_key: "k" }))), pipecat.Node.new(move turns))
+}
+
+/// The bot speaks for a while, faster than it is heard.
+priv fn Call.speaks<L: pipecat.Stage + EvalListener, V: pipecat.Stage + EvalSpeaker>(mut c: Call<L, V>, ms: u64) {
+    c.bot(EVAL_BOT_AUDIO_TYPE, "{\"audio\":\"${std.enc.base64_str(tone(ms, 16_000), .Standard)}\",\"sampleRate\":16000}")
+}
+
+test "the bot is heard: its speech is transcribed, and what the user talks over is no reply" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"judge\":{\"modality\":\"audio\",\"transcription\":{\"service\":\"whisper\"}},\"turns\":[{\"expect\":[{\"event\":\"response\",\"text_contains\":\"Welcome\"}]},{\"user\":\"Stop\",\"send_after\":{\"event\":\"bot_started_speaking\",\"delay_ms\":300},\"expect\":[{\"event\":\"response\",\"text_contains\":\"Fine\"}]}]}")?
+        let c = dial(s, EvalSessionParams { record_path: .Some("talk.wav") }, Map.new(), bot_ears(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        c.wait(200)
+        c.bot("bot-llm-started", "{}")
+        c.speaks(1_000)
+        // It arrives at once, and is heard in its time.
+        c.wait(900)
+        assert c.http.is_empty()
+        c.wait(800)
+        assert c.http.len() == 1
+        c.answer(std.bytes.of_str("{\"text\":\"Welcome!\"}"))
+        c.wait(1_000)
+        assert c.p.stage.conductor().stream.trace.turn == 1
+        let _ = c.said()
+        // The next is talked over: the user speaks as the bot does.
+        c.bot("bot-llm-started", "{}")
+        c.bot("bot-started-speaking", "{}")
+        c.speaks(800)
+        c.wait(299)
+        assert !c.said().contains("Stop")
+        c.wait(100)
+        assert c.said().contains("\"content\":\"Stop\"")
+        c.bot("bot-interrupted", "{}")
+        c.wait(1_500)
+        assert c.http.len() == 2
+        c.answer(std.bytes.of_str("{\"text\":\"Fine weather we\"}"))
+        c.wait(1_000)
+        assert !c.over()
+        c.bot("bot-llm-started", "{}")
+        c.bot("bot-started-speaking", "{}")
+        c.speaks(800)
+        c.bot("bot-stopped-speaking", "{}")
+        let before = c.http.len()
+        c.wait(1_500)
+        assert c.http.len() == before + 1
+        c.answer(std.bytes.of_str("{\"text\":\"Fine.\"}"))
+        c.wait(1_000)
+        std.test.assert_eq_str("over", if c.over() { "" } else { trace_of(c.end()) }, "")
+        let r = c.end()
+        assert r.passed && r.turns[1].expectations[0].matched == "Fine."
+        assert c.p.stage.recording()? is .Some(_)
+    }
+}
+
+/// The recording of one side, whose chunks come at the given times, with `drop` bytes taken back at the end. With `from`,
+/// the other side starts then with a chunk of silence.
+priv fn recorded(times: Vec<f64>, drop: u64, from: Option<f64>) -> Vec<u8> {
+    let user = RecorderTrack.new()
+    let bot = RecorderTrack.new()
+    if from is .Some(at) { bot.add(Vec.filled(1280, 0u8), 16_000, (at * 1e9).to_u64()) }
+    for t in times { user.add(tone(40, 16_000), 16_000, (t * 1e9).to_u64()) }
+    user.drop_tail(drop)
+    let wav: Option<Vec<u8>> = render_recording(user, bot, 16_000) catch { _ => .None }
+    let read = pipecat.audio.read_wav(wav ?? []) catch { _ => return [] }
+    read.pcm.clone()
+}
+
+priv fn paced(start: f64, count: u64, step: f64) -> Vec<f64> { [start + i.to_f64() * step for i in 0..count] }
+
+/// How much longer than its chunks a recording is, in samples.
+priv fn silence_in(times: Vec<f64>) -> i64 { (recorded(times, 0, .None).len() / 2).to_i64() - (times.len() * 640).to_i64() }
+
+test "the recording has each side as it came, with silence only for real pauses" {
+    let jitter = [0.0f64, 0.01, -0.005, 0.008, 0.0, -0.01, 0.012, 0.0]
+    let times = paced(10.0, 8, 0.04)
+    for i in 0..8 { times[i] = times[i] + jitter[i] }
+    assert silence_in(times) == 0
+    let pause = paced(10.0, 5, 0.04)
+    pause.append_move(paced(11.2, 5, 0.04))
+    assert near(silence_in(pause), 16_000)
+    // A hole shorter than the lead the bot has built up moves nothing.
+    let hiccup = paced(10.0, 20, 0.02)
+    hiccup.append_move(paced(10.7, 10, 0.02))
+    assert silence_in(hiccup) == 0
+    // A turn that comes in a burst plays in its time, and the pause counts from its end.
+    let burst = paced(10.0, 10, 0.001)
+    burst.push(20.0)
+    assert near(silence_in(burst), 153_600)
+    let whole = recorded(paced(10.0, 3, 0.04), 0, .None)
+    assert recorded(paced(10.0, 3, 0.04), 1280 + 100, .None) == whole[0..2 * 1280 - 100].to_vec()
+    let late = recorded(paced(12.0, 2, 0.04), 0, .Some(10.0))
+    assert late.len() == 64_000 + 2 * 1280 && loud(late[0..64_000]) == 0 && loud(late) == 2 * 1280
+}
+
+test "what the bot did not get to say is dropped when it is interrupted" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"judge\":{\"modality\":\"audio\",\"transcription\":{\"service\":\"whisper\"}},\"turns\":[{\"expect\":[{\"event\":\"response\"}]}]}")?
+        let c = dial(s, EvalSessionParams { record_path: .Some("talk.wav") }, Map.new(), eval_silent(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        c.speaks(2_000)
+        c.wait(400)
+        c.bot("bot-interrupted", "{}")
+        c.wait(1_000)
+        let wav: Option<Vec<u8>> = c.p.stage.recording()?
+        let heard = loud(pipecat.audio.read_wav(wav ?? [])?.pcm)
+        assert heard >= 400 * 32 && heard <= 480 * 32
+        let _ = c.end()
+    }
+}
+
+priv fn near(a: i64, b: i64) -> bool { a - b <= 16 && b - a <= 16 }
+
+priv const FOREVER: str = "9223372036854775807"
+
+test "waits as long as the text allows do not overflow" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"client_functions\":{\"where\":{\"result\":{},\"delay_ms\":$FOREVER}},\"turns\":[{\"user\":\"Hi\",\"send_after\":{\"event\":\"llm_started\",\"delay_ms\":$FOREVER},\"expect\":[{\"event\":\"response\",\"within_ms\":$FOREVER}]}]}")?
+        let c = dial(s, EvalSessionParams { bot_ready_timeout_s: 1e300, default_timeout_ms: std.u64.MAX }, Map.new(), eval_silent(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        let _ = c.said()
+        c.bot("llm-function-call-in-progress", "{\"function_name\":\"where\",\"tool_call_id\":\"c1\"}")
+        c.replies("Hello")
+        c.wait(5)
+        assert c.said() == "" && !c.over()
+        let first = script_of("{\"name\":\"s\",\"turns\":[{\"user\":\"Hi\",\"send_after\":{\"delay_ms\":$FOREVER},\"expect\":[{\"event\":\"response\"}]}]}")?
+        let d = dial(first, EvalSessionParams {}, Map.new(), eval_silent(), eval_silent())?
+        d.happens(.WsOpen { op: d.op })
+        d.bot("bot-ready", "{}")
+        d.wait(5)
+        assert !d.over()
+    }
+}
+
+test "a time to be ready that is none is over at once" {
+    provide { std.sys.MemFs } {
+        for secs in [-1.0f64, 0.0, 0.0 / 0.0] {
+            let c = dial(script_of(simple())?, EvalSessionParams { bot_ready_timeout_s: secs }, Map.new(), eval_silent(), eval_silent())?
+            c.happens(.WsOpen { op: c.op })
+            c.wait(1)
+            assert c.over()
+        }
+    }
+}
+
+test "a call is answered under the id it came with, as text" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"client_functions\":{\"where\":{\"result\":{}}},\"turns\":[{\"user\":\"Hi\",\"expect\":[{\"event\":\"response\"}]}]}")?
+        let c = dial(s, EvalSessionParams {}, Map.new(), eval_silent(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        let _ = c.said()
+        c.bot("llm-function-call-in-progress", "{\"function_name\":\"where\",\"tool_call_id\":7}")
+        assert c.said().contains("\"tool_call_id\":\"7\"")
+        // Nor need the name of a function be text.
+        c.bot("llm-function-call-in-progress", "{\"function_name\":7,\"arguments\":{\"a\":1}}")
+        let r = c.end()
+        std.test.assert_eq_str("events", std.text.join([field(e, "name").encode() for e in r.events_seen], ","), "\"where\",\"where\",7")
+    }
+}
+
+test "a connection that breaks off says so with its code" {
+    provide { std.sys.MemFs } {
+        for (code, reason, want) in [(1006u64, "", " (1006)"), (1000u64, "", " (1000)"), (1011u64, "boom", " (1011 boom)")] {
+            let c = dial(script_of(simple())?, EvalSessionParams {}, Map.new(), eval_silent(), eval_silent())?
+            c.happens(.WsOpen { op: c.op })
+            c.happens(.WsClosed { op: c.op, code, reason: reason.clone() })
+            std.test.assert_eq_str("why", c.end().failures[0].reason, "the bot closed the connection before bot-ready$want")
+        }
+    }
+}
+
+test "the bot's audio may be anything" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"judge\":{\"modality\":\"audio\",\"transcription\":{\"service\":\"whisper\"}},\"turns\":[{\"user\":\"Hi\",\"expect\":[{\"event\":\"response\"}]}]}")?
+        let c = dial(s, EvalSessionParams { record_path: .Some("/r.wav") }, Map.new(), bot_ears(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "{}")
+        for data in [
+            "null", "[]", "{}", "{\"audio\":5}", "{\"audio\":\"AAA=\"}", "{\"audio\":\"AAAA\",\"sampleRate\":16000}", "{\"audio\":\"AAAA\",\"sampleRate\":24000}", "{\"audio\":\"AAAAAA==\",\"sampleRate\":-1}",
+            "{\"audio\":\"AAAAAA==\",\"sampleRate\":18446744073709551615}", "{\"audio\":\"AAAAAA==\",\"sampleRate\":9223372036854775807}", "{\"audio\":\"AAAAAA==\",\"sampleRate\":0}", "{\"audio\":\"AAAAAA==\",\"sampleRate\":1}", "{\"audio\":\"@\"}",
+        ] {
+            c.bot(EVAL_BOT_AUDIO_TYPE, data)
+            c.wait(50)
+        }
+        let _ = c.p.stage.recording() catch { _ => .None }
+        c.speaks(100)
+        c.wait(200)
+        assert !c.over()
+        let _ = c.end()
+    }
+}
+
+test "the bot's messages may be anything" {
+    provide { std.sys.MemFs } {
+        let s = script_of("{\"name\":\"s\",\"client_functions\":{\"where\":{\"result\":{}}},\"turns\":[{\"user\":\"Hi\",\"expect\":[{\"event\":\"function_call\",\"calls\":[{\"name\":\"nope\",\"args\":{\"a\":1}}]}]}]}")?
+        let c = dial(s, EvalSessionParams { audio_support_check: true }, Map.new(), eval_silent(), eval_silent())?
+        c.happens(.WsOpen { op: c.op })
+        c.bot("bot-ready", "[{\"capabilities\":3}]")
+        for kind in ["bot-ready", "bot-llm-started", "bot-llm-text", "bot-llm-stopped", "bot-tts-text", "bot-tts-started", "bot-output", "bot-started-speaking", "bot-stopped-speaking", "bot-interrupted",
+            "user-transcription", "user-started-speaking", "llm-function-call-started", "llm-function-call-in-progress", "llm-function-call-stopped", "metrics", "error", "error-response", "server-message",
+            "bot-turn-started", "bot-turn-stopped", "user-turn-stopped", "eval-bot-image", "user-llm-text", "bot-llm-search-response", "system-log", "é"] {
+            for data in ["null", "3", "\"é\"", "[]", "{}", "[1,{}]", "{\"text\":3,\"function_name\":4,\"arguments\":\"é\",\"tool_call_id\":[],\"cancelled\":\"x\",\"width\":-1,\"height\":\"é\",\"ttfb\":3,\"processing\":[4]}", "{\"text\":\"\",\"function_name\":\"where\",\"arguments\":[1],\"final\":1}"] { c.bot(kind, data) }
+        }
+        for text in ["", "é", "[]", "3", "{\"label\":\"rtvi-ai\"}", "{\"label\":\"rtvi-ai\",\"type\":[]}", "{\"label\":\"rtvi-ai\",\"type\":\"bot-llm-text\"}"] { c.happens(.WsText { op: c.op, text: text.clone() }) }
+        c.wait(50)
+        let _ = c.end()
+    }
+}
+
+/// A user who speaks through a service.
+priv fn spoken(turns: str) -> Call<pipecat.Node<pipecat.processors.IdentityFilter>, pipecat.Node<EvalVoice<pipecat.tts.HttpBackend<pipecat.tts.CartesiaHttpDialect>>>> needs { std.sys.Fs } fails { EvalError, pipecat.transports.TransportError } {
+    let s = script_of("{\"name\":\"s\",\"user\":{\"modality\":\"audio\",\"speech\":{\"service\":\"cartesia\",\"voice\":\"v\"}},\"turns\":[$turns]}")?
+    let c = dial(s, EvalSessionParams { default_timeout_ms: 5_000 }, Map.new(), eval_silent(), pipecat.Node.new(cartesia()))?
+    c.happens(.WsOpen { op: c.op })
+    c.bot("bot-ready", "{}")
+    c
+}
+
+test "a text that yields no audio does not hold up the ones behind it" {
+    provide { std.sys.MemFs } {
+        // The bot answers a turn that it never heard, and the next one is to be spoken.
+        for how in 0..3u64 {
+            let c = spoken("{\"user\":\"Hello\",\"expect\":[{\"event\":\"response\"}]},{\"user\":\"Bye\",\"expect\":[{\"event\":\"response\"}]}")?
+            let (node, op, _) = c.http[0].clone()
+            match how {
+                0 => c.answer([]),
+                1 => c.answer([1u8]),
+                _ => {
+                    c.p.deliver(node, .HttpHead { op, status: 200, headers: [] })
+                    c.p.deliver(node, .HttpDone { op })
+                    c.collect()
+                },
+            }
+            c.replies("Hi.")
+            c.wait(200)
+            assert c.http.len() == 2
+            c.answer(tone(40, 24_000))
+            c.wait(200)
+            assert loud(c.audio) > 0
+            let _ = c.end()
+        }
+    }
+}
+
+test "what the user's voice is refused is a failure of the harness" {
+    provide { std.sys.MemFs } {
+        let c = spoken("{\"user\":\"Hello\",\"expect\":[{\"event\":\"response\"}]}")?
+        let (node, op, _) = c.http[0].clone()
+        c.p.deliver(node, .HttpHead { op, status: 500, headers: [] })
+        c.p.deliver(node, .HttpChunk { op, data: std.bytes.of_str("no") })
+        c.p.deliver(node, .HttpDone { op })
+        c.collect()
+        c.wait(100)
+        assert c.over()
+        assert c.end().failures[0].kind == "error"
+    }
+}
+
+test "the user's rate is read as upstream reads it, and refused when nothing could play it" {
+    provide { std.sys.MemFs } {
+        let rates: Vec<(str, u64, bool)> = [
+            ("8000", 8_000, true), ("\"8000\"", 8_000, true), ("8000.7", 8_000, true), ("7", 7, false), ("0", 0, false), ("4294967296", 4_294_967_296, false),
+            ("9223372036854775807", 9_223_372_036_854_775_807, false),
+        ]
+        for (rate, want, usable) in rates {
+            assert tts_sample_rate(json_of("{\"sample_rate\":$rate}")) == want
+            let s = script_of("{\"name\":\"s\",\"user\":{\"modality\":\"audio\",\"speech\":{\"service\":\"cartesia\",\"voice\":\"v\",\"sample_rate\":$rate}},\"judge\":{\"modality\":\"audio\",\"transcription\":{\"service\":\"whisper\"}},\"turns\":[{\"user\":\"Hello\",\"expect\":[{\"event\":\"response\"}]}]}")?
+            match try dial(s, EvalSessionParams { record_path: .Some("/r.wav") }, Map.new(), eval_silent(), pipecat.Node.new(cartesia())) {
+                .Ok(call) => {
+                    let c = move call
+                    assert usable
+                    c.happens(.WsOpen { op: c.op })
+                    c.bot("bot-ready", "{}")
+                    c.answer(tone(200, 24_000))
+                    c.wait(100)
+                    assert c.p.stage.recording()?.is_some()
+                    let _ = c.end()
+                },
+                .Err(e) => assert !usable && e.message.contains("sample_rate"),
+            }
+        }
+    }
+}
+
+test "a recording of the user's may be broken anywhere" {
+    let good = pipecat.audio.pcm_to_wav(tone(20, 8_000), 8_000, 1)
+    for i in 0..44u64 {
+        for b in [0u8, 1, 127, 255] {
+            let bad = good.clone()
+            bad[i] = b
+            let _ = try read_user_audio(bad, "/a.wav")
+        }
+        assert (try read_user_audio(good[0..i].to_vec(), "/a.wav")) is .Err(_)
+    }
+    provide { std.sys.MemFs } {
+        for rate in [1u64, 7, 4_294_967_295] {
+            std.sys.Fs.write("/a.wav", pipecat.audio.pcm_to_wav(tone(20, 8_000), rate, 1))?
+            let s = script_of("{\"name\":\"s\",\"user\":{\"modality\":\"audio\"},\"judge\":{\"modality\":\"audio\",\"transcription\":{\"service\":\"whisper\"}},\"turns\":[{\"user\":\"Hello\",\"audio\":\"/a.wav\",\"expect\":[{\"event\":\"response\"}]}]}")?
+            let c = dial(s, EvalSessionParams { record_path: .Some("/r.wav") }, s.load_files(), eval_silent(), eval_silent())?
+            c.happens(.WsOpen { op: c.op })
+            c.bot("bot-ready", "{}")
+            c.wait(50)
+            let _ = c.p.stage.recording() catch { _ => .None }
+            let _ = c.end()
+        }
+    }
+}
