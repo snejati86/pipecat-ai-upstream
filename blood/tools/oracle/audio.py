@@ -4,7 +4,7 @@ Run with a Python that has upstream Pipecat and soundfile installed, from any di
 
     python tools/oracle/audio.py
 
-Inputs come from `noise`, which audio_oracle_tests.blood generates identically.
+Inputs come from `noise`, which pipecat/audio/testing.blood generates identically.
 """
 
 import asyncio

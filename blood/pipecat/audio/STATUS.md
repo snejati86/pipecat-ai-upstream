@@ -1,7 +1,7 @@
 # Audio port status
 
 Ports `pipecat/audio/` and `processors/audio/vad_processor.py`. Expected values in `testdata/audio/` come from
-`tools/oracle/audio.py`, which runs upstream on the same inputs.
+`tools/oracle/audio.py` and `tools/oracle/audio_edges.py`, which run upstream on the same inputs.
 
 | Upstream | Here |
 |---|---|
@@ -30,16 +30,25 @@ Ports `pipecat/audio/` and `processors/audio/vad_processor.py`. Expected values 
 | `utils.ulaw_to_pcm` and its three siblings that also resample | Deprecated upstream; use the G.711 functions, then a resampler |
 | `processors/audio/audio_buffer_processor.py`, `audio/recording/` | Outside this area's task. The mixing, interleaving, resampling and WAV functions they need are here |
 
+| `create_file_resampler`, `create_stream_resampler` | Construct `SincAudioResampler {}` or `SincStreamAudioResampler {}` |
+| `cleanup` on analyzers, and their thread executors | Models run inline, so there is nothing to release |
+| `VADController`'s `on_push_frame` | Nothing upstream raises it but callers of `push_frame`, which can push through their own `Ctx` |
+
 ## Differences
 
 - `EnergyConfidence` is new. It detects sound above the noise floor, not speech, so it is no substitute for
   Silero in noisy rooms.
 - `SoundfileMixer` reads WAV only; `soundfile` also reads FLAC, Ogg and MP3. When one chunk is longer than the
   whole sound, upstream raises; here the remainder goes unmixed. What upstream logs is in `problems`.
+- `read_wav` reads the sample sizes listed in its documentation; libsndfile also takes odd ones such as 12 bits.
+- With no sample rate set, a silent chunk adds nothing to the smart turn's silence; upstream divides by zero.
 - Trailing odd bytes are dropped by the PCM utilities, where numpy raises. The G.711 encoders and the
   resamplers fail, as upstream does. `is_silence` of empty audio is true, where upstream raises.
 - `speech_activity_period` is measured on the monotonic clock, not wall time.
 - `HttpSmartTurnAnalyzer` is split into `smart_turn_request` and `smart_turn_response`. The processor that owns
-  the turn analyzer sends the request, passes a wait beyond `stop_secs` as `.TimedOut`, and calls
-  `SmartTurn.finish_analysis`.
+  the turn analyzer sends the request unless the segment is empty, uses `smart_turn_failure` when there is no
+  answer within `stop_secs`, and calls `SmartTurn.finish_analysis`. As shipped, upstream's class never sends its
+  request: it asks for the running event loop on a worker thread, which has none, and calls every turn incomplete.
+  This port follows what the class does once it is given the loop. Answers are not checked for a JSON content type,
+  and one that lacks a field counts as incomplete, where upstream raises.
 - With a synchronous model, `e2e_processing_time_ms` is 0: processors cannot read a clock while they run.
