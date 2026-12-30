@@ -6,7 +6,7 @@ usage: python3 tools/oracle/evals_bot.py --port <port> [--runner-body <file>]
 
 The first is a bot whose eval transport answers whatever is typed. It prints how it was started and serves
 until it is stopped, as a bot's runner does; with a port of 0 it prints the one it got. The second stands in
-for a suite's harness: after a while it writes a result that passed, or, for a scenario called `crash`, none.
+for a suite's harness: once the bot has said how it was started, and after a while, it writes a result that passed, or, for a scenario called `crash`, none.
 """
 import asyncio, json, os, sys, time
 
@@ -62,6 +62,9 @@ async def bot(argv):
 def harness(seconds, path):
     with open(path) as f:
         job = json.load(f)
+    log, limit = os.path.join(job["logs_dir"], job["prefix"] + ".log"), time.monotonic() + 20
+    while not (os.path.exists(log) and os.path.getsize(log)) and time.monotonic() < limit:
+        time.sleep(0.02)
     time.sleep(float(seconds))
     if job["scenario_name"].endswith("crash"):
         sys.exit("the harness crashed")

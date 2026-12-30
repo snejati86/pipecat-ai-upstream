@@ -70,6 +70,8 @@ Recorded behaviour, in `testdata/live/`:
 - A malformed `Sec-WebSocket-Extensions` or `Sec-WebSocket-Protocol` header is ignored, not refused.
 - IPv6 has never been run: the machines used had no IPv6.
 - `localhost` listens on 127.0.0.1 only; upstream also listens on ::1.
+- Without a file descriptor left for one more client, a server looks again after a second, as asyncio does, and serves those it
+  has meanwhile.
 - `session_timeout_secs` applies to every client. Upstream starts its monitor for the first client only.
 - A client that stops reading is dropped by the keepalive ping or at `NetConfig.max_queued` unsent bytes;
   upstream times out a single write after 10 s. A server that stops reading is dropped as upstream does: when

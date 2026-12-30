@@ -522,7 +522,7 @@ async def client(port, scenario):
                 at.append([round((loop.time() - start) * 1000), len(m)])
         except Exception:
             pass
-        print(json.dumps({"times": at}))
+        print(json.dumps({"times": at, "start_ms": round(start * 1000)}))
         return
     elif scenario == "origin":
         await c.open("https://evil.example")

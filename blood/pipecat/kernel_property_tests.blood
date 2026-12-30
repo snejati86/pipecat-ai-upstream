@@ -1,0 +1,258 @@
+/// What must hold in any chain of processors, whatever they do and whenever the caller interrupts: random chains in
+/// virtual time, of processors that take their time by timer or request, queue frames, pause and interrupt.
+namespace pipecat
+
+/// A source of chance, the same in every run.
+priv struct Dice { state: u64 }
+
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (d.state >> 33) % n
+}
+
+priv const MS: u64 = 1_000_000
+
+/// Does something by chance with every frame that is not a system frame.
+priv struct Actor {
+    number: u64,
+    dice: Dice,
+    held: Option<(Frame, Direction)> = .None,
+    /// When the frame in progress is done, unless a request says so.
+    done_at: Option<u64> = .None,
+    waits_for: Option<u64> = .None,
+    resume_at: Option<u64> = .None,
+    last_op: u64 = 0,
+    /// Frames begun while another was in progress.
+    overlaps: u64 = 0,
+}
+
+priv fn Actor.finish(mut p: Actor, mut ctx: Ctx) {
+    p.done_at = .None
+    p.waits_for = .None
+    if p.held.take() is .Some((frame, dir)) {
+        ctx.release_frames()
+        ctx.push(move frame, dir)
+    }
+}
+
+impl Processor for Actor {
+    fn name(p: Actor) -> str { "Actor${p.number}" }
+    fn process(mut p: Actor, move frame: Frame, dir: Direction, mut ctx: Ctx) {
+        if frame.kind is .Interruption(_) && !ctx.keeps_frame() || frame.kind is .Cancel(_) {
+            p.held = .None
+            p.done_at = .None
+            p.waits_for = .None
+        }
+        if frame.is_system() { return ctx.push(move frame, dir) }
+        if p.held.is_some() { p.overlaps += 1 }
+        match p.dice.below(12) {
+            0 | 1 => {
+                p.done_at = .Some(ctx.now() + p.dice.below(40) * MS)
+                p.held = .Some((move frame, dir))
+                return ctx.hold_frames()
+            }
+            2 | 3 => {
+                p.last_op += 1
+                p.waits_for = .Some(p.last_op)
+                ctx.start_io(.Http { op: p.last_op, request: HttpRequest { url: "http://x" } })
+                p.held = .Some((move frame, dir))
+                return ctx.hold_frames()
+            }
+            4 => ctx.queue_frame(Frame.new(.LLMText(LLMTextFrame { text: "extra" })), .Downstream),
+            5 => {
+                ctx.pause_frames()
+                p.resume_at = .Some(ctx.now() + p.dice.below(40) * MS)
+            }
+            6 => if p.dice.below(3) == 0 { ctx.broadcast_interruption() },
+            7 => ctx.broadcast(.Heartbeat(HeartbeatFrame { timestamp: 0 })),
+            _ => {}
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: Actor, move event: IoEvent, mut ctx: Ctx) { if p.waits_for == .Some(event.op()) { p.finish(mut ctx) } }
+    fn on_timer(mut p: Actor, mut ctx: Ctx) {
+        if p.done_at is .Some(at) && at <= ctx.now() { p.finish(mut ctx) }
+        if p.resume_at is .Some(at) && at <= ctx.now() {
+            p.resume_at = .None
+            ctx.resume_frames()
+        }
+    }
+    fn deadline(p: Actor) -> Option<u64> { earlier(p.done_at, p.resume_at) }
+}
+
+/// What came out of a chain, and when.
+priv struct Outcome { down: Vec<str> = [], up: Vec<str> = [], wrong: Vec<str> = [] }
+
+priv struct Reply { at: u64, node: u64, op: u64 }
+
+/// A chain, and a world that answers its requests after a time.
+priv struct Rig<S> { p: Pipeline<S>, dice: Dice, replies: Vec<Reply> = [], ids: Vec<u64> = [], out: Outcome = Outcome {} }
+
+/// Note what has come out and what is asked for.
+priv fn Rig.look<S: Stage>(mut r: Rig<S>) {
+    for io in move r.p.take_io() { r.replies.push(Reply { at: r.p.now() + r.dice.below(60) * MS, node: io.node, op: io.command.op() }) }
+    let at = r.p.now() / MS
+    for f in move r.p.take_down() {
+        // The two halves of a broadcast have ids of their own, so that every id comes out once.
+        if r.ids.contains(f.meta.id) { r.out.wrong.push("frame ${f.meta.id}, a ${f.kind.class_name()}, came out twice") }
+        r.ids.push(f.meta.id)
+        r.out.down.push(if f.kind is .Text(t) { "$at ${t.text}" } else { "$at ${f.kind.class_name()}" })
+    }
+    for f in move r.p.take_up() {
+        if r.ids.contains(f.meta.id) { r.out.wrong.push("frame ${f.meta.id}, a ${f.kind.class_name()}, came out twice") }
+        r.ids.push(f.meta.id)
+        r.out.up.push(if f.kind is .Text(t) { "$at ${t.text}" } else { "$at ${f.kind.class_name()}" })
+    }
+}
+
+/// Let `ns` pass, in leaps of at most `leap`, answering requests when their time comes.
+priv fn Rig.pass<S: Stage>(mut r: Rig<S>, ns: u64, leap: u64) {
+    let end = r.p.now() + ns
+    while r.p.now() < end {
+        let next = std.num.min(end, r.p.now() + leap)
+        for a in r.replies { next = std.num.min(next, std.num.max(a.at, r.p.now())) }
+        // Timers of the pipeline may ask for something on the way.
+        if r.p.deadline() is .Some(at) { next = std.num.min(next, std.num.max(at, r.p.now())) }
+        r.p.advance(next - r.p.now())
+        r.look()
+        let i: u64 = 0
+        while i < r.replies.len() {
+            if r.replies[i].at > r.p.now() {
+                i += 1
+                continue
+            }
+            let a = r.replies.remove(i) catch { std.NotFound {} => break }
+            r.p.deliver(a.node, .HttpDone { op: a.op })
+            r.look()
+        }
+    }
+}
+
+priv struct Script { texts: u64, interrupt_at: Vec<u64>, spared: u64, cancel_at: Option<u64> = .None, leap: u64 }
+
+/// Send texts every 10 ms and then the end, with interruptions at the milliseconds given. Every `spared`th text is one
+/// that no interruption drops.
+priv fn play<S: Stage>(move stage: S, script: Script, seed: u64) -> Rig<S> {
+    let r = Rig<S> { p: Pipeline.new(move stage), dice: Dice { state: seed } }
+    r.p.send_kind(.Start(StartFrame {}))
+    r.look()
+    for ms in 0..script.texts * 10 + 1 {
+        for at in script.interrupt_at { if at == ms { r.p.send_kind(.Interruption(InterruptionFrame {})) } }
+        if script.cancel_at == .Some(ms) { r.p.send_kind(.Cancel(CancelFrame {})) }
+        if ms % 10 == 5 {
+            let n = ms / 10
+            let f = Frame.new(.Text(TextFrame { text: "t$n" }))
+            f.meta.interruptible = n % script.spared != 0
+            r.p.send(move f, .Downstream)
+        }
+        if ms == script.texts * 10 { r.p.send_kind(.End(EndFrame {})) }
+        r.look()
+        r.pass(MS, script.leap)
+    }
+    // More than all holds and pauses one after the other.
+    r.pass((script.texts + 2) * 40 * 100 * MS, 1_000 * MS)
+    r
+}
+
+/// The number of a text that came out, as `play` counts them.
+priv fn text_number(line: str) -> Option<u64> {
+    let at = line.find(" t") catch { std.NotFound {} => return .None }
+    .Some(std.text.parse_u64(line[at + 2..]) catch { _ => return .None })
+}
+
+/// What is wrong with how a script went.
+priv fn Rig.verdict<S: Stage>(r: Rig<S>, script: Script) -> Vec<str> {
+    let wrong = r.out.wrong.clone()
+    if r.p.now() == 0 { wrong.push("no time passed") }
+    let ends = [l.clone() for l in r.out.down if l.ends_with(" EndFrame")].len()
+    let cancels = [l.clone() for l in r.out.down if l.ends_with(" CancelFrame")].len()
+    if script.cancel_at.is_some() {
+        if cancels != 1 { wrong.push("$cancels cancellations came out") }
+        if ends > 1 { wrong.push("$ends ends came out") }
+    } else if ends != 1 { wrong.push("$ends ends came out") }
+    if r.p.deadline() is .Some(at) { wrong.push("a timer for $at is left at ${r.p.now()}") }
+    if r.p.draining() { wrong.push("a processor has work left") }
+    if !r.replies.is_empty() { wrong.push("a request is left") }
+    let seen: Vec<u64> = []
+    let over = false
+    for l in r.out.down {
+        if text_number(l) is .Some(n) {
+            if !seen.is_empty() && seen[seen.len() - 1] >= n { wrong.push("text $n came after ${seen[seen.len() - 1]}") }
+            if over { wrong.push("text $n came after the end") }
+            seen.push(n)
+        }
+        if l.ends_with(" EndFrame") { over = true }
+    }
+    if script.cancel_at.is_none() {
+        for n in 0..script.texts {
+            if n % script.spared == 0 && !seen.contains(n) { wrong.push("text $n was lost, which no interruption drops") }
+        }
+    }
+    wrong
+}
+
+priv fn actor(number: u64, mut dice: Dice) -> Node<Actor> { Node.new(Actor { number, dice: Dice { state: dice.below(1_000_000_000) } }) }
+
+/// Play in a chain of three to five random processors. The faults, and everything that came out.
+priv fn played(seed: u64, script: Script) -> (Vec<str>, Outcome) {
+    let dice = Dice { state: seed }
+    if seed % 3 == 0 {
+        let r = play(chain(actor(0, mut dice), chain(actor(1, mut dice), actor(2, mut dice))), script, seed)
+        return (r.verdict(script), Outcome { down: r.out.down.clone(), up: r.out.up.clone() })
+    }
+    if seed % 3 == 1 {
+        let r = play(chain(chain(actor(0, mut dice), actor(1, mut dice)), chain(actor(2, mut dice), actor(3, mut dice))), script, seed)
+        return (r.verdict(script), Outcome { down: r.out.down.clone(), up: r.out.up.clone() })
+    }
+    let r = play(chain(chain(actor(0, mut dice), chain(actor(1, mut dice), actor(2, mut dice))), chain(actor(3, mut dice), actor(4, mut dice))), script, seed)
+    (r.verdict(script), Outcome { down: r.out.down.clone(), up: r.out.up.clone() })
+}
+
+test "no chain loses the end, repeats a frame, changes their order or is stuck, however it is interrupted" {
+    let wrong: Vec<str> = []
+    let (lost, whole): (u64, u64) = (0, 0)
+    for seed in 0..600 {
+        let dice = Dice { state: seed + 7 }
+        let script = Script { texts: 12, interrupt_at: [dice.below(130) for _ in 0..dice.below(5)], spared: 3, leap: MS }
+        let (faults, out) = played(seed, script)
+        for f in faults { wrong.push("seed $seed: $f") }
+        let texts = [n for l in out.down if text_number(l) is .Some(n)].len()
+        if texts == 12 { whole += 1 } else { lost += 1 }
+    }
+    std.test.assert_eq_str("faults", std.text.join(wrong, "\n"), "")
+    // Both kinds were among them.
+    assert lost > 400 && whole > 10
+}
+
+test "an interruption at any millisecond leaves a chain that works" {
+    let wrong: Vec<str> = []
+    for seed in 0..9 {
+        for at in 0..121 {
+            let (faults, _) = played(seed, Script { texts: 12, interrupt_at: [at], spared: 4, leap: MS })
+            for f in faults { wrong.push("seed $seed, interrupted at $at: $f") }
+        }
+    }
+    std.test.assert_eq_str("faults", std.text.join(wrong, "\n"), "")
+}
+
+test "a cancellation at any millisecond ends a chain for good" {
+    let wrong: Vec<str> = []
+    for seed in 0..9 {
+        for at in 0..121 {
+            let (faults, _) = played(seed, Script { texts: 12, interrupt_at: [at / 2], spared: 4, cancel_at: .Some(at), leap: MS })
+            for f in faults { wrong.push("seed $seed, cancelled at $at: $f") }
+        }
+    }
+    std.test.assert_eq_str("faults", std.text.join(wrong, "\n"), "")
+}
+
+test "what happens does not depend on how often a driver looks at the clock" {
+    for seed in 0..60 {
+        let dice = Dice { state: seed }
+        let at: Vec<u64> = [dice.below(130), dice.below(130)]
+        let (_, fine) = played(seed, Script { texts: 12, interrupt_at: at.clone(), spared: 3, leap: MS / 7 })
+        let (_, coarse) = played(seed, Script { texts: 12, interrupt_at: at.clone(), spared: 3, leap: MS })
+        std.test.assert_eq_str("seed $seed", std.text.join(fine.down, "\n"), std.text.join(coarse.down, "\n"))
+        std.test.assert_eq_str("seed $seed, up", std.text.join(fine.up, "\n"), std.text.join(coarse.up, "\n"))
+    }
+}

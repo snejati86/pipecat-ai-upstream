@@ -163,7 +163,7 @@ After changing `tools/gen_frames.py` or moving to another upstream, run these wi
 The last compares every class name, base class and default with upstream's own classes. A field or frame that only Blood
 has goes into `EXTRA_FIELDS` or `EXTRA_FRAMES`, with its reason. A frame class that upstream defines outside `frames.py`, as RTVI
 and flows do, goes into `tools/external_frames.py`: it is a kind like the others, and there are no carriers. `tools/oracle/kernel.py` records how upstream's
-`FrameProcessor` queues, pauses and interrupts, for `kernel_oracle_tests.blood`.
+`FrameProcessor` queues, pauses and interrupts, for `kernel_oracle_tests.blood`. `kernel_property_tests.blood` has random chains keep what must hold in any.
 
 `tools/github-workflow.yml` is a GitHub workflow that runs `blood check` and `blood test`; it has to be copied to
 `.github/workflows/blood.yml` by someone with permission to add workflows.

@@ -3,7 +3,8 @@
 usage: python3 tools/oracle/bots_run.py <bot> <scenario> -- <command that starts the bot> [args]
 
 Starts `fake_providers.py`, the bot with its environment pointed at it, and the scenario's callers. Prints one JSON object:
-what each caller heard, the bot's journal, what the providers were asked, and the bot's CPU time.
+what each caller heard, the bot's journal, what the providers were asked, the bot's CPU time, and `late_ms`: how long the
+machine kept any of them waiting in the worst fifth of a second. The conversation is in real time, so that tells whether it was one.
 """
 import asyncio, json, os, signal, sys, time, urllib.request
 from pathlib import Path
@@ -62,7 +63,8 @@ SCENARIOS |= {
     "slow-words": [[HEAR, {"control": {"pace": 0.15}}, say("Tell me a long story."), {"hear_ms": 500}, say("Thank you."), {"control": {"pace": 0.004}}, HEAR, TELL_ME, HEAR, CLOSE]],
     "slow-deepgram": [[HEAR, stall("deepgram", 2.5), say("What is the weather in Lisbon?"), HEAR, TELL_ME, HEAR, CLOSE]],
     "barge-goodbye": [[HEAR, say("Goodbye."), {"hear_ms": 400}, say("Wait, stop."), {"until_closed": 12}]],
-    "lose-words": [[HEAR, stall("deepgram", 2), say("Hello?"), {"control": {"drop": "deepgram"}}, {"sleep": 7}, say("Thank you."), HEAR, CLOSE]],
+    # The connection goes once the voice detector has asked for the words, and before they have come.
+    "lose-words": [[HEAR, stall("deepgram", 3), say("Hello?"), {"sleep": 1}, {"control": {"drop": "deepgram"}}, {"sleep": 7}, say("Thank you."), HEAR, CLOSE]],
     "lose-elevenlabs-speaking": [[HEAR, say("Tell me a long story."), {"hear_ms": 1000}, {"control": {"drop": "elevenlabs"}}, {"sleep": 6}, say("Thank you."), HEAR, CLOSE]],
     "barge-greeting": [[{"hear_ms": 700}, say("Thank you."), HEAR, TELL_ME, HEAR, CLOSE]],
     "odd-messages": [[HEAR, {"raw": "not json"}, {"raw": "[]"}, {"raw": "{}"}, {"raw": json.dumps({"event": "mark", "mark": {"name": "x" * 3_000_000}})}, {"raw": '{"event": "mark", "mark": {"name": "x"}}'}, {"raw": '{"event": "media", "media": {"payload": "%%%"}}'},
@@ -109,6 +111,32 @@ def peak_of(pid):
     return next(int(l.split()[1]) for l in lines if l.startswith("VmHWM"))
 
 
+class Lateness:
+    """Watches how long processes are kept waiting: for a processor, as the kernel counts, and this one also by its own work."""
+
+    WINDOW, EVERY = 0.2, 0.02
+
+    def __init__(self, *pids):
+        self.pids, self.worst = [*pids, os.getpid()], {}
+
+    def waited(self, pid):
+        try:
+            return int(Path(f"/proc/{pid}/schedstat").read_text().split()[1]) / 1e6
+        except (OSError, IndexError):
+            return 0.0  # It has ended, or this is no Linux.
+
+    async def watch(self):
+        before = []
+        while True:
+            now = [*map(self.waited, self.pids), 0.0]
+            asked = time.monotonic()
+            before = [*before, now][-round(self.WINDOW / self.EVERY):]
+            await asyncio.sleep(self.EVERY)
+            now[-1] = (time.monotonic() - asked - self.EVERY) * 1000
+            for name, was, is_ in zip(("providers", "bot", "callers", "loop"), before[0], now):
+                self.worst[name] = max(self.worst.get(name, 0), round(is_ - (0 if name == "loop" else was)))
+
+
 async def run(bot, scenario, command):
     pipe = asyncio.subprocess.PIPE
     fakes = await asyncio.create_subprocess_exec(sys.executable, str(HERE / "fake_providers.py"), stdin=pipe, stdout=pipe)
@@ -126,11 +154,14 @@ async def run(bot, scenario, command):
                 journal.append(json.loads(line))
 
         reader = asyncio.create_task(gather())
+        lateness = Lateness(fakes.pid, process.pid)
+        watching = asyncio.create_task(lateness.watch())
         idle_cpu, began = cpu_of(process.pid), time.monotonic()
         steps = SCENARIOS[scenario]
         names = [None, "Bob"] if len(steps) == 1 else ["Alice", "Bob"]
         callers = [Caller(listening, "rtvi" if bot == "rtvi" else "twilio", port, str(i + 1), names[i]) for i in range(len(steps))]
         reports = await asyncio.gather(*(c.run(s) for c, s in zip(callers, steps)))
+        watching.cancel()
         # The calls are over once the bot has written what was said.
         for _ in range(100):
             if sum("context" in l for l in journal) == len(steps):
@@ -144,7 +175,7 @@ async def run(bot, scenario, command):
             process.send_signal(signal.SIGTERM)
         status = await asyncio.wait_for(process.wait(), 15)
         reader.cancel()
-        return {"callers": reports, "journal": journal, "log": log, "cpu": round(cpu, 3), "seconds": round(seconds, 1), "peak_kb": peak, "alive": alive, "status": status}
+        return {"callers": reports, "journal": journal, "log": log, "cpu": round(cpu, 3), "seconds": round(seconds, 1), "peak_kb": peak, "alive": alive, "status": status, "late_ms": lateness.worst}
     finally:
         if process and process.returncode is None:
             process.kill()
