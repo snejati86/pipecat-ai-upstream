@@ -1,0 +1,540 @@
+/// Real sockets for a `SipStack`: UDP and TCP signalling, TLS connections, and a pair of UDP ports for each call's audio.
+/// Upstream leaves this to baresip.
+namespace pipecat.sip
+
+/// Where a call's ports for audio are looked for, as baresip's `rtp_ports`.
+priv const RTP_PORTS: (u64, u64) = (10_000, 20_000)
+priv const PORT_ATTEMPTS: u64 = 500
+/// Ports tried for SIP when any will do.
+priv const LISTEN_ATTEMPTS: u64 = 20
+/// Datagrams taken from one socket before the others get their turn.
+priv const DATAGRAMS: u64 = 64
+/// Longest wait while the pipeline has connections of its own, which are waited for elsewhere.
+priv const LOOK_EVERY_NS: u64 = 5_000_000
+
+/// What a socket is for, in the top byte of its token.
+priv const SIP_UDP: u64 = 1
+priv const SIP_LISTENER: u64 = 2
+priv const SIP_STREAM: u64 = 3
+priv const CALL_RTP: u64 = 4
+priv const CALL_RTCP: u64 = 5
+
+priv fn token(kind: u64, id: u64) -> u64 { kind << 56 | id }
+
+priv enum LinkStage { Connecting, Securing, Open }
+
+priv struct SipLink {
+    id: u64,
+    wire: pipecat.live.Wire,
+    stage: LinkStage,
+    /// Open TLS with this host.
+    tls_host: Option<str> = .None,
+    /// Readable 1, writable 2.
+    watched: u32 = 0,
+}
+
+priv struct CallPorts { call: u64, rtp: std.os.Fd, rtcp: std.os.Fd }
+
+priv struct Asked { token: u64, host: str }
+
+/// The sockets. Give it `SipCommand`s, wait, and hand the `SipArrival`s on.
+pub struct SipSockets {
+    poller: std.sys.Poller,
+    ready: Vec<std.sys.PollEvent> = [],
+    /// Our address, if one was asked for.
+    bound: Option<u32>,
+    udp: Option<std.os.Fd> = .None,
+    listener: Option<std.os.Fd> = .None,
+    links: Vec<SipLink>,
+    calls: Vec<CallPorts>,
+    lookups: Vec<Asked> = [],
+    next_lookup: u64 = 1,
+    next_stream: u64 = ACCEPTED_STREAM,
+    arrivals: Vec<SipArrival> = [],
+    roots: Option<std.sync.Shared<tls.TrustStore>> = .None,
+}
+
+priv fn failure(e: std.sys.IoError) -> str { e.kind.message() }
+
+priv fn quad(ip: u32) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(ip) }
+
+priv fn address(e: Endpoint) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(quad(e.ip), e.port.to_u16()) }
+
+priv fn endpoint(a: std.sys.SocketAddr) -> Endpoint {
+    match a { .V4 { ip, port } => Endpoint { ip: ip.bits(), port: port.to_u64() }, .V6 { port, .. } => Endpoint { ip: 0, port: port.to_u64() } }
+}
+
+/// A non-blocking UDP socket at this address.
+priv fn udp_socket(ip: u32, port: u64) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(address(Endpoint { ip, port }))?
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    if set is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+/// Which of our addresses packets to this one come from. The standard library does not say what the system would choose,
+/// so on a host with several networks it is the address most like the other, unless `net_interface` names one.
+priv fn local_address(to: u32) -> Option<u32> needs { std.sys.Net } {
+    if to >> 24 == 127 { return .Some(0x7f00_0001) }
+    let best: Option<u32> = .None
+    for a in std.sys.Net.local_addrs() ?? [] {
+        let ip = a.bits()
+        if ip >> 24 == 127 && ip != to { continue }
+        if best is .Some(b) && (b ^ to) <= (ip ^ to) { continue }
+        best = .Some(ip)
+    }
+    best
+}
+
+/// Listen on this port for UDP and TCP, or on any if it is 0; with TLS only our own connections are used. Whether that worked is the first arrival.
+pub fn SipSockets.open(transport: SipTransportKind, port: u64, net_interface: str) -> SipSockets needs { std.sys.Net, std.sys.Poll } fails { SipError } {
+    let poller = std.sys.Poll.open() catch { e => fail SipError { message: "poller: ${failure(e)}" } }
+    let s = SipSockets { poller: move poller, bound: Endpoint.parse_ip(net_interface), links: Vec.new_linear<SipLink>(), calls: Vec.new_linear<CallPorts>() }
+    let begun = try s.listen(transport, port)
+    s.arrivals.push(match begun { .Ok(port) => .Started { port }, .Err(e) => .StartFailed { message: "could not listen for SIP on port $port: ${e.message}" } })
+    s
+}
+
+/// Trust these certificate authorities instead of the system's.
+pub fn SipSockets.set_roots(mut s: SipSockets, move roots: tls.TrustStore) {
+    if std.mem.replace(mut s.roots, .Some(std.sync.Shared.new(move roots))) is .Some(old) { std.sync.Shared.release(move old) }
+}
+
+/// UDP and TCP on one port, whichever the account uses, as baresip does.
+priv fn SipSockets.listen(mut s: SipSockets, transport: SipTransportKind, port: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { SipError } {
+    // Without a certificate, a peer has to use the connection we opened.
+    if transport is .Tls { return if port == 0 { 5061 } else { port } }
+    let why = ""
+    for _ in 0..LISTEN_ATTEMPTS {
+        let got = s.listen_udp(port)?
+        let both = try s.listen_tcp(got)
+        match both {
+            .Ok(_) => return got,
+            .Err(e) => why = e.message.clone(),
+        }
+        if std.mem.replace(mut s.udp, .None) is .Some(fd) { s.unlisten(move fd) }
+        // A port of the system's choice may be taken for TCP alone.
+        if port != 0 { break }
+    }
+    fail SipError { message: why }
+}
+
+/// Stop hearing from a socket and close it.
+priv fn SipSockets.unlisten(mut s: SipSockets, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister_fd(mut s.poller, fd.borrow()) ?? {}
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn SipSockets.listen_udp(mut s: SipSockets, port: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { SipError } {
+    let fd = udp_socket(s.bound ?? 0, port) catch { e => fail SipError { message: failure(e) } }
+    let got = (std.sys.Net.local_port(fd) ?? 0).to_u64()
+    let watching = try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: token(SIP_UDP, 0) }, std.sys.Interest.of(.Readable))
+    if std.mem.replace(mut s.udp, .Some(move fd)) is .Some(old) { s.unlisten(move old) }
+    if watching is .Err(e) { fail SipError { message: failure(e) } }
+    got
+}
+
+priv fn SipSockets.listen_tcp(mut s: SipSockets, port: u64) needs { std.sys.Net, std.sys.Poll } fails { SipError } {
+    let fd = std.sys.Net.listen(address(Endpoint { ip: s.bound ?? 0, port }), std.sys.ListenOptions {}) catch { e => fail SipError { message: failure(e) } }
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    let watching = try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: token(SIP_LISTENER, 0) }, std.sys.Interest.of(.Readable))
+    if std.mem.replace(mut s.listener, .Some(move fd)) is .Some(old) { s.unlisten(move old) }
+    for r in [set, watching] { if r is .Err(e) { fail SipError { message: failure(e) } } }
+}
+
+/// Release every socket, unsent output with them.
+pub fn SipSockets.close(move s: SipSockets) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let SipSockets { poller, udp, listener, links, calls, roots, .. } = move s
+    if move udp is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    links.drain_with { move l => l.release() }
+    calls.drain_with { move c => c.release() }
+    if move roots is .Some(r) { std.sync.Shared.release(move r) }
+    std.sys.Poll.close(mut poller) ?? {}
+}
+
+priv fn SipLink.release(move l: SipLink) needs { std.sys.Net, tls.Tls } {
+    let SipLink { wire, .. } = move l
+    wire.close()
+}
+
+priv fn CallPorts.release(move c: CallPorts) needs { std.sys.Net } {
+    let CallPorts { rtp, rtcp, .. } = move c
+    std.sys.Net.close_quiet(move rtp)
+    std.sys.Net.close_quiet(move rtcp)
+}
+
+/// Do what the stack asks for. Names are looked up through `dns`, which nothing else may use.
+pub fn SipSockets.perform(mut s: SipSockets, dns: pipecat.live.Resolver, move command: SipCommand)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    match move command {
+        // A datagram that cannot be sent is a datagram lost.
+        .SendUdp { to, data } => {
+            if s.udp is .Some(fd) { let _ = std.sys.Net.send_to(fd, address(to), data.view_of()) ?? 0 }
+        },
+        .OpenStream { stream, to, tls, host } => s.connect(stream, to, if tls { .Some(host.clone()) } else { .None }),
+        .SendStream { stream, data } => {
+            let i = s.link(stream) ?? return
+            let put = try s.links[i].wire.put(data.view_of())
+            if put is .Err(e) { s.lose(i, e.message) } else { s.push_out(i) }
+        },
+        .CloseStream { stream } => {
+            let i = s.link(stream) ?? return
+            s.links[i].wire.flush() ?? {}
+            s.drop_link(i)
+        },
+        .Resolve { host } => {
+            if Endpoint.parse_ip(host) is .Some(ip) { s.resolved(host, .Some(ip)) } else {
+                let token = s.next_lookup
+                s.next_lookup += 1
+                s.lookups.push(Asked { token, host: host.clone() })
+                dns.ask(token, host)
+            }
+            s.answers(dns)
+        },
+        .OpenMedia { call, .. } => {
+            let port = s.open_ports(call)
+            s.arrivals.push(.MediaOpened { call, port })
+        },
+        .SendMedia { call, rtcp, to, data } => {
+            for c in s.calls.view_linear() {
+                if c.call != call { continue }
+                if rtcp { let _ = std.sys.Net.send_to(c.rtcp, address(to), data.view_of()) ?? 0 } else { let _ = std.sys.Net.send_to(c.rtp, address(to), data.view_of()) ?? 0 }
+            }
+        },
+        .CloseMedia { call } => {
+            for i in 0..s.calls.len_linear() {
+                if s.calls[i].call != call { continue }
+                std.sys.Poll.deregister_fd(mut s.poller, s.calls[i].rtp.borrow()) ?? {}
+                std.sys.Poll.deregister_fd(mut s.poller, s.calls[i].rtcp.borrow()) ?? {}
+                let c = s.calls.swap_remove(i) catch { std.NotFound {} => return }
+                c.release()
+                return
+            }
+        },
+    }
+}
+
+/// What has happened since the last call, oldest first.
+pub fn SipSockets.take_arrivals(mut s: SipSockets) -> Vec<SipArrival> { std.mem.take(mut s.arrivals) }
+
+/// Output is waiting for a socket to take it.
+pub fn SipSockets.sending(s: SipSockets) -> bool {
+    for l in s.links.view_linear() { if l.wire.queued() > 0 { return true } }
+    false
+}
+
+/// Wait up to `max_ns` for something to arrive, and take it in. Returns at once if something has.
+pub fn SipSockets.wait(mut s: SipSockets, dns: pipecat.live.Resolver, max_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { SipError } {
+    s.answers(dns)
+    s.ready.clear()
+    let timeout = if !s.arrivals.is_empty() { 0 } else if s.lookups.is_empty() { max_ns } else { std.num.min(max_ns, LOOK_EVERY_NS) }
+    let polled = try std.sys.Poll.wait(mut s.poller, mut s.ready, .Some(timeout))
+    if polled is .Err(e) && !e.is_interrupted() { fail SipError { message: "poller: ${failure(e)}" } }
+    for ev in move std.mem.take(mut s.ready) {
+        let id = ev.token.raw & 0x00FF_FFFF_FFFF_FFFF
+        match ev.token.raw >> 56 {
+            SIP_UDP => {
+                if s.udp is .Some(fd) { for (from, data) in move take_datagrams(fd) { s.arrivals.push(.Udp { from, data }) } }
+            },
+            SIP_LISTENER => s.accept(),
+            SIP_STREAM => if s.link(id) is .Some(i) { s.drive(i) },
+            CALL_RTP => s.take_media(id, false),
+            _ => s.take_media(id, true),
+        }
+    }
+    s.answers(dns)
+}
+
+priv fn take_datagrams(fd: std.os.Fd) -> Vec<(Endpoint, Vec<u8>)> needs { std.sys.Net } {
+    let out: Vec<(Endpoint, Vec<u8>)> = []
+    let room = std.bytes.Bytes.new()
+    for _ in 0..DATAGRAMS {
+        room.clear()
+        let got = std.sys.Net.recv_from(fd, mut room, 65_535) catch { _ => break }
+        out.push((endpoint(got.addr), room.view_of().to_vec()))
+    }
+    out
+}
+
+priv fn SipSockets.take_media(mut s: SipSockets, call: u64, rtcp: bool) needs { std.sys.Net } {
+    for i in 0..s.calls.len_linear() {
+        if s.calls[i].call != call { continue }
+        let got = if rtcp { take_datagrams(s.calls[i].rtcp) } else { take_datagrams(s.calls[i].rtp) }
+        for (_, data) in move got { s.arrivals.push(.Media { call, rtcp, data }) }
+        return
+    }
+}
+
+/// An even port, and the next for RTCP.
+priv fn SipSockets.open_ports(mut s: SipSockets, call: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let ip = s.bound ?? 0
+    let pairs = (RTP_PORTS.1 - RTP_PORTS.0) / 2
+    let dice = std.sys.Random.bytes(2) catch { _ => return .None }
+    let first = dice[0].to_u64() << 8 | dice[1].to_u64()
+    for k in 0..PORT_ATTEMPTS {
+        let port = RTP_PORTS.0 + (first + k) % pairs * 2
+        let rtp = udp_socket(ip, port) catch { _ => continue }
+        let second = try udp_socket(ip, port + 1)
+        match move second {
+            .Err(_) => std.sys.Net.close_quiet(move rtp),
+            .Ok(rtcp) => {
+                std.sys.Poll.register_fd(mut s.poller, rtp.borrow(), std.sys.Token { raw: token(CALL_RTP, call) }, std.sys.Interest.of(.Readable)) ?? {}
+                std.sys.Poll.register_fd(mut s.poller, rtcp.borrow(), std.sys.Token { raw: token(CALL_RTCP, call) }, std.sys.Interest.of(.Readable)) ?? {}
+                s.calls.push(CallPorts { call, rtp: move rtp, rtcp: move rtcp })
+                return .Some(port)
+            },
+        }
+    }
+    .None
+}
+
+priv fn SipSockets.answers(mut s: SipSockets, dns: pipecat.live.Resolver) needs { std.sys.Net } {
+    if s.lookups.is_empty() { return }
+    while dns.answer() is .Some((token, result)) {
+        for i in 0..s.lookups.len() {
+            if s.lookups[i].token != token { continue }
+            let host = s.lookups[i].host.clone()
+            let _ = try s.lookups.remove(i)
+            let ip: Option<u32> = .None
+            if result is .Ok(all) { for a in all { if ip.is_none() { ip = Endpoint.parse_ip(a) } } }
+            s.resolved(host, ip)
+            break
+        }
+    }
+}
+
+priv fn SipSockets.resolved(mut s: SipSockets, host: str, ip: Option<u32>) needs { std.sys.Net } {
+    let answer: Option<(u32, u32)> = .None
+    if ip is .Some(to) {
+        let ours = if s.bound.is_some() { s.bound } else { local_address(to) }
+        if ours is .Some(from) { answer = .Some((to, from)) }
+    }
+    s.arrivals.push(.Resolved { host: host.clone(), answer })
+}
+
+// Streams.
+
+priv fn SipSockets.link(s: SipSockets, id: u64) -> Option<u64> {
+    for i in 0..s.links.len_linear() { if s.links[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn SipSockets.connect(mut s: SipSockets, id: u64, to: Endpoint, move tls_host: Option<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let begun = try std.sys.Net.connect_start(address(to))
+    match move begun {
+        .Err(e) => s.arrivals.push(.StreamClosed { stream: id, why: failure(e) }),
+        .Ok(.Connected { fd }) => {
+            s.links.push(SipLink { id, wire: pipecat.live.Wire.over(move fd), stage: .Connecting, tls_host })
+            s.connected(s.links.len_linear() - 1)
+        },
+        .Ok(.InProgress { fd }) => {
+            s.links.push(SipLink { id, wire: pipecat.live.Wire.over(move fd), stage: .Connecting, tls_host })
+            s.watch(s.links.len_linear() - 1, 2)
+        },
+    }
+}
+
+/// Ask to hear when the link's socket is readable (1) or writable (2).
+priv fn SipSockets.watch(mut s: SipSockets, i: u64, want: u32) needs { std.sys.Poll } {
+    if s.links[i].watched == want { return }
+    let read = std.sys.Interest.of(.Readable)
+    let interest = if want == 1 { read } else if want == 2 { std.sys.Interest.of(.Writable) } else { read.with(.Writable) }
+    let at = std.sys.Token { raw: token(SIP_STREAM, s.links[i].id) }
+    if s.links[i].wire.socket() is .Some(fd) {
+        if s.links[i].watched == 0 { std.sys.Poll.register_fd(mut s.poller, fd, at, interest) ?? {} } else { std.sys.Poll.modify_fd(mut s.poller, fd, at, interest) ?? {} }
+    }
+    s.links[i].watched = want
+}
+
+priv fn SipSockets.connected(mut s: SipSockets, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let done = try s.links[i].wire.finish_connect()
+    if done is .Err(e) {
+        s.lose(i, e.message)
+        return
+    }
+    s.links[i].stage = .Securing
+    if s.links[i].tls_host.clone() is .Some(host) {
+        if s.roots.is_none() {
+            let store = tls.TrustStore.system() catch { e => {
+                s.lose(i, "cannot load the system's certificate authorities: $e")
+                return
+            } }
+            s.set_roots(move store)
+        }
+        let begun: Result<(), pipecat.live.NetError> = .Ok(())
+        if s.roots is .Some(r) { begun = try s.links[i].wire.start_tls(host, r) }
+        if begun is .Err(e) {
+            s.lose(i, e.message)
+            return
+        }
+    }
+    s.opened(i)
+    s.push_out(i)
+}
+
+priv fn SipSockets.opened(mut s: SipSockets, i: u64) {
+    if s.links[i].stage is .Securing && s.links[i].wire.is_ready() {
+        s.links[i].stage = .Open
+        s.arrivals.push(.StreamOpen { stream: s.links[i].id })
+    }
+}
+
+/// Send what the socket takes, and wait for it to take the rest.
+priv fn SipSockets.push_out(mut s: SipSockets, i: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if s.links[i].stage is .Connecting { return }
+    let sent = try s.links[i].wire.flush()
+    if sent is .Err(e) { s.lose(i, e.message) } else { s.watch(i, if s.links[i].wire.wants_write() { 3 } else { 1 }) }
+}
+
+priv fn SipSockets.drive(mut s: SipSockets, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if s.links[i].stage is .Connecting {
+        s.connected(i)
+        return
+    }
+    let filled = try s.links[i].wire.fill()
+    s.opened(i)
+    let data = s.links[i].wire.take_received()
+    if !data.is_empty() { s.arrivals.push(.StreamData { stream: s.links[i].id, data: move data }) }
+    if filled is .Err(e) { s.lose(i, e.message) } else if s.links[i].wire.at_end() { s.lose(i, "Connection reset by peer") } else { s.push_out(i) }
+}
+
+priv fn SipSockets.accept(mut s: SipSockets) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..DATAGRAMS {
+        let next: Option<std.os.Fd> = .None
+        if s.listener is .Some(l) {
+            let got = try std.sys.Net.accept_nonblocking(l)
+            match move got {
+                .Ok(fd) => { if std.mem.replace(mut next, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) } },
+                .Err(_) => {},
+            }
+        }
+        let .Some(fd) = move next else { return }
+        let id = s.next_stream
+        s.next_stream += 1
+        s.arrivals.push(.StreamAccepted { stream: id, from: .None })
+        s.links.push(SipLink { id, wire: pipecat.live.Wire.over(move fd), stage: .Open })
+        s.watch(s.links.len_linear() - 1, 1)
+    }
+}
+
+/// The link broke.
+priv fn SipSockets.lose(mut s: SipSockets, i: u64, why: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    s.arrivals.push(.StreamClosed { stream: s.links[i].id, why: why.clone() })
+    s.drop_link(i)
+}
+
+priv fn SipSockets.drop_link(mut s: SipSockets, i: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if s.links[i].watched != 0 { if s.links[i].wire.socket() is .Some(fd) { std.sys.Poll.deregister_fd(mut s.poller, fd) ?? {} } }
+    let l = s.links.swap_remove(i) catch { std.NotFound {} => return }
+    l.release()
+}
+
+// With a stack alone.
+
+/// Let a `SipStack` without a pipeline go on for up to `max_wait_ns`. Look at its events afterwards.
+pub fn SipStack.turn(mut s: SipStack, mut net: SipSockets, dns: pipecat.live.Resolver, max_wait_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { SipError } {
+    let now = std.sys.Clock.now()
+    s.tick(now, wall_now())
+    for c in move s.take_commands() { net.perform(dns, move c) }
+    let wait = max_wait_ns
+    if s.deadline() is .Some(at) { wait = std.num.min(wait, if at > now { at - now } else { 0 }) }
+    net.wait(dns, wait)?
+    for a in move net.take_arrivals() { s.arrive(move a, std.sys.Clock.now(), wall_now()) }
+    for c in move s.take_commands() { net.perform(dns, move c) }
+}
+
+priv fn wall_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() }
+
+// With a pipeline.
+
+/// A pipeline that is on the telephone: a `pipecat.live.Runtime` and the sockets of its `SipTransport`, which is the
+/// pipeline's stage or the first part of it.
+pub struct SipRuntime<S> {
+    pub runtime: pipecat.live.Runtime<S>,
+    pub sockets: SipSockets,
+    ended: bool = false,
+}
+
+/// Give a runtime sockets, and listen where its transport says. `SipRuntime.start` comes next.
+pub fn SipRuntime.new<S: pipecat.Stage + SipStage>(move runtime: pipecat.live.Runtime<S>) -> SipRuntime<S>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, tls.Tls } fails { SipError } {
+    let (transport, port, ip) = runtime.pipeline.stage.sip_address()
+    let sockets = SipSockets.open(transport, port, ip) catch { e => {
+        let _ = runtime.close()
+        fail e
+    } }
+    SipRuntime<S> { runtime: move runtime, sockets: move sockets }
+}
+
+/// Set the processors up and start the pipeline. The `StartFrame` passes the transport once the first turns have registered.
+pub fn SipRuntime.start<S: pipecat.Stage + SipStage>(mut r: SipRuntime<S>, setup: pipecat.Setup)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    r.runtime.start(setup)
+}
+
+/// Drop every connection and give the pipeline back.
+pub fn SipRuntime.close<S: pipecat.Stage + SipStage>(move r: SipRuntime<S>) -> pipecat.Pipeline<S>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, tls.Tls } {
+    let SipRuntime { runtime, sockets, .. } = move r
+    sockets.close()
+    runtime.close()
+}
+
+/// Wait up to `max_wait_ns` for something to happen, and handle it, as `Runtime.turn`. `sip_dns` is a resolver of the
+/// SIP sockets' own.
+pub fn SipRuntime.turn<S: pipecat.Stage + SipStage>(mut r: SipRuntime<S>, dns: pipecat.live.Resolver, sip_dns: pipecat.live.Resolver, max_wait_ns: u64)
+    -> Vec<pipecat.live.ServerEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
+    fails { SipError } {
+    r.pump(sip_dns)
+    let now = std.sys.Clock.now()
+    // The runtime waits for the pipeline's connections, and cannot do it for ours at the same time.
+    let wait = std.num.min(max_wait_ns, LOOK_EVERY_NS)
+    for at in [r.runtime.pipeline.deadline(), r.runtime.pipeline.stage.sip_deadline()] { if at is .Some(t) { wait = std.num.min(wait, if t > now { t - now } else { 0 }) } }
+    r.sockets.wait(sip_dns, wait)?
+    r.pump(sip_dns)
+    let served = r.runtime.turn(dns, 0) catch { e => fail SipError { message: e.message.clone() } }
+    r.pump(sip_dns)
+    served
+}
+
+/// Pass arrivals to the transport and its commands to the sockets.
+priv fn SipRuntime.pump<S: pipecat.Stage + SipStage>(mut r: SipRuntime<S>, sip_dns: pipecat.live.Resolver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
+    r.runtime.sync_clock()
+    for a in move r.sockets.take_arrivals() { r.runtime.pipeline.stage.sip_arrive(move a, r.runtime.pipeline.now(), wall_now()) }
+    // A cancelled pipeline runs no timers, while a call it connected goes on.
+    if r.runtime.pipeline.stage.sip_deadline() is .Some(at) && at <= r.runtime.pipeline.now() { r.runtime.pipeline.stage.sip_tick(r.runtime.pipeline.now(), wall_now()) }
+    r.runtime.pipeline.advance(0)
+    for c in move r.runtime.pipeline.stage.take_sip_commands() { r.sockets.perform(sip_dns, move c) }
+}
+
+/// Send a frame into the pipeline.
+pub fn SipRuntime.send<S: pipecat.Stage + SipStage>(mut r: SipRuntime<S>, move frame: pipecat.Frame, dir: pipecat.Direction)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    r.runtime.send(move frame, dir)
+}
+
+/// Take turns until an `EndFrame` or `CancelFrame` has left the pipeline, and the calls it connected with each other are
+/// over as well. Returns early after `limit_ns`, and says whether all is over; to stop anyway, call `sip_shut_down`
+/// and then this again. Ports `wait_for_call_transfers`.
+pub fn SipRuntime.finish<S: pipecat.Stage + SipStage>(mut r: SipRuntime<S>, dns: pipecat.live.Resolver, sip_dns: pipecat.live.Resolver, limit_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
+    fails { SipError } {
+    let give_up = std.sys.Clock.now() + limit_ns
+    while true {
+        for f in move r.runtime.pipeline.take_down() { r.ended = r.ended || f.kind is .End(_) | .Cancel(_) }
+        if r.ended && !r.runtime.pipeline.draining() && r.runtime.net.departing() == 0 && r.runtime.pipeline.stage.sip_is_over() && !r.sockets.sending() { return true }
+        let now = std.sys.Clock.now()
+        if now >= give_up { return false }
+        let _ = r.turn(dns, sip_dns, give_up - now)?
+    }
+    false
+}

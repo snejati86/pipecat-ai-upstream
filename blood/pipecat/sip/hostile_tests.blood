@@ -1,0 +1,415 @@
+/// What a far end can do that ours never does: broken messages, unusual orders, requests that nobody answers.
+namespace pipecat.sip
+
+priv const START: u64 = 1_700_000_000_000_000_000
+priv const FUZZ_ROUNDS: u64 = 60
+
+priv const PCMU_OFFER: str = "v=0\r\no=- 1 1 IN IP4 10.0.0.1\r\ns=-\r\nc=IN IP4 10.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n"
+
+/// Hand `lab.ends[1]` a message from the first host, and pass on what comes of it.
+priv fn Lab.inject(mut lab: Lab, text: str) {
+    lab.ends[1].receive_udp(Endpoint { ip: lab_ip(0), port: 5060 }, std.bytes.of_str(text).view_of(), lab.now, START + lab.now)
+    lab.settle()
+}
+
+/// A request within the first call of `lab`, as its first end would write it.
+priv fn within(lab: Lab, method: str, number: u64, extra: str, body: str) -> str {
+    let (target, from, to, id) = (lab.ends[0].calls[0].target.clone(), lab.ends[0].calls[0].from.clone(), lab.ends[0].calls[0].to.clone(), lab.ends[0].calls[0].sip_call_id.clone())
+    "$method $target SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bKx$method$number\r\nFrom: $from\r\nTo: $to\r\nCall-ID: $id\r\nCSeq: $number $method\r\n${extra}Content-Length: ${body.len}\r\n\r\n$body"
+}
+
+/// A call from a caller of our own, on the wire only.
+priv fn invite(call: str, extra: str, body: str) -> str {
+    "INVITE sip:bob@10.0.0.2 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK$call\r\nFrom: <sip:eve@x.test>;tag=9\r\nTo: <sip:bob@x.test>\r\nCall-ID: $call\r\nCSeq: 1 INVITE\r\nContact: <sip:eve@10.0.0.1>\r\n${extra}Content-Length: ${body.len}\r\n\r\n$body"
+}
+
+test "an address that never closes is refused" {
+    for text in ["<sip:a@b", "<", "<>", "\"x <sip:a", "Bob <sip:a@b", "> <", "é<", "<é>", "\"", "\"\\"] {
+        if (try NameAddr.parse(text)) is .Ok(a) { assert !a.uri.is_empty() }
+        assert tag_of(text) == ""
+    }
+    assert (try NameAddr.parse("<sip:a@b")) is .Err(_)
+    let lab = Lab.new(lab_config("alice"), lab_config("bob"))?
+    for (from, to) in [("<sip:eve@x", "<sip:bob@x>"), ("<sip:eve@x>;tag=1", "<sip:bob@x"), ("<", "<")] {
+        lab.inject("OPTIONS sip:bob@10.0.0.2 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK${from.len}\r\nFrom: $from\r\nTo: $to\r\nCall-ID: zz\r\nCSeq: 1 OPTIONS\r\n\r\n")
+    }
+}
+
+test "challenges and failures in any language" {
+    for text in ["Digesé x=1", "Diges€", "é", "éééééééé", "Digest", "Digest ", "digest realm=é, nonce=\"ü\", qop=\"ö\""] { assert Challenge.parse(text, false).is_none() }
+    assert (Challenge.parse("dIGEST realm=\"Zürich\",nonce=n", false) ?? Challenge { realm: "", nonce: "" }).realm == "Zürich"
+    assert failure_status("call failed: 486 Occupé") == .Some((486, "Occupé"))
+    assert failure_status("échec: 603 Refusé, après") == .Some((603, "Refusé"))
+    assert failure_status("48é x: 4é6 b") is .None
+}
+
+test "a registrar may name any time" {
+    for (refuse, name, value) in [(false, "Expires", "18446744073709551615"), (false, "Contact", "<sip:bob@10.0.0.2:5080>;expires=99999999999999999"), (true, "Expires", "60")] {
+        let s = SipStack.new(SipConfig { user: "bob", domain: "10.0.0.1", reg_interval: 100 }, lab_seed(9))?
+        let _ = s.connect(true)
+        s.started(5080, 0, START)
+        let refusals: u64 = 0
+        for _ in 0..4 {
+            for c in move s.take_commands() {
+                match move c {
+                    .Resolve { host } => s.resolved(host, .Some((lab_ip(0), lab_ip(1))), 0, START),
+                    .SendUdp { data, .. } => {
+                        let request = Message.decode(data.view_of())?
+                        let m = Message { status: 200, reason: "OK" }
+                        if refuse && refusals == 0 {
+                            refusals += 1
+                            m = Message { status: 423, reason: "Interval Too Brief" }
+                            m.add("Min-Expires", "18446744073709551615")
+                        } else { m.add(name, value) }
+                        for h in ["Via", "To", "From", "Call-ID", "CSeq"] { m.add(h, request.header(h) ?? "") }
+                        s.receive_udp(Endpoint { ip: lab_ip(0), port: 5060 }, m.encode().view_of(), 0, START)
+                    },
+                    _ => {},
+                }
+            }
+        }
+        assert s.is_connected(0)
+        let .Some(at) = s.registration.next_at else { assert false; return }
+        // Never later than a day, so that one bad answer does not make us unreachable.
+        assert at >= 54 * SEC && at <= 86_400 * SEC
+        s.tick(at, START)
+        assert !s.take_commands().is_empty()
+    }
+}
+
+/// The ACK of a 200 has the number of its INVITE, whatever has been sent since (RFC 3261 13.2.2.4).
+test "an ACK names the INVITE it belongs to" {
+    let lab = Lab.connected(lab_config("alice"), lab_config("bob"))?
+    // The answer to the hold comes after the REFER has gone, and our first ACK is lost.
+    lab.ends[0].set_hold(0, true)?
+    lab.ends[0].transfer(0, "carol", [])?
+    let invited = (lab.ends[0].calls[0].invite_cseq, lab.ends[0].calls[0].cseq)
+    assert invited.1 == invited.0 + 1
+    lab.lose = "ACK"
+    lab.losses = 1
+    lab.run(3_000)
+    assert ((lab.last("ACK") ?? Message {}).cseq() ?? (0, "")).0 == invited.0
+    for t in lab.ends[1].server { assert t.send_at.is_none() }
+}
+
+test "credentials for a hold take a number that is still free" {
+    let lab = Lab.connected(SipConfig { password: "p", ..lab_config("alice") }, lab_config("bob"))?
+    let _ = lab.lines()
+    lab.ends[0].set_hold(0, true)?
+    lab.ends[0].transfer(0, "carol", [])?
+    let (first, second): (Option<Message>, Option<Message>) = (.None, .None)
+    for c in move lab.ends[0].take_commands() {
+        if move c is .SendUdp { data, .. } {
+            let m = Message.decode(data.view_of())?
+            if m.method == "INVITE" { first = .Some(move m) } else if m.method == "REFER" { second = .Some(move m) }
+        }
+    }
+    let (invite, refer) = (first ?? Message {}, second ?? Message {})
+    let m = Message { status: 407, reason: "Proxy Authentication Required" }
+    for name in ["Via", "To", "From", "Call-ID", "CSeq"] { m.add(name, invite.header(name) ?? "") }
+    m.add("Proxy-Authenticate", "Digest realm=\"r\", nonce=\"n\"")
+    lab.ends[0].receive_udp(Endpoint { ip: lab_ip(1), port: 5060 }, m.encode().view_of(), lab.now, START)
+    let again: u64 = 0
+    for c in move lab.ends[0].take_commands() {
+        if move c is .SendUdp { data, .. } {
+            let m = Message.decode(data.view_of())?
+            if m.method == "INVITE" { again = (m.cseq() ?? (0, "")).0 }
+        }
+    }
+    assert again > (refer.cseq() ?? (0, "")).0
+}
+
+/// A re-INVITE without a body asks for an offer, and the ACK has the answer to it (RFC 3264 and RFC 3261 14.2).
+test "an answer that comes with the ACK is taken" {
+    let lab = Lab.connected(lab_config("alice"), lab_config("bob"))?
+    let number = lab.ends[0].calls[0].cseq + 5
+    lab.inject(within(lab, "INVITE", number, "", ""))
+    let answer = PCMU_OFFER.replace("IP4 10.0.0.1", "IP4 10.0.0.7").replace("4000", "4004")
+    lab.inject(within(lab, "ACK", number, "Content-Type: application/sdp\r\n", answer))
+    assert lab.ends[1].calls[0].media.remote == .Some(Endpoint { ip: 0x0a00_0007, port: 4004 })
+    // One without a body leaves things as they are.
+    lab.inject(within(lab, "INVITE", number + 1, "", ""))
+    lab.inject(within(lab, "ACK", number + 1, "", ""))
+    assert lab.ends[1].calls[0].media.remote == .Some(Endpoint { ip: 0x0a00_0007, port: 4004 })
+    // And a later ACK is no answer to it.
+    lab.inject(within(lab, "INVITE", number + 2, "Content-Type: application/sdp\r\n", PCMU_OFFER))
+    lab.inject(within(lab, "ACK", number + 2, "Content-Type: application/sdp\r\n", answer))
+    assert lab.ends[1].calls[0].media.remote == .Some(Endpoint { ip: 0x0a00_0001, port: 4000 })
+}
+
+test "a call that loses its encryption can still be held" {
+    let config = SipConfig { media_encryption: .Srtp, ..lab_config("alice") }
+    let lab = Lab.connected(move config, lab_config("bob"))?
+    assert lab.ends[1].media_encrypted(0)
+    lab.inject(within(lab, "INVITE", lab.ends[0].calls[0].cseq + 5, "Content-Type: application/sdp\r\n", PCMU_OFFER))
+    lab.inject(within(lab, "ACK", lab.ends[0].calls[0].cseq + 5, "", ""))
+    assert !lab.ends[1].media_encrypted(0)
+    lab.ends[0].calls[0].cseq += 5
+    let _ = lab.lines()
+    lab.ends[1].set_hold(0, true)?
+    let offer = ""
+    for c in move lab.ends[1].take_commands() { if move c is .SendUdp { data, .. } { offer = std.text.from_utf8_lossy(data) } }
+    assert offer.starts_with("INVITE") && offer.contains("RTP/AVP ") && !offer.contains("a=crypto")
+    let request = Message.decode(std.bytes.of_str(offer).view_of())?
+    let m = Message { status: 200, reason: "OK", body: std.bytes.of_str(PCMU_OFFER.replace("4000", "4002")) }
+    for name in ["Via", "To", "From", "Call-ID", "CSeq"] { m.add(name, request.header(name) ?? "") }
+    lab.ends[1].receive_udp(Endpoint { ip: lab_ip(0), port: 5060 }, m.encode().view_of(), lab.now, START)
+    assert lab.ends[1].calls[0].media.remote == .Some(Endpoint { ip: 0x0a00_0001, port: 4002 })
+}
+
+priv fn packet_at(sequence: u16, timestamp: u32) -> RtpPacket { RtpPacket { sequence, timestamp, ssrc: 5, payload: [1] } }
+
+test "a clock that jumps back does not stop the audio" {
+    for (jump, sequence) in [(0x9000_0000u32, 103u64), (1, 103), (1, 40_000)] {
+        let r = Reorder.new(JitterBuffer {}, 8_000)
+        let base: u32 = 0x9000_0000 - 8_000 * 100
+        if jump == 1 { base = 8_000 * 3600 }
+        for i in 0..3 { r.push(packet_at(100 + i.to_u16(), base + i.to_u32() * 160), i * 20 * MS) }
+        for i in 0..3 { r.push(packet_at((sequence + i).to_u16(), jump + i.to_u32() * 160), (60 + i * 20) * MS) }
+        let got: Vec<u16> = []
+        let now = 100 * MS
+        while r.deadline() is .Some(at) && at <= 300 * MS {
+            now = std.num.max(now, at)
+            let any = false
+            while r.pop(now) is .Some(p) {
+                any = true
+                if p is .Packet { packet } { got.push(packet.sequence) }
+            }
+            assert any
+        }
+        assert got.len() == 6
+        assert r.deadline() is .None
+    }
+}
+
+/// The voice of a jitter buffer whose limits nobody has checked.
+test "a jitter buffer of any size" {
+    let r = Reorder.new(JitterBuffer { mode: .Adaptive, min_ms: u64.MAX, max_ms: u64.MAX }, 8_000)
+    r.push(packet_at(1, 0), 5)
+    r.push(packet_at(2, 160), 100 * SEC)
+    assert r.deadline() is .Some(_)
+    let c = SipConfig { jitter_buffer: JitterBuffer.choose(.None, .Some((1, 99_999_999_999_999_999)))?, reg_interval: u64.MAX, ..lab_config("a") }
+    let s = SipStack.new(move c, lab_seed(1))?
+    let _ = s.connect(true)
+    s.started(5060, 0, START)
+}
+
+/// Ports `rtp_timeout`: "a hold by either side never trips it, however long".
+test "a call on hold is not taken for a dead one" {
+    for side in 0..2 {
+        let lab = Lab.connected(SipConfig { rtp_timeout: 5, ..lab_config("alice") }, SipConfig { rtp_timeout: 0, ..lab_config("bob") })?
+        lab.ends[side].set_hold(0, true)?
+        lab.run(200)
+        lab.mute = true
+        lab.run(20_000)
+        assert lab.ends[0].has_call(0)
+        lab.ends[side].set_hold(0, false)?
+        lab.run(4_500)
+        assert lab.ends[0].has_call(0)
+        lab.run(1_000)
+        assert !lab.ends[0].has_call(0)
+    }
+}
+
+test "a call we have answered is still ended when the endpoint leaves" {
+    let lab = Lab.new(lab_config("alice"), lab_config("bob"))?
+    let _ = lab.ends[0].dial(0, "sip:bob@b.test", [], .None)?
+    lab.run(50)
+    // The first ACK is lost, so the answer is not acknowledged when bob goes.
+    lab.lose = "ACK"
+    lab.losses = 1
+    lab.ends[1].answer(0)?
+    lab.run(100)
+    lab.ends[1].disconnect(0)
+    assert lab.ends[1].draining() && !lab.ends[1].is_over()
+    lab.run(900)
+    assert lab.last("BYE").is_some()
+    assert lab.ends[1].is_over()
+    assert !lab.ends[0].has_call(0)
+}
+
+/// baresip gives up a call that rings for two minutes (`call_local_timeout`).
+test "a call that nobody answers or cancels ends" {
+    let lab = Lab.new(lab_config("alice"), lab_config("bob"))?
+    lab.inject(invite("ring", "Content-Type: application/sdp\r\n", PCMU_OFFER))
+    lab.run(119_000)
+    assert lab.ends[1].has_call(0)
+    lab.run(2_000)
+    assert !lab.ends[1].has_call(0)
+    assert lab.names(1) == "connected incoming closed(Local timeout,false,false)"
+}
+
+/// Ports `reject`: "on a call that is no longer incoming and unanswered this ends the call instead".
+test "a refusal that comes too late hangs up" {
+    let lab = Lab.connected(lab_config("alice"), lab_config("bob"))?
+    lab.ends[1].reject(0, 486, .None, [])?
+    lab.run(50)
+    assert lab.last("BYE").is_some()
+    assert lab.names(1) == "closed(Rejected by user,true,false)"
+}
+
+test "our address on a TCP connection says so" {
+    let s = SipStack.new(SipConfig { transport: .Tcp, ..lab_config("bob") }, lab_seed(9))?
+    let _ = s.connect(true)
+    s.started(5060, 0, START)
+    let _ = s.dial(0, "sip:x@10.0.0.1", [], .None)?
+    let sent = ""
+    for step in 0..12 {
+        for c in move s.take_commands() {
+            match move c {
+                .Resolve { host } => s.resolved(host, .Some((lab_ip(0), lab_ip(1))), 0, START),
+                .OpenMedia { call, .. } => s.media_opened(call, .Some(7000), 0, START),
+                .OpenStream { stream, .. } => s.stream_open(stream, 0, START),
+                .SendStream { stream, data } => {
+                    sent = std.text.from_utf8_lossy(data)
+                    if !sent.starts_with("INVITE") { continue }
+                    let request = Message.decode(data.view_of())?
+                    let m = Message { status: 200, reason: "OK", body: std.bytes.of_str(PCMU_OFFER) }
+                    for name in ["Via", "From", "Call-ID", "CSeq"] { m.add(name, request.header(name) ?? "") }
+                    m.add("To", "${request.header("To") ?? ""};tag=7")
+                    s.receive_stream(stream, m.encode().view_of(), 0, START)
+                    let text = "INVITE ${s.calls[0].target} SIP/2.0\r\nVia: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKr\r\nFrom: ${s.calls[0].to}\r\nTo: ${s.calls[0].from}\r\nCall-ID: ${s.calls[0].sip_call_id}\r\nCSeq: 1 INVITE\r\nContent-Length: ${PCMU_OFFER.len}\r\n\r\n$PCMU_OFFER"
+                    s.receive_stream(stream, std.bytes.of_str(text).view_of(), 0, START)
+                },
+                _ => {},
+            }
+        }
+    }
+    assert sent.starts_with("SIP/2.0 200") && sent.contains("Contact: <sip:bob@10.0.0.2:5060;transport=tcp>")
+}
+
+test "nothing is due once the STUN server has answered" {
+    let c = SipConfig { extra_params: ["medianat=stun", "stunserver=stun:10.0.0.1:3478"], ..lab_config("bob") }
+    let s = SipStack.new(move c, lab_seed(9))?
+    let _ = s.connect(true)
+    s.started(5060, 0, START)
+    s.receive_udp(Endpoint { ip: lab_ip(0), port: 5060 }, std.bytes.of_str(invite("nat", "Content-Type: application/sdp\r\n", PCMU_OFFER)).view_of(), 0, START)
+    for _ in 0..6 {
+        for command in move s.take_commands() {
+            match move command {
+                .Resolve { host } => s.resolved(host, .Some((lab_ip(0), lab_ip(1))), 0, START),
+                .OpenMedia { call, .. } => s.media_opened(call, .Some(30_000), 0, START),
+                .SendMedia { call, rtcp, data, .. } => {
+                    let answer = data.clone()
+                    answer[0] = 1
+                    answer[3] = 12
+                    answer.push_bytes([0, 1, 0, 8, 0, 1, 1, 1, 9, 9, 9, 9])
+                    s.receive_media(call, rtcp, answer.view_of(), 0, START)
+                },
+                _ => {},
+            }
+        }
+    }
+    let now = 10 * SEC
+    s.tick(now, START)
+    assert s.calls[0].phase is .Ringing && s.calls[0].mapped[1].is_some()
+    if s.deadline() is .Some(at) { assert at > now }
+}
+
+/// A sequence of numbers that looks random and is the same each time.
+priv struct Dice { state: u64 }
+
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (d.state >> 33) % n
+}
+
+/// Change a few bytes, repeat or drop a piece, or put something awkward in.
+priv fn Dice.spoil(mut d: Dice, data: Vec<u8>) -> Vec<u8> {
+    let out = data.clone()
+    let awkward: Vec<Vec<u8>> = [
+        [0xc3, 0xa9], [0xe2, 0x82, 0xac], [0xff], [0], [0x0d, 0x0a], [0x3c], [0x3e], [0x22], [0x5c], [0x3b], [0x3d], [0x3a], [0x2c], [0x20], [0x40], [0x2f], [0x5b],
+        std.bytes.of_str("18446744073709551615"), std.bytes.of_str("99999999999999999999"), std.bytes.of_str("-1"), std.bytes.of_str("4294967296"),
+    ]
+    for _ in 0..1 + d.below(3) {
+        if out.is_empty() { return out }
+        let at = d.below(out.len())
+        let tail = out[at..].to_vec()
+        match d.below(6) {
+            0 => out[at] = d.below(256).to_u8(),
+            1 => {
+                out.truncate(at)
+                out.push_bytes(awkward[d.below(awkward.len())])
+                out.push_bytes(tail)
+            },
+            2 => {
+                out.truncate(at)
+                out.push_bytes(awkward[d.below(awkward.len())])
+                out.push_bytes(tail[std.num.min(tail.len(), 1 + d.below(12))..])
+            },
+            3 => {
+                out.truncate(at)
+                out.push_bytes(tail[std.num.min(tail.len(), 1 + d.below(30))..])
+            },
+            4 => out.push_bytes(tail),
+            _ => out.truncate(at),
+        }
+    }
+    out
+}
+
+/// The endpoint takes anything, from one who knows the call, and still has a call it can end.
+test "spoiled messages and packets stop nothing" {
+    let d = Dice { state: 4_242 }
+    for round in 0..FUZZ_ROUNDS {
+        let lab = Lab.connected(if round % 3 == 0 { SipConfig { media_encryption: .Srtp, password: "secret", ..lab_config("alice") } } else { SipConfig { password: "secret", ..lab_config("alice") } }, lab_config("bob"))?
+        // A stock of real traffic of this call, from both sides.
+        lab.ends[0].send_dtmf(0, "5")?
+        lab.ends[0].set_hold(0, true)?
+        lab.run(40)
+        lab.ends[1].transfer(0, "carol", [])?
+        lab.run(40)
+        lab.ends[0].set_hold(0, false)?
+        lab.run(40)
+        let texts = [(n, std.bytes.of_str(t)) for (n, t) in lab.said]
+        texts.push((0, std.bytes.of_str(within(lab, "INVITE", 90_000, "Content-Type: application/sdp\r\n", PCMU_OFFER))))
+        texts.push((0, std.bytes.of_str(within(lab, "INFO", 90_001, "Content-Type: application/dtmf-relay\r\n", "Signal=5\r\nDuration=100\r\n"))))
+        texts.push((0, std.bytes.of_str(invite("z$round", "Content-Type: application/sdp\r\n", PCMU_OFFER))))
+        for (n, text) in move texts {
+            for _ in 0..3 {
+                let bad = d.spoil(text)
+                let to = 1 - n
+                lab.ends[to].receive_udp(Endpoint { ip: lab_ip(n), port: 5060 }, bad.view_of(), lab.now, START + lab.now)
+                let m = MessageStream {}
+                let _ = try m.feed(bad.view_of())
+                let _ = lab.ends[to].take_commands()
+                let _ = lab.ends[to].take_events()
+            }
+        }
+        let packets: Vec<Vec<u8>> = [lab.packet.clone()]
+        let r = Reception {}
+        r.note(packet_at(5, 160), 8_000, lab.now)
+        packets.push(write_rtcp(mut r, 7, "sip:a@b", START, 160, 5, 800, .Some((5, lab.now)), lab.now, true))
+        packets.push(RtpPacket { payload_type: 101, payload: [5, 0x8a, 3, 32] }.encode())
+        packets.push(RtpPacket { payload_type: 0, payload: [1, 2, 3, 4], sequence: 65_535, timestamp: 0xffff_ffff }.encode())
+        for p in packets {
+            for _ in 0..30 {
+                let bad = d.spoil(p)
+                for n in 0..2 {
+                    for id in [c.id for c in lab.ends[n].calls] { lab.ends[n].receive_media(id, d.below(2) == 0, bad.view_of(), lab.now, START + lab.now) }
+                }
+                let _ = RtpPacket.decode(bad.view_of())
+                let _ = read_rtcp(bad.view_of(), 5)
+                let _ = read_stun(bad.view_of(), p.view_of())
+            }
+            lab.now += 20 * T_MS
+            for n in 0..2 {
+                lab.ends[n].tick(lab.now, START + lab.now)
+                let _ = lab.ends[n].take_commands()
+                let _ = lab.ends[n].statistics(0).mos_estimate()
+            }
+        }
+        for n in 0..2 { if lab.ends[n].has_call(0) { lab.ends[n].hangup(0)? } }
+        for n in 0..2 { assert !lab.ends[n].has_call(0) }
+    }
+}
+
+/// The port after the last one is none.
+test "a far end at the last port gets no reports beside its audio" {
+    let lab = Lab.connected(lab_config("alice"), lab_config("bob"))?
+    lab.inject(within(lab, "INVITE", 90_000, "Content-Type: application/sdp\r\n", PCMU_OFFER.replace("4000", "65535")))
+    assert lab.ends[1].calls[0].media.remote == .Some(Endpoint { ip: lab_ip(0), port: 65_535 })
+    assert lab.ends[1].calls[0].media.remote_rtcp is .None
+    lab.inject(within(lab, "INVITE", 90_001, "Content-Type: application/sdp\r\n", "${PCMU_OFFER}a=rtcp:99999999\r\n"))
+    assert lab.ends[1].calls[0].media.remote_rtcp == .Some(Endpoint { ip: lab_ip(0), port: 4001 })
+}

@@ -1,0 +1,846 @@
+/// What a bot does with its telephone: calls in Daily's vocabulary, transfers, and the audio between the
+/// calls and the pipeline. Pure, like the endpoint below it.
+namespace pipecat.sip
+
+/// How far ahead of the wire the audio for a call is kept. Ports `AUDIO_OUT_BUFFER_SECS`.
+priv const OUT_BUFFER_MS: u64 = 80
+/// Ports `AUDIO_OUT_RETRY_SECS`.
+priv const RETRY_NS: u64 = 10_000_000
+/// How long a queued transfer waits for the speech before it. Ports `AUDIO_OUT_DRAIN_SECS`.
+priv const DRAIN_NS: u64 = 1_000_000_000
+/// The line the transport's own call is on.
+priv const CALLER: u64 = 0
+
+/// Settings of a SIP transport beyond `TransportParams`. Ports `SIPParams`, whose `hold_mixer` is a
+/// parameter of `SipTransport.new`.
+pub struct SipOptions {
+    /// Answer calls as they come. If not, `SipTransportEvent.Incoming` tells of them and `SipTransport.answer`
+    /// or `reject` decides.
+    pub auto_answer: bool = true,
+    /// Domain or `host:port` through which telephone numbers are called.
+    pub trunk: Option<str> = .None,
+    /// The longest a call connected by `call_transfer` may last. `.None` sets no limit.
+    pub call_transfer_max_secs: Option<f64> = .Some(7200.0),
+}
+
+/// Transport settings for a call, which goes out in pieces of 20 ms. Ports the default of
+/// `SIPParams.audio_out_10ms_chunks`.
+pub fn sip_params() -> pipecat.transports.TransportParams { pipecat.transports.TransportParams { audio_in_enabled: true, audio_out_enabled: true, audio_out_10ms_chunks: 2 } }
+
+/// Whom to call. Ports the settings of `start_dialout`.
+pub struct DialoutSettings {
+    pub sip_uri: Option<str> = .None,
+    /// Called through `SipOptions.trunk`.
+    pub phone_number: Option<str> = .None,
+    /// Headers of the INVITE.
+    pub headers: Vec<pipecat.Header> = [],
+}
+
+/// Where a REFER sends the caller. Ports the settings of `sip_refer` and the attended transfers.
+pub struct ReferSettings {
+    pub to_end_point: str = "",
+    /// The call to transfer, if not the active one.
+    pub session_id: Option<str> = .None,
+    /// Call context for the destination.
+    pub sip_headers: Vec<pipecat.Header> = [],
+}
+
+/// Ports the settings of `sip_call_transfer`.
+pub struct CallTransferSettings {
+    /// A `sip:` URI, or a number that begins with `+` and is called through `SipOptions.trunk`.
+    pub to_end_point: str = "",
+    pub session_id: Option<str> = .None,
+    /// The name the target sees.
+    pub caller_name: Option<str> = .None,
+    pub sip_headers: Vec<pipecat.Header> = [],
+    /// Go back to the caller if the target is not reached, instead of hanging up.
+    pub return_on_failure: bool = false,
+}
+
+/// The far end of a call as a participant.
+@derive(Eq, Show) pub struct SipParticipant { pub id: str, pub user_name: str }
+
+/// Ports the data of the `on_call_transfer_*` events.
+@derive(Eq, Show) pub struct CallTransferData { pub session_id: str, pub sip_call_id: str, pub to_end_point: str }
+
+/// Ports the rest of `on_call_transfer_completed`.
+@derive(Eq, Show) pub enum CallTransferEnd {
+    /// The two were connected. `ended_by` is `caller`, `target`, `time_limit`, `application` or `shutdown`.
+    Completed { ended_by: str },
+    /// The target was not reached.
+    Failed { message: str, status: Option<u64>, reason: str },
+}
+
+/// What `SipTransport` reports. Ports the event handlers of `SIPTransport`, named as upstream names them.
+@derive(Eq, Show) pub enum SipTransportEvent {
+    OnConnected,
+    OnLeft,
+    OnBeforeLeave,
+    OnError { message: str },
+    /// `ringing`, `established` or `closed`.
+    OnCallStateUpdated { state: str },
+    /// The account is registered.
+    OnDialinReady { aor: str },
+    /// A call waits for an answer. Ports the connection's `incoming`.
+    Incoming { call: CallData },
+    OnDialinConnected { call: CallData },
+    OnDialinStopped { call: CallData, reason: str },
+    OnDialinError { session_id: str, message: str },
+    OnDialoutConnected { call: CallData },
+    OnDialoutAnswered { call: CallData },
+    OnDialoutStopped { call: CallData, reason: str },
+    OnDialoutError { session_id: str, error: str, message: str },
+    OnDtmfEvent { session_id: str, tone: str },
+    OnSipInfo { session_id: str, content_type: str, body: Vec<u8> },
+    OnFirstParticipantJoined { participant: SipParticipant },
+    OnParticipantJoined { participant: SipParticipant },
+    OnParticipantLeft { participant: SipParticipant, reason: str },
+    /// The far end put the call on hold or took it back, or changed something else.
+    OnParticipantUpdated { participant: SipParticipant, on_hold: Option<bool> },
+    OnClientConnected { participant: SipParticipant },
+    OnClientDisconnected { participant: SipParticipant },
+    OnCallQualityStats { stats: CallStats },
+    OnAttendedTransferAnswered { session_id: str, sip_call_id: str, destination: str },
+    OnAttendedTransferFailed { session_id: str, sip_call_id: str, destination: str, message: str },
+    OnCallTransferInitiated { transfer: CallTransferData },
+    OnCallTransferAnswered { transfer: CallTransferData },
+    OnCallTransferCompleted { transfer: CallTransferData, end: CallTransferEnd },
+    /// A transfer by REFER did not come about, and the bot is with the caller. Upstream's `sip_refer`,
+    /// `sip_attended_transfer` and `sip_complete_attended_transfer` return this message.
+    TransferFailed { message: str },
+}
+
+/// A frame that makes the output end start a call transfer once the speech before it has been sent.
+/// Ports `SIPCallTransferFrame`, as a message for the transport. A failure to start is pushed as an error.
+pub fn call_transfer_frame(settings: CallTransferSettings) -> pipecat.Frame {
+    let o = std.json.object()
+    o.push("type", .Str(CALL_TRANSFER_MESSAGE.clone()))
+    o.push("toEndPoint", .Str(settings.to_end_point.clone()))
+    if settings.session_id is .Some(id) { o.push("sessionId", .Str(id.clone())) }
+    if settings.caller_name is .Some(name) { o.push("callerName", .Str(name.clone())) }
+    let headers = std.json.object()
+    for h in settings.sip_headers { headers.push(h.name, .Str(h.value.clone())) }
+    o.push("sipHeaders", headers.finish())
+    o.push("returnOnFailure", .Bool(settings.return_on_failure))
+    let f = pipecat.Frame.new(.OutputTransportMessage(pipecat.OutputTransportMessageFrame { message: o.finish() }))
+    f.meta.interruptible = false
+    f
+}
+
+priv const CALL_TRANSFER_MESSAGE: str = "sip-call-transfer"
+
+priv fn text_at(message: std.json.Value, key: str) -> Option<str> { if message.get_view(key) is .Some(v) { v.as_str() } else { .None } }
+
+/// The settings in a message of `call_transfer_frame`, or in Daily's form. `.None` for other messages.
+fn read_call_transfer(message: std.json.Value) -> Option<CallTransferSettings> {
+    if message.get_view("type") is .Some(t) && t.as_str() == .Some(CALL_TRANSFER_MESSAGE.clone()) {} else { return .None }
+    let out = CallTransferSettings { to_end_point: text_at(message, "toEndPoint") ?? "", session_id: text_at(message, "sessionId"), caller_name: text_at(message, "callerName") }
+    if message.get_view("sipHeaders") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { out.sip_headers.push(pipecat.Header { name: keys[i].clone(), value: values[i].as_str() ?? "" }) }
+    }
+    if message.get_view("returnOnFailure") is .Some(.Bool { value }) { out.return_on_failure = value }
+    .Some(move out)
+}
+
+/// The status and phrase in a close reason such as `call failed: 603 Decline,Q.850;cause=21`. Ports `_SIP_FAILURE`.
+fn failure_status(message: str) -> Option<(u64, str)> {
+    let starts: Vec<u64> = [0]
+    for i in 1..message.len { if message.byte(i - 1) == ':' && message.byte(i) == ' ' { starts.push(i + 1) } }
+    for at in starts {
+        let rest: str = message[at..].clone()
+        if rest.len < 4 || rest.byte(0) < '3' || rest.byte(0) > '6' || !std.text.is_ascii_digit(rest.byte(1)) || !std.text.is_ascii_digit(rest.byte(2)) || rest.byte(3) != ' ' { continue }
+        let status = std.text.parse_u64(rest[..3]) catch { _ => continue }
+        let end: u64 = 4
+        while end < rest.len && rest.byte(end) != ',' && rest.byte(end) != ';' { end += 1 }
+        let phrase: str = rest[4..end].trim().clone()
+        return .Some((status, move phrase))
+    }
+    .None
+}
+
+/// The second call of an attended transfer.
+priv struct Consult {
+    line: u64,
+    to_end_point: str,
+    /// `sip_attended_transfer` runs by itself. Otherwise the application takes the steps.
+    auto: bool,
+    answered: bool = false,
+}
+
+/// A transfer this endpoint carries itself. Ports `_CallTransfer`.
+priv struct Carried { target: u64, data: CallTransferData, return_on_failure: bool, answered: bool = false, bridged: bool = false, limit_at: Option<u64> = .None }
+
+/// What the caller hears while waiting.
+@derive(Copy, Eq) enum Music { Mixer, RingTone }
+
+/// A write that is not over. Audio waits for room, and a transfer for the audio before it.
+priv enum Unwritten { Audio { rest: Vec<u8> }, Transfer { settings: CallTransferSettings, by: u64 } }
+
+/// Something for the input end.
+enum PhoneNews { Settled { failure: Option<str> }, Client, Audio { audio: Vec<u8> }, Key { button: str } }
+
+/// The calls of one transport. Ports the parts of `SIPTransport` that are not a processor.
+pub struct Phone {
+    pub stack: SipStack,
+    pub options: SipOptions,
+    /// The pipeline takes audio.
+    streaming: bool = false,
+    in_rate: u64 = 0,
+    in_channels: u64 = 1,
+    priv dial_in: str = "",
+    priv dial_out: str = "",
+    priv progressed: bool = false,
+    priv joined: bool = false,
+    priv left: bool = false,
+    priv connected: bool = false,
+    priv gone: bool = false,
+    priv consult: Option<Consult> = .None,
+    /// The pipeline is with the target of an attended transfer.
+    priv with_target: bool = false,
+    priv completing: bool = false,
+    priv transfer: Option<Carried> = .None,
+    priv end_reported: bool = false,
+    /// The pipeline is over, and the two calls of a transfer go on.
+    priv carrying: bool = false,
+    music: Option<Music> = .None,
+    /// There is a hold mixer, and it runs.
+    has_mixer: bool = false,
+    /// The output end has a rate, so there can be a ring tone.
+    can_ring: bool = false,
+    priv unwritten: Option<Unwritten> = .None,
+    priv ticket: u64 = 0,
+    /// How the write under way ended.
+    ended: Option<pipecat.transports.WriteEnd> = .None,
+    /// A transfer whose time has come.
+    due: Option<CallTransferSettings> = .None,
+    priv retry_at: u64 = 0,
+    priv to_call: pipecat.audio.SincStreamAudioResampler,
+    priv to_pipeline: pipecat.audio.SincStreamAudioResampler,
+    /// The rate `to_pipeline` last took audio at.
+    priv heard_rate: u64 = 0,
+    priv spoken_rates: (u64, u64),
+    news: Vec<PhoneNews> = [],
+    events: Vec<SipTransportEvent> = [],
+}
+
+fn Phone.new(move stack: SipStack, move options: SipOptions) -> Phone {
+    Phone {
+        stack: move stack, options: move options, to_call: pipecat.audio.SincStreamAudioResampler.new(),
+        to_pipeline: pipecat.audio.SincStreamAudioResampler.new(), spoken_rates: (0, 0),
+    }
+}
+
+/// The line whose call the pipeline hears and speaks to. Ports `_media_connection`.
+fn Phone.media_line(p: Phone) -> u64 { if p.with_target && p.consult is .Some(c) { c.line } else { CALLER } }
+
+/// Whether two calls are connected here without the bot.
+fn Phone.carries_call(p: Phone) -> bool { if p.transfer is .Some(t) { t.bridged } else { false } }
+
+fn Phone.connect(mut p: Phone) {
+    if p.connected { return }
+    p.connected = true
+    let _ = p.stack.connect(true)
+    p.pump()
+}
+
+priv fn participant(c: CallData) -> SipParticipant { SipParticipant { id: c.session_id.clone(), user_name: c.peer.clone() } }
+
+/// Do what the endpoint's events ask for, until there are no more, and fetch what the calls have said.
+fn Phone.pump(mut p: Phone) {
+    while true {
+        let events = p.stack.take_events()
+        if events.is_empty() { break }
+        for e in move events { p.hear(move e) }
+    }
+    p.listen()
+}
+
+priv fn Phone.hear(mut p: Phone, move e: SipEvent) {
+    let line = match e {
+        .Connected { line } | .ConnectFailed { line, .. } | .Registered { line, .. } | .Incoming { line, .. } | .Progress { line, .. } | .Answered { line, .. }
+        | .Established { line, .. } | .Closed { line, .. } | .Failed { line, .. } | .Dtmf { line, .. } | .Info { line, .. } | .RemoteHold { line, .. }
+        | .Renegotiated { line, .. } | .MediaRestarted { line } | .TransferFailed { line, .. } => line,
+    }
+    if line == CALLER {
+        p.hear_caller(move e)
+    } else if p.transfer is .Some(t) && t.target == line {
+        p.hear_target(move e)
+    } else if p.consult is .Some(c) && c.line == line {
+        p.hear_consult(move e)
+    }
+}
+
+priv fn Phone.hear_caller(mut p: Phone, move e: SipEvent) {
+    match move e {
+        .Connected { .. } => {
+            p.events.push(.OnConnected)
+            p.news.push(.Settled { failure: .None })
+        },
+        .ConnectFailed { message, .. } => {
+            p.events.push(.OnError { message: message.clone() })
+            p.news.push(.Settled { failure: .Some(move message) })
+        },
+        .Registered { aor, .. } => p.events.push(.OnDialinReady { aor: move aor }),
+        .Incoming { call, .. } => {
+            p.dial_in = call.session_id.clone()
+            p.events.push(.Incoming { call: call.clone() })
+            if p.options.auto_answer {
+                p.stack.answer(CALLER) catch { err => p.events.push(.OnDialinError { session_id: call.session_id.clone(), message: err.message.clone() }) }
+            }
+        },
+        .Progress { call, .. } => {
+            p.events.push(.OnCallStateUpdated { state: "ringing" })
+            if !call.incoming && !p.progressed {
+                p.progressed = true
+                p.events.push(.OnDialoutConnected { call: move call })
+            }
+        },
+        .Answered { .. } => {},
+        .Established { call, .. } => {
+            p.events.push(.OnCallStateUpdated { state: "established" })
+            let who = participant(call)
+            p.events.push(if call.incoming { .OnDialinConnected { call: move call } } else { .OnDialoutAnswered { call: move call } })
+            if !p.joined {
+                p.joined = true
+                p.events.push(.OnFirstParticipantJoined { participant: who.clone() })
+            }
+            p.events.push(.OnParticipantJoined { participant: who.clone() })
+            p.events.push(.OnClientConnected { participant: move who })
+            p.news.push(.Client)
+        },
+        .Failed { call, failure, .. } => {
+            p.dial_out = ""
+            p.events.push(.OnDialoutError { session_id: call.session_id.clone(), error: failure.error.clone(), message: failure.message.clone() })
+        },
+        .Closed { call, reason, established, transferred, stats, .. } => p.caller_gone(call, reason, established, transferred, stats),
+        .Dtmf { session_id, key, .. } => {
+            if p.transfer is .Some(t) {
+                // The bot is out of the call: the digit is for the target.
+                p.forward_digit(t.target, key)
+                return
+            }
+            p.events.push(.OnDtmfEvent { session_id: move session_id, tone: key.clone() })
+            // A to D are no keys of a keypad.
+            if pipecat.audio.KeypadEntry.parse(key).is_some() { p.news.push(.Key { button: move key }) }
+        },
+        .Info { session_id, content_type, body, .. } => p.events.push(.OnSipInfo { session_id: move session_id, content_type: move content_type, body: move body }),
+        .RemoteHold { call, on, .. } => p.events.push(.OnParticipantUpdated { participant: participant(call), on_hold: .Some(on) }),
+        .Renegotiated { call, .. } => p.events.push(.OnParticipantUpdated { participant: participant(call), on_hold: .None }),
+        .MediaRestarted { .. } => p.reset_resamplers(),
+        .TransferFailed { message, .. } => {
+            if p.completing {
+                p.completing = false
+                // The caller was put on hold for it.
+                let _ = try p.stack.set_hold(CALLER, false)
+                p.end_consult()
+            }
+            p.events.push(.TransferFailed { message: move message })
+        },
+    }
+}
+
+priv fn Phone.reset_resamplers(mut p: Phone) {
+    p.to_call = pipecat.audio.SincStreamAudioResampler.new()
+    p.to_pipeline = pipecat.audio.SincStreamAudioResampler.new()
+}
+
+/// Ports `_on_call_closed`.
+priv fn Phone.caller_gone(mut p: Phone, call: CallData, reason: str, established: bool, transferred: bool, stats: CallStats) {
+    // A transfer that runs by itself has nobody to move any more, and whoever asked for it waits for an outcome.
+    if !p.completing && p.consult is .Some(c) && c.auto { p.events.push(.TransferFailed { message: "SIPConnection has no active call" }) }
+    p.completing = false
+    p.end_consult()
+    if p.transfer is .Some(t) { if t.bridged { p.end_transfer(false, .Completed { ended_by: "caller" }) } else { p.fail_transfer("the caller hung up", .None, "", false) } }
+    p.events.push(.OnCallStateUpdated { state: "closed" })
+    p.joined = false
+    p.events.push(.OnCallQualityStats { stats })
+    if call.incoming { p.dial_in = "" } else { p.dial_out = "" }
+    if std.mem.replace(mut p.end_reported, false) { return }
+    p.report_end(call, if transferred { "transferred" } else { reason.clone() }, established)
+}
+
+/// Ports `_report_call_ended`.
+priv fn Phone.report_end(mut p: Phone, call: CallData, reason: str, established: bool) {
+    p.events.push(if call.incoming { .OnDialinStopped { call: call.clone(), reason: reason.clone() } } else { .OnDialoutStopped { call: call.clone(), reason: reason.clone() } })
+    if !established { return }
+    p.events.push(.OnParticipantLeft { participant: participant(call), reason: "leftCall" })
+    p.events.push(.OnClientDisconnected { participant: participant(call) })
+}
+
+// The pipeline's end.
+
+/// Ports `_before_leave`.
+priv fn Phone.before_leave(mut p: Phone) {
+    p.completing = false
+    p.end_consult()
+    if p.transfer is .Some(t) { if t.bridged { p.end_transfer(false, .Completed { ended_by: "application" }) } else { p.fail_transfer("the transport left the call", .None, "", false) } }
+    if p.left { return }
+    p.left = true
+    p.events.push(.OnBeforeLeave)
+}
+
+/// The input end is done.
+fn Phone.finish_input(mut p: Phone) {
+    if !p.carries_call() { p.before_leave() }
+    p.pump()
+}
+
+/// The output end is done: hang up, unless two calls are connected here, which outlive the pipeline.
+fn Phone.finish(mut p: Phone) {
+    p.unwritten = .None
+    if p.carries_call() {
+        p.carrying = true
+        return
+    }
+    p.before_leave()
+    p.set_music(false, false)
+    p.leave()
+}
+
+priv fn Phone.leave(mut p: Phone) {
+    p.carrying = false
+    if p.gone || !p.connected { return }
+    p.gone = true
+    p.stack.disconnect(CALLER)
+    p.pump()
+    p.events.push(.OnLeft)
+}
+
+/// End the calls that go on without the pipeline, as at the process's end. Ports the cancelling of
+/// `wait_for_call_transfers`.
+fn Phone.shut_down(mut p: Phone) {
+    if p.carries_call() { p.end_transfer(true, .Completed { ended_by: "shutdown" }) }
+    p.pump()
+}
+
+// Calls.
+
+/// Ports `start_dialout`.
+fn Phone.start_dialout(mut p: Phone, settings: DialoutSettings) -> str fails { SipError } {
+    if p.stack.has_call(CALLER) { fail SipError { message: "transport already has an active call" } }
+    let uri = settings.sip_uri.clone() ?? ""
+    if uri.is_empty() && settings.phone_number is .Some(number) && !number.is_empty() {
+        let trunk = p.options.trunk.clone() ?? fail SipError { message: "phoneNumber dial-out requires SIPParams.trunk" }
+        uri = "sip:$number@$trunk"
+    }
+    if uri.is_empty() { fail SipError { message: "settings must include 'sipUri' or 'phoneNumber'" } }
+    let id = p.stack.dial(CALLER, uri, settings.headers, .None)?
+    p.dial_out = id.clone()
+    p.progressed = false
+    p.pump()
+    id
+}
+
+/// Ports `stop_dialout`.
+fn Phone.stop_dialout(mut p: Phone, session_id: str) fails { SipError } {
+    if session_id.is_empty() || p.stack.session_id(CALLER) != .Some(session_id.clone()) { fail SipError { message: "no such dial-out session" } }
+    p.stack.hangup(CALLER)?
+    p.pump()
+}
+
+/// Check the session a request names, or the one it means.
+priv fn Phone.check_session(p: Phone, named: Option<str>, what: str) fails { SipError } {
+    let id = named.clone() ?? ""
+    if id.is_empty() { id = p.dial_out.clone() }
+    if id.is_empty() { id = p.dial_in.clone() }
+    if id.is_empty() { fail SipError { message: "Can't $what if 'sessionId' is not set" } }
+    if p.stack.session_id(CALLER) != .Some(id) { fail SipError { message: "no such session" } }
+}
+
+/// Ports `send_dtmf`.
+fn Phone.send_dtmf(mut p: Phone, tones: str, session_id: Option<str>, method: Option<str>) fails { SipError } {
+    p.check_session(session_id, "send DTMF")?
+    if method is .Some(m) {
+        let mode = p.stack.config.dtmf_mode
+        let fits = match m { "telephone-event" => !(mode is .Info), "sip-info" => !(mode is .RtpEvent), _ => fail SipError { message: "unknown DTMF method '$m'" } }
+        if !fits { fail SipError { message: "connection is configured for '${mode.text()}' DTMF; construct SIPConnection(dtmf_mode=...) to use '$m'" } }
+    }
+    if tones.is_empty() { fail SipError { message: "Can't send DTMF if 'tones' is not set" } }
+    p.stack.send_dtmf(CALLER, tones)?
+}
+
+// Transfers by REFER.
+
+/// Ports `sip_refer`. `TransferFailed` or the call's end as `transferred` tells what came of it.
+fn Phone.refer(mut p: Phone, settings: ReferSettings) fails { SipError } {
+    p.check_session(settings.session_id, "transfer SIP call")?
+    if settings.to_end_point.is_empty() { fail SipError { message: "Can't transfer SIP call if 'toEndPoint' is not set" } }
+    check_headers(settings.sip_headers)?
+    if !settings.sip_headers.is_empty() && settings.to_end_point.contains("?") {
+        fail SipError { message: "SIP headers were given in both toEndPoint and sipHeaders: put them all in sipHeaders" }
+    }
+    if p.transfer.is_some() { fail SipError { message: "a call transfer is already in progress" } }
+    p.stack.transfer(CALLER, settings.to_end_point, settings.sip_headers)?
+    p.pump()
+}
+
+/// Call the target of an attended transfer. Ports `sip_start_attended_transfer`, and with `auto`
+/// `sip_attended_transfer`.
+fn Phone.start_attended(mut p: Phone, settings: ReferSettings, auto: bool) fails { SipError } {
+    p.check_session(settings.session_id, "transfer SIP call")?
+    if settings.to_end_point.is_empty() { fail SipError { message: "Can't transfer SIP call if 'toEndPoint' is not set" } }
+    check_headers(settings.sip_headers)?
+    if p.consult.is_some() { fail SipError { message: "an attended transfer is already in progress" } }
+    if p.transfer.is_some() { fail SipError { message: "a call transfer is already in progress" } }
+    let line = p.stack.connect(false)
+    let dialled = try p.stack.dial(line, settings.to_end_point, settings.sip_headers, .None)
+    if dialled is .Err(e) {
+        p.stack.disconnect(line)
+        p.pump()
+        fail e.clone()
+    }
+    p.consult = .Some(Consult { line, to_end_point: settings.to_end_point.clone(), auto })
+    p.pump()
+}
+
+priv fn Phone.steered(p: Phone) -> u64 fails { SipError } {
+    if p.consult is .Some(c) && !c.auto { return c.line }
+    fail SipError { message: "no attended transfer is in progress" }
+}
+
+/// Ports `sip_brief_attended_transfer`.
+fn Phone.brief_attended(mut p: Phone) fails { SipError } {
+    let _ = p.steered()?
+    if p.with_target { return }
+    p.stack.flush_tx(CALLER)
+    p.with_target = true
+    p.reset_resamplers()
+    p.set_music(true, false)
+}
+
+/// Ports `sip_complete_attended_transfer`.
+fn Phone.complete_attended(mut p: Phone, bridge: bool) fails { SipError } {
+    let line = p.steered()?
+    if p.completing { fail SipError { message: "the attended transfer is already being completed" } }
+    if !(if p.consult is .Some(c) { c.answered } else { false }) { fail SipError { message: "the transfer target has not answered" } }
+    if !bridge { return p.splice(line)? }
+    let to_end_point = if p.consult is .Some(c) { c.to_end_point.clone() } else { "" }
+    let caller = p.stack.call_data(CALLER)
+    p.set_music(false, false)
+    let joined = try p.stack.bridge(CALLER, line)
+    if joined is .Err(e) {
+        p.end_consult()
+        p.pump()
+        fail e.clone()
+    }
+    // The target's call is the transfer's from here.
+    p.consult = .None
+    p.with_target = false
+    p.transfer = .Some(Carried {
+        target: line, data: CallTransferData { session_id: caller.session_id.clone(), sip_call_id: caller.sip_call_id.clone(), to_end_point }, return_on_failure: false, answered: true,
+    })
+    p.joined_up()
+    p.pump()
+}
+
+/// Ask the caller's far end to take over the target's call.
+priv fn Phone.splice(mut p: Phone, line: u64) fails { SipError } {
+    let sent = try p.stack.attended_transfer(CALLER, line)
+    if sent is .Err(e) {
+        let _ = try p.stack.set_hold(CALLER, false)
+        p.end_consult()
+        p.pump()
+        fail e.clone()
+    }
+    p.completing = true
+    p.pump()
+}
+
+/// Ports `sip_cancel_attended_transfer`.
+fn Phone.cancel_attended(mut p: Phone) fails { SipError } {
+    let _ = p.steered()?
+    if p.completing { fail SipError { message: "the attended transfer is already being completed" } }
+    p.end_consult()
+    p.pump()
+}
+
+/// Drop the target's call, and go back to the caller. Ports `_end_attended_transfer`.
+priv fn Phone.end_consult(mut p: Phone) {
+    let .Some(c) = std.mem.replace(mut p.consult, .None) else { return }
+    if std.mem.replace(mut p.with_target, false) {
+        p.reset_resamplers()
+        p.set_music(false, false)
+    }
+    p.stack.disconnect(c.line)
+}
+
+priv fn Phone.hear_consult(mut p: Phone, move e: SipEvent) {
+    let .Some(c) = std.mem.replace(mut p.consult, .None) else { return }
+    let (line, auto, answered) = (c.line, c.auto, c.answered)
+    if e is .Answered { .. } { c.answered = true }
+    p.consult = .Some(move c)
+    match move e {
+        .Answered { call, .. } => {
+            if answered { return }
+            if auto {
+                let _ = p.splice(line) catch { err => p.events.push(.TransferFailed { message: err.message.clone() }) }
+            } else {
+                p.events.push(.OnAttendedTransferAnswered { session_id: call.session_id.clone(), sip_call_id: call.sip_call_id.clone(), destination: call.peer.clone() })
+            }
+        },
+        .Failed { call, failure, .. } => p.fail_consult(call, failure.message),
+        .Closed { call, reason, .. } => p.fail_consult(call, reason),
+        .MediaRestarted { .. } => p.reset_resamplers(),
+        _ => {},
+    }
+}
+
+/// Ports `_fail_attended_transfer`.
+priv fn Phone.fail_consult(mut p: Phone, call: CallData, message: str) {
+    // While the transfer completes, the target's call ends as part of it.
+    if p.completing { return }
+    let auto = if p.consult is .Some(c) { c.auto } else { return }
+    p.end_consult()
+    p.events.push(if auto { .TransferFailed { message: message.clone() } } else {
+        .OnAttendedTransferFailed { session_id: call.session_id.clone(), sip_call_id: call.sip_call_id.clone(), destination: call.peer.clone(), message: message.clone() }
+    })
+}
+
+// Transfers carried here.
+
+/// Ports `sip_call_transfer`.
+fn Phone.call_transfer(mut p: Phone, settings: CallTransferSettings) fails { SipError } {
+    p.check_session(settings.session_id, "transfer SIP call")?
+    let to = settings.to_end_point.clone()
+    if to.is_empty() { fail SipError { message: "Can't transfer SIP call if 'toEndPoint' is not set" } }
+    let uri = to.clone()
+    if to.starts_with("+") {
+        let trunk = p.options.trunk.clone() ?? fail SipError { message: "a phone number toEndPoint requires SIPParams.trunk" }
+        uri = "sip:$to@$trunk"
+    } else if !to.starts_with("sip:") && !to.starts_with("sips:") {
+        fail SipError { message: "toEndPoint: $to must start with either \"sip:\" or \"+\"" }
+    }
+    check_headers(settings.sip_headers)?
+    if p.transfer.is_some() { fail SipError { message: "a call transfer is already in progress" } }
+    if p.consult.is_some() { fail SipError { message: "an attended transfer is already in progress" } }
+    let caller = p.stack.call_data(CALLER)
+    let line = p.stack.connect(false)
+    let dialled = try p.stack.dial(line, uri, settings.sip_headers, settings.caller_name)
+    if dialled is .Err(e) {
+        p.stack.disconnect(line)
+        p.pump()
+        fail e.clone()
+    }
+    let data = CallTransferData { session_id: caller.session_id.clone(), sip_call_id: caller.sip_call_id.clone(), to_end_point: move to }
+    p.transfer = .Some(Carried { target: line, data: data.clone(), return_on_failure: settings.return_on_failure })
+    p.stack.flush_tx(CALLER)
+    p.set_music(true, true)
+    p.events.push(.OnCallTransferInitiated { transfer: move data })
+    p.pump()
+}
+
+priv fn Phone.hear_target(mut p: Phone, move e: SipEvent) {
+    let .Some(t) = p.transfer else { return }
+    let (target, bridged, answered) = (t.target, t.bridged, t.answered)
+    match move e {
+        .Answered { .. } => {
+            if answered { return }
+            p.set_music(false, true)
+            let done = try p.stack.bridge(CALLER, target)
+            if done is .Err(err) {
+                p.fail_transfer(err.message, .None, "", true)
+                return
+            }
+            p.joined_up()
+        },
+        .Failed { failure, .. } => p.fail_transfer(failure.message, failure.status, failure.reason, true),
+        .Closed { reason, .. } => if bridged { p.end_transfer(true, .Completed { ended_by: "target" }) } else { p.fail_transfer(reason, .None, "", true) },
+        .Dtmf { key, .. } => p.forward_digit(CALLER, key),
+        _ => {},
+    }
+}
+
+/// The two calls are one: note it, and report the bot's part as over. Ports `_call_transfer_bridged`.
+priv fn Phone.joined_up(mut p: Phone) {
+    let .Some(t) = std.mem.replace(mut p.transfer, .None) else { return }
+    t.answered = true
+    t.bridged = true
+    if p.options.call_transfer_max_secs is .Some(secs) { t.limit_at = .Some(p.stack.time() + pipecat.stt.nanos(secs)) }
+    let data = t.data.clone()
+    p.transfer = .Some(move t)
+    p.end_reported = true
+    p.report_end(p.stack.call_data(CALLER), "transferred", p.stack.is_established(CALLER))
+    p.events.push(.OnCallTransferAnswered { transfer: move data })
+}
+
+priv fn Phone.forward_digit(mut p: Phone, line: u64, key: str) { if p.carries_call() { let _ = try p.stack.send_dtmf(line, key) } }
+
+/// The target was not reached. Ports `_fail_call_transfer`.
+priv fn Phone.fail_transfer(mut p: Phone, message: str, status: Option<u64>, reason: str, hang_up: bool) {
+    let back = if p.transfer is .Some(t) { t.return_on_failure } else { return }
+    let (code, phrase) = (status, reason.clone())
+    if code.is_none() && failure_status(message) is .Some((n, text)) {
+        code = .Some(n)
+        phrase = text.clone()
+    }
+    p.end_transfer(hang_up && !back, .Failed { message: message.clone(), status: code, reason: move phrase })
+}
+
+/// Ports `_end_call_transfer`.
+priv fn Phone.end_transfer(mut p: Phone, hang_up: bool, move end: CallTransferEnd) {
+    let .Some(t) = std.mem.replace(mut p.transfer, .None) else { return }
+    if !t.bridged { p.set_music(false, true) }
+    p.stack.disconnect(t.target)
+    if hang_up { let _ = try p.stack.hangup(CALLER) }
+    p.events.push(.OnCallTransferCompleted { transfer: t.data.clone(), end: move end })
+}
+
+/// Ports `sip_end_call_transfer`.
+fn Phone.end_call_transfer(mut p: Phone) fails { SipError } {
+    let .Some(t) = p.transfer else { fail SipError { message: "no call transfer is in progress" } }
+    if t.bridged {
+        p.end_transfer(true, .Completed { ended_by: "application" })
+    } else {
+        p.end_transfer(true, .Failed { message: "the application ended the transfer", status: .None, reason: "" })
+    }
+    p.pump()
+}
+
+// Audio.
+
+/// Start or stop what the caller hears while waiting. Ports `set_hold_music`.
+fn Phone.set_music(mut p: Phone, on: bool, or_ring_tone: bool) {
+    if on {
+        if p.music.is_none() { p.music = if p.has_mixer { .Some(.Mixer) } else if or_ring_tone && p.can_ring { .Some(.RingTone) } else { .None } }
+    } else if p.music.is_some() {
+        p.music = .None
+        // It would delay the bot's first words.
+        p.stack.flush_tx(CALLER)
+    }
+}
+
+/// How many bytes of music the caller's call wants now, in pieces of 20 ms at the call's rate, with the
+/// call's rate and channels.
+fn Phone.music_wanted(p: Phone) -> (u64, u64, u64) {
+    let i = p.stack.audio_info(CALLER) ?? return (0, 0, 0)
+    if !i.tx_ready { return (0, 0, 0) }
+    let second = i.sample_rate * 2 * i.channels
+    let high = second * OUT_BUFFER_MS / 1000
+    if i.tx_buffered >= high { return (0, i.sample_rate, i.channels) }
+    let chunk = second / 50
+    ((high - i.tx_buffered + chunk - 1) / chunk, i.sample_rate, i.channels)
+}
+
+fn Phone.play_music(mut p: Phone, pcm: [u8]) { let _ = p.stack.write_audio(CALLER, pcm) }
+
+/// Fetch what the pipeline is to hear, and drop what it is not. Ports `_receive_audio`.
+priv fn Phone.listen(mut p: Phone) {
+    if p.consult is .Some(c) { let _ = p.stack.read_audio(if p.with_target { CALLER } else { c.line }, AUDIO_CAPACITY) }
+    if p.transfer is .Some(t) {
+        let _ = p.stack.read_audio(CALLER, AUDIO_CAPACITY)
+        let _ = p.stack.read_audio(t.target, AUDIO_CAPACITY)
+        return
+    }
+    if !p.streaming || p.in_rate == 0 { return }
+    let line = p.media_line()
+    let info = p.stack.audio_info(line) ?? return
+    if info.rx_buffered == 0 { return }
+    let pcm = p.stack.read_audio(line, AUDIO_CAPACITY)
+    if p.heard_rate != info.sample_rate {
+        p.heard_rate = info.sample_rate
+        p.to_pipeline = pipecat.audio.SincStreamAudioResampler.new()
+    }
+    let audio = convert_audio(mut p.to_pipeline, pcm.view_of(), info.sample_rate, info.channels, p.in_rate, p.in_channels)
+    if !audio.is_empty() { p.news.push(.Audio { audio: move audio }) }
+}
+
+/// Write audio of the pipeline to the call it is on, at a pace that keeps little waiting there. Ports
+/// `_write_audio_frame`.
+fn Phone.speak(mut p: Phone, pcm: [u8], rate: u64, channels: u64) -> pipecat.transports.Written {
+    if p.transfer.is_some() { return .Done }
+    let line = p.media_line()
+    let info = p.stack.audio_info(line) ?? return .Refused
+    if p.spoken_rates != (rate, info.sample_rate) {
+        p.spoken_rates = (rate, info.sample_rate)
+        p.to_call = pipecat.audio.SincStreamAudioResampler.new()
+    }
+    let audio = convert_audio(mut p.to_call, pcm, rate, channels, info.sample_rate, info.channels)
+    let now = p.stack.time()
+    if audio.is_empty() { return .Until { at_ns: now } }
+    let second = info.sample_rate * 2 * info.channels
+    let high = second * OUT_BUFFER_MS / 1000
+    let taken = p.stack.write_audio(line, audio.view_of())
+    if taken < audio.len() {
+        if !info.tx_ready { return .Refused }
+        p.unwritten = .Some(.Audio { rest: audio[taken..].to_vec() })
+        p.retry_at = now + RETRY_NS
+        p.ticket += 1
+        return .Pending { ticket: p.ticket }
+    }
+    // Upstream sleeps the excess off before it writes. The end of the write is the same.
+    .Until { at_ns: if info.tx_buffered > high { now + (info.tx_buffered - high) * 1_000_000_000 / second } else { now } }
+}
+
+/// Start a transfer once what is written has been sent. Ports `_start_call_transfer`.
+fn Phone.queue_transfer(mut p: Phone, move settings: CallTransferSettings) -> pipecat.transports.Written {
+    let now = p.stack.time()
+    p.unwritten = .Some(.Transfer { settings: move settings, by: now + DRAIN_NS })
+    p.retry_at = now
+    p.ticket += 1
+    .Pending { ticket: p.ticket }
+}
+
+/// An interruption: drop what is written, and what waits to be.
+fn Phone.interrupt(mut p: Phone) {
+    if p.unwritten is .Some(.Audio { .. }) { p.unwritten = .None }
+    p.stack.flush_tx(p.media_line())
+}
+
+priv fn Phone.go_on_writing(mut p: Phone) {
+    let now = p.stack.time()
+    if now < p.retry_at { return }
+    let .Some(u) = std.mem.replace(mut p.unwritten, .None) else { return }
+    p.retry_at = now + RETRY_NS
+    let line = p.media_line()
+    let ready = if p.stack.audio_info(line) is .Some(i) { i.tx_ready } else { false }
+    match move u {
+        .Audio { rest } => {
+            let taken = p.stack.write_audio(line, rest.view_of())
+            if taken < rest.len() && ready {
+                p.unwritten = .Some(.Audio { rest: rest[taken..].to_vec() })
+            } else {
+                p.ended = .Some(pipecat.transports.WriteEnd { ticket: p.ticket, written: taken == rest.len() })
+            }
+        },
+        .Transfer { settings, by } => {
+            let waiting = if p.stack.audio_info(line) is .Some(i) { i.tx_buffered } else { 0 }
+            if ready && waiting > 0 && now < by { p.unwritten = .Some(.Transfer { settings: move settings, by }) } else { p.due = .Some(move settings) }
+        },
+    }
+}
+
+/// The transfer that was due has started, or not.
+fn Phone.transfer_started(mut p: Phone) { p.ended = .Some(pipecat.transports.WriteEnd { ticket: p.ticket, written: true }) }
+
+// Time.
+
+/// Do what is due.
+fn Phone.tick(mut p: Phone, now: u64, wall_ns: u64) {
+    p.stack.tick(now, wall_ns)
+    p.pump()
+    if p.transfer is .Some(t) && t.limit_at is .Some(at) && now >= at {
+        p.end_transfer(true, .Completed { ended_by: "time_limit" })
+        p.pump()
+    }
+    p.go_on_writing()
+    if p.carrying && p.transfer.is_none() {
+        p.before_leave()
+        p.leave()
+    }
+}
+
+fn Phone.arrive(mut p: Phone, move a: SipArrival, now: u64, wall_ns: u64) {
+    p.stack.arrive(move a, now, wall_ns)
+    p.pump()
+}
+
+/// Whether the ends of the transport have something to fetch.
+fn Phone.has_news(p: Phone) -> bool { !p.news.is_empty() || p.ended.is_some() || p.due.is_some() }
+
+fn Phone.deadline(p: Phone) -> Option<u64> {
+    if p.has_news() || p.carrying && p.transfer.is_none() { return .Some(0) }
+    let at = p.stack.deadline()
+    if p.transfer is .Some(t) { at = pipecat.earlier(at, t.limit_at) }
+    if p.unwritten.is_some() { at = pipecat.earlier(at, .Some(p.retry_at)) }
+    at
+}
