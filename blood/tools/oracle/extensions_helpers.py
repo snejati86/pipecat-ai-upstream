@@ -8,6 +8,7 @@ host] pairs and `networks` [network, address, whether it holds it; null for a ne
 
 import ipaddress
 import json
+import re
 import random
 import sys
 from urllib.parse import urlsplit
@@ -16,6 +17,7 @@ from pipecat.utils.security.redaction import redact_secrets
 
 rng = random.Random(7)
 
+HUGGING_FACE = re.compile(r"(hf_|api_org_)[A-Za-z]{34}")
 NAMES = [
     "api_key", "apiKey", "Authorization", "X-Amz-Signature", "token", "accessToken", "url", "error", "n", "KeyError",
     "InvalidTokenError", "jwt.exceptions.ExpiredSignatureError", "AuthError", "max_tokens", "key-id", "ACCESS_KEY",
@@ -118,7 +120,9 @@ for bad in ["10.0.0.5/8", "10.0.0.0/+8", "10.0.0.0/8/8", "10.0.0.0/00033", "10.0
 
 json.dump(
     {
-        "redaction": [[t, redact_secrets(t)] for t in dict.fromkeys(texts)],
+        # Hugging Face tokens stay out of the file, where a secret scanner takes them for real ones: the Blood
+        # test makes its own.
+        "redaction": [[t, redact_secrets(t)] for t in dict.fromkeys(texts) if not HUGGING_FACE.search(t)],
         "addresses": [[a, is_global(a)] for a in addresses],
         "hosts": [[u, hostname(u)] for u in urls],
         "networks": networks,
