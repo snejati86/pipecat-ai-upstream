@@ -137,9 +137,6 @@ class Socket:
 
     async def __anext__(self):
         item = await self.inbox.get()
-        if item is StopAsyncIteration:
-            self.state = State.CLOSED
-            raise StopAsyncIteration
         if item is None:
             self.state = State.CLOSED
             raise ConnectionClosedError(Close(1011, "gone"), None)
@@ -608,8 +605,6 @@ async def play(provider: str, config: dict, steps: list) -> list:
             world.socket.inbox.put_nowait(fill(step["text"]))
         elif kind == "binary":
             world.socket.inbox.put_nowait(base64.b64decode(expand(step["b64"])))
-        elif kind == "end":
-            world.socket.inbox.put_nowait(StopAsyncIteration)
         elif kind == "drop":
             world.socket.inbox.put_nowait(None)
         elif kind == "refuse":

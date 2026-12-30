@@ -35,6 +35,7 @@ from aws_sdk_sagemaker_runtime_http2.models import ResponsePayloadPart, Response
 
 import pipecat.services.deepgram.flux.sagemaker.stt as flux_stt  # noqa: E402
 import pipecat.services.deepgram.flux.sagemaker.tts as flux_tts  # noqa: E402
+import pipecat.services.deepgram.flux.tts_base as flux_base  # noqa: E402
 import pipecat.services.deepgram.sagemaker.stt as deepgram_stt  # noqa: E402
 import pipecat.services.deepgram.sagemaker.tts as deepgram_tts  # noqa: E402
 import pipecat.services.nvidia.sagemaker.stt as nvidia_stt  # noqa: E402
@@ -149,6 +150,18 @@ def stt_cases():
     yield "flux", {"options": {"connection_timeout": 0.3}, "steps": [["wait", 0.4], ["end"]]}
 
 
+class Clock(tts.Clock):
+    """The scenario's clock, which the Flux service measures playback with."""
+
+    latest = None
+
+    def __init__(self):
+        super().__init__()
+        Clock.latest = self
+
+
+tts.Clock = Clock
+flux_base.monotonic = lambda: Clock.latest.now / 1e9 if Clock.latest else 0.0
 AWS_KEYS = {"AWS_ACCESS_KEY_ID": lib.KEY, "AWS_SECRET_ACCESS_KEY": lib.SECRET}
 world = None
 
@@ -174,11 +187,12 @@ async def respond(request):
 def make(this, provider, config):
     global world
     world = this
-    cls = {"aura": deepgram_tts.DeepgramSageMakerTTSService, "magpie": nvidia_tts.NvidiaSageMakerTTSService, "magpie_http": nvidia_tts.NvidiaSageMakerHTTPTTSService}[provider]
+    cls = {"flux": flux_tts.DeepgramFluxSageMakerTTSService, "aura": deepgram_tts.DeepgramSageMakerTTSService, "magpie": nvidia_tts.NvidiaSageMakerTTSService, "magpie_http": nvidia_tts.NvidiaSageMakerHTTPTTSService}[provider]
     names = {"sample_rate": "sample_rate", "stop_frame_timeout": "stop_frame_timeout_s"}
     common = {theirs: config[ours] for ours, theirs in names.items() if ours in config}
-    if config.get("token"):
-        common["text_aggregation_mode"] = tts.TextAggregationMode.TOKEN
+    if config.get("token") or provider == "flux":
+        common["text_aggregation_mode"] = tts.TextAggregationMode.TOKEN if config.get("token") else tts.TextAggregationMode.SENTENCE
+    common |= config.get("options", {})
     return cls(endpoint_name="endpoint", region="us-east-2", settings=cls.Settings(**config.get("settings", {})), name="tts", **common)
 
 
@@ -197,6 +211,18 @@ def tts_cases():
     yield "aura interrupted", "aura", {}, [*say("Hello there. ", "More."), sound(480), tts.INTERRUPT, server(type="Cleared"), *say("Again."), sound(10), flushed]
     yield "aura broken", "aura", {}, [*say("Hello."), sound(480), do("drop")]
     yield "aura refused", "aura", {"refusal": "no route"}, [do("wait", secs=0.2)]
+    meta = server(type="SpeechMetadata", speech_id="s", audio_duration_ms=100)
+    hello = server(type="Connected", request_id="r")
+    # `wait` lets the audio play.
+    yield "flux turn", "flux", {"token": True, "metrics": True, "rate": 8000}, [hello, do("llm_start"), do("llm", text="Hi"), do("llm", text=" you."), do("llm_end"), server(type="SpeechStarted"), sound(480), flushed, sound(100), meta, *say("More."), sound(10), meta]
+    yield "flux sentences", "flux", {"settings": {"voice": "flux-alexis-en", "speed": 1.1, "expressivity": -1, "normalize_volume": True}, "options": {"mip_opt_out": True, "tag": ["a b", "c&d"]}}, [*say("Hello there. ", "Bye."), sound(480), meta]
+    yield "flux settings", "flux", {"token": True}, [do("update", delta={"speed": 1.2}), server(type="ConfigureSuccess"), do("update", delta={"speed": None}), server(type="ConfigureFailure", code="BAD", field="speed", value=9.5, description="too fast"),
+        server(type="ConfigureFailure"), do("update", delta={"voice": "flux-alexis-en", "speed": 0.9}), do("update", delta={"expressivity": 2})]
+    yield "flux interrupted", "flux", {"token": True, "rate": 8000}, [hello, *say("Hello there."), sound(8000), do("wait", secs=0.125), tts.INTERRUPT, server(type="SpeechInterrupted", audio_played_ms=125, text_spoken="Hello"), *say("Again."), sound(8000), do("wait", secs=0.125), tts.INTERRUPT, tts.INTERRUPT]
+    yield "flux interrupted after its end", "flux", {"token": True, "rate": 8000}, [hello, *say("Hello there."), sound(16000), meta, do("wait", secs=0.2), tts.INTERRUPT, server(type="SpeechInterrupted", audio_played_ms=200, text_spoken="Hello"), tts.INTERRUPT]
+    yield "flux played out", "flux", {"token": True, "rate": 8000}, [hello, *say("Hello there."), sound(800), meta, do("wait", secs=0.2), tts.INTERRUPT, tts.INTERRUPT]
+    yield "flux errors", "flux", {"token": True}, [*say("Hello."), server(type="Warning", code="NO_ACTIVE_SPEECH"), server(type="Error", code="E", description="bad"), server(type="Error"), sound(480), do("drop")]
+    yield "flux refused", "flux", {**quick, "token": True, "refusal": "no route"}, [*say("Hi."), do("wait", secs=0.2), do("refuse"), *say("Now."), sound(10), meta]
     yield "magpie turn", "magpie", {"metrics": True, "rate": 8000}, [*say("  Hello there. ", "Bye now."), data(3000), data(6000), data(10), sound(20), done, *say("More."), data(9000)]
     yield "magpie nothing to say", "magpie", quick, [*say("... "), do("wait", secs=0.2)]
     yield "magpie interrupted", "magpie", {"rate": 8000}, [*say("Hello there."), data(9000), do("bot_started"), tts.INTERRUPT, *say("Again."), data(9000)]

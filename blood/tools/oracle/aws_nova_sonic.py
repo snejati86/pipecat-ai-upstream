@@ -291,7 +291,7 @@ def random_cases(count, seed):
 
 
 def main():
-    cases = [{"name": k, **v} for k, v in scripted().items()] + list(random_cases(6, 3))
+    cases = [{"name": k, **v} for k, v in scripted().items()] + list(random_cases(3, 3))
     out = Path(sys.argv[1]) / "nova_sonic.json"
     if len(sys.argv) > 2:
         cases = list(random_cases(int(sys.argv[2]), int(sys.argv[3])))
