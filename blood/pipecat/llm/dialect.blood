@@ -22,12 +22,14 @@ pub fn ConversionError.text(e: ConversionError) -> str {
 pub enum LlmDelta {
     /// The model produced something, which ends the time to first byte.
     Output,
-    /// The answer has begun, which ends the time to its first token, though there is nothing of it to pass on yet.
-    Answer,
     Text { text: str },
     /// Part of a tool call. Calls are numbered from 0; `id` and `name` come with a call's first part. A part
     /// without a number starts a call of its own, as upstream has it.
     ToolCall { index: Option<u64>, id: Option<str>, name: str, arguments: str },
+    /// The answer itself began, which ends the time to its first token. `Text` and `ToolCall` say so too.
+    Answer,
+    /// A tool call that came whole. Those of a response are requested in this order, before any `ToolCall`.
+    Call { call: pipecat.FunctionCall },
     /// Token counts so far. The last ones are reported when the response ends.
     Usage { usage: pipecat.TokenUsage },
     /// Something only this provider sends, such as a thought.
@@ -36,6 +38,81 @@ pub enum LlmDelta {
     Done,
     /// The provider gave up in the middle of a response.
     Failed { message: str },
+    /// The same, with what the provider said. `Dialect.end_stream` decides whether another request goes on from here.
+    Broken { failure: HttpFailure },
+    /// The provider reported a problem and goes on. The message is the whole error text.
+    Complaint { message: str },
+    /// An event came, whatever it meant, which starts the wait for the next one anew.
+    Alive,
+}
+
+/// How long a stream may take. `idle_secs` bounds the wait for each event, and `.None` waits forever.
+@derive(Copy) pub enum StreamLimits {
+    /// Only the head has a limit, and only with `retry_on_timeout`.
+    Head,
+    /// Every event has one, the first counted from the request.
+    EventsFromRequest { idle_secs: Option<f64> },
+    /// Every event has one, the first counted from the head.
+    EventsFromHead { idle_secs: Option<f64> },
+}
+
+/// When a service reports what a response used.
+@derive(Copy, Eq) pub enum UsageTime {
+    /// Before the calls that the response makes.
+    BeforeCalls,
+    /// Just before the response's last frame, and also for one that never got as far as a request.
+    BeforeEnd,
+    AfterEnd,
+}
+
+/// When the clocks of a response start.
+@derive(Copy, Eq) pub enum ClockStart {
+    /// Both before the context is converted, so that a context which cannot be leaves the time to first byte open.
+    BeforeConversion,
+    /// The time to first byte only once the context is converted.
+    FirstByteAfterConversion,
+    /// Both once the context is converted.
+    AfterConversion,
+}
+
+/// How a provider's client library behaves on the wire, and how its service reports. The defaults are the OpenAI SDK's.
+pub struct ClientPolicy {
+    pub max_retries: u64 = MAX_RETRIES,
+    pub first_retry_delay_secs: f64 = INITIAL_RETRY_DELAY,
+    pub max_retry_delay_secs: f64 = MAX_RETRY_DELAY,
+    /// A server that asks for a longer wait is not asked again.
+    pub max_retry_after_secs: Option<f64> = .Some(MAX_RETRY_AFTER),
+    /// Ask again after a 408, a 409, a 429 or a 5xx, and not only when the connection is lost.
+    pub retries_statuses: bool = true,
+    /// Ask again when the connection is lost before the head.
+    pub retries_lost_connections: bool = true,
+    /// Obey an `x-should-retry` header.
+    pub reads_should_retry: bool = true,
+    /// Only 200 is a success, rather than any 2xx.
+    pub only_200: bool = false,
+    /// A stream that is not labelled `text/event-stream` is read to its end and reported as an error.
+    pub only_event_streams: bool = false,
+    /// Seconds without a byte before a request counts as lost.
+    pub read_timeout_secs: Option<f64> = .Some(READ_TIMEOUT),
+    pub limits: StreamLimits = .Head,
+    /// The SDK's message for a request that nothing answers.
+    pub timeout_text: str = "Request timed out.",
+    /// A connection lost in the middle of a response is a connection error of the SDK's, rather than the transport's own.
+    pub wraps_stream_errors: bool = true,
+    /// Whether a response that falls silent is worth an error. Upstream calls `on_completion_timeout` in any case.
+    pub reports_stall: bool = true,
+    pub usage_time: UsageTime = .BeforeCalls,
+    pub clocks: ClockStart = .BeforeConversion,
+    /// Report how long each response took to process.
+    pub measures_processing: bool = true,
+}
+
+/// What follows a stream that is over.
+pub enum StreamEnd {
+    Done,
+    Failed { failure: HttpFailure },
+    /// The response goes on in the answer to another request.
+    Continue { request: pipecat.HttpRequest },
 }
 
 /// How a one-shot inference differs from the service's settings.
@@ -44,24 +121,6 @@ pub struct InferenceOptions {
     pub system_instruction: Option<str> = .None,
     /// A JSON schema the reply must follow, or null. Dropped for a model that cannot enforce one.
     pub response_schema: std.json.Value = .Null,
-}
-
-/// Where upstream's services and the SDKs under them differ in wording, order and patience. The defaults are OpenAI's.
-pub struct ServiceStyle {
-    /// What comes before the cause when a request or its response fails.
-    pub error_prefix: str = "Error during completion: ",
-    /// The SDK's message for a request that nothing answers.
-    pub timeout_text: str = "Request timed out.",
-    /// The longest wait in seconds a server may ask for before the request fails instead. `.None` to wait as long as it asks.
-    pub max_retry_after: Option<f64> = .Some(120.0),
-    /// A connection lost in the middle of a response is a connection error of the SDK's, rather than the transport's own.
-    pub wraps_stream_errors: bool = true,
-    /// Whether a response that falls silent is worth an error. Upstream calls `on_completion_timeout` in any case.
-    pub reports_stall: bool = true,
-    /// Report token usage after the end of the response, rather than before it.
-    pub usage_last: bool = false,
-    /// Start the time to first byte once the context is converted, rather than before.
-    pub ttfb_after_conversion: bool = false,
 }
 
 /// A model provider with a streaming HTTP API that answers in server-sent events.
@@ -77,11 +136,48 @@ pub trait Dialect {
     fn inference_text(d: Self, body: std.json.Value) -> Option<str>
     /// The category of an error response that its status does not tell.
     fn classify(d: Self, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory>
-    fn style(d: Self) -> ServiceStyle { ServiceStyle {} }
-    /// The text of the SDK's exception for an error response.
-    fn error_text(d: Self, failure: HttpFailure) -> str { failure.message.clone() }
+
+    fn policy(d: Self) -> ClientPolicy { ClientPolicy {} }
+    /// Decode a piece of the stream. A dialect with a format of its own ignores `parser`.
+    fn read(mut d: Self, mut parser: SseParser, chunk: Vec<u8>) -> Vec<LlmDelta> {
+        let out: Vec<LlmDelta> = []
+        for event in parser.feed(chunk) {
+            out.append_move(d.map_event(event))
+            if ends_response(out) { return out }
+        }
+        if parser.is_broken() { out.push(.Failed("The response stream holds bytes that are not UTF-8")) }
+        out
+    }
+    /// What the end of the stream completes.
+    fn read_end(mut d: Self) -> Vec<LlmDelta> { [] }
+    /// Called when the answer to `request` ends, with the failure that ended it if one did.
+    fn end_stream(mut d: Self, request: pipecat.HttpRequest, move failure: Option<HttpFailure>) -> StreamEnd {
+        if failure is .Some(f) { .Failed(f) } else { .Done }
+    }
+    /// Frames to push when a response is over, however it ended.
+    fn closing_frames(mut d: Self) -> Vec<pipecat.FrameKind> { [] }
+    /// The text of the exception that the provider's client raises.
+    fn error_message(d: Self, failure: HttpFailure) -> str { failure.message.clone() }
+    /// What comes before that text in the service's error.
+    fn error_prefix(d: Self) -> str { "Error during completion: " }
+    /// The whole error text for a context that cannot be converted.
+    fn conversion_message(d: Self, e: ConversionError) -> str { if e.missing { "${d.error_prefix()}${e.cause}" } else { e.text() } }
     /// The usage to report for a response that is over, given the last `Usage`. `cut` says that it was interrupted.
     fn final_usage(d: Self, seen: Option<pipecat.TokenUsage>, cut: bool) -> Option<pipecat.TokenUsage> { seen }
     /// The change of settings that a frame only this provider understands stands for. Such a frame goes no further.
     fn settings_frame(d: Self, kind: pipecat.FrameKind) -> Option<LLMSettings> { .None }
+    /// The category of a failed response to `context`.
+    fn category(d: Self, failure: HttpFailure, context: pipecat.LLMContext) -> pipecat.ErrorCategory {
+        let .Some(status) = failure.status else { return .Unknown }
+        if d.classify(status, failure.body) is .Some(c) { return c }
+        // The attachment is at fault rather than the service, which must stay usable.
+        if (status == 400 || status == 413 || status == 422) && has_unaccepted_file(context) { return .Application }
+        category_of_status(status)
+    }
+}
+
+/// Whether the last of `deltas` ends the response, whatever follows it.
+priv fn ends_response(deltas: Vec<LlmDelta>) -> bool {
+    if deltas.is_empty() { return false }
+    match deltas[deltas.len() - 1] { .Done | .Failed { .. } | .Broken { .. } => true, _ => false }
 }
