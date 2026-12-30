@@ -1,0 +1,244 @@
+/// The processor that tags an LLM's plain replies with Pipecat Tone's tagger. Ports
+/// `expressive/processors/tone_tagger/processor.py`.
+namespace pipecat.expressive
+
+/// The tagger can't be made as asked. Ports `PipecatToneTagger`'s `ValueError`.
+@derive(Eq, Show) pub struct ToneTaggerError { pub message: str }
+
+/// The reply being tagged, and the call it is part of: the transform a `ToneTagger` runs on each sentence.
+pub struct ReplyTagging<M> {
+    priv model: M,
+    /// Whether the model is loaded. Without it, replies pass through as the LLM wrote them.
+    priv ready: bool = false,
+    priv vocabulary: Vec<(str, Vec<str>)>,
+    priv skip_tts: bool = false,
+    priv turn: Option<TurnContext> = .None,
+    priv renderer: ReplyRenderer,
+    /// The reply's sentences so far.
+    priv sentences: Vec<str> = [],
+    /// The labels of the reply being tagged, which the next reply's model reads; `.None` before the first reply.
+    priv labels: Option<Vec<SentenceLabels>> = .None,
+    /// Draws each breath's kind, seeded by the call so far, so a call replays alike.
+    priv draw: PythonRandom,
+    /// Failures to report.
+    priv errors: Vec<str> = [],
+}
+
+impl<M: SentenceTagger> pipecat.processors.TextTransform for ReplyTagging<M> {
+    /// Tag one sentence of the reply; text that isn't spoken stays as written. Ports `_tag`.
+    fn transform(mut t: ReplyTagging<M>, text: str, text_type: str, language: Option<str>) -> str fails { pipecat.processors.TransformError } {
+        let .Some(turn) = t.turn.clone() else { return text.clone() }
+        if t.skip_tts { return text.clone() }
+        // The labels are offsets into the sentence as the model reads it.
+        let plain = std.text.join(pipecat.text.split_words(text), " ")
+        let earlier = t.sentences.clone()
+        t.sentences.push(plain.clone())
+        match try t.model.tag(turn, earlier, plain) {
+            .Ok(chosen) => {
+                let labels = t.capped_breaths(chosen)
+                let drawn = t.drawn(turn.space, labels)
+                let tagged = t.renderer.render(plain, drawn)
+                // The next reply's model reads a breath as a breath, whatever kind it was drawn as.
+                let all = std.mem.take(mut t.labels) ?? []
+                all.push(labels)
+                t.labels = .Some(all)
+                tagged
+            }
+            .Err(e) => {
+                // A transform that fails drops the sentence, so it's spoken untagged.
+                t.errors.push("PipecatToneTagger: couldn't tag a sentence, spoken untagged: ${e.message}")
+                plain
+            }
+        }
+    }
+}
+
+/// The labels without a breath past the model's limit for a reply. The model breathes only before a sentence.
+priv fn ReplyTagging.capped_breaths<M: SentenceTagger>(t: ReplyTagging<M>, labels: SentenceLabels) -> SentenceLabels {
+    let kept = labels.clone()
+    let .Some(cap) = t.model.breaths_per_reply() else { return kept }
+    if labels.sound_before != .Some("breath") { return kept }
+    let taken: u64 = 0
+    if t.labels is .Some(all) { for s in all { if s.sound_before == .Some("breath") { taken += 1 } } }
+    if taken >= cap { kept.sound_before = .None }
+    kept
+}
+
+/// The labels with a breath drawn as a kind the service performs, at the model's shares.
+///
+/// A breath stays plain when the model or the service has no kinds, or when it's written as a name the developer gave
+/// for every breath.
+priv fn ReplyTagging.drawn<M: SentenceTagger>(mut t: ReplyTagging<M>, space: LabelSpace, labels: SentenceLabels) -> SentenceLabels {
+    let out = labels.clone()
+    if labels.sound_before != .Some("breath") { return out }
+    let written = name_in(space.sounds, "breath") ?? ""
+    for v in t.vocabulary { if v.0 == "breath" && v.1.contains(written) { return out } }
+    let kinds: Vec<str> = []
+    let shares: Vec<f64> = []
+    for k in t.model.breath_kinds() {
+        if name_in(space.breaths, k.0).is_some() {
+            kinds.push(k.0.clone())
+            shares.push(k.1)
+        }
+    }
+    if t.draw.choice(shares) is .Some(i) { out.sound_before = .Some(kinds[i].clone()) }
+    out
+}
+
+/// Tags an LLM's plain replies with Pipecat Tone, a sentence at a time. Ports `PipecatToneTagger`. Part of expressive
+/// conversation, alpha upstream: turn it on with `enable_expressive_conversation`.
+///
+/// Goes between the LLM and the TTS service. Each sentence is labeled with the call so far, how the user sounded and the
+/// pipeline's expression policy, and sent on with the tags the TTS service performs. The model loads while the pipeline
+/// is set up. At start, the tagger broadcasts an `ExpressionMetadataFrame`, so the LLM is taught no tags and writes plain
+/// words, and the context keeps them plain. A model that can't be loaded is reported as an error that leaves the tagger
+/// unusable: the LLM writes the tags itself and replies pass through as written.
+///
+/// The policy's presets steer the tagger, its `delivery` and `sounds` narrow the names it writes, and a breath is written
+/// only with `BREATHE`. The developer's own lines are for the LLM. Add a `tone_reader` for the tagger to hear how the
+/// user sounded.
+pub struct ToneTagger<M> {
+    /// The text processor it extends, with `ReplyTagging` as its one transform.
+    priv text: pipecat.processors.LLMTextProcessor<pipecat.text.SkipTagsAggregator, ReplyTagging<M>>,
+    priv is_set_up: bool = false,
+    priv usable: bool = true,
+    priv policy: pipecat.ExpressionPolicy = pipecat.ExpressionPolicy {},
+    priv space: Option<LabelSpace> = .None,
+    priv messages: Vec<CallMessage> = [],
+    priv warnings: Vec<str> = [],
+}
+
+/// `vocabulary` has names to write first for a delivery, sound or kind of breath (`core_delivery()`, `core_sounds()`,
+/// `breath_kinds()`), best first, such as `("warm", ["cheerful"])`. A name is written only where the TTS service performs
+/// it and the policy offers it; elsewhere the label's universal name stands. A name written for `breath` is written for
+/// every breath, rather than its kinds' names.
+pub fn ToneTagger.new<M: SentenceTagger>(move model: M, vocabulary: Vec<(str, Vec<str>)>) -> ToneTagger<M> fails { ToneTaggerError } {
+    let labels = core_delivery()
+    for name in core_sounds() { labels.push(name.clone()) }
+    for name in breath_kinds() { labels.push(name.clone()) }
+    let unknown: Vec<str> = []
+    for v in vocabulary { if !labels.contains(v.0) && !unknown.contains(v.0) { unknown.push(v.0.clone()) } }
+    if !unknown.is_empty() {
+        unknown.sort()
+        fail ToneTaggerError { message: "the tagger writes none of ${python_list(unknown)}; it writes ${python_list(labels)}" }
+    }
+    let aggregator = pipecat.text.SkipTagsAggregator.new(expression_tags(), .Sentence, .None)
+    let text = pipecat.processors.LLMTextProcessor.new<pipecat.text.SkipTagsAggregator, ReplyTagging<M>>(move aggregator, .None)
+    text.add_text_transformer(ReplyTagging<M> {
+        model: move model, vocabulary: vocabulary.clone(), renderer: ReplyRenderer.new(LabelSpace {}), draw: PythonRandom.new(""),
+    }, pipecat.text.TEXT_TYPE_SENTENCE)
+    ToneTagger<M> { text: move text }
+}
+
+priv fn python_list(names: Vec<str>) -> str {
+    let each = [pipecat.context.python_repr(n) for n in names]
+    "[${std.text.join(each, ", ")}]"
+}
+
+/// Whether the tagger can tag: not once its model couldn't be loaded.
+pub fn ToneTagger.is_usable<M: SentenceTagger>(t: ToneTagger<M>) -> bool { t.usable }
+
+/// The model it asks.
+pub fn ToneTagger.model<M: SentenceTagger>(t: ToneTagger<M>) -> view M { t.text.transforms[0].transform.model }
+
+/// Take what upstream logs as warnings.
+pub fn ToneTagger.take_warnings<M: SentenceTagger>(mut t: ToneTagger<M>) -> Vec<str> { std.mem.take(mut t.warnings) }
+
+/// Text the user typed is part of the call, though it's appended to the context with no user turn frame and no reading.
+/// Upstream learns of it from an `RTVISendTextFrame`, which the kernel has no frame for.
+pub fn ToneTagger.note_typed_text<M: SentenceTagger>(mut t: ToneTagger<M>, text: str) {
+    if t.text.transforms[0].transform.ready { t.messages.push(CallMessage { from_user: true, text: text.clone() }) }
+}
+
+priv fn ToneTagger.set_up<M: SentenceTagger>(mut t: ToneTagger<M>, policy: Option<pipecat.ExpressionPolicy>, enabled: bool, mut ctx: pipecat.Ctx) {
+    if t.is_set_up { return }
+    t.is_set_up = true
+    t.policy = policy.clone() ?? pipecat.ExpressionPolicy {}
+    if !enabled {
+        t.warnings.push("PipecatToneTagger: expressive conversation is off, so replies pass through untagged; turn it on with enable_expressive_conversation")
+        return
+    }
+    match try t.text.transforms[0].transform.model.load() {
+        .Ok(_) => { t.text.transforms[0].transform.ready = true }
+        .Err(e) => {
+            t.usable = false
+            ctx.push_permanent_error("PipecatToneTagger: couldn't load its model: ${e.message}", .Unknown)
+        }
+    }
+}
+
+priv fn ToneTagger.on_tts_metadata<M: SentenceTagger>(mut t: ToneTagger<M>, service_name: str, expression: std.json.Value) {
+    if ExpressionCapabilities.from_json(expression) is .Some(c) {
+        t.space = .Some(LabelSpace.resolve(c, t.policy, service_name, t.text.transforms[0].transform.vocabulary))
+    } else {
+        t.warnings.push("PipecatToneTagger: $service_name performs no expression, so replies pass through untagged")
+        t.space = .None
+    }
+}
+
+/// A turn replaces the speculation before it, where it stands: the early reply that answered it may already follow it.
+priv fn ToneTagger.on_user_turn<M: SentenceTagger>(mut t: ToneTagger<M>, turn: pipecat.LLMContextUserTurnFrame) {
+    let message = CallMessage {
+        from_user: true, text: turn.text.clone(), heard: fold_emotion(signals_of(turn.perception)), speculation: turn.speculation,
+    }
+    let at: Option<u64> = .None
+    for i in 0..t.messages.len() { if t.messages[i].speculation { at = .Some(i) } }
+    if at is .Some(i) { t.messages[i] = message } else { t.messages.push(message) }
+}
+
+priv fn ToneTagger.start_reply<M: SentenceTagger>(mut t: ToneTagger<M>) {
+    // Text left from a reply cut short isn't part of this one.
+    t.text.reset()
+    let space = t.space.clone()
+    let said = std.text.join([m.text.clone() for m in t.messages], "\n")
+    let turn: Option<TurnContext> = .None
+    if space is .Some(s) {
+        turn = .Some(TurnContext {
+            messages: t.messages.clone(), space: s.clone(), policy: t.policy.clone(), previous: t.text.transforms[0].transform.labels.clone(),
+        })
+        t.text.transforms[0].transform.renderer = ReplyRenderer.new(s)
+        t.text.transforms[0].transform.labels = .Some([])
+        t.text.transforms[0].transform.draw = PythonRandom.new(said)
+    }
+    t.text.transforms[0].transform.sentences = []
+    t.text.transforms[0].transform.turn = turn
+}
+
+impl<M: SentenceTagger> pipecat.Processor for ToneTagger<M> {
+    fn name(t: ToneTagger<M>) -> str { "PipecatToneTagger" }
+
+    fn setup(mut t: ToneTagger<M>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        t.set_up(setup.expression_policy, setup.enable_expressive_conversation, mut ctx)
+    }
+
+    fn process(mut t: ToneTagger<M>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        if frame.kind is .Start(f) { t.set_up(f.expression_policy, f.enable_expressive_conversation, mut ctx) }
+        if !t.text.transforms[0].transform.ready {
+            t.text.process(move frame, dir, mut ctx)
+            return
+        }
+        let starts = false
+        let replies = false
+        match frame.kind {
+            .Start(_) => { starts = true }
+            .LLMFullResponseStart(_) => { replies = true }
+            .TTSMetadata(f) => t.on_tts_metadata(f.service_name, f.expression),
+            .LLMContextUserTurn(f) => t.on_user_turn(f),
+            .LLMContextAssistantTurn(f) => t.messages.push(CallMessage { from_user: false, text: f.text.clone() }),
+            // The turn an early reply was to answer isn't over yet.
+            .UserTurnResponseCancel(_) => t.messages.retain { m => !m.speculation },
+            .Interruption(_) => { t.text.transforms[0].transform.turn = .None }
+            .LLMText(f) => { t.text.transforms[0].transform.skip_tts = f.skip_tts ?? false }
+            .VisionText(f) => { t.text.transforms[0].transform.skip_tts = f.skip_tts ?? false }
+            _ => {}
+        }
+        t.text.process(move frame, dir, mut ctx)
+        for e in std.mem.take(mut t.text.transforms[0].transform.errors) { ctx.push_error(e, .Unknown) }
+        if starts { ctx.broadcast(.ExpressionMetadata(pipecat.ExpressionMetadataFrame { service_name: "PipecatToneTagger" })) }
+        if replies { t.start_reply() }
+    }
+
+    fn on_io(mut t: ToneTagger<M>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut t: ToneTagger<M>, mut ctx: pipecat.Ctx) {}
+    fn deadline(t: ToneTagger<M>) -> Option<u64> { .None }
+}

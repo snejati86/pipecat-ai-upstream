@@ -1,0 +1,802 @@
+/// The processor that reads how each user turn was said by asking classifiers. Ports
+/// `expressive/processors/perception_reader.py`.
+namespace pipecat.expressive
+
+/// The longest a transcription waits for the user to stop speaking: as long as the user aggregator keeps a turn open
+/// without user activity by default.
+priv const SPEECH_END_WAIT_NS: u64 = 5_000_000_000
+
+/// One signal a `PerceptionReader` reports, and the question it asks for it. Ports `PerceptionQuestion`.
+///
+/// A choice is reported as its likeliest options, a yes/no as its probability and a score as its position on the scale.
+pub struct PerceptionQuestion {
+    pub question: ClassifierQuestion,
+    /// A short line telling the LLM how to read the signal, such as its range, or empty.
+    pub description: str = "",
+    /// The most options a choice reports, likeliest first: at least 1.
+    pub max_labels: u64 = 2,
+}
+
+/// A source or reader can't be made as asked. Ports the `ValueError`s of `PerceptionSource` and `PerceptionReader`.
+@derive(Eq, Show) pub struct PerceptionReaderError { pub message: str }
+
+/// A signal reported from one of the classifier's own questions.
+priv struct OwnSignal { name: str, asks: str, description: str }
+
+priv enum Asked { Given { questions: Vec<(str, PerceptionQuestion)> }, Own { signals: Vec<OwnSignal> } }
+
+/// One classifier a `PerceptionReader` asks, and the questions it's asked. Ports `PerceptionSource`.
+///
+/// A reader with several sources asks each one about the same turn and writes their answers in one reading, so a
+/// signal's name belongs to one source. A text classifier reads each final transcription, and one that can hear, as its
+/// `supports_audio` says, hears the user's audio. Sources with classifiers of different types go in one reader as an
+/// enum of them that implements `PerceptionClassifier`.
+pub struct PerceptionSource<C> {
+    pub classifier: C,
+    /// Seconds a transcription waits for the classifier's answers: from when it arrives for a text classifier, and from
+    /// when the user stops speaking for one that hears.
+    pub timeout: f64,
+    priv asked: Asked,
+}
+
+/// Ask `questions`, by the name of the signal each reports. `timeout` is 0.5 seconds by default for a text classifier,
+/// and 2 for one that hears.
+pub fn PerceptionSource.new<C: PerceptionClassifier>(
+    move classifier: C, move questions: Vec<(str, PerceptionQuestion)>, timeout: Option<f64>,
+) -> PerceptionSource<C> fails { PerceptionReaderError } {
+    for q in questions {
+        if !names_a_signal(q.0) {
+            fail PerceptionReaderError { message: "${pipecat.context.python_repr(q.0)} can't name a signal: it has a space or one of =,[]()" }
+        }
+        if q.1.max_labels == 0 { fail PerceptionReaderError { message: "max_labels: Input should be greater than or equal to 1" } }
+    }
+    source_of(move classifier, .Given { questions: move questions }, timeout)
+}
+
+priv fn source_of<C: PerceptionClassifier>(move classifier: C, move asked: Asked, timeout: Option<f64>) -> PerceptionSource<C> {
+    let standard = if classifier.supports_audio() { 2.0 } else { 0.5 }
+    PerceptionSource<C> { classifier: move classifier, timeout: timeout ?? standard, asked: move asked }
+}
+
+/// The questions asked about each turn, by the name of the signal each reports. For a model's own questions, empty until
+/// the model has them.
+pub fn PerceptionSource.questions<C: PerceptionClassifier>(s: PerceptionSource<C>) -> Vec<(str, PerceptionQuestion)> {
+    match s.asked {
+        .Given { questions } => questions.clone(),
+        .Own { signals } => {
+            let own = s.classifier.own_questions()
+            let out: Vec<(str, PerceptionQuestion)> = []
+            for signal in signals {
+                for q in own {
+                    if q.0 == signal.asks { out.push((signal.name.clone(), PerceptionQuestion { question: q.1.clone(), description: signal.description.clone() })) }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// The names of the signals the source reports, known before it's set up.
+pub fn PerceptionSource.names<C: PerceptionClassifier>(s: PerceptionSource<C>) -> Vec<str> {
+    match s.asked {
+        .Given { questions } => [q.0.clone() for q in questions],
+        .Own { signals } => [o.name.clone() for o in signals],
+    }
+}
+
+/// Why the source can't be asked once it's set up: a question of its own the model lacks.
+priv fn PerceptionSource.missing<C: PerceptionClassifier>(s: PerceptionSource<C>) -> Option<str> {
+    let .Own { signals } = s.asked else { return .None }
+    let own = s.classifier.own_questions()
+    for signal in signals {
+        let known = false
+        for q in own { if q.0 == signal.asks { known = true } }
+        if !known { return .Some("${s.classifier.name()} has no question ${pipecat.context.python_repr(signal.asks)}") }
+    }
+    .None
+}
+
+/// Whether a reading can hold the name: no whitespace, "=", ",", "[", "]", "(" or ")".
+priv fn names_a_signal(name: str) -> bool {
+    for c in name.chars() { if pipecat.text.is_space(c) || "=,[]()".contains(std.text.from_scalar(c)) { return false } }
+    !name.is_empty()
+}
+
+/// A clip that waits for its source's earlier read.
+priv struct WaitingClip { state: std.json.Value, clip: ClassifierClip, after: u64 }
+
+/// One source's read of a turn. It goes on after its turn has: its reading is broadcast once made, late or not.
+priv struct Read {
+    id: u64,
+    source: u64,
+    /// The classifier's request, once asked.
+    request: Option<u64> = .None,
+    waiting: Option<WaitingClip> = .None,
+    done: bool = false,
+    /// What it found, or `.None` when it's not done, was stopped or failed.
+    found: Option<Vec<PerceptionSignal>> = .None,
+}
+
+/// The sources' reads of a turn, and when they started: each timeout counts from then. Ports `_Reads`.
+///
+/// A transcription's reads start when it arrives, and the reads of the clips of the user's speech when the user stopped
+/// it. They are waited for in order, and what each had found by the end of that, with its source, is what counts.
+priv struct Reads { started_at: i64, ids: Vec<u64>, waited: u64 = 0, found: Vec<(u64, Vec<PerceptionSignal>)> = [] }
+
+/// A transcription held until its speech is read, and the text sources' reads of it.
+priv struct HeldTranscription { frame: pipecat.Frame, reads: Reads }
+
+/// Where the held transcriptions stand. Ports `_release_speech`'s steps.
+priv enum Release {
+    Idle,
+    /// Waiting for the user to stop speaking, until a time.
+    Speaking { until: u64 },
+    /// The speech is over, and the STT service may still be sending its words, until a time.
+    Settling { speech_end: i64, until: i64 },
+    /// Waiting for the readings of these transcriptions, and of the clips of their speech.
+    Reading { speech_end: Option<i64>, held: Vec<HeldTranscription>, heard: Option<Reads> },
+}
+
+/// A frame that keeps the ones behind it waiting.
+priv enum Blocked {
+    /// The pipeline starts once the classifiers are set up.
+    Start { frame: pipecat.Frame, dir: pipecat.Direction },
+    /// Its words are being read.
+    Words { frame: pipecat.Frame, dir: pipecat.Direction, reads: Reads },
+    /// The transcriptions held go on before the pipeline ends.
+    End { frame: pipecat.Frame, dir: pipecat.Direction },
+}
+
+/// Reads how each user turn was said by asking classifiers. Ports `PerceptionReader`. Part of expressive conversation,
+/// alpha upstream: turn it on with `enable_expressive_conversation` for the LLM to read the turns.
+///
+/// Goes between the STT service and the user aggregator. Each final transcription gets the classifiers' answers as its
+/// `perception`, one signal per question, named after it. Every classifier's reading is also broadcast in a
+/// `PerceptionFrame` as soon as it's made, and the signals are declared at start in a `PerceptionMetadataFrame`.
+///
+/// A text classifier reads each final transcription, with the bot's reply before it. One that can hear hears the user's
+/// speech each time they stop: the latest, topped up with the end of what they said before it since the bot last spoke
+/// when that's shorter than the classifier answers best. It hears one clip at a time, and of the clips that come while
+/// it's busy, only the newest. The transcriptions of that speech wait for its answers, up to its source's `timeout`
+/// after the user stopped.
+///
+/// The sources are asked about a turn all at once, and their signals go in the turn's one reading, in the sources'
+/// order. A transcription goes on once every source has read it or run out of time. A source that's late or whose
+/// classifier fails leaves its signals out, and a transcription none of them read passes unread. A classifier that can't
+/// be set up leaves the reader unusable.
+///
+/// A transcription that already carries a reading, such as the STT service's, gets the reader's added to it, and the
+/// reader declares the signals declared before it together with its own. With `replace_perception`, the reader's reading
+/// replaces the one the transcription carries instead.
+pub struct PerceptionReader<C> {
+    /// What frames and errors call it.
+    pub label: str,
+    priv sources: Vec<PerceptionSource<C>>,
+    priv replace_perception: bool,
+    priv usable: bool = true,
+    priv metrics: bool = false,
+    /// The classifier being set up. `.None` before setup, and past the last once all are.
+    priv setting_up: Option<u64> = .None,
+    /// The signals declared before the reader, which its transcriptions can carry too.
+    priv declared_before: Option<Vec<PerceptionTerm>> = .None,
+    /// The bot's last reply, which the user's turn is read against.
+    priv previous: str = "",
+    priv audio: RecentSpeech,
+    /// The reads of the clips that end with the user's latest speech.
+    priv clip_reads: Option<Reads> = .None,
+    /// Each source's latest read of a clip, which its next one waits for.
+    priv latest: Vec<Option<u64>>,
+    priv reads: Vec<Read> = [],
+    priv last_read: u64 = 0,
+    priv held: Vec<HeldTranscription> = [],
+    priv release: Release = .Idle,
+    priv blocked: Option<Blocked> = .None,
+    priv stt_latency: f64 = 0.0,
+    priv warnings: Vec<str> = [],
+}
+
+/// Ask each of `sources` about every turn. Upstream also refuses a classifier given to two sources; here a source owns
+/// its classifier.
+pub fn PerceptionReader.new<C: PerceptionClassifier>(
+    move sources: Vec<PerceptionSource<C>>, replace_perception: bool,
+) -> PerceptionReader<C> fails { PerceptionReaderError } {
+    if sources.is_empty() { fail PerceptionReaderError { message: "PerceptionReader needs at least one source" } }
+    let names: Vec<str> = []
+    let preferred: Vec<f64> = []
+    let longest: Vec<Option<f64>> = []
+    let latest: Vec<Option<u64>> = []
+    for s in sources {
+        for name in s.names() {
+            if names.contains(name) {
+                fail PerceptionReaderError { message: "PerceptionReader: two sources report ${pipecat.context.python_repr(name)}, and a reading has one signal of a name" }
+            }
+            names.push(name.clone())
+        }
+        if s.classifier.supports_audio() {
+            preferred.push(s.classifier.preferred_audio_secs())
+            longest.push(s.classifier.max_audio_secs())
+        }
+        latest.push(.None)
+    }
+    PerceptionReader<C> { label: "PerceptionReader", sources: move sources, replace_perception, audio: RecentSpeech.new(preferred, longest), latest }
+}
+
+/// The classifiers asked about each turn, each with its questions.
+pub fn PerceptionReader.sources<C: PerceptionClassifier>(r: PerceptionReader<C>) -> view Vec<PerceptionSource<C>> { r.sources }
+
+/// Whether the reader can read: not once a classifier couldn't be set up.
+pub fn PerceptionReader.is_usable<C: PerceptionClassifier>(r: PerceptionReader<C>) -> bool { r.usable }
+
+/// Take what upstream logs as warnings.
+pub fn PerceptionReader.take_warnings<C: PerceptionClassifier>(mut r: PerceptionReader<C>) -> Vec<str> { std.mem.take(mut r.warnings) }
+
+priv fn PerceptionReader.hears<C: PerceptionClassifier>(r: PerceptionReader<C>) -> bool {
+    for s in r.sources { if s.classifier.supports_audio() { return true } }
+    false
+}
+
+// Setup and declaration
+
+/// Set the classifiers up one after another. Returns whether that is over.
+priv fn PerceptionReader.advance_setup<C: PerceptionClassifier>(mut r: PerceptionReader<C>, mut ctx: pipecat.Ctx) -> bool {
+    loop {
+        if r.setting_up is .Some(i) {
+            if i >= r.sources.len() { return true }
+            match r.sources[i].classifier.setup_progress() {
+                .Pending => return false,
+                .Failed { message } => {
+                    r.fail_setup(message, mut ctx)
+                    return true
+                }
+                .Ready => {
+                    if r.sources[i].missing() is .Some(message) {
+                        r.fail_setup(message, mut ctx)
+                        return true
+                    }
+                    r.setting_up = .Some(i + 1)
+                }
+            }
+        } else {
+            r.setting_up = .Some(0)
+        }
+        if r.setting_up is .Some(i) && i < r.sources.len() { r.sources[i].classifier.setup(mut ctx) }
+    }
+}
+
+priv fn PerceptionReader.fail_setup<C: PerceptionClassifier>(mut r: PerceptionReader<C>, message: str, mut ctx: pipecat.Ctx) {
+    r.usable = false
+    r.setting_up = .Some(r.sources.len())
+    ctx.push_permanent_error("${r.label}: $message", .Unknown)
+}
+
+/// Push the signals the reader's transcriptions can carry, if any: those declared before it, and its sources' when it
+/// can report them.
+priv fn PerceptionReader.declare_signals<C: PerceptionClassifier>(r: PerceptionReader<C>, mut ctx: pipecat.Ctx) {
+    let own: Vec<PerceptionTerm> = []
+    if r.usable {
+        for s in r.sources {
+            for q in s.questions() {
+                let labels: Vec<str> = []
+                if q.1.question is .Choice { options, .. } { for o in options { labels.push(o.0.clone()) } }
+                own.push(PerceptionTerm { name: q.0.clone(), description: q.1.description.clone(), labels })
+            }
+        }
+    }
+    let terms = if r.declared_before is .Some(before) { merge_terms(before, own) } else { own }
+    if !terms.is_empty() {
+        ctx.down(.PerceptionMetadata(pipecat.PerceptionMetadataFrame { service_name: r.label.clone(), perception: terms_to_json(terms) }))
+    }
+}
+
+// Reads
+
+/// Start each text source's read of a transcription, with the bot's reply before it.
+priv fn PerceptionReader.read_text<C: PerceptionClassifier>(mut r: PerceptionReader<C>, text: str, mut ctx: pipecat.Ctx) -> Reads {
+    let state = r.state(.Some(text.clone()))
+    let ids: Vec<u64> = []
+    for i in 0..r.sources.len() {
+        if r.sources[i].classifier.supports_audio() { continue }
+        ids.push(r.start_read(i))
+        r.ask(r.last_read, state, .None, mut ctx)
+    }
+    Reads { started_at: ctx.now().to_i64(), ids }
+}
+
+priv fn PerceptionReader.state<C: PerceptionClassifier>(r: PerceptionReader<C>, user: Option<str>) -> std.json.Value {
+    let state = std.json.object()
+    if !r.previous.is_empty() { state.push("assistant", .Str(r.previous.clone())) }
+    if user is .Some(text) { state.push("user", .Str(text.clone())) }
+    state.finish()
+}
+
+/// Start each audio source's read of the clip that ends with the speech just finished.
+priv fn PerceptionReader.read_speech<C: PerceptionClassifier>(mut r: PerceptionReader<C>, mut ctx: pipecat.Ctx) {
+    r.clip_reads = .None
+    let .Some(started_at) = r.audio.ended_at else { return }
+    let state = r.state(.None)
+    let ids: Vec<u64> = []
+    for i in 0..r.sources.len() {
+        if !r.sources[i].classifier.supports_audio() { continue }
+        let (min, max, preferred) = {
+            let c = r.sources[i].classifier
+            (c.min_audio_secs(), c.max_audio_secs(), c.preferred_audio_secs())
+        }
+        // Each classifier takes clips of its own lengths.
+        let .Some(clip) = r.audio.clip(min, max, preferred) else { continue }
+        let earlier = r.latest[i]
+        let id = r.start_read(i)
+        r.latest[i] = .Some(id)
+        ids.push(id)
+        // It's asked about one clip at a time, so this one waits for the read before it.
+        if earlier is .Some(after) && !r.is_done(after) {
+            for read in mut r.reads { if read.id == id { read.waiting = .Some(WaitingClip { state: state.clone(), clip: clip.clone(), after }) } }
+        } else {
+            r.ask(id, state, .Some(clip), mut ctx)
+        }
+    }
+    if !ids.is_empty() { r.clip_reads = .Some(Reads { started_at, ids }) }
+}
+
+priv fn PerceptionReader.start_read<C: PerceptionClassifier>(mut r: PerceptionReader<C>, source: u64) -> u64 {
+    r.last_read += 1
+    r.reads.push(Read { id: r.last_read, source })
+    r.last_read
+}
+
+priv fn PerceptionReader.find_read<C: PerceptionClassifier>(r: PerceptionReader<C>, id: u64) -> Option<u64> {
+    for i in 0..r.reads.len() { if r.reads[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A read no longer kept is done.
+priv fn PerceptionReader.is_done<C: PerceptionClassifier>(r: PerceptionReader<C>, id: u64) -> bool {
+    if r.find_read(id) is .Some(i) { r.reads[i].done } else { true }
+}
+
+priv fn PerceptionReader.ask<C: PerceptionClassifier>(
+    mut r: PerceptionReader<C>, id: u64, state: std.json.Value, clip: Option<ClassifierClip>, mut ctx: pipecat.Ctx,
+) {
+    let .Some(i) = r.find_read(id) else { return }
+    let source = r.reads[i].source
+    let questions: Vec<(str, ClassifierQuestion)> = []
+    for q in r.sources[source].questions() { questions.push((q.0.clone(), q.1.question.clone())) }
+    match try r.sources[source].classifier.ask(state, questions, clip, mut ctx) {
+        .Ok(request) => { r.reads[i].request = .Some(request) }
+        .Err(e) => {
+            ctx.push_error("${r.label}: ${e.message}", .Unknown)
+            r.finish_read(id, .None, mut ctx)
+        }
+    }
+}
+
+/// A read is over: ask about the newest clip that waited for it.
+priv fn PerceptionReader.finish_read<C: PerceptionClassifier>(
+    mut r: PerceptionReader<C>, id: u64, found: Option<Vec<PerceptionSignal>>, mut ctx: pipecat.Ctx,
+) {
+    let .Some(i) = r.find_read(id) else { return }
+    r.reads[i].done = true
+    r.reads[i].waiting = .None
+    r.reads[i].found = found.clone()
+    let source = r.reads[i].source
+    let next: Option<u64> = .None
+    for read in r.reads { if read.waiting is .Some(w) && w.after == id { next = .Some(read.id) } }
+    let .Some(n) = next else { return }
+    let .Some(at) = r.find_read(n) else { return }
+    let waited = std.mem.take(mut r.reads[at].waiting)
+    // Of the clips that came while the classifier was busy, it hears only the newest.
+    if r.latest[source] != .Some(n) {
+        r.finish_read(n, .None, mut ctx)
+    } else if waited is .Some(w) {
+        r.ask(n, w.state, .Some(w.clip.clone()), mut ctx)
+    }
+}
+
+/// Take a classifier's reply: broadcast the reading, whether or not its turn is still waiting for it.
+priv fn PerceptionReader.take_reply<C: PerceptionClassifier>(
+    mut r: PerceptionReader<C>, source: u64, reply: PerceptionReply, mut ctx: pipecat.Ctx,
+) {
+    let read: Option<u64> = .None
+    for x in r.reads { if x.source == source && !x.done && x.request == .Some(reply.id) { read = .Some(x.id) } }
+    let .Some(id) = read else { return }
+    if r.metrics && !reply.metrics.is_empty() { ctx.down(.Metrics(pipecat.MetricsFrame { data: reply.metrics.clone() })) }
+    let found: Option<Vec<PerceptionSignal>> = .None
+    match reply.outcome {
+        .Failed { message } => ctx.push_error("${r.label}: $message", .Unknown),
+        .Answered { answers } => {
+            let signals: Vec<PerceptionSignal> = []
+            for q in r.sources[source].questions() { for a in answers { if a.0 == q.0 { signals.push(signal_of(q.0, a.1, q.1.max_labels)) } } }
+            ctx.broadcast(.Perception(pipecat.PerceptionFrame { perception: signals_json(signals) }))
+            found = .Some(signals)
+        }
+    }
+    r.finish_read(id, found, mut ctx)
+}
+
+/// One answer as the signal it reports.
+priv fn signal_of(name: str, answer: ClassifierAnswer, max_labels: u64) -> PerceptionSignal {
+    match answer {
+        .Choice { probabilities } => {
+            let sorted = likeliest_first(probabilities)
+            let labels: Vec<(str, f64)> = []
+            for l in sorted { if labels.len() < max_labels { labels.push((l.0.clone(), l.1)) } }
+            PerceptionSignal { name: name.clone(), labels }
+        }
+        .Score { score } => PerceptionSignal { name: name.clone(), value: .Some(round2(score)) },
+        .YesNo { probability } => PerceptionSignal { name: name.clone(), value: .Some(round2(probability)) },
+    }
+}
+
+/// Stop the reads of the latest clips still running, if any.
+priv fn PerceptionReader.cancel_clip_reads<C: PerceptionClassifier>(mut r: PerceptionReader<C>, mut ctx: pipecat.Ctx) {
+    let reads = std.mem.take(mut r.clip_reads)
+    if reads is .Some(group) {
+        for id in group.ids {
+            let .Some(i) = r.find_read(id) else { continue }
+            if r.reads[i].done { continue }
+            let source = r.reads[i].source
+            if r.reads[i].request is .Some(request) { r.sources[source].classifier.cancel(request, mut ctx) }
+            r.finish_read(id, .None, mut ctx)
+        }
+    }
+}
+
+// Waiting
+
+/// Whether each source has read the turn or run out of time. Ports `_wait`.
+priv fn PerceptionReader.waited<C: PerceptionClassifier>(mut r: PerceptionReader<C>, mut reads: Reads, now: u64) -> bool {
+    if reads.waited == reads.ids.len() { return true }
+    while reads.waited < reads.ids.len() {
+        let id = reads.ids[reads.waited]
+        if !r.is_done(id) {
+            if now.to_i64() < r.read_deadline(reads) { return false }
+            if r.find_read(id) is .Some(i) {
+                let source = r.sources[r.reads[i].source]
+                r.warnings.push("${r.label}: no reading from ${source.classifier.name()} after ${pipecat.context.python_str(std.json.Value.from_f64(source.timeout))}s, the turn goes on without it")
+            }
+        }
+        reads.waited += 1
+    }
+    for id in reads.ids {
+        if r.find_read(id) is .Some(i) && r.reads[i].found is .Some(signals) { reads.found.push((r.reads[i].source, signals.clone())) }
+    }
+    true
+}
+
+/// When the source being waited for runs out of time.
+priv fn PerceptionReader.read_deadline<C: PerceptionClassifier>(r: PerceptionReader<C>, reads: Reads) -> i64 {
+    if reads.waited < reads.ids.len() && r.find_read(reads.ids[reads.waited]) is .Some(i) {
+        return reads.started_at + to_ns(r.sources[r.reads[i].source].timeout)
+    }
+    reads.started_at
+}
+
+/// The readings as one, in the sources' order, or empty when none read the turn.
+priv fn PerceptionReader.reading<C: PerceptionClassifier>(r: PerceptionReader<C>, found: Vec<(u64, Vec<PerceptionSignal>)>) -> Vec<PerceptionSignal> {
+    let out: Vec<PerceptionSignal> = []
+    for source in 0..r.sources.len() { for f in found { if f.0 == source { for s in f.1 { out.push(s.clone()) } } } }
+    out
+}
+
+/// A transcription with the reading, replacing or added to the one it carries.
+priv fn PerceptionReader.with_reading<C: PerceptionClassifier>(
+    r: PerceptionReader<C>, move frame: pipecat.Frame, reading: Vec<PerceptionSignal>, finalized: Option<bool>,
+) -> pipecat.Frame {
+    let kind = match move frame.kind {
+        .Transcription(t) => {
+            let perception = t.perception.clone()
+            if !reading.is_empty() {
+                perception = signals_json(if r.replace_perception { reading.clone() } else { merge_perception(signals_of(t.perception), reading) })
+            }
+            let last = finalized ?? t.finalized
+            pipecat.FrameKind.Transcription(pipecat.TranscriptionFrame { perception, finalized: last, ..t })
+        }
+        other => other,
+    }
+    pipecat.Frame { meta: move frame.meta, kind: move kind }
+}
+
+/// Move everything that waits as far as it can go now.
+priv fn PerceptionReader.advance<C: PerceptionClassifier>(mut r: PerceptionReader<C>, mut ctx: pipecat.Ctx) {
+    r.release_transcriptions(mut ctx)
+    let blocked = std.mem.take(mut r.blocked)
+    match move blocked {
+        .None => {}
+        .Some(.Start { frame, dir }) => {
+            if r.advance_setup(mut ctx) {
+                ctx.release_frames()
+                r.start(move frame, dir, mut ctx)
+            } else {
+                r.blocked = .Some(.Start { frame: move frame, dir })
+            }
+        }
+        .Some(.Words { frame, dir, reads }) => {
+            let waiting = move reads
+            if r.waited(mut waiting, ctx.now()) {
+                let reading = r.reading(waiting.found)
+                ctx.push(r.with_reading(move frame, reading, .None), dir)
+                ctx.release_frames()
+            } else {
+                r.blocked = .Some(.Words { frame: move frame, dir, reads: move waiting })
+            }
+        }
+        .Some(.End { frame, dir }) => {
+            if r.release is .Idle {
+                ctx.push(move frame, dir)
+                ctx.release_frames()
+                r.stop(mut ctx)
+            } else {
+                r.blocked = .Some(.End { frame: move frame, dir })
+            }
+        }
+    }
+    r.forget_reads()
+}
+
+/// Push the held transcriptions on with the reading, in order: those of the user's speech together, once it's over and
+/// read. Ports `_release_transcriptions` and `_release_speech`.
+priv fn PerceptionReader.release_transcriptions<C: PerceptionClassifier>(mut r: PerceptionReader<C>, mut ctx: pipecat.Ctx) {
+    loop {
+        let now = ctx.now()
+        let step = std.mem.replace(mut r.release, .Idle)
+        match move step {
+            .Idle => {
+                if r.held.is_empty() { return }
+                if r.audio.speaking { r.release = .Speaking { until: now + SPEECH_END_WAIT_NS } } else { r.speech_over() }
+            }
+            .Speaking { until } => {
+                if r.audio.speaking && now < until {
+                    r.release = .Speaking { until }
+                    return
+                }
+                r.speech_over()
+            }
+            .Settling { speech_end, until } => {
+                if now.to_i64() < until {
+                    r.release = .Settling { speech_end, until }
+                    return
+                }
+                r.release = r.reading_of(.Some(speech_end))
+            }
+            .Reading { speech_end, held, heard } => {
+                let clips = move heard
+                let words = move held
+                let over = true
+                if clips is .Some(group) {
+                    let waiting = group.clone()
+                    over = r.waited(mut waiting, now)
+                    clips = .Some(waiting)
+                }
+                for i in 0..words.len() {
+                    if !over { break }
+                    let waiting = words[i].reads.clone()
+                    over = r.waited(mut waiting, now)
+                    words[i].reads = waiting
+                }
+                if !over {
+                    r.release = .Reading { speech_end, held: move words, heard: move clips }
+                    return
+                }
+                r.push_read(speech_end, move words, if clips is .Some(group) { group.found.clone() } else { [] }, mut ctx)
+            }
+        }
+    }
+}
+
+/// The user stopped speaking, or has kept speaking for too long: wait for the rest of the STT service's words.
+priv fn PerceptionReader.speech_over<C: PerceptionClassifier>(mut r: PerceptionReader<C>) {
+    if r.audio.ended_at is .Some(speech_end) {
+        r.release = .Settling { speech_end, until: speech_end + to_ns(r.stt_latency) }
+    } else {
+        r.release = r.reading_of(.None)
+    }
+}
+
+/// Take the transcriptions held, and the reads of the clips that end with their speech, if any.
+///
+/// Reads are used once, and only for the speech their clips end with, so a transcription of no new speech gets none.
+priv fn PerceptionReader.reading_of<C: PerceptionClassifier>(mut r: PerceptionReader<C>, speech_end: Option<i64>) -> Release {
+    let clips = std.mem.take(mut r.clip_reads)
+    let heard: Option<Reads> = .None
+    if clips is .Some(group) && speech_end == .Some(group.started_at) { heard = .Some(group.clone()) }
+    .Reading { speech_end, held: std.mem.take(mut r.held), heard }
+}
+
+/// The stop strategies end the turn at once on a finalized transcription, so only the speech's last one is, and none
+/// when the user has spoken again since.
+priv fn PerceptionReader.push_read<C: PerceptionClassifier>(
+    mut r: PerceptionReader<C>, speech_end: Option<i64>, move held: Vec<HeldTranscription>, heard: Vec<(u64, Vec<PerceptionSignal>)>, mut ctx: pipecat.Ctx,
+) {
+    let over = speech_end.is_some() && r.audio.ended_at == speech_end
+    let left = held.len()
+    for h in move held {
+        left -= 1
+        let HeldTranscription { frame, reads } = move h
+        let found = heard.clone()
+        for f in reads.found { found.push(f.clone()) }
+        let reading = r.reading(found)
+        ctx.push(r.with_reading(move frame, reading, .Some(over && left == 0)), .Downstream)
+    }
+}
+
+/// Drop the reads that are over and that nothing waits for.
+priv fn PerceptionReader.forget_reads<C: PerceptionClassifier>(mut r: PerceptionReader<C>) {
+    let wanted: Vec<u64> = []
+    if r.clip_reads is .Some(g) { wanted.append_cloned(g.ids) }
+    if r.blocked is .Some(b) && b is .Words { reads, .. } { wanted.append_cloned(reads.ids) }
+    for h in r.held { wanted.append_cloned(h.reads.ids) }
+    if r.release is .Reading { held, heard, .. } {
+        for h in held { wanted.append_cloned(h.reads.ids) }
+        if heard is .Some(g) { wanted.append_cloned(g.ids) }
+    }
+    r.reads.retain { read => !read.done || wanted.contains(read.id) }
+}
+
+priv fn PerceptionReader.start<C: PerceptionClassifier>(mut r: PerceptionReader<C>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+    if frame.kind is .Start(f) {
+        r.metrics = f.enable_metrics
+        RecentSpeech.set_sample_rate(mut r.audio, f.audio_in_sample_rate)
+    }
+    // The declaration follows the StartFrame, which must reach every processor before anything else.
+    ctx.push(move frame, dir)
+    r.declare_signals(mut ctx)
+}
+
+/// Ports `cleanup`.
+priv fn PerceptionReader.stop<C: PerceptionClassifier>(mut r: PerceptionReader<C>, mut ctx: pipecat.Ctx) {
+    r.reads = []
+    r.held = []
+    r.clip_reads = .None
+    r.release = .Idle
+    r.blocked = .None
+    for i in 0..r.sources.len() { r.sources[i].classifier.stop(mut ctx) }
+}
+
+impl<C: PerceptionClassifier> pipecat.Processor for PerceptionReader<C> {
+    fn name(r: PerceptionReader<C>) -> str { r.label.clone() }
+
+    fn setup(mut r: PerceptionReader<C>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        RecentSpeech.set_sample_rate(mut r.audio, setup.audio_in_sample_rate)
+        if !r.advance_setup(mut ctx) { ctx.hold_frames() }
+    }
+
+    fn process(mut r: PerceptionReader<C>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(_) => {
+                if r.advance_setup(mut ctx) { r.start(move frame, dir, mut ctx) } else {
+                    ctx.hold_frames()
+                    r.blocked = .Some(.Start { frame: move frame, dir })
+                }
+            }
+            .InputAudioRaw(f) => {
+                if r.hears() { r.audio.append(f.audio) }
+                ctx.push(move frame, dir)
+            }
+            .End(_) => {
+                ctx.hold_frames()
+                r.blocked = .Some(.End { frame: move frame, dir })
+            }
+            .Cancel(_) => {
+                r.stop(mut ctx)
+                ctx.push(move frame, dir)
+            }
+            .Interruption(_) => {
+                // The transcription being read is dropped with the turn; the reads go on. The held ones stay.
+                if !ctx.keeps_frame() && r.blocked is .Some(b) && b is .Words { .. } { r.blocked = .None }
+                ctx.push(move frame, dir)
+            }
+            .Transcription(t) => {
+                if !r.usable || pipecat.text.strip(t.text).is_empty() {
+                    ctx.push(move frame, dir)
+                } else {
+                    // The text sources read it while it waits for its speech to be heard.
+                    let reads = r.read_text(t.text, mut ctx)
+                    if r.hears() {
+                        r.held.push(HeldTranscription { frame: move frame, reads: move reads })
+                    } else {
+                        ctx.hold_frames()
+                        r.blocked = .Some(.Words { frame: move frame, dir, reads: move reads })
+                    }
+                }
+            }
+            .PerceptionMetadata(m) => {
+                if dir is .Downstream {
+                    // Declared again with the reader's signals, which its transcriptions carry too.
+                    r.declared_before = .Some(perception_terms_of(m.perception))
+                    r.declare_signals(mut ctx)
+                } else {
+                    ctx.push(move frame, dir)
+                }
+            }
+            .STTMetadata(m) => {
+                r.stt_latency = m.ttfs_p99_latency
+                // Transcriptions held for an audio reading reach the user aggregator up to the longest timeout later
+                // than the STT sends them, so the stop strategies wait that much longer.
+                let latency = m.ttfs_p99_latency
+                if r.hears() && r.usable {
+                    let most = 0.0
+                    for s in r.sources { most = std.num.max(most, s.timeout) }
+                    latency += most
+                }
+                let kind = pipecat.FrameKind.STTMetadata(pipecat.STTMetadataFrame {
+                    service_name: m.service_name.clone(), user_turn_strategies: m.user_turn_strategies, ttfs_p99_latency: latency,
+                })
+                ctx.push(pipecat.Frame { meta: frame.meta.clone(), kind: move kind }, dir)
+            }
+            .VADUserStartedSpeaking(_) => {
+                r.audio.start()
+                ctx.push(move frame, dir)
+            }
+            .VADUserStoppedSpeaking(f) => {
+                r.audio.stop(f.stop_secs, ctx.now())
+                if r.hears() && r.usable { r.read_speech(mut ctx) }
+                ctx.push(move frame, dir)
+            }
+            .UserMuteStarted(_) => {
+                r.audio.mute(true, ctx.now())
+                r.cancel_clip_reads(mut ctx)
+                ctx.push(move frame, dir)
+            }
+            .UserMuteStopped(_) => {
+                r.audio.mute(false, ctx.now())
+                ctx.push(move frame, dir)
+            }
+            .BotStoppedSpeaking(_) => {
+                r.audio.bot_stopped_speaking()
+                ctx.push(move frame, dir)
+            }
+            .LLMContextAssistantTurn(f) => {
+                r.previous = f.text.clone()
+                ctx.push(move frame, dir)
+            }
+            _ => ctx.push(move frame, dir),
+        }
+        r.advance(mut ctx)
+    }
+
+    fn on_io(mut r: PerceptionReader<C>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        for i in 0..r.sources.len() {
+            let replies = r.sources[i].classifier.on_io(event, mut ctx)
+            for reply in replies { r.take_reply(i, reply, mut ctx) }
+        }
+        r.setup_moved(mut ctx)
+        r.advance(mut ctx)
+    }
+
+    fn on_timer(mut r: PerceptionReader<C>, mut ctx: pipecat.Ctx) {
+        for i in 0..r.sources.len() {
+            if r.sources[i].classifier.deadline() is .Some(at) && ctx.now() >= at {
+                let replies = r.sources[i].classifier.on_timer(mut ctx)
+                for reply in replies { r.take_reply(i, reply, mut ctx) }
+            }
+        }
+        r.setup_moved(mut ctx)
+        r.advance(mut ctx)
+    }
+
+    fn deadline(r: PerceptionReader<C>) -> Option<u64> {
+        let first: Option<u64> = .None
+        for s in r.sources { if s.classifier.deadline() is .Some(at) { first = .Some(std.num.min(first ?? at, at)) } }
+        let own: Option<i64> = match r.release {
+            .Idle => .None,
+            .Speaking { until } => .Some(until.to_i64()),
+            .Settling { until, .. } => .Some(until),
+            .Reading { held, heard, .. } => {
+                let at: Option<i64> = .None
+                if heard is .Some(g) && g.waited < g.ids.len() { at = .Some(r.read_deadline(g)) }
+                for h in held { if at.is_none() && h.reads.waited < h.reads.ids.len() { at = .Some(r.read_deadline(h.reads)) } }
+                at
+            }
+        }
+        if r.blocked is .Some(b) && b is .Words { reads, .. } { own = .Some(r.read_deadline(reads)) }
+        if own is .Some(at) {
+            let wanted = std.num.max(at, 0).to_u64()
+            first = .Some(std.num.min(first ?? wanted, wanted))
+        }
+        first
+    }
+}
+
+/// Let `StartFrame` in once a setup begun before it is over.
+priv fn PerceptionReader.setup_moved<C: PerceptionClassifier>(mut r: PerceptionReader<C>, mut ctx: pipecat.Ctx) {
+    if r.setting_up is .Some(i) && i < r.sources.len() && r.blocked.is_none() && r.advance_setup(mut ctx) { ctx.release_frames() }
+}
