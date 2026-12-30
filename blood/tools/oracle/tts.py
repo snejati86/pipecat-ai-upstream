@@ -150,6 +150,7 @@ class World:
         self.wire: list[str] = []
         self.socket: Socket | None = None
         self.refusal: str | None = None
+        self.refused: dict | None = None
         self.call: asyncio.Queue | None = None
 
     async def connect(self, uri, **kwargs):
@@ -603,10 +604,12 @@ async def play(provider: str, config: dict, steps: list) -> list:
             kind = step["do"]
         if kind == "server":
             world.socket.inbox.put_nowait(fill(step["text"]))
+        elif kind == "binary":
+            world.socket.inbox.put_nowait(base64.b64decode(expand(step["b64"])))
         elif kind == "drop":
             world.socket.inbox.put_nowait(None)
         elif kind == "refuse":
-            world.refusal = step.get("message")
+            world.refusal, world.refused = step.get("message"), step.get("refused")
         elif kind == "wait":
             await asyncio.sleep(step["secs"])
             clock.now += round(step["secs"] * 1e9)
@@ -621,7 +624,9 @@ async def play(provider: str, config: dict, steps: list) -> list:
         elif kind == "fail":
             world.call.put_nowait(OSError(step["message"]))
         elif kind == "update":
-            await service.queue_frame(F.TTSUpdateSettingsFrame(delta=type(service._settings)(**step["delta"]), service=service if step.get("service") is None else SimpleNamespace(name="other")))
+            kind_of = type(service._settings)
+            delta = kind_of.from_mapping(step["delta"]) if step.get("mapping") else kind_of(**step["delta"])
+            await service.queue_frame(F.TTSUpdateSettingsFrame(delta=delta, service=service if step.get("service") is None else SimpleNamespace(name="other")))
         else:
             await service.queue_frame(frame_of(step), UP if kind in ("bot_started", "bot_stopped") else DOWN)
         await asyncio.sleep(step.get("settle", SETTLE))
@@ -963,4 +968,5 @@ async def main():
             print(file, len(recorded), len(text))
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

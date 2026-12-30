@@ -1,0 +1,360 @@
+/// AssemblyAI's voices. Ports `services/assemblyai/tts.py`.
+///
+/// The server numbers the flushes of a session from 0, and its audio and word times name the flush they belong to.
+///
+/// Settings: `model`, `voice`, `language`.
+namespace pipecat.tts_streaming
+
+priv const ASSEMBLYAI_LANGUAGES: [(str, str); 29] = [
+    ("de", "german"), ("en", "english"), ("es", "spanish"), ("fr", "french"), ("it", "italian"), ("pt", "portuguese"), ("af", "afrikaans"),
+    ("ar", "arabic"), ("ca", "catalan"), ("cmn", "chinese"), ("da", "danish"), ("fi", "finnish"), ("he", "hebrew"), ("hi", "hindi"),
+    ("ja", "japanese"), ("ko", "korean"), ("nb", "norwegian"), ("nl", "dutch"), ("nn", "norwegian"), ("no", "norwegian"), ("ro", "romanian"),
+    ("ru", "russian"), ("sv", "swedish"), ("tr", "turkish"), ("ur", "urdu"), ("vi", "vietnamese"), ("yue", "cantonese"), ("zh", "chinese"),
+    ("zh-HK", "cantonese"),
+]
+/// Speaks English only.
+priv const ASSEMBLYAI_VOICE: str = "aai-montgomery"
+priv const ASSEMBLYAI_NOT_PAIRED: str = "No model was set, so the session ran the server's default model; for a custom voice ready only on assemblyai-tts-1, set model=\"assemblyai-tts-1\""
+/// Characters a `Generate` message may have, unless the server says otherwise.
+priv const ASSEMBLYAI_MAX_TEXT: u64 = 2000
+/// A session is replaced this many seconds before it expires, or half its life before if that is less.
+priv const ASSEMBLYAI_RENEWAL_MARGIN: f64 = 120.0
+/// How long the word times of the last flush may keep a finished context open.
+priv const ASSEMBLYAI_WORDS_GRACE: f64 = 1.0
+
+pub struct AssemblyAIOptions {
+    pub api_key: str = "",
+    /// Changes to the default settings, by name.
+    pub settings: std.json.Value = .Null,
+    pub url: str = "wss://tts.us.assemblyai.com/v1/ws",
+}
+
+/// Text sent for a flush, and the context it is for.
+priv struct FlushOwner { flush: i64, context_id: str }
+
+/// A flush whose words have yet to be timed, and where its audio starts in the context.
+@derive(Copy) priv struct AwaitedWords { flush: i64, at_ms: f64 }
+
+priv struct AaiContext {
+    id: str,
+    audio_ms: f64 = 0.0,
+    /// No more text is coming.
+    turn_done: bool = false,
+    awaited: Vec<AwaitedWords> = [],
+    grace_until: Option<u64> = .None,
+}
+
+/// Ports `AssemblyAITTSService`'s protocol.
+pub struct AssemblyAIDialect {
+    pub options: AssemblyAIOptions,
+    priv contexts: Vec<AaiContext> = [],
+    // The session.
+    priv begun: bool = false,
+    /// The wall clock's seconds after which the session should be replaced.
+    priv renew_at: Option<f64> = .None,
+    priv max_text: u64 = ASSEMBLYAI_MAX_TEXT,
+    priv times_words: bool = false,
+    priv language: Option<str> = .None,
+    priv next_flush: i64 = 0,
+    /// Flushes whose audio is not complete.
+    priv requests: Vec<FlushOwner> = [],
+    /// Flushes whose words have yet to be timed.
+    priv words: Vec<FlushOwner> = [],
+    /// `Cancel` messages without an answer. Until then what comes belongs to what was cancelled.
+    priv cancels: u64 = 0,
+    /// The server skipped flushes in a cancellation: the next message tells which it is at.
+    priv rebase: bool = false,
+}
+
+/// An AssemblyAI service. Without a voice it speaks English with AssemblyAI's own, and other languages with their default.
+pub fn assemblyai_tts(
+    move options: AssemblyAIOptions, move tts: pipecat.tts.TtsOptions = pipecat.tts.TtsOptions {},
+    move link: pipecat.stt.WsLinkOptions = pipecat.tts.tts_link_options(),
+) -> pipecat.tts.TtsService<pipecat.tts.WsBackend<AssemblyAIDialect>> {
+    let settings = pipecat.stt.SttSettings.new([("model", .Null), ("voice", .Null), ("language", .Null)])
+    let _ = settings.apply(pipecat.tts.rename_settings(options.settings, []))
+    pipecat.tts.tts_websocket(AssemblyAIDialect { options: move options }, move tts, move settings, move link)
+}
+
+/// Ports `language_to_assemblyai_tts_language`.
+pub fn assemblyai_language(code: str) -> str {
+    for l in ASSEMBLYAI_LANGUAGES { if l.0 == code { return l.1.clone() } }
+    let base = std.text.lower(std.text.split(code, "-")[0])
+    for l in ASSEMBLYAI_LANGUAGES { if l.0 == base { return l.1.clone() } }
+    base
+}
+
+/// `text` in pieces of at most `size` characters.
+priv fn pieces(text: str, size: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let piece = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == size {
+            out.push(std.mem.take(mut piece))
+            count = 0
+        }
+        piece.push_char(c)
+        count += 1
+    }
+    if count > 0 { out.push(move piece) }
+    out
+}
+
+priv fn AssemblyAIDialect.at(d: AssemblyAIDialect, context_id: str) -> Option<u64> { d.contexts.find_index({ c => c.id == context_id }) }
+
+/// The state of a context, made if there is none. Ports `_context_state`.
+priv fn AssemblyAIDialect.state(mut d: AssemblyAIDialect, context_id: str) -> u64 {
+    if d.at(context_id) is .Some(i) { return i }
+    d.contexts.push(AaiContext { id: context_id.clone() })
+    d.contexts.len() - 1
+}
+
+priv fn owner_of(all: Vec<FlushOwner>, flush: i64) -> Option<str> {
+    for o in all { if o.flush == flush { return .Some(o.context_id.clone()) } }
+    .None
+}
+
+priv fn AssemblyAIDialect.send_flush(mut d: AssemblyAIDialect, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> bool {
+    d.next_flush += 1
+    link.send_text("{\"type\":\"Flush\"}", mut ctx)
+}
+
+/// Close a context once its turn is over and all of its audio and word times are here. Ports `_maybe_close_context`.
+priv fn AssemblyAIDialect.close_if_done(mut d: AssemblyAIDialect, context_id: str, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    let .Some(i) = d.at(context_id) else { return }
+    if !d.contexts[i].turn_done { return }
+    for r in d.requests { if r.context_id == context_id { return } }
+    if !d.contexts[i].awaited.is_empty() {
+        if d.contexts[i].grace_until.is_none() { d.contexts[i].grace_until = .Some(ctx.now() + pipecat.stt.nanos(ASSEMBLYAI_WORDS_GRACE)) }
+        return
+    }
+    d.close(context_id, mut core, mut ctx)
+}
+
+priv fn AssemblyAIDialect.forget(mut d: AssemblyAIDialect, context_id: str) {
+    d.contexts.retain({ c => c.id != context_id })
+    d.words.retain({ w => w.context_id != context_id })
+}
+
+priv fn AssemblyAIDialect.close(mut d: AssemblyAIDialect, context_id: str, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+    d.forget(context_id)
+    if core.is_available(context_id) { core.finish_context(context_id, mut ctx) }
+}
+
+/// Ports `_reset_session_state`.
+priv fn AssemblyAIDialect.reset_session(mut d: AssemblyAIDialect) {
+    d.begun = false
+    d.renew_at = .None
+    d.max_text = ASSEMBLYAI_MAX_TEXT
+    d.times_words = false
+    d.language = .None
+    d.next_flush = 0
+    d.requests.clear()
+    d.words.clear()
+    d.cancels = 0
+    d.rebase = false
+}
+
+/// Whether a message about flush `flush` counts, which it does not while a cancellation is under way.
+/// Ports `_follow_server_flush_id`.
+priv fn AssemblyAIDialect.follow(mut d: AssemblyAIDialect, flush: i64) -> bool {
+    if d.cancels > 0 { return false }
+    if d.rebase && !d.requests.is_empty() {
+        let first = d.requests[0].flush
+        for r in d.requests { first = std.num.min(first, r.flush) }
+        for i in 0..d.requests.len() { d.requests[i].flush += flush - first }
+        d.next_flush += flush - first
+        d.rebase = false
+    }
+    true
+}
+
+/// Ports `_handle_begin`.
+priv fn AssemblyAIDialect.on_begin(mut d: AssemblyAIDialect, m: std.json.Value, ctx: pipecat.Ctx) {
+    let configuration = member(m, "configuration")
+    d.begun = !member(m, "id").is_null()
+    if member(m, "expires_at").as_f64() is .Some(at) && at != 0.0 {
+        let now = ctx.wall_time_ms().to_f64() / 1000.0
+        d.renew_at = .Some(at - std.f64.min(ASSEMBLYAI_RENEWAL_MARGIN, (at - now) / 2.0))
+    }
+    let limit = member(member(configuration, "limits"), "max_generate_text_length").as_u64() ?? 0
+    d.max_text = if limit == 0 { ASSEMBLYAI_MAX_TEXT } else { limit }
+    d.times_words = member(configuration, "word_boundaries").as_bool() == .Some(true)
+    d.language = member(configuration, "language").as_str()
+}
+
+/// Whether the text's own characters carry its spacing.
+priv fn AssemblyAIDialect.is_unspaced(d: AssemblyAIDialect, core: pipecat.tts.TtsCore) -> bool {
+    let language = d.language.clone() ?? ""
+    if language == "" { language = core.settings.text("language") ?? "" }
+    language == "japanese" || language == "chinese" || language == "cantonese"
+}
+
+/// Ports `_handle_word_boundaries`.
+priv fn AssemblyAIDialect.on_words(mut d: AssemblyAIDialect, flush: i64, m: std.json.Value, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) -> Option<str> {
+    let .Some(id) = owner_of(d.words, flush) else { return .None }
+    d.words.retain({ w => w.flush != flush })
+    let .Some(i) = d.at(id) else { return .None }
+    let start: Option<f64> = .None
+    for a in d.contexts[i].awaited { if a.flush == flush { start = .Some(a.at_ms) } }
+    let .Some(at) = start else { return .None }
+    d.contexts[i].awaited.retain({ a => a.flush != flush })
+    let .Some(audio_start) = member(m, "audio_start_ms").as_f64() else { return .Some("'audio_start_ms'") }
+    let words = [pipecat.text.WordTime { word: text_in(w, "word"), start: (at - audio_start + (member(w, "start").as_f64() ?? 0.0)) / 1000.0, end: .None } for w in items_in(m, "words")]
+    if !words.is_empty() { core.add_words(words, .Some(id.clone()), d.is_unspaced(core), mut ctx) }
+    d.close_if_done(id, mut core, mut ctx)
+    .None
+}
+
+/// Ports `_handle_error`.
+priv fn AssemblyAIDialect.on_error(d: AssemblyAIDialect, m: std.json.Value, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+    let code = member(m, "error_code")
+    let kind = member(m, "error_type")
+    let text = "AssemblyAI TTS error ${shown(code)}"
+    if truthy(kind) { text.push(" ${shown(kind)}") }
+    text.push(": ${if m.get_view("error") is .Some(e) { shown(e.to_owned()) } else { "" }}")
+    if code.as_u64() == .Some(3014) && !truthy(core.settings.value("model")) { text.push(" ($ASSEMBLYAI_NOT_PAIRED)") }
+    let category: pipecat.ErrorCategory = .Unknown
+    if truthy(member(m, "retryable")) {
+        link.pause_reconnect(member(m, "retry_after_seconds").as_f64() ?? 0.0)
+        // The server closes the session next, and a new one opens.
+        match kind.as_str() ?? "" { "inactivity_timeout" | "session_expired" | "service_restart" => return, _ => {} }
+        category = if code.as_u64() == .Some(3009) { .RateLimit } else { .Server }
+    } else if !d.begun {
+        category = if code.as_u64() == .Some(1008) { .Authentication } else { .InvalidRequest }
+    }
+    core.error(text, category, false, mut ctx)
+}
+
+impl pipecat.tts.TtsWsDialect for AssemblyAIDialect {
+    fn label(d: AssemblyAIDialect) -> str { "AssemblyAITTSService" }
+    fn behavior(d: AssemblyAIDialect) -> pipecat.tts.TtsBehavior {
+        pipecat.tts.TtsBehavior { push_text_frames: false, push_start_frame: true, push_stop_frames: true, pause_frame_processing: true }
+    }
+    fn connect(mut d: AssemblyAIDialect, core: pipecat.tts.TtsCore) -> pipecat.stt.WsEndpoint {
+        d.reset_session()
+        let s = core.settings
+        let language = s.text("language") ?? ""
+        let voice = s.text("voice") ?? ""
+        if voice == "" && (language == "english" || s.value("language").is_null()) { voice = ASSEMBLYAI_VOICE.clone() }
+        let query = ""
+        pipecat.stt.add_query(mut query, "sample_rate", number(core.sample_rate))
+        pipecat.stt.add_query(mut query, "encoding", .Str("pcm_s16le"))
+        pipecat.stt.add_query(mut query, "word_boundaries", .Str("true"))
+        if voice != "" { pipecat.stt.add_query(mut query, "voice_id", .Str(move voice)) }
+        if language != "" { pipecat.stt.add_query(mut query, "language", .Str(move language)) }
+        if s.text("model") is .Some(model) && model != "" { pipecat.stt.add_query(mut query, "model_id", .Str(model.clone())) }
+        pipecat.stt.WsEndpoint {
+            url: "${d.options.url}?$query",
+            headers: [
+                header("Authorization", d.options.api_key),
+                header("User-Agent", "AssemblyAI/1.0 (integration=Pipecat/${pipecat.llm_providers.SDK_VERSION})"),
+            ],
+        }
+    }
+    fn describe(d: AssemblyAIDialect, error: pipecat.stt.ConnectError) -> str { "Error connecting to AssemblyAI TTS: ${error.message}" }
+    fn language(d: AssemblyAIDialect, code: str) -> Option<str> { .Some(assemblyai_language(code)) }
+    fn on_close(mut d: AssemblyAIDialect, mut core: pipecat.tts.TtsCore, mut ctx: pipecat.Ctx) {
+        core.stop_metrics(mut ctx)
+        d.contexts.clear()
+        d.reset_session()
+    }
+    fn keepalive_interval(d: AssemblyAIDialect) -> Option<f64> { .Some(30.0) }
+    fn keep_alive(mut d: AssemblyAIDialect, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        let _ = link.send_text("{\"type\":\"KeepAlive\"}", mut ctx)
+    }
+    fn renews(d: AssemblyAIDialect, core: pipecat.tts.TtsCore, ctx: pipecat.Ctx) -> bool {
+        d.renew_at is .Some(at) && ctx.wall_time_ms().to_f64() / 1000.0 >= at && d.requests.is_empty() && d.words.is_empty()
+    }
+    fn deadline(d: AssemblyAIDialect) -> Option<u64> {
+        let out: Option<u64> = .None
+        for c in d.contexts { out = pipecat.earlier(out, c.grace_until) }
+        out
+    }
+    /// The words of a finished context were not timed: it closes without.
+    fn on_timer(mut d: AssemblyAIDialect, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        let due = [c.id.clone() for c in d.contexts if c.grace_until is .Some(at) && at <= ctx.now()]
+        for id in due { d.close(id, mut core, mut ctx) }
+    }
+
+    fn speak(mut d: AssemblyAIDialect, text: str, context_id: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        // Text of another context that was not flushed yet.
+        let owner = owner_of(d.requests, d.next_flush)
+        let sent = true
+        if owner is .Some(id) && id != context_id { sent = d.send_flush(mut link, mut ctx) }
+        if owner_of(d.requests, d.next_flush).is_none() { d.requests.push(FlushOwner { flush: d.next_flush, context_id: context_id.clone() }) }
+        for piece in pieces(text, d.max_text) {
+            sent = sent && link.send_text(pipecat.stt.json_object([("type", .Str("Generate")), ("text", .Str(piece.clone()))]).encode(), mut ctx)
+        }
+        if sent && !core.is_streaming() { sent = d.send_flush(mut link, mut ctx) }
+        if sent { core.report_usage(text, mut ctx) } else { send_failed(context_id, "AssemblyAI TTS error: Websocket not connected", mut core, mut ctx) }
+    }
+
+    fn on_message(mut d: AssemblyAIDialect, text: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> Option<str> {
+        let m = match read_message(text) { .Ok(v) => v.clone(), .Err(why) => return why.clone() }
+        match text_in(m, "type") {
+            "Audio" => {
+                let .Some(flush) = member(m, "flush_id").as_i64() else { return if d.cancels > 0 { .None } else { .Some("'flush_id'") } }
+                if !d.follow(flush) { return .None }
+                let .Some(id) = owner_of(d.requests, flush) else { return .None }
+                if !core.is_available(id) { return .None }
+                if m.get_view("audio").is_none() { return .Some("'audio'") }
+                let .Some(audio) = decode_audio(member(m, "audio")) else { return .Some("Incorrect padding") }
+                core.append_audio(id, move audio, core.sample_rate, mut ctx)
+            }
+            "FlushDone" => {
+                let .Some(flush) = member(m, "flush_id").as_i64() else { return if d.cancels > 0 { .None } else { .Some("'flush_id'") } }
+                if !d.follow(flush) { return .None }
+                let .Some(id) = owner_of(d.requests, flush) else { return .None }
+                d.requests.retain({ r => r.flush != flush })
+                let i = d.state(id)
+                let duration = member(m, "audio_duration_ms").as_f64() ?? 0.0
+                if d.times_words && duration != 0.0 {
+                    d.words.push(FlushOwner { flush, context_id: id.clone() })
+                    d.contexts[i].awaited.push(AwaitedWords { flush, at_ms: d.contexts[i].audio_ms })
+                }
+                d.contexts[i].audio_ms += duration
+                d.close_if_done(id, mut core, mut ctx)
+            }
+            "WordBoundaries" => {
+                let .Some(flush) = member(m, "flush_id").as_i64() else { return .Some("'flush_id'") }
+                return d.on_words(flush, m, mut core, mut ctx)
+            }
+            "Begin" => d.on_begin(m, ctx),
+            "Cancelled" => if d.cancels > 0 {
+                d.cancels -= 1
+                d.rebase = true
+            },
+            "Error" => d.on_error(m, mut core, mut link, mut ctx),
+            _ => {}
+        }
+        .None
+    }
+
+    fn flush(mut d: AssemblyAIDialect, context_id: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        if owner_of(d.requests, d.next_flush) == .Some(context_id.clone()) { let _ = d.send_flush(mut link, mut ctx) }
+        let i = d.state(context_id)
+        d.contexts[i].turn_done = true
+        d.close_if_done(context_id, mut core, mut ctx)
+    }
+
+    fn on_interrupted(mut d: AssemblyAIDialect, context_id: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        core.stop_metrics(mut ctx)
+        if !d.requests.is_empty() {
+            d.requests.clear()
+            if link.is_open() {
+                d.next_flush += 1
+                d.cancels += 1
+                let _ = link.send_text("{\"type\":\"Cancel\"}", mut ctx)
+            }
+        }
+        d.forget(context_id)
+    }
+    fn on_completed(mut d: AssemblyAIDialect, context_id: str, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) { d.forget(context_id) }
+
+    /// Everything is part of the address.
+    fn on_settings(mut d: AssemblyAIDialect, changes: Vec<pipecat.stt.Change>, mut core: pipecat.tts.TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        core.request_reconnect()
+    }
+}

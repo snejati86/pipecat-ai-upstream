@@ -13,6 +13,8 @@ WebSocket, `HttpBackend<D>` for one with a request per text. A provider is only 
 | ElevenLabs | `elevenlabs_tts`, `elevenlabs_http_tts` |
 | OpenAI | `openai_tts`, `openai_realtime_tts` |
 
+More providers are in `pipecat.tts_streaming`.
+
 All take `TtsOptions` after their own options: sentences or tokens, transforms, timeouts, silence and the rest. `settings`
 is a JSON object with the names of upstream's `Settings`, and `TTSUpdateSettings` changes it with the same names.
 
@@ -110,6 +112,14 @@ What upstream's providers do, and what does it here:
 | `expression_adapter_class`, `expression_settings` | `adapter`, `core.expression_settings` |
 | `speakers`, `current_speaker` | `speakers`, `core.current_speaker(context_id)` |
 | A provider with an OpenAI-compatible endpoint | `uses_openai_client` |
+| A server that speaks first, or whose answer to the handshake matters | `greets` in the link's options, with `on_greeting` and `greeting` |
+| Replacing a session before it expires | `renews` |
+| Contexts that outlive their connection | `keeps_contexts` |
+| Work of its own at a certain time | `deadline`, `on_timer` |
+| What the service does once an interruption or a cancel is handled | `after_interruption`, `on_cancelled` |
+| `aliases` of settings | `TtsBehavior.setting_aliases` |
+| A wait the server asked for before the next connection | `link.pause_reconnect` |
+| An HTTP error reported without reading its body | `reads_refusals` |
 
 `TtsBehavior.skip_tags` keeps a provider's tags whole, as Cartesia keeps `<spell>`. To test a provider, add its scenarios
 to `tools/oracle/tts.py` and its constructor to `differences` in `testkit_tests.blood`.
@@ -124,7 +134,6 @@ providers, each provider here, what each adapter offers, random delivery markup,
 
 | Part | Reason |
 | --- | --- |
-| `services/elevenlabs/dialogue/tts.py` | It is another protocol on top of `tts_base.py`, for a later provider wave. |
 | Adapters of other providers | They come with their providers. |
 | Event handlers (`on_tts_request`, `on_connected` and the like) | The kernel has no event handlers. |
 | Tracing | There is no tracing here yet. |
