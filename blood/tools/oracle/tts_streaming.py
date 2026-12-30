@@ -291,6 +291,7 @@ def deepgram_scenarios() -> list:
         ("flux end", flux, {}, [*TOKENS, binary(b64(20)), meta, END]),
         ("flux_http turn", "deepgram_flux_http", {"settings": {"voice": "flux-anjali-hi", "speed": 0.8, "expressivity": 0.3, "normalize_volume": False}, "options": {"mip_opt_out": True, "tag": ["a", "b"]}, "metrics": True}, [*say("Hello there."), do("head", status=200), do("data", b64=b64(100)), do("done")]),
         ("flux_http error", "deepgram_flux_http", {"stop_frame_timeout": QUIET}, [*say("Hello."), do("head", status=400), do("data", text="bad voice"), do("done"), do("wait", secs=0.2)]),
+        *[(f"{kind} two requests in a turn", provider, {"metrics": True}, [do("llm_start"), do("llm", text="One. Two."), do("head", status=200), do("data", b64=b64(10)), do("done"), do("llm_end"), do("tick", secs=0.2), do("head", status=200), do("data", b64=b64(12)), do("done")]) for kind, provider in (("http", "deepgram_http"), ("flux_http", "deepgram_flux_http"))],
         ("flux_http voice change", "deepgram_flux_http", {"metrics": True}, [do("update", delta={"voice": "flux-b-en"}), *say("Hello."), do("head", status=200), do("data", b64=b64(10)), do("done")]),
     ]
 
@@ -444,8 +445,11 @@ def inworld_scenarios() -> list:
         ("inworld_http settings", http, {"settings": {**full, "instruction": "softly", "enhance_generation": True}, "options": {"timestamp_transport_strategy": None}, "rate": 16000}, [*say("Bom dia.")]),
         ("inworld_http whole", http, {"options": {"streaming": False}, "metrics": True, "rate": 8000}, [*say("Hello there."), ok, data({"audioContent": base64.b64encode(b"RIFF" + bytes(40) + bytes(range(1, 9)) * 1250).decode(), "timestampInfo": al(["Hello", "there."], [0.0, 0.3], [0.3, 0.6])}), done]),
         ("inworld_http whole without audio", http, {"options": {"streaming": False}, "stop_frame_timeout": QUIET}, [*say("Hello there."), ok, data({"odd": 1}), done, quiet]),
+        *[(f"inworld_http whole {n}", http, {"options": {"streaming": False}, "metrics": True}, [*say("Hi."), ok, data(body), done]) for n, body in (("no json", "no json"), ("bad base64", {"audioContent": "AAA"}))],
+        ("inworld_http bad base64", http, {"metrics": True}, [*say("Hi."), ok, line({"audioContent": b64(10)}), line({"audioContent": "AAA"}), line({"audioContent": b64(12)}), done]),
         ("inworld_http error", http, {"stop_frame_timeout": QUIET, "metrics": True}, [*say("Hi."), do("head", status=400), data("rejected"), done, quiet]),
         ("inworld_http failure", http, {"stop_frame_timeout": QUIET, "metrics": True}, [*say("Hi."), do("fail", message="gone"), quiet]),
+        ("inworld_http failure behind another context", http, {}, [do("llm_start"), do("llm", text="One. T"), ok, line({"audioContent": b64(10)}), done, do("speak", text="Two.", append=True), do("fail", message="gone")]),
         ("inworld_http expression", http, {"expressive": True, "stop_frame_timeout": QUIET}, [*pair, *([do("head", status=400), data("rejected"), done] * 3)]),
     ]
 
@@ -588,6 +592,7 @@ def assemblyai_scenarios() -> list:
         ("assemblyai session not renewed", name, {**config(begin(expires=10)), "stop_frame_timeout": QUIET}, [do("refuse", message="no route"), do("tick", secs=6), *say("Hi."), do("wait", secs=0.2)]),
         ("assemblyai quiet context", name, config(stop_frame_timeout=0.3), [do("llm_start"), llm("Hi. "), llm("Then"), *spoken(0, 0, "Hi."), do("wait", secs=0.35), llm(" more. "), do("llm_end"), *spoken(1, 80, "Then", "more.")]),
         ("assemblyai dropped in a turn", name, config(), [do("llm_start"), llm("One. "), audio(), do("drop"), llm("Two. "), do("llm_end"), *spoken(0, 0, "Two.")]),
+        ("assemblyai dropped before the audio", name, config(metrics=True), [*say("One."), do("drop"), *say("Two."), *spoken(0, 0, "Two.")]),
         ("assemblyai odd messages", name, config(), [*say("Hi."), do("server", text="oops"), server(), server(type="Odd"), audio(5), flushed(5), words(5, 0, "x"), server(type="Audio", flush_id=0)]),
         ("assemblyai refused", name, config(refusal="no route"), [do("refuse", message=None), *say("Hi."), *spoken(0, 0, "Hi.")]),
         ("assemblyai end", name, config(), [*say("Bye."), *spoken(0, 0, "Bye."), END]),

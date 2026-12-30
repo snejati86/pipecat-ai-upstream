@@ -120,6 +120,10 @@ What upstream's providers do, and what does it here:
 | `aliases` of settings | `TtsBehavior.setting_aliases` |
 | A wait the server asked for before the next connection | `link.pause_reconnect` |
 | An HTTP error reported without reading its body | `reads_refusals` |
+| `start_ttfb_metrics` in `run_tts`, for every request | `on_request` |
+| An exception while an HTTP response is read | `broken` |
+| `push_error` in `run_tts`, instead of yielding an `ErrorFrame` | `reports_failures_at_once` |
+| `_disconnect` does more than `_disconnect_websocket` | `on_close`, with `on_lost` for a connection that ended on its own |
 
 `TtsBehavior.skip_tags` keeps a provider's tags whole, as Cartesia keeps `<spell>`. To test a provider, add its scenarios
 to `tools/oracle/tts.py` and its constructor to `differences` in `testkit_tests.blood`.

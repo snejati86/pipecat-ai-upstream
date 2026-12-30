@@ -29,7 +29,8 @@ Rime v1 speaks both of its protocols, and `RimeV1Options.protocol` chooses. The 
   message, request and frame. `oracle_tests.blood` plays the same steps and compares all of it. For Rime v1 it needs the
   package `rime-api`, in the directory that `RIME_API` names. The recordings use Rime v1's JSON protocol.
 - `rime_tests.blood` compares the binary protocol with messages written by `rime-api`, and plays a turn on it.
-- `behaviour_tests.blood` has refused options, the adapters by themselves, keepalives and the wait AssemblyAI asks for.
+- `behaviour_tests.blood` has refused options, the adapters by themselves, keepalives, the wait AssemblyAI asks for, its flush
+  numbers at the ends of their range, and Gradium's markup beside letters of more than one byte.
 - `hostile_tests.blood` sends every service random messages, frames, settings and drops, and checks that the pipeline ends.
 
 The scenarios cover the cases of upstream's own tests for these services, apart from those of the parts below.
@@ -49,12 +50,21 @@ The scenarios cover the cases of upstream's own tests for these services, apart 
 ## Differences
 
 - Deepgram's and Rime's goodbye on a connection that is already gone fails upstream, which reports "no close frame received
-  or sent" on top of the loss. Here the loss is reported once. The recordings leave the second error out.
+  or sent" on top of the loss. So do Rime's non-JSON service, Sarvam's flush, and any text or flush sent once the service
+  has given up its connection. Here the loss is reported once. The recordings leave the second error out.
+- Once a connection failed three times at once, the last socket is closed. Upstream keeps the dead one, and may still try
+  to send on it. A change of Rime's settings after that connects with the next text here, not at once.
+- A change of settings that waits behind paused speech when an interruption reconnects may connect once more upstream, or
+  once more here.
+- An error of Sarvam's or Inworld's about a response that is not JSON always gives the first place of Python's message.
+- When all of one HTTP response arrives at once with the next text waiting, upstream's playback may end the measurement
+  of the next request with the audio of this one. Here each request is measured by its own audio.
 - After an interruption, Deepgram Flux corrects the assistant's message to what was heard. Upstream pushes a function in
   `LLMMessagesTransform`. The kernel has a closed set of them, so the frame's metadata says it (`assistant_heard`), and
   the aggregators apply it.
 - `RimeTTSService`'s methods `PRONOUNCE` and `INLINE_SPEED` change the service. Here `rime_pronounce` and
-  `rime_inline_speed` are used in the function `RimeOptions.markup`.
+  `rime_inline_speed` are used in the function `RimeOptions.markup`. It is applied to each text as it is sent, so sentences
+  are found and words are tracked in the text without the markup.
 - Rime v1's subprotocol is only checked if the driver gives the headers of the answer. The words of its error for a server
   that is not ready in time are not Python's.
 - AssemblyAI's wait before a new connection is 30 seconds at most (`WsLinkOptions.max_retry_after`). Upstream waits as long
