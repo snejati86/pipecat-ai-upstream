@@ -21,7 +21,9 @@ options, and gives an `SttStream` (one connection) or a `SegmentedStt` (one requ
 OpenAI's segmented service and Groq are in `pipecat.stt`, as is Deepgram Flux.
 
 `tools/oracle/stt_more.py` runs upstream's services in a real pipeline against local servers, and records what they
-send and push, step by step, in `testdata/stt_more`. `oracle_tests.blood` plays the same steps here.
+send and push, step by step, in `testdata/stt_more`. `oracle_tests.blood` plays the same steps here. The steps are in
+`stt_more_cases.py`, and in `stt_more_checks.py` for odd values, outages and changes at the wrong moment. Metrics are
+off in the recordings; `behaviour_tests.blood` checks the ones for requests.
 
 ## Not ported
 
@@ -49,7 +51,11 @@ send and push, step by step, in `testdata/stt_more`. `oracle_tests.blood` plays 
   Python version in Pipecat's own `User-Agent` for Sarvam.
 - Sarvam's HTTP errors do not list the response's headers. Its SDK waits for `Retry-After` or its backoff between
   attempts, and so does this package, but a date in `Retry-After` and `X-RateLimit-Reset` are ignored.
-- Mistral opens a connection when there is audio to send and none is open. Attempts that fail are spaced out by
-  `WsLink`'s backoff, and audio in between is dropped.
-- Text in base64 that a server sends broken, or a value of the wrong type, is ignored or reported in other words
-  than a Python exception's.
+- Mistral opens a connection when there is audio to send and none is open, however often that failed. Upstream tries
+  for every piece of audio. Here attempts that fail are spaced out by `WsLink`'s backoff, up to ten seconds, and audio
+  in between is dropped.
+- A request that fails without a response (a refused or dropped connection) is reported in the I/O driver's words, not
+  the HTTP client's.
+- Zoom's stand-in for silence in the middle of a turn is at most ten minutes long, whatever `silence_duration_ms` is.
+- A value of the wrong type from a server, such as a null transcript, is ignored or reported in other words than a
+  Python exception's. Where the exception would make upstream reconnect, the connection stays.

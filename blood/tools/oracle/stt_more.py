@@ -73,6 +73,9 @@ from pipecat.transcriptions.language import Language
 from pipecat.workers.runner import WorkerRunner
 
 from stt_more_cases import CASES
+from stt_more_checks import CHECKS
+
+SCRIPTS = CASES + CHECKS
 
 OUT = Path(__file__).resolve().parents[2] / "testdata" / "stt_more"
 
@@ -510,10 +513,10 @@ async def main():
     if not wanted:
         (OUT / "languages.json").write_text(compact(languages()) + "\n")
         (OUT / "constructors.json").write_text(compact(constructors()) + "\n")
-    for service in dict.fromkeys(c["service"] for c in CASES):
+    for service in dict.fromkeys(c["service"] for c in SCRIPTS):
         if wanted and service not in wanted:
             continue
-        played = [await asyncio.wait_for(Play(c).run(), 60) for c in CASES if c["service"] == service]
+        played = [await asyncio.wait_for(Play(c).run(), 60) for c in SCRIPTS if c["service"] == service]
         lines = ",\n".join(compact(p) for p in played)
         (OUT / f"{service}.json").write_text(f"[{lines}]\n")
         print(service, len(played))
