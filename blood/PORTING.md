@@ -77,6 +77,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | A speech service | `pipecat.tts.tts_websocket` with a `TtsWsDialect`, `pipecat.tts.tts_http` with a `TtsHttpDialect`; worked examples in its STATUS.md |
 | Reaching Google with an API key, or Vertex AI with a token | `pipecat.google.GoogleClient` |
 | Contexts and tools in a provider's format | `pipecat.context`: `LLMAdapter`, `OpenAIAdapter`, `provider_tools`, `tool_to_json`, `FileCache` |
+| A conversation as a graph of nodes | `pipecat.flows`: `FlowManager` with a `FlowHandler`, `FlowRunner` to run it on a `PipelineWorker`, `FlowConfig` and `Flow` for one written in JSON or YAML |
 | Cutting streamed text into sentences | `pipecat.text`: `SimpleTextAggregator`, `SkipTagsAggregator`, `PatternPairAggregator`, `match_endofsentence` |
 | Collecting a conversation: user turns, replies, function calls, context edits | `pipecat.aggregators`: `LLMContextAggregatorPair.new(..).around(llm_and_the_rest)` |
 | Following spoken words | `pipecat.textctx.AggregatedFrameSequencer`, with `SentenceMatcher.standard()` |

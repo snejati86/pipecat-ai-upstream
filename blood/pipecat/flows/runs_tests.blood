@@ -1,0 +1,250 @@
+/// Replays conversations that `tools/oracle/flows_runs.py` ran through upstream's `FlowManager`.
+namespace pipecat.flows
+
+/// Does what the recorded library says each handler does, and logs what happens in the order it happens.
+priv struct Script {
+    data: std.json.Value,
+    is_flow: bool = false,
+    log: Vec<std.json.Value> = [],
+    /// Frames on their way through the pipeline.
+    queue: Vec<pipecat.Frame> = [],
+    /// The summary being waited for.
+    summary: u64 = 0,
+    built: Vec<(str, NodeConfig)> = [],
+}
+
+priv fn row(items: Vec<std.json.Value>) -> std.json.Value { pipecat.context.list_value(items) }
+priv fn s_value(s: str) -> std.json.Value { .Str(s.clone()) }
+
+priv fn shown_frame(f: pipecat.Frame) -> std.json.Value {
+    match f.kind {
+        .LLMUpdateSettings(x) => row([s_value("settings"), at(x.delta, "system_instruction")]),
+        .LLMMessagesAppend(x) => row([s_value("append"), row(x.messages)]),
+        .LLMMessagesUpdate(x) => row([s_value("update"), row(x.messages)]),
+        .LLMSetTools(x) => row([s_value("tools"), row([s_value(t.name) for t in x.tools])]),
+        .LLMRun(_) => row([s_value("run")]),
+        .TTSSpeak(x) => row([s_value("say"), s_value(x.text), .Bool(x.append_to_context)]),
+        .End(_) => row([s_value("end")]),
+        .PipelineFlush(_) => row([s_value("mark")]),
+        .OutputTransportMessageUrgent(x) => row([s_value("rtvi"), at(x.message, "data")]),
+        .DeferredFunctionCallResult(x) => {
+            let run: std.json.Value = if x.properties is .Some(p) && p.run_llm is .Some(b) { .Bool(b) } else { .Null }
+            row([s_value("result"), s_value(x.tool_call_id), x.result.clone(), run])
+        },
+        _ => row([s_value(f.kind.class_name())]),
+    }
+}
+
+/// Log what the manager has put out so far.
+priv fn Script.drain(mut h: Script, mut flow: FlowManager) {
+    for f in move flow.take_frames() {
+        h.log.push(shown_frame(f))
+        h.queue.push(move f)
+    }
+    for e in move flow.take_events() {
+        match e {
+            .SummaryRequested { id, messages, prompt } => {
+                h.summary = id
+                h.log.push(row([s_value("inference"), row([at(x, "content") for x in messages]), s_value(prompt)]))
+            },
+            .Failed { error } => h.fail_with(error),
+            .Warning { .. } => {},
+        }
+    }
+}
+
+priv fn Script.fail_with(mut h: Script, error: FlowError) {
+    let kind = match error.kind { .Transition => "FlowTransitionError", .Initialization => "FlowInitializationError", _ => "FlowError" }
+    h.log.push(row([s_value("error"), s_value(kind), s_value(error.message)]))
+}
+
+priv fn scripted_function(data: std.json.Value, f: std.json.Value) -> FlowFunction {
+    let name = text_at(f, "name")
+    let is_direct = list_of(at(data, "direct")).any { d => (d.as_str() ?? "") == name }
+    let out = if is_direct { FlowFunction.direct(name, "D $name.", []) } else { FlowFunction.new(pipecat.ToolSchema { name: name.clone(), description: "d", properties: no_fields() }) }
+    // Upstream's direct functions have none.
+    if !is_direct && at(f, "metadata").is_object() { out.metadata = .Some(at(f, "metadata")) }
+    out
+}
+
+priv fn scripted_actions(node: std.json.Value, key: str) -> Vec<FlowAction> {
+    let out: Vec<FlowAction> = []
+    for a in list_of(at(node, key)) {
+        let action = FlowAction { kind: text_at(a, "type"), fields: pipecat.context.without_field(pipecat.context.without_field(a, "type"), "handler") }
+        if at(a, "handler") is .Str(h) { action.handler = .Some(h.clone()) }
+        out.push(move action)
+    }
+    out
+}
+
+priv fn scripted_strategy(v: std.json.Value) -> Option<ContextStrategy> {
+    match v {
+        .Str(s) => .Some(if s == "reset" { .Reset } else { .Append }),
+        .Object { .. } => .Some(.ResetWithSummary(text_at(v, "prompt"))),
+        _ => .None,
+    }
+}
+
+priv fn Script.node(h: Script, name: str) -> NodeConfig {
+    for b in h.built { if b.0 == name { return b.1.clone() } }
+    let n = at(at(h.data, "nodes"), name)
+    NodeConfig {
+        name: .Some(name.clone()),
+        task_messages: list_of(at(n, "task_messages")),
+        role_message: at(n, "role_message").as_str(),
+        role_messages: list_of(at(n, "role_messages")),
+        functions: [scripted_function(h.data, f) for f in list_of(at(n, "functions"))],
+        pre_actions: scripted_actions(n, "pre_actions"),
+        post_actions: scripted_actions(n, "post_actions"),
+        context_strategy: scripted_strategy(at(n, "context_strategy")),
+        respond_immediately: at(n, "respond_immediately").as_bool() ?? true,
+        metadata: if at(n, "metadata").is_object() { .Some(at(n, "metadata")) } else { .None },
+        parent: at(n, "parent").as_str(),
+        render_placeholders: at(n, "render_placeholders").is_bool(),
+    }
+}
+
+/// Do what the handler `name` does before it returns, and give what the library says of it.
+priv fn Script.behave(mut h: Script, name: str, mut flow: FlowManager) -> std.json.Value {
+    let b = at(at(h.data, "handlers"), name)
+    for f in fields_of(at(b, "set")) { flow.set_state(f.0, f.1) }
+    for key in ["goto", "then_goto"] {
+        if at(b, key) is .Str(to) { flow.queue_node(h.node(to)) }
+    }
+    b
+}
+
+impl FlowHandler for Script {
+    fn call(mut h: Script, call: FlowCall, mut flow: FlowManager) -> FlowOutcome {
+        h.drain(mut flow)
+        h.log.push(row([s_value("call"), s_value(call.handler), call.arguments.clone()]))
+        if h.is_flow {
+            let result = at(call.arguments, "r")
+            return match text_at(call.arguments, "next") {
+                "bare" => .Result(move result),
+                "node" => .Then { result: .Some(move result), next: .Node(NodeConfig { task_messages: [] }) },
+                "none" => .Then { result: .Some(move result), next: .Stay },
+                "quiet" => .Then { result: .Some(move result), next: .NoResponse },
+                _ => .Then { result: if result.is_null() { .None } else { .Some(move result) }, next: .InConfig },
+            }
+        }
+        let b = h.behave(call.handler, mut flow)
+        if at(b, "fail") is .Str(message) { return .Failed(message.clone()) }
+        let result = at(b, "result")
+        if at(b, "bare").is_bool() { return .Result(move result) }
+        let next: Next = match text_at(b, "next") {
+            "stay" => .Stay,
+            "quiet" => .NoResponse,
+            "yaml" => .InConfig,
+            to => .Node(h.node(to)),
+        }
+        .Then { result: if result.is_null() { .None } else { .Some(move result) }, next: move next }
+    }
+    fn action(mut h: Script, call: ActionCall, mut flow: FlowManager) -> ActionOutcome {
+        h.drain(mut flow)
+        let shown: Vec<(str, std.json.Value)> = [("type", s_value(call.action.kind))]
+        for f in fields_of(call.action.fields) { shown.push((f.0.clone(), f.1.clone())) }
+        h.log.push(row([s_value("action"), s_value(call.handler), pipecat.context.object_value(move shown)]))
+        let b = h.behave(call.handler, mut flow)
+        if at(b, "fail") is .Str(message) { .Failed(message.clone()) } else { .Done }
+    }
+    fn on_node_entered(mut h: Script, entered: NodeEntered, mut flow: FlowManager) {
+        h.drain(mut flow)
+        let keys = [f.0.clone() for f in fields_of(flow.state)]
+        keys.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
+        h.log.push(row([s_value("entered"), entered.rtvi_data(), row([s_value(k) for k in keys])]))
+    }
+}
+
+/// Do one step of a recorded script.
+priv fn take_step(mut m: FlowManager, mut h: Script, step: std.json.Value) needs { std.test.Asserts } {
+    let what = nth(step, 0).as_str() ?? ""
+    let arg = nth(step, 1).as_str() ?? ""
+    match what {
+        "init" => {
+            let node: Option<NodeConfig> = if arg.is_empty() { .None } else { .Some(h.node(arg)) }
+            let r = try m.initialize(mut h, move node)
+            h.drain(mut m)
+            if r is .Err(e) { h.fail_with(e) }
+        },
+        "node" => {
+            let node = h.node(arg)
+            let r = try m.set_node(mut h, move node)
+            h.drain(mut m)
+            if r is .Err(e) { h.fail_with(e) }
+        },
+        "call" => m.start_call(mut h, pipecat.FunctionCall { function_name: arg.clone(), arguments: nth(step, 2), tool_call_id: nth(step, 3).as_str() ?? "" }),
+        "settle" => m.context_updated(mut h, arg),
+        "cancel" => m.call_cancelled(mut h, arg),
+        "sink" => for f in move std.mem.take(mut h.queue) {
+            if is_marker(f) { m.on_downstream(mut h, f) }
+            h.drain(mut m)
+        },
+        "bot" => m.on_downstream(mut h, pipecat.Frame.new(.BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}))),
+        "summary" => {
+            let id = h.summary
+            m.finish_summary(mut h, id, nth(step, 1).as_str())
+        },
+        "timeout" => {
+            let due = m.deadline().unwrap_or(0)
+            m.on_timer(mut h, due)
+        },
+        "register" => m.register_action(arg, nth(step, 2).as_str() ?? ""),
+        _ => std.test.fail_msg("step $what"),
+    }
+    h.drain(mut m)
+}
+
+/// A log as text. Errors go last, as the manager gives them out apart from its frames.
+priv fn errors_last(log: Vec<std.json.Value>) -> str {
+    let rows = [x.clone() for x in log if nth(x, 0).as_str() != .Some("error")]
+    for x in log { if nth(x, 0).as_str() == .Some("error") { rows.push(x.clone()) } }
+    pipecat.context.json_dumps(row(rows), false)
+}
+
+priv fn new_flow(data: std.json.Value) -> Flow fails { ConfigError, FlowReferenceError } {
+    let config = FlowConfig.from_value(at(data, "flow"))?
+    let functions = [FlowFunction.direct(t.as_str() ?? "", "Do it.", []) for t in list_of(at(data, "flow_tools"))]
+    Flow.new(move config, [FlowHandlers { functions: move functions, actions: [ActionHandler.named("note")] }])?
+}
+
+/// Play the conversations of `data`. Returns how many steps there were.
+priv fn replay(data: std.json.Value) -> u64 needs { std.test.Asserts } fails { ConfigError, FlowReferenceError, FlowError } {
+    let steps: u64 = 0
+    let wrong: Vec<str> = []
+    let i: u64 = 0
+    for run in list_of(at(data, "runs")) {
+        let is_flow = text_at(run, "kind") == "flow"
+        let config = ManagerConfig { announce_nodes: true, context_strategy: scripted_strategy(at(run, "strategy")).unwrap_or(.Append) }
+        if at(run, "globals").is_bool() { config.global_functions = [scripted_function(data, f) for f in list_of(at(data, "globals"))] }
+        let h = Script { data: data.clone(), is_flow }
+        let m = if is_flow {
+            let flow = new_flow(data)?
+            for name in flow.node_names() { h.built.push((name.clone(), flow.node(name)?)) }
+            FlowManager.for_flow(move flow, move config)
+        } else { FlowManager.new(move config) }
+        if !(at(run, "context").is_bool()) { m.set_context(.Some(list_of(at(data, "context")))) }
+        if at(run, "state").is_object() { m.state = at(run, "state") }
+        let done: Vec<str> = []
+        for step in list_of(at(run, "steps")) {
+            h.log = []
+            take_step(mut m, mut h, at(step, "do"))
+            let got = "${errors_last(h.log)} at ${m.current_node().unwrap_or("")}, ongoing ${m.ongoing}"
+            let expected = "${errors_last(list_of(at(step, "log")))} at ${text_at(step, "at")}, ongoing ${at(step, "ongoing").as_u64() ?? 99}"
+            done.push(at(step, "do").encode())
+            if got != expected {
+                wrong.push("run $i, ${std.text.join(done, " ")}:\n  got      $got\n  expected $expected")
+                break
+            }
+            steps += 1
+        }
+        i += 1
+    }
+    expect_none(wrong)
+    steps
+}
+
+test "conversations go as they do upstream" {
+    let data = provide { std.sys.Host } { load("runs")? }
+    assert replay(data)? > 1000
+}
