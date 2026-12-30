@@ -1,0 +1,519 @@
+/// Replays what tools/oracle/tts.py recorded, and mock providers that are twins of its own.
+namespace pipecat.tts
+
+priv const SEC: u64 = 1_000_000_000
+
+/// A recording of tools/oracle/tts.py.
+priv fn recorded(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("testdata/tts/$name.json")?)?
+}
+
+priv fn at(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(x) { x.to_owned() } else { .Null } }
+priv fn list_at(v: std.json.Value, name: str) -> Vec<std.json.Value> { if v.get_view(name) is .Some(x) { pipecat.stt.json_items(x) } else { [] } }
+priv fn text_at(v: std.json.Value, name: str) -> str { at(v, name).as_str() ?? "" }
+priv fn flag_at(v: std.json.Value, name: str, otherwise: bool = false) -> bool { at(v, name).as_bool() ?? otherwise }
+priv fn number_at(v: std.json.Value, name: str, otherwise: f64 = 0.0) -> f64 { at(v, name).as_f64() ?? otherwise }
+priv fn strs_at(v: std.json.Value, name: str) -> Vec<str> { [x.as_str() ?? "" for x in list_at(v, name)] }
+priv fn read_json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => .Str("not JSON: $text") } }
+priv fn quoted(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+priv fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+/// JSON with sorted keys, and whole numbers without a fraction.
+priv fn canonical(v: std.json.Value) -> str {
+    match v {
+        .Object { .. } => {
+            let names: Vec<str> = keys_of(v)
+            names.sort()
+            let parts: Vec<str> = []
+            for k in names { parts.push("${quoted(k)}:${canonical(at(v, k))}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+        .List { .. } => {
+            let parts: Vec<str> = [canonical(x) for x in pipecat.stt.json_items(v)]
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Number(_) => {
+            let text = v.encode()
+            if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+        }
+        _ => v.encode(),
+    }
+}
+
+priv fn header_line(headers: Vec<pipecat.Header>) -> str {
+    let o = std.json.object()
+    for h in headers { o.push(h.name.lower(), .Str(h.value.clone())) }
+    let whole = move o.finish()
+    canonical(whole)
+}
+
+/// A triangle wave, as the script's.
+priv fn tone(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count {
+        let ramp = (i * 700 % 24000).to_i64() - 12000
+        let v = (if ramp < 0 { -ramp } else { ramp }) - 6000
+        let bits = (if v < 0 { v + 65536 } else { v }).to_u64()
+        out.push((bits & 255).to_u8())
+        out.push((bits >> 8).to_u8())
+    }
+    out
+}
+
+priv fn category_name(c: pipecat.ErrorCategory) -> str {
+    match c {
+        .Unknown => "unknown", .Authentication => "authentication", .Authorization => "authorization", .InvalidRequest => "invalid_request",
+        .RateLimit => "rate_limit", .Quota => "quota", .Connectivity => "connectivity", .Server => "server", .Application => "application",
+        .ContentFiltered => "content_filtered",
+    }
+}
+
+priv fn aggregated_words(mut out: Vec<str>, text: str, text_type: str, raw: Option<str>, flags: [(str, bool)], speaker: Option<pipecat.Speaker>, item: Option<str>) {
+    out.push(quoted(text))
+    out.push(text_type.clone())
+    if raw is .Some(r) && r != text { out.push("raw=${quoted(r)}") }
+    for (name, on) in flags { if on { out.push(name.clone()) } }
+    if speaker is .Some(s) { out.push("speaker=${s.label}#${s.number}") }
+    if item is .Some(i) { out.push("item=$i") }
+}
+
+/// A frame as the script writes it.
+priv fn frame_line(f: pipecat.Frame, resampled: bool) -> str {
+    let out: Vec<str> = [f.kind.class_name()]
+    let context = context_of(f.kind)
+    if context is .Some(id) { out.push("ctx=$id") }
+    match f.kind {
+        .AggregatedText(t) => {
+            aggregated_words(mut out, t.text, t.text_type, t.raw_text, [("append", t.append_to_context), ("spoken", t.will_be_spoken), ("ifs", t.includes_inter_frame_spaces), ("skip", t.skip_tts == .Some(true))], t.speaker, t.llm_provider_item_id)
+            if t.will_be_spoken { out.push("id=#${f.meta.id}#") }
+        }
+        .TTSText(t) => {
+            aggregated_words(mut out, t.text, t.text_type, t.raw_text, [("append", t.append_to_context), ("spoken", t.will_be_spoken), ("ifs", t.includes_inter_frame_spaces), ("skip", t.skip_tts == .Some(true))], t.speaker, t.llm_provider_item_id)
+            if !t.delivery.is_empty() { out.push("delivery=${std.text.join(t.delivery, ",")}") }
+            if t.segment_id is .Some(id) { out.push("seg=#$id#") }
+        }
+        .AggregatedTextProgress(t) => {
+            out.push("${quoted(t.text)} ${quoted(t.accumulated_text)} ${quoted(t.remaining_text)}")
+            out.push("seg=#${t.segment_id}#")
+            if t.speaker is .Some(s) { out.push("speaker=${s.label}#${s.number}") }
+            if !t.delivery.is_empty() { out.push("delivery=${std.text.join(t.delivery, ",")}") }
+        }
+        .Text(t) => out.push(quoted(t.text)),
+        .LLMText(t) => out.push(quoted(t.text)),
+        .VisionText(_) | .Transcription(_) | .InterimTranscription(_) | .Translation(_) | .InputTextRaw(_) => out.push(quoted(f.text_of() ?? "")),
+        .TTSStarted(t) => if t.append_to_context { out.push("append") },
+        .TTSAudioRaw(a) => if resampled { out.push("rate=${a.sample_rate}") } else { out.push("bytes=${a.audio.len()} rate=${a.sample_rate} crc=${std.hash.crc32(a.audio)}") },
+        .Error(e) => out.push("${quoted(e.error)} ${if e.category is .Some(c) { category_name(c) } else { "none" }}"),
+        .Metrics(m) => {
+            for d in m.data {
+                out.push(match d.value {
+                    .Ttfb(_) => "TTFBMetricsData", .Ttfa { .. } => "TTFAMetricsData", .Processing(_) => "ProcessingMetricsData",
+                    .TtsUsage(n) => "TTSUsageMetricsData=$n", .TextAggregation(_) => "TextAggregationMetricsData", _ => "other",
+                })
+                out.push("model=${d.model ?? "None"}")
+            }
+        }
+        .TTSMetadata(m) => {
+            out.push(m.service_name.clone())
+            out.push("speakers=${std.text.join(m.speakers, ",")}")
+            out.push(if m.expression is .Null { "plain" } else { "expression" })
+        }
+        _ => {}
+    }
+    if f.meta.pts is .Some(pts) && pts != 0 { out.push("pts=$pts") }
+    if !f.meta.interruptible && !(f.kind is .End(_) | .Cancel(_)) { out.push("uninterruptible") }
+    if f.meta.transport_destination is .Some(to) { out.push("to=$to") }
+    std.text.join(out, " ")
+}
+
+priv fn context_of(k: pipecat.FrameKind) -> Option<str> {
+    match k {
+        .AggregatedText(t) => t.context_id.clone(),
+        .TTSText(t) => t.context_id.clone(),
+        .AggregatedTextProgress(t) => t.context_id.clone(),
+        .TTSStarted(t) => t.context_id.clone(),
+        .TTSStopped(t) => t.context_id.clone(),
+        .TTSAudioRaw(t) => t.context_id.clone(),
+        _ => .None,
+    }
+}
+
+/// Runs one scenario against a service.
+struct Player<B> {
+    p: pipecat.Pipeline<pipecat.Node<TtsService<B>>>,
+    resampled: bool = false,
+    refusal: Option<str> = .None,
+    /// Leave handshakes unanswered.
+    slow: bool = false,
+    /// Commands not yet written down.
+    io: Vec<pipecat.IoRequest> = [],
+    /// The service's place in the pipeline.
+    node: u64 = 0,
+    socket: u64 = 0,
+    call: u64 = 0,
+    contexts: Vec<str> = [],
+    segments: Vec<str> = [],
+}
+
+/// Do what the network does at once, and note what was sent.
+fn Player.exchange<B: TtsBackend>(mut x: Player<B>, mut wire: Vec<str>) {
+    loop {
+        let requests = x.p.take_io()
+        if requests.is_empty() { break }
+        for r in move requests {
+            x.node = r.node
+            match r.command {
+                .Http { op, request } => {
+                    x.call = op
+                    wire.push("http ${request.method} ${request.url} ${header_line(request.headers)} ${canonical(read_json(std.text.from_utf8_lossy(request.body)))}")
+                }
+                .WsConnect { op, url, headers, .. } => {
+                    wire.push("connect $url ${header_line(headers)}")
+                    x.socket = op
+                    if x.slow {} else if x.refusal is .Some(why) { x.p.deliver(r.node, .Failed { op, message: why.clone() }) } else { x.p.deliver(r.node, .WsOpen { op }) }
+                }
+                .WsSendText { text, .. } => wire.push("text ${canonical(read_json(text))}"),
+                .WsSendBinary { data, .. } => wire.push("binary ${data.len()}"),
+                .Close(op) => if op == x.socket { wire.push("close") },
+            }
+        }
+    }
+}
+
+/// Replace what `find` finds by a letter and the order it was first seen in.
+priv fn renumber(line: str, mut seen: Vec<str>, letter: str, find: fn(str, u64) -> Option<(u64, u64)>) -> str {
+    let out = ""
+    let from: u64 = 0
+    while find(line, from) is .Some((start, end)) {
+        let id = line[start..end].clone()
+        let n = seen.find_index({ s => s == id }) ?? seen.len()
+        if n == seen.len() { seen.push(id) }
+        out.push(line[from..start])
+        out.push("$letter${n + 1}")
+        from = end
+    }
+    out.push(line[from..])
+    out
+}
+
+/// The next version 4 UUID.
+priv fn next_uuid(line: str, from: u64) -> Option<(u64, u64)> {
+    let start = from
+    while start + 36 <= line.len() {
+        if line.matches_at(start + 8, "-") && line.matches_at(start + 13, "-4") && line.matches_at(start + 18, "-") && line.matches_at(start + 23, "-") { return .Some((start, start + 36)) }
+        start += 1
+    }
+    .None
+}
+
+/// The next `=#12#`.
+priv fn next_segment(line: str, from: u64) -> Option<(u64, u64)> {
+    let start = std.text.find_from(line, "=#", from) catch { NotFound => return .None }
+    let end = std.text.find_from(line, "#", start + 2) catch { NotFound => return .None }
+    .Some((start + 1, end + 1))
+}
+
+/// What the service did since the last call, as the script writes it.
+fn Player.take<B: TtsBackend>(mut x: Player<B>) -> Vec<str> {
+    let wire: Vec<str> = []
+    x.exchange(mut wire)
+    let down: Vec<str> = ["down ${frame_line(f, x.resampled)}" for f in x.p.take_down()]
+    let metrics: Vec<str> = [l.clone() for l in down if l.starts_with("down MetricsFrame")]
+    metrics.sort()
+    let lines = move wire
+    lines.append_cloned(metrics)
+    for l in down { if !l.starts_with("down MetricsFrame") { lines.push(l.clone()) } }
+    for f in x.p.take_up() { lines.push("up ${frame_line(f, x.resampled)}") }
+    let out: Vec<str> = []
+    for l in lines { out.push(renumber(renumber(l, mut x.contexts, "c", next_uuid), mut x.segments, "s", next_segment)) }
+    out
+}
+
+fn Player.fill<B: TtsBackend>(x: Player<B>, text: str) -> str {
+    let out = text.clone()
+    for i in 0..x.contexts.len() { out = out.replace("$$c${i + 1}$$", x.contexts[i]) }
+    expand(out)
+}
+
+/// `$t100$` stands for that many samples of `tone` in base64.
+priv fn expand(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let start = std.text.find_from(text, "$$t", from) catch { NotFound => break }
+        let end = std.text.find_from(text, "$$", start + 2) catch { NotFound => break }
+        let count = std.num.parse_u64(text[start + 2..end]) catch { std.Malformed { .. } => break, std.Overflow => break }
+        out.push(text[from..start])
+        out.push(std.enc.base64_str(tone(count), .Standard))
+        from = end + 1
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn step_frame(step: std.json.Value) -> pipecat.Frame {
+    let text = text_at(step, "text")
+    let skip: Option<bool> = if flag_at(step, "skip") { .Some(true) } else { .None }
+    let kind: pipecat.FrameKind = match text_at(step, "do") {
+        "llm_start" => .LLMFullResponseStart(pipecat.LLMFullResponseStartFrame { skip_tts: skip }),
+        "llm" => .LLMText(pipecat.LLMTextFrame { text: move text, skip_tts: skip, llm_provider_item_id: at(step, "item").as_str() }),
+        "llm_end" => .LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame { skip_tts: skip }),
+        "text" => .Text(pipecat.TextFrame { text: move text, skip_tts: skip }),
+        "aggregated" => .AggregatedText(pipecat.AggregatedTextFrame { text: move text, text_type: text_at(step, "type"), raw_text: at(step, "raw").as_str(), skip_tts: skip }),
+        "speak" => .TTSSpeak(pipecat.TTSSpeakFrame { text: move text, append_to_context: flag_at(step, "append", true) }),
+        "backchannel" => .BotBackchannel(pipecat.BotBackchannelFrame { text: move text }),
+        "interrupt" => .Interruption(pipecat.InterruptionFrame {}),
+        "bot_started" => .BotStartedSpeaking(pipecat.BotStartedSpeakingFrame {}),
+        "bot_stopped" => .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}),
+        "message" => .OutputTransportMessage(pipecat.OutputTransportMessageFrame {}),
+        "end" => .End(pipecat.EndFrame {}),
+        "cancel" => .Cancel(pipecat.CancelFrame {}),
+        "transcription" => .Transcription(pipecat.TranscriptionFrame { text: move text, skip_tts: skip, user_id: "user", timestamp: "now" }),
+        "interim" => .InterimTranscription(pipecat.InterimTranscriptionFrame { text: move text, skip_tts: skip, user_id: "user", timestamp: "now" }),
+        "translation" => .Translation(pipecat.TranslationFrame { text: move text, skip_tts: skip, llm_provider_item_id: at(step, "item").as_str(), user_id: "user", timestamp: "now" }),
+        "input_text" => .InputTextRaw(pipecat.InputTextRawFrame { text: move text, skip_tts: skip }),
+        "vision_start" => .VisionFullResponseStart(pipecat.VisionFullResponseStartFrame { skip_tts: skip }),
+        "vision" => .VisionText(pipecat.VisionTextFrame { text: move text, skip_tts: skip, llm_provider_item_id: at(step, "item").as_str() }),
+        "vision_end" => .VisionFullResponseEnd(pipecat.VisionFullResponseEndFrame { skip_tts: skip }),
+        "update" => .TTSUpdateSettings(pipecat.TTSUpdateSettingsFrame { delta: at(step, "delta"), service: at(step, "service").as_str() }),
+        other => .Text(pipecat.TextFrame { text: "no such step: $other" }),
+    }
+    let frame = pipecat.Frame.new(move kind)
+    if flag_at(step, "uninterruptible") { frame.meta.interruptible = false }
+    frame
+}
+
+fn Player.act<B: TtsBackend>(mut x: Player<B>, step: std.json.Value) {
+    match text_at(step, "do") {
+        "server" => x.p.deliver(x.node, .WsText { op: x.socket, text: x.fill(text_at(step, "text")) }),
+        "drop" => x.p.deliver(x.node, .WsClosed { op: x.socket, code: 1011, reason: "gone" }),
+        "refuse" => x.refusal = at(step, "message").as_str(),
+        "wait" => x.p.advance(pipecat.stt.nanos(number_at(step, "secs"))),
+        "tick" => x.p.set_time(x.p.now() + pipecat.stt.nanos(number_at(step, "secs")), 0),
+        "head" => x.p.deliver(x.node, .HttpHead { op: x.call, status: number_at(step, "status").to_u64(), headers: [] }),
+        "data" => {
+            let encoded = expand(text_at(step, "b64"))
+            let data = if encoded == "" { std.bytes.of_str(expand(text_at(step, "text"))) } else {
+                std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) catch { std.Malformed { .. } => [] }
+            }
+            x.p.deliver(x.node, .HttpChunk { op: x.call, data: move data })
+        }
+        "done" => x.p.deliver(x.node, .HttpDone { op: x.call }),
+        "fail" => x.p.deliver(x.node, .Failed { op: x.call, message: text_at(step, "message"), why: .Dropped }),
+        _ => {
+            let up = text_at(step, "do") == "bot_started" || text_at(step, "do") == "bot_stopped"
+            x.p.send(step_frame(step), if up { .Upstream } else { .Downstream })
+        }
+    }
+}
+
+/// The differences between the recorded scenario and what the service in `p` does.
+priv fn replay<B: TtsBackend>(move p: pipecat.Pipeline<pipecat.Node<TtsService<B>>>, scenario: std.json.Value) -> Vec<str> {
+    let config = at(scenario, "config")
+    let x = Player<B> { p: move p, resampled: flag_at(config, "resampled"), refusal: at(config, "refusal").as_str() }
+    let metrics = flag_at(config, "metrics")
+    let setup = pipecat.Setup {
+        audio_out_sample_rate: number_at(config, "rate", 24000.0).to_u64(), enable_metrics: metrics, enable_usage_metrics: metrics,
+        enable_expressive_conversation: flag_at(config, "expressive"), report_only_initial_ttfb: flag_at(config, "initial_ttfb"),
+    }
+    x.p.set_time(SEC, 0)
+    x.p.setup(setup)
+    x.p.send_kind(.Start(setup.start_frame()))
+    let out: Vec<str> = []
+    let usable = true
+    for step in list_at(scenario, "steps") {
+        if text_at(step, "do") != "start" { x.act(step) }
+        let got = x.take()
+        let now_usable = x.p.stage.inner.core.usable
+        if now_usable != usable { got.push(if now_usable { "usable" } else { "unusable" }) }
+        usable = now_usable
+        let want = strs_at(step, "out")
+        if got == want { continue }
+        let text = text_at(step, "text")
+        out.push("${text_at(scenario, "name")}: ${text_at(step, "do")} ${text[0..std.text.floor_char_boundary(text, 60)]}")
+        let before = out.len()
+        for l in want { if !got.contains(l) { out.push("   - $l") } }
+        for l in got { if !want.contains(l) { out.push("   + $l") } }
+        if out.len() == before {
+            out.push("   in the order")
+            for l in got { out.push("   $l") }
+        }
+        if out.len() > 40 { break }
+    }
+    out
+}
+
+/// The options that every provider takes.
+priv fn tts_options(config: std.json.Value) -> TtsOptions {
+    let o = TtsOptions { name: .Some("tts"), id_seed: .Some(7) }
+    if flag_at(config, "token") { o.text_aggregation_mode = .Token }
+    o.stop_frame_timeout = number_at(config, "stop_frame_timeout", o.stop_frame_timeout)
+    o.push_silence_after_stop = flag_at(config, "push_silence_after_stop")
+    o.silence_time = number_at(config, "silence_time", o.silence_time)
+    o.max_consecutive_zero_audio_contexts = at(config, "max_consecutive_zero_audio_contexts").as_u64() ?? o.max_consecutive_zero_audio_contexts
+    o.sample_rate = at(config, "sample_rate").as_u64()
+    o.skip_text_types = strs_at(config, "skip_text_types")
+    o.transport_destination = at(config, "transport_destination").as_str()
+    if flag_at(config, "markdown") { o.text_filters.push(pipecat.text.MarkdownTextFilter.new(pipecat.text.MarkdownFilterSettings {})) }
+    let kind = at(config, "transform_type").as_str() ?? "*"
+    match text_at(config, "transform") {
+        "shout" => o.text_transforms.push(TextTransformEntry { text_type: move kind, transform: .Function(shout) }),
+        "broken" => o.text_transforms.push(TextTransformEntry { text_type: move kind, transform: .Function(broken) }),
+        _ => {}
+    }
+    o
+}
+
+priv fn shout(text: str, text_type: str, language: Option<str>) -> Rewrite { .Text(text.replace("Dr.", "Doctor").replace("!", ".")) }
+priv fn broken(text: str, text_type: str, language: Option<str>) -> Rewrite { .Failed("no such rule") }
+
+// The script's own providers.
+
+priv struct MockVoice { behavior: TtsBehavior, speakers: Vec<str>, adapter: ExpressionAdapter, interruptible: bool }
+
+struct MockSocketDialect { m: MockVoice }
+struct MockHttpDialect { m: MockVoice, pcm: PcmStream }
+
+priv fn MockVoice.behavior(m: MockVoice) -> TtsBehavior { m.behavior.clone() }
+
+priv fn note(name: str, context_id: str) -> str { "{\"$name\":\"$context_id\"}" }
+
+impl TtsWsDialect for MockSocketDialect {
+    fn label(d: MockSocketDialect) -> str { "Mock" }
+    fn behavior(d: MockSocketDialect) -> TtsBehavior { d.m.behavior() }
+    fn connect(mut d: MockSocketDialect, core: TtsCore) -> pipecat.stt.WsEndpoint { pipecat.stt.WsEndpoint { url: "wss://mock" } }
+    fn speak(mut d: MockSocketDialect, text: str, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        let o = std.json.object()
+        o.push("say", .Str(text.clone()))
+        o.push("ctx", .Str(context_id.clone()))
+        if !core.expression_settings.is_empty() { o.push("settings", pipecat.stt.json_object(core.expression_settings.clone())) }
+        if core.current_speaker(context_id) is .Some(s) { o.push("speaker", .from_f64(s.number.to_f64())) }
+        if link.send_text(move o.finish().encode(), mut ctx) { core.report_usage(text, mut ctx) } else { core.append_error(context_id, "not connected", .Unknown, mut ctx) }
+    }
+    fn on_message(mut d: MockSocketDialect, text: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> Option<str> {
+        let m = read_json(text)
+        let .Some(id) = at(m, "ctx").as_str() else { return .Some("'ctx'") }
+        if at(m, "audio").as_u64() is .Some(n) { core.append_audio(id, tone(n), at(m, "rate").as_u64() ?? core.sample_rate, mut ctx) }
+        if at(m, "b64").as_str() is .Some(b64) {
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch { std.Malformed { .. } => [] }
+            core.append_audio(id, move data, at(m, "rate").as_u64() ?? core.sample_rate, mut ctx)
+        }
+        let words: Vec<pipecat.text.WordTime> = []
+        for w in list_at(m, "words") {
+            let parts = pipecat.stt.json_items(w)
+            words.push(pipecat.text.WordTime { word: parts[0].as_str() ?? "", start: parts[1].as_f64() ?? 0.0, end: if parts.len() > 2 { parts[2].as_f64() } else { .None } })
+        }
+        if !words.is_empty() { core.add_words(words, .Some(id.clone()), false, mut ctx) }
+        if flag_at(m, "done") { core.finish_context(id, mut ctx) }
+        if flag_at(m, "end") { core.end_context(id) }
+        .None
+    }
+    fn reconnects_on_interruption(d: MockSocketDialect) -> bool { d.m.interruptible }
+    fn adapter(d: MockSocketDialect, settings: pipecat.stt.SttSettings) -> ExpressionAdapter { d.m.adapter }
+    fn speakers(d: MockSocketDialect, settings: pipecat.stt.SttSettings) -> Vec<str> { d.m.speakers.clone() }
+    fn on_turn_created(mut d: MockSocketDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) { let _ = link.send_text(note("created", context_id), mut ctx) }
+    fn flush(mut d: MockSocketDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) { let _ = link.send_text(note("flush", context_id), mut ctx) }
+    fn on_turn_completed(mut d: MockSocketDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) { let _ = link.send_text(note("completed", context_id), mut ctx) }
+    fn on_interrupted(mut d: MockSocketDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) { let _ = link.send_text(note("interrupted", context_id), mut ctx) }
+    fn on_completed(mut d: MockSocketDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) { let _ = link.send_text(note("played", context_id), mut ctx) }
+}
+
+impl TtsHttpDialect for MockHttpDialect {
+    fn label(d: MockHttpDialect) -> str { "Mock" }
+    fn behavior(d: MockHttpDialect) -> TtsBehavior { TtsBehavior { processing_metrics: true, ..d.m.behavior() } }
+    fn request(mut d: MockHttpDialect, r: TtsRequest, core: TtsCore) -> Result<pipecat.HttpRequest, str> {
+        d.pcm = PcmStream { wav_header: true }
+        .Ok(pipecat.HttpRequest { url: "https://mock/say", body: std.bytes.of_str("{\"text\":${quoted(r.text)}}") })
+    }
+    fn adapter(d: MockHttpDialect, settings: pipecat.stt.SttSettings) -> ExpressionAdapter { d.m.adapter }
+    fn speakers(d: MockHttpDialect, settings: pipecat.stt.SttSettings) -> Vec<str> { d.m.speakers.clone() }
+    fn describe_status(d: MockHttpDialect, status: u64, body: str) -> str { "status $status: $body" }
+    fn on_chunk(mut d: MockHttpDialect, move data: Vec<u8>, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let audio = d.pcm.push(data)
+        if audio.is_empty() { return }
+        core.stop_ttfb(mut ctx)
+        core.append_audio(r.context_id, move audio, d.pcm.sample_rate ?? core.sample_rate, mut ctx)
+    }
+    fn on_end(mut d: MockHttpDialect, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let audio = d.pcm.finish()
+        if !audio.is_empty() { core.append_audio(r.context_id, move audio, d.pcm.sample_rate ?? core.sample_rate, mut ctx) }
+    }
+}
+
+priv fn mock_voice(config: std.json.Value, interruptible: bool) -> MockVoice {
+    let o = at(config, "options")
+    MockVoice {
+        behavior: TtsBehavior {
+            push_text_frames: flag_at(o, "push_text_frames", true), push_stop_frames: flag_at(o, "push_stop_frames"), push_start_frame: flag_at(o, "push_start_frame"),
+            pause_frame_processing: flag_at(o, "pause_frame_processing"), append_trailing_space: flag_at(o, "append_trailing_space"),
+            reuse_context_id_within_turn: flag_at(o, "reuse_context_id_within_turn", true),
+        },
+        speakers: strs_at(config, "speakers"), interruptible,
+        adapter: match text_at(config, "adapter") { "cartesia" => cartesia_adapter(), "elevenlabs" => elevenlabs_audio_tag_adapter(), _ => ExpressionAdapter.plain() },
+    }
+}
+
+priv fn mock_settings(config: std.json.Value) -> pipecat.stt.SttSettings {
+    let s = pipecat.stt.SttSettings.new([("model", read_json("\"mock\"")), ("voice", read_json("\"v\"")), ("language", .Null)])
+    let _ = s.apply(at(config, "settings"))
+    s
+}
+
+/// Run a scenario on the service it names.
+priv fn differences(scenario: std.json.Value) -> Vec<str> {
+    let config = at(scenario, "config")
+    let settings = at(config, "settings")
+    let o = at(config, "options")
+    let tts = tts_options(config)
+    let provider = text_at(scenario, "provider")
+    match provider {
+        "mock" | "mock_interruptible" => replay(pipecat.Pipeline.new(pipecat.Node.new(tts_websocket(MockSocketDialect { m: mock_voice(config, provider != "mock") }, move tts, mock_settings(config), tts_link_options()))), scenario),
+        "mock_http" => replay(pipecat.Pipeline.new(pipecat.Node.new(tts_http(MockHttpDialect { m: mock_voice(config, false), pcm: PcmStream { wav_header: true } }, move tts, mock_settings(config)))), scenario),
+        "cartesia" => {
+            let c = CartesiaOptions { api_key: "key", settings: move settings, max_buffer_delay_ms: at(o, "max_buffer_delay_ms").as_u64() }
+            c.url = at(o, "url").as_str() ?? move c.url
+            c.encoding = at(o, "encoding").as_str() ?? move c.encoding
+            for k in keys_of(at(o, "extra_headers")) { c.extra_headers.push(pipecat.Header { name: k.clone(), value: text_at(at(o, "extra_headers"), k) }) }
+            replay(pipecat.Pipeline.new(pipecat.Node.new(cartesia_tts(move c, move tts))), scenario)
+        }
+        "cartesia_http" => replay(pipecat.Pipeline.new(pipecat.Node.new(cartesia_http_tts(CartesiaHttpOptions { api_key: "key", settings: move settings }, move tts))), scenario),
+        "elevenlabs" => {
+            let e = ElevenLabsOptions { api_key: "key", settings: move settings, enable_ssml_parsing: at(o, "enable_ssml_parsing").as_bool(), enable_logging: at(o, "enable_logging").as_bool() }
+            e.url = at(o, "url").as_str() ?? move e.url
+            let pairs: Vec<(str, str)> = []
+            for w in list_at(config, "words") {
+                let two = pipecat.stt.json_items(w)
+                pairs.push((two[0].as_str() ?? "", two[1].as_str() ?? ""))
+            }
+            if !pairs.is_empty() { tts.text_transforms.push(elevenlabs_pronunciations(pairs)) }
+            replay(pipecat.Pipeline.new(pipecat.Node.new(elevenlabs_tts(move e, move tts))), scenario)
+        }
+        "elevenlabs_http" => {
+            let e = ElevenLabsHttpOptions { api_key: "key", settings: move settings, enable_logging: at(o, "enable_logging").as_bool() }
+            e.base_url = at(o, "base_url").as_str() ?? move e.base_url
+            replay(pipecat.Pipeline.new(pipecat.Node.new(elevenlabs_http_tts(move e, move tts))), scenario)
+        }
+        "openai" => replay(pipecat.Pipeline.new(pipecat.Node.new(openai_tts(OpenAITtsOptions { api_key: "key", settings: move settings }, move tts))), scenario),
+        "openai_realtime" => replay(pipecat.Pipeline.new(pipecat.Node.new(openai_realtime_tts(OpenAIRealtimeTtsOptions { api_key: "key", settings: move settings }, move tts))), scenario),
+        other => ["no provider $other"],
+    }
+}
+
+/// A service that has been set up and started.
+priv fn started<B: TtsBackend>(move p: pipecat.Pipeline<pipecat.Node<TtsService<B>>>, setup: pipecat.Setup) -> Player<B> {
+    let x = Player<B> { p: move p }
+    x.p.set_time(SEC, 0)
+    x.p.setup(setup)
+    x.p.send_kind(.Start(setup.start_frame()))
+    x
+}
+
+/// The lines of `take` that start with `prefix`, without it.
+fn Player.take_all<B: TtsBackend>(mut x: Player<B>, prefix: str) -> Vec<str> { [l[prefix.len()..].clone() for l in x.take() if l.starts_with(prefix)] }
+
+fn Player.say<B: TtsBackend>(mut x: Player<B>, text: str) { x.p.send_kind(.TTSSpeak(pipecat.TTSSpeakFrame { text: text.clone() })) }

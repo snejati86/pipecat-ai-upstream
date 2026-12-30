@@ -1,0 +1,174 @@
+/// Services that keep a WebSocket open. Ports `WebsocketTTSService` and `InterruptibleTTSService`.
+namespace pipecat.tts
+
+/// One provider's protocol.
+///
+/// A new provider needs `label`, `behavior`, `connect`, `speak` and `on_message`. It sends through `link`
+/// and answers through `core`. A context that the provider reports as done goes to `core.finish_context`.
+pub trait TtsWsDialect {
+    fn label(d: Self) -> str
+    fn behavior(d: Self) -> TtsBehavior
+    /// Where to connect with the current settings. Called for every handshake.
+    fn connect(mut d: Self, core: TtsCore) -> pipecat.stt.WsEndpoint
+    /// Send text. The connection may be down: `link.send_text` then gives false, which is for
+    /// `core.append_error`. Report what was sent with `core.report_usage`.
+    fn speak(mut d: Self, text: str, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx)
+    /// Handle a message. A returned failure drops the connection and reconnects.
+    fn on_message(mut d: Self, text: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> Option<str>
+    fn on_binary(mut d: Self, data: Vec<u8>, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> Option<str> { .None }
+    fn on_open(mut d: Self, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {}
+    /// The connection is gone, or about to be closed. By default this ends all measurements.
+    fn on_close(mut d: Self, mut core: TtsCore, mut ctx: pipecat.Ctx) { core.stop_metrics(mut ctx) }
+    /// What to report for a failed handshake.
+    fn describe(d: Self, error: pipecat.stt.ConnectError) -> str { "Unknown error occurred: ${error.message}" }
+    /// Seconds between keepalive messages, if the provider needs them.
+    fn keepalive_interval(d: Self) -> Option<f64> { .None }
+    fn keep_alive(mut d: Self, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {}
+    /// For a provider that cannot cancel: an interruption while it speaks opens a new connection.
+    /// Ports `InterruptibleTTSService`.
+    fn reconnects_on_interruption(d: Self) -> bool { false }
+    fn language(d: Self, code: str) -> Option<str> { .Some(code.clone()) }
+    fn adapter(d: Self, settings: pipecat.stt.SttSettings) -> ExpressionAdapter { ExpressionAdapter.plain() }
+    fn speakers(d: Self, settings: pipecat.stt.SttSettings) -> Vec<str> { [] }
+    fn supports_pronunciations(d: Self, settings: pipecat.stt.SttSettings) -> bool { true }
+    fn prepare_text(d: Self, move text: str, core: TtsCore) -> str { text }
+    fn on_turn_created(mut d: Self, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {}
+    fn flush(mut d: Self, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {}
+    fn on_turn_completed(mut d: Self, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {}
+    fn on_interrupted(mut d: Self, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {}
+    fn on_completed(mut d: Self, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {}
+    fn on_settings(mut d: Self, changes: Vec<pipecat.stt.Change>, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {}
+}
+
+pub struct WsBackend<D> {
+    pub dialect: D,
+    pub link: pipecat.stt.WsLink,
+    priv keepalive_at: Option<u64> = .None,
+    /// The connection ended on its own, and each new attempt closes the contexts it leaves behind.
+    priv lost: bool = false,
+    /// This text has had its try at connecting.
+    priv tried: bool = false,
+}
+
+/// The link of a service that speaks: a failed first connect is tried again when there is text.
+pub fn tts_link_options() -> pipecat.stt.WsLinkOptions { pipecat.stt.WsLinkOptions { retry_first: false } }
+
+/// A service speaking `dialect`. Provider constructors call this with their default settings.
+pub fn tts_websocket<D: TtsWsDialect>(
+    move dialect: D, move options: TtsOptions, move settings: pipecat.stt.SttSettings, move link: pipecat.stt.WsLinkOptions,
+) -> TtsService<WsBackend<D>> {
+    let name = options.name.clone() ?? dialect.label()
+    TtsService.new(WsBackend<D> { dialect: move dialect, link: pipecat.stt.WsLink.new(move name, move link) }, move options, move settings)
+}
+
+/// Act on the link's events, and on those that follow from them.
+priv fn WsBackend.handle<D: TtsWsDialect>(mut b: WsBackend<D>, move events: Vec<pipecat.stt.LinkEvent>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+    let queue = std.VecDeque.new<pipecat.stt.LinkEvent>()
+    for e in move events { queue.push_back(move e) }
+    while queue.pop_front() is .Some(event) {
+        let failure: Option<str> = .None
+        match move event {
+            .Dial => {
+                if b.lost { b.leave(mut core, mut ctx) }
+                let endpoint = b.dialect.connect(core)
+                b.link.dial(move endpoint, mut ctx)
+            }
+            .Opened { .. } => {
+                b.lost = false
+                if b.keepalive_at.is_none() { b.next_keepalive(ctx) }
+                b.dialect.on_open(mut core, mut b.link, mut ctx)
+            }
+            .ConnectFailed(error) => core.error(b.dialect.describe(error), error.category, false, mut ctx),
+            .Text(text) => failure = b.dialect.on_message(text, mut core, mut b.link, mut ctx),
+            .Binary(data) => failure = b.dialect.on_binary(data, mut core, mut b.link, mut ctx),
+            .Dropped { .. } => b.lost = true,
+            .Error { message, category, permanent } => core.error(message, category, permanent, mut ctx),
+            .Stopped => b.lost = false,
+        }
+        if failure is .Some(why) {
+            for e in move b.link.fail(why, core.usable, mut ctx) { queue.push_back(move e) }
+        }
+    }
+}
+
+/// The connection's contexts go with it.
+priv fn WsBackend.leave<D: TtsWsDialect>(mut b: WsBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+    core.close_contexts(mut ctx)
+    b.dialect.on_close(mut core, mut ctx)
+}
+
+priv fn WsBackend.next_keepalive<D: TtsWsDialect>(mut b: WsBackend<D>, ctx: pipecat.Ctx) {
+    b.keepalive_at = if b.dialect.keepalive_interval() is .Some(secs) { .Some(ctx.now() + pipecat.stt.nanos(std.f64.max(secs, 0.001))) } else { .None }
+}
+
+impl<D: TtsWsDialect> TtsBackend for WsBackend<D> {
+    fn label(b: WsBackend<D>) -> str { b.dialect.label() }
+    fn behavior(b: WsBackend<D>) -> TtsBehavior { b.dialect.behavior() }
+    fn speak(mut b: WsBackend<D>, text: str, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.dialect.speak(text, context_id, mut core, mut b.link, mut ctx)
+    }
+    fn connect(mut b: WsBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let events = b.link.connect(core.usable, mut ctx)
+        b.handle(move events, mut core, mut ctx)
+    }
+    fn disconnect(mut b: WsBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.leave(mut core, mut ctx)
+        b.link.disconnect(mut ctx)
+        b.keepalive_at = .None
+        b.lost = false
+        b.tried = false
+    }
+    fn is_settled(b: WsBackend<D>) -> bool { b.link.is_open() || b.link.is_down() }
+    /// Ports `_prepare_to_speak`: wait for a reconnect under way, or connect once.
+    fn prepare(mut b: WsBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) -> bool {
+        if b.link.is_down() && !b.tried && core.usable && !b.link.held_back(ctx.now(), core.usable) {
+            b.tried = true
+            b.connect(mut core, mut ctx)
+        }
+        if !b.is_settled() { return false }
+        b.tried = false
+        true
+    }
+    fn abandon(mut b: WsBackend<D>, mut ctx: pipecat.Ctx) { b.tried = false }
+    fn language(b: WsBackend<D>, code: str) -> Option<str> { b.dialect.language(code) }
+    fn adapter(b: WsBackend<D>, settings: pipecat.stt.SttSettings) -> ExpressionAdapter { b.dialect.adapter(settings) }
+    fn speakers(b: WsBackend<D>, settings: pipecat.stt.SttSettings) -> Vec<str> { b.dialect.speakers(settings) }
+    fn supports_pronunciations(b: WsBackend<D>, settings: pipecat.stt.SttSettings) -> bool { b.dialect.supports_pronunciations(settings) }
+    fn prepare_text(b: WsBackend<D>, move text: str, core: TtsCore) -> str { b.dialect.prepare_text(move text, core) }
+    fn on_turn_created(mut b: WsBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.dialect.on_turn_created(context_id, mut core, mut b.link, mut ctx)
+    }
+    fn flush(mut b: WsBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.dialect.flush(context_id, mut core, mut b.link, mut ctx)
+    }
+    fn on_turn_completed(mut b: WsBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.dialect.on_turn_completed(context_id, mut core, mut b.link, mut ctx)
+    }
+    fn on_interrupted(mut b: WsBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.dialect.on_interrupted(context_id, mut core, mut b.link, mut ctx)
+    }
+    fn on_completed(mut b: WsBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.dialect.on_completed(context_id, mut core, mut b.link, mut ctx)
+    }
+    fn after_interruption(mut b: WsBackend<D>, speaking: bool, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        if !speaking || !b.dialect.reconnects_on_interruption() || !b.link.is_open() { return }
+        b.disconnect(mut core, mut ctx)
+        b.connect(mut core, mut ctx)
+    }
+    fn on_settings(mut b: WsBackend<D>, changes: Vec<pipecat.stt.Change>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        b.dialect.on_settings(changes, mut core, mut b.link, mut ctx)
+    }
+    fn on_io(mut b: WsBackend<D>, move event: pipecat.IoEvent, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let events = b.link.on_io(move event, core.usable, mut ctx)
+        b.handle(move events, mut core, mut ctx)
+    }
+    fn on_timer(mut b: WsBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let events = b.link.on_timer(core.usable, mut ctx)
+        b.handle(move events, mut core, mut ctx)
+        if b.keepalive_at is .Some(at) && at <= ctx.now() {
+            b.next_keepalive(ctx)
+            if b.link.is_open() { b.dialect.keep_alive(mut core, mut b.link, mut ctx) }
+        }
+    }
+    fn deadline(b: WsBackend<D>) -> Option<u64> { earliest(b.link.deadline(), b.keepalive_at) }
+}

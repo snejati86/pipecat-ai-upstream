@@ -1,0 +1,235 @@
+/// Services that make an HTTP request for each text. Ports what upstream's HTTP providers share.
+namespace pipecat.tts
+
+/// The text a request speaks, and its context.
+pub struct TtsRequest { pub text: str, pub context_id: str }
+
+/// One provider's requests.
+///
+/// A new provider needs `label`, `behavior`, `request`, `describe_status` and `on_chunk`. It answers through
+/// `core`, with `core.append_audio` and `core.add_words`. `PcmStream` cuts a response of plain audio into
+/// frames.
+pub trait TtsHttpDialect {
+    fn label(d: Self) -> str
+    fn behavior(d: Self) -> TtsBehavior
+    /// The request for a text with the current settings, or what is wrong with them.
+    fn request(mut d: Self, r: TtsRequest, core: TtsCore) -> Result<pipecat.HttpRequest, str>
+    /// What to report for a status other than 200, with the response's text.
+    fn describe_status(d: Self, status: u64, body: str) -> str
+    /// The response's status is 200. By default this reports the text's characters.
+    fn on_accepted(mut d: Self, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) { core.report_usage(r.text, mut ctx) }
+    /// Part of the response, cut anywhere.
+    fn on_chunk(mut d: Self, move data: Vec<u8>, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx)
+    /// The response is complete.
+    fn on_end(mut d: Self, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+    /// The request is over, whether it worked or not. By default this ends the wait for the first audio.
+    fn on_closed(mut d: Self, mut core: TtsCore, mut ctx: pipecat.Ctx) { core.stop_ttfb(mut ctx) }
+    /// Seconds a request may take in all.
+    fn timeout(d: Self) -> f64 { 300.0 }
+    /// Make requests as the OpenAI SDK does: with its retries, timeouts and error texts.
+    fn uses_openai_client(d: Self) -> bool { false }
+    /// What to report for a request that failed without a response, or as the OpenAI SDK fails.
+    fn describe_failure(d: Self, failure: pipecat.llm.HttpFailure) -> str { "Unknown error occurred: ${failure.message}" }
+    fn language(d: Self, code: str) -> Option<str> { .Some(code.clone()) }
+    fn adapter(d: Self, settings: pipecat.stt.SttSettings) -> ExpressionAdapter { ExpressionAdapter.plain() }
+    fn speakers(d: Self, settings: pipecat.stt.SttSettings) -> Vec<str> { [] }
+    fn supports_pronunciations(d: Self, settings: pipecat.stt.SttSettings) -> bool { true }
+    fn prepare_text(d: Self, move text: str, core: TtsCore) -> str { text }
+    fn on_turn_created(mut d: Self, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+    fn on_turn_completed(mut d: Self, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+    fn on_interrupted(mut d: Self, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+    fn on_completed(mut d: Self, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+    fn on_settings(mut d: Self, changes: Vec<pipecat.stt.Change>, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+    /// The service pushed a `TTSStopped`, an `LLMFullResponseEnd` or an `Interruption` frame.
+    fn on_pushed(mut d: Self, frame: pipecat.FrameClass) {}
+}
+
+/// The request in flight.
+priv struct HttpCall {
+    r: TtsRequest,
+    op: u64,
+    /// The status and body of a response that is not 200.
+    refused: Option<u64> = .None,
+    body: Vec<u8> = [],
+    give_up_at: u64,
+}
+
+pub struct HttpBackend<D> {
+    pub dialect: D,
+    priv call: Option<HttpCall> = .None,
+    /// Set instead of `call.op` for a dialect that uses the OpenAI client.
+    priv exchange: Option<pipecat.llm.Exchange> = .None,
+    priv accepted: bool = false,
+}
+
+/// A service speaking `dialect`. Provider constructors call this with their default settings.
+pub fn tts_http<D: TtsHttpDialect>(move dialect: D, move options: TtsOptions, move settings: pipecat.stt.SttSettings) -> TtsService<HttpBackend<D>> {
+    TtsService.new(HttpBackend<D> { dialect: move dialect }, move options, move settings)
+}
+
+priv fn HttpBackend.finish<D: TtsHttpDialect>(mut b: HttpBackend<D>, move failure: Option<str>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+    let .Some(call) = b.call.take() else { return }
+    b.exchange = .None
+    if failure is .Some(why) { core.append_error(call.r.context_id, why, .Unknown, mut ctx) } else { b.dialect.on_end(call.r, mut core, mut ctx) }
+    b.dialect.on_closed(mut core, mut ctx)
+}
+
+priv fn HttpBackend.receive<D: TtsHttpDialect>(mut b: HttpBackend<D>, move data: Vec<u8>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+    let .Some(call) = b.call.take() else { return }
+    if !std.mem.replace(mut b.accepted, true) { b.dialect.on_accepted(call.r, mut core, mut ctx) }
+    if !data.is_empty() { b.dialect.on_chunk(move data, call.r, mut core, mut ctx) }
+    b.call = .Some(move call)
+}
+
+/// Act on what the OpenAI client made of an event.
+priv fn HttpBackend.progress<D: TtsHttpDialect>(mut b: HttpBackend<D>, move p: pipecat.llm.Progress, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+    match move p {
+        .Nothing => {}
+        .Data(chunk) => b.receive(move chunk, mut core, mut ctx),
+        .Finished => {
+            b.receive([], mut core, mut ctx)
+            b.finish(.None, mut core, mut ctx)
+        }
+        .Failed(failure) => b.finish(.Some(b.dialect.describe_failure(failure)), mut core, mut ctx),
+    }
+}
+
+impl<D: TtsHttpDialect> TtsBackend for HttpBackend<D> {
+    fn label(b: HttpBackend<D>) -> str { b.dialect.label() }
+    fn behavior(b: HttpBackend<D>) -> TtsBehavior { TtsBehavior { processing_metrics: true, ..b.dialect.behavior() } }
+    fn speak(mut b: HttpBackend<D>, text: str, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let r = TtsRequest { text: text.clone(), context_id: context_id.clone() }
+        match move b.dialect.request(r, core) {
+            .Err(why) => core.append_error(context_id, why, .Unknown, mut ctx),
+            .Ok(request) => {
+                b.accepted = false
+                let op: u64 = 0
+                if b.dialect.uses_openai_client() {
+                    b.exchange = .Some(pipecat.llm.start_exchange(move request, .None, false, mut ctx))
+                } else {
+                    op = ctx.next_id()
+                    ctx.start_io(.Http { op, request: move request })
+                }
+                b.call = .Some(HttpCall { r: move r, op, give_up_at: ctx.now() + pipecat.stt.nanos(b.dialect.timeout()) })
+            }
+        }
+    }
+    fn is_busy(b: HttpBackend<D>) -> bool { b.call.is_some() }
+    fn abandon(mut b: HttpBackend<D>, mut ctx: pipecat.Ctx) {
+        if b.call.take() is .Some(call) && call.op != 0 { ctx.start_io(.Close(call.op)) }
+        if b.exchange.take() is .Some(x) { x.close(mut ctx) }
+    }
+    fn disconnect(mut b: HttpBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) { b.abandon(mut ctx) }
+    fn language(b: HttpBackend<D>, code: str) -> Option<str> { b.dialect.language(code) }
+    fn adapter(b: HttpBackend<D>, settings: pipecat.stt.SttSettings) -> ExpressionAdapter { b.dialect.adapter(settings) }
+    fn speakers(b: HttpBackend<D>, settings: pipecat.stt.SttSettings) -> Vec<str> { b.dialect.speakers(settings) }
+    fn supports_pronunciations(b: HttpBackend<D>, settings: pipecat.stt.SttSettings) -> bool { b.dialect.supports_pronunciations(settings) }
+    fn prepare_text(b: HttpBackend<D>, move text: str, core: TtsCore) -> str { b.dialect.prepare_text(move text, core) }
+    fn on_turn_created(mut b: HttpBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) { b.dialect.on_turn_created(context_id, mut core, mut ctx) }
+    fn on_turn_completed(mut b: HttpBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) { b.dialect.on_turn_completed(context_id, mut core, mut ctx) }
+    fn on_interrupted(mut b: HttpBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) { b.dialect.on_interrupted(context_id, mut core, mut ctx) }
+    fn on_completed(mut b: HttpBackend<D>, context_id: str, mut core: TtsCore, mut ctx: pipecat.Ctx) { b.dialect.on_completed(context_id, mut core, mut ctx) }
+    fn on_pushed(mut b: HttpBackend<D>, frame: pipecat.FrameClass) { b.dialect.on_pushed(frame) }
+    fn on_settings(mut b: HttpBackend<D>, changes: Vec<pipecat.stt.Change>, mut core: TtsCore, mut ctx: pipecat.Ctx) { b.dialect.on_settings(changes, mut core, mut ctx) }
+    fn on_io(mut b: HttpBackend<D>, move event: pipecat.IoEvent, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let op: u64 = match event {
+            .HttpHead { op, .. } | .HttpChunk { op, .. } | .HttpDone { op, .. } | .Failed { op, .. } => op,
+            _ => return,
+        }
+        if b.exchange.take() is .Some(x) {
+            let current = x.op == op
+            let p: pipecat.llm.Progress = if current { x.on_event(move event, mut ctx) } else { .Nothing }
+            let streaming = x.is_streaming()
+            b.exchange = .Some(move x)
+            if streaming { b.receive([], mut core, mut ctx) }
+            b.progress(move p, mut core, mut ctx)
+            return
+        }
+        let .Some(call) = b.call.take() else { return }
+        if call.op != op {
+            b.call = .Some(move call)
+            return
+        }
+        match move event {
+            .HttpHead { status, .. } => {
+                if status != 200 { call.refused = .Some(status) }
+                let good = status == 200
+                b.call = .Some(move call)
+                if good { b.receive([], mut core, mut ctx) }
+            }
+            .HttpChunk { data, .. } => {
+                if call.refused.is_some() {
+                    call.body.append_move(move data)
+                    b.call = .Some(move call)
+                } else {
+                    b.call = .Some(move call)
+                    b.receive(move data, mut core, mut ctx)
+                }
+            }
+            .HttpDone { .. } => {
+                let failure: Option<str> = if call.refused is .Some(status) { .Some(b.dialect.describe_status(status, std.text.from_utf8_lossy(call.body))) } else { .None }
+                b.call = .Some(move call)
+                b.finish(move failure, mut core, mut ctx)
+            }
+            .Failed { message, .. } => {
+                b.call = .Some(move call)
+                b.finish(.Some(b.dialect.describe_failure(pipecat.llm.HttpFailure { message: move message })), mut core, mut ctx)
+            }
+            _ => b.call = .Some(move call),
+        }
+    }
+    fn on_timer(mut b: HttpBackend<D>, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        if b.exchange.take() is .Some(x) {
+            let p: pipecat.llm.Progress = if x.deadline() is .Some(at) && at <= ctx.now() { x.on_timer(mut ctx) } else { .Nothing }
+            let streaming = x.is_streaming()
+            b.exchange = .Some(move x)
+            if streaming { b.receive([], mut core, mut ctx) }
+            b.progress(move p, mut core, mut ctx)
+            return
+        }
+        let .Some(call) = b.call else { return }
+        if call.give_up_at > ctx.now() { return }
+        ctx.start_io(.Close(call.op))
+        // What Python's `TimeoutError` says for itself is nothing.
+        b.finish(.Some(b.dialect.describe_failure(pipecat.llm.HttpFailure {})), mut core, mut ctx)
+    }
+    fn deadline(b: HttpBackend<D>) -> Option<u64> {
+        if b.exchange is .Some(x) { return x.deadline() }
+        if b.call is .Some(call) { .Some(call.give_up_at) } else { .None }
+    }
+}
+
+/// Cuts a response of 16-bit audio, which may start with a WAV header, into whole samples.
+/// Ports `_stream_audio_frames_from_iterator`.
+pub struct PcmStream {
+    /// The rate of the audio, if known before it arrives.
+    pub sample_rate: Option<u64> = .None,
+    /// Whether to look for a WAV header, and take the rate from it if none is known.
+    pub wav_header: bool = false,
+    priv odd: Vec<u8> = [],
+}
+
+/// The whole samples there are so far. Empty when a chunk completes none.
+pub fn PcmStream.push(mut s: PcmStream, data: Vec<u8>) -> Vec<u8> {
+    let from: u64 = 0
+    if s.wav_header && data.len() >= 4 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' {
+        if data.len() >= 44 && s.sample_rate.is_none() {
+            let rate = data[24].to_u64() + data[25].to_u64() * 256 + data[26].to_u64() * 65536 + data[27].to_u64() * 16777216
+            if rate > 0 { s.sample_rate = .Some(rate) }
+        }
+        from = std.num.min(44u64, data.len())
+        s.wav_header = false
+    }
+    let out = std.mem.take(mut s.odd)
+    for i in from..data.len() { out.push(data[i]) }
+    if out.len() % 2 == 1 { s.odd = [out[out.len() - 1]] }
+    out.truncate(out.len() - out.len() % 2)
+    out
+}
+
+/// The last sample, completed with a zero if the audio ended inside it.
+pub fn PcmStream.finish(mut s: PcmStream) -> Vec<u8> {
+    let out = std.mem.take(mut s.odd)
+    if out.len() == 1 { out.push(0) }
+    out
+}

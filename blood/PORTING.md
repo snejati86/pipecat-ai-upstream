@@ -72,6 +72,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
 | A WebSocket service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals. `pipecat.stt.SttStream` runs a streaming speech-to-text provider, `SegmentedStt` one with a request per utterance, and `pipecat.stt.multipart_body` writes an upload |
 | An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect`; `pipecat.llm.SseParser` for server-sent events |
+| A speech service | `pipecat.tts.tts_websocket` with a `TtsWsDialect`, `pipecat.tts.tts_http` with a `TtsHttpDialect`; worked examples in its STATUS.md |
 | Contexts and tools in a provider's format | `pipecat.context`: `LLMAdapter`, `OpenAIAdapter`, `provider_tools`, `tool_to_json`, `FileCache` |
 | Cutting streamed text into sentences | `pipecat.text`: `SimpleTextAggregator`, `SkipTagsAggregator`, `PatternPairAggregator`, `match_endofsentence` |
 | Collecting a conversation: user turns, replies, function calls, context edits | `pipecat.aggregators`: `LLMContextAggregatorPair.new(..).around(llm_and_the_rest)` |

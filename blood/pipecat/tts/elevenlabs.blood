@@ -1,0 +1,539 @@
+/// ElevenLabs, over a WebSocket or HTTP. Ports `services/elevenlabs/tts.py`, `tts_base.py` and
+/// `adapters/tts/services/elevenlabs_adapter.py`.
+///
+/// Settings: `model`, `voice`, `language`, `stability`, `similarity_boost`, `style`, `use_speaker_boost`, `speed`,
+/// `apply_text_normalization`, and for HTTP `optimize_streaming_latency`.
+namespace pipecat.tts
+
+priv const ELEVENLABS_LANGUAGES: str = " af ar as ast az be bg bn bs ca ceb cs cy da de el en es et fa fi fil fr ga gl gu ha he hi hr hu hy id is it ja jv ka kk kn ko ky lb ln lt lv mi mk ml mn mr ms mt my ne nl no ny oc or pa pl ps pt ro ru sd sk sl so sr sv sw ta te tg th tr uk ur uz vi yue zh "
+priv const ELEVENLABS_V2_5_LANGUAGES: str = " ar bg cs da de el en es fi fil fr hi hr hu id it ja ko ms nl no pl pt ro ru sk sv ta tr uk vi zh "
+priv const ELEVENLABS_V3_LANGUAGES: str = " af ar as az be bg bn bs ca ceb cs cy da de el en es et fa fi fil fr ga gl gu ha he hi hr hu hy id is it ja jv ka kk kn ko ky lb ln lt lv mk ml mr ms ne nl no ny pa pl ps pt ro ru sd sk sl so sr sv sw ta te th tr uk ur vi zh "
+/// What version 4 adds to those of version 3.
+priv const ELEVENLABS_V4_ADDED: str = " ast mi mn mt my oc or tg uz yue "
+
+priv const VOICE_SETTINGS: [str; 5] = ["stability", "similarity_boost", "style", "use_speaker_boost", "speed"]
+
+/// Seconds between keepalive messages. The server gives up a context after 20 without one.
+priv const ELEVENLABS_KEEPALIVE: f64 = 10.0
+
+pub struct ElevenLabsOptions {
+    pub api_key: str = "",
+    /// Changes to the default settings, by name.
+    pub settings: std.json.Value = .Null,
+    pub url: str = "wss://api.elevenlabs.io",
+    /// Generate each text at once. By default on for whole sentences, and off for single tokens.
+    pub auto_mode: Option<bool> = .None,
+    pub enable_ssml_parsing: Option<bool> = .None,
+    pub enable_logging: Option<bool> = .None,
+}
+
+pub struct ElevenLabsHttpOptions {
+    pub api_key: str = "",
+    /// Changes to the default settings, by name.
+    pub settings: std.json.Value = .Null,
+    pub base_url: str = "https://api.elevenlabs.io",
+    pub enable_logging: Option<bool> = .None,
+}
+
+/// Turns the characters of a context's alignments into words. Ports `_WordClock`.
+priv struct WordClock {
+    context_id: str = "",
+    /// Where the next alignment starts, in seconds.
+    elapsed: f64 = 0.0,
+    /// A word that the last alignment left open.
+    partial: str = "",
+    partial_start: f64 = 0.0,
+    /// Whether the context has had an alignment.
+    started: bool = false,
+}
+
+/// Ports `ElevenLabsTTSService`'s protocol.
+pub struct ElevenLabsDialect {
+    pub options: ElevenLabsOptions,
+    priv clocks: Vec<WordClock> = [],
+    /// The contexts the server knows of.
+    priv opened: Vec<str> = [],
+}
+
+/// Ports `ElevenLabsHttpTTSService`'s requests.
+pub struct ElevenLabsHttpDialect {
+    pub options: ElevenLabsHttpOptions,
+    priv clock: WordClock = WordClock {},
+    priv previous_text: str = "",
+    /// The end of the response's latest alignment, in seconds.
+    priv spoken_until: f64 = 0.0,
+    /// A line of the response that is not complete.
+    priv line: Vec<u8> = [],
+}
+
+priv fn elevenlabs_settings(given: std.json.Value) -> pipecat.stt.SttSettings {
+    let s = pipecat.stt.SttSettings.new([
+        ("model", .Str("eleven_flash_v2_5")), ("voice", .Null), ("language", .Null), ("stability", .Null),
+        ("similarity_boost", .Null), ("style", .Null), ("use_speaker_boost", .Null), ("speed", .Null),
+        ("apply_text_normalization", .Null), ("optimize_streaming_latency", .Null),
+    ])
+    let _ = s.apply(given)
+    s
+}
+
+/// An ElevenLabs service that streams over a WebSocket and times its words.
+pub fn elevenlabs_tts(
+    move options: ElevenLabsOptions, move tts: TtsOptions = TtsOptions {}, move link: pipecat.stt.WsLinkOptions = tts_link_options(),
+) -> TtsService<WsBackend<ElevenLabsDialect>> {
+    if options.auto_mode.is_none() { options.auto_mode = .Some(tts.text_aggregation_mode != .Token) }
+    link.farewell = ["{\"close_socket\":true}"]
+    let settings = elevenlabs_settings(options.settings)
+    tts_websocket(ElevenLabsDialect { options: move options }, move tts, move settings, move link)
+}
+
+/// An ElevenLabs service that requests each sentence over HTTP, and times its words.
+pub fn elevenlabs_http_tts(move options: ElevenLabsHttpOptions, move tts: TtsOptions = TtsOptions {}) -> TtsService<HttpBackend<ElevenLabsHttpDialect>> {
+    let settings = elevenlabs_settings(options.settings)
+    tts_http(ElevenLabsHttpDialect { options: move options }, move tts, move settings)
+}
+
+/// Ports `language_to_elevenlabs_language`.
+pub fn elevenlabs_language(code: str) -> str { pipecat.stt.resolve_language(code, ELEVENLABS_LANGUAGES) }
+
+priv fn in_table(table: str, code: str) -> bool { code != "" && !std.text.contains(code, " ") && std.text.contains(table, " $code ") }
+
+/// The language to ask a model for, or `.None` if it takes none or not this one. Ports `elevenlabs_language_code`.
+pub fn elevenlabs_language_code(model: Option<str>, language: Option<str>) -> Option<str> {
+    let .Some(code) = language else { return .None }
+    let supported: bool = match (model ?? "") {
+        "eleven_flash_v2_5" | "eleven_turbo_v2_5" => in_table(ELEVENLABS_V2_5_LANGUAGES, code),
+        "eleven_v3" | "eleven_v3_conversational" => in_table(ELEVENLABS_V3_LANGUAGES, code),
+        "eleven_v4" | "eleven_v4_turbo" => in_table(ELEVENLABS_V3_LANGUAGES, code) || in_table(ELEVENLABS_V4_ADDED, code),
+        _ => false,
+    }
+    if supported { .Some(code.clone()) } else { .None }
+}
+
+/// The nearest thing to `sample_rate` the API offers, and its rate. Ports `output_format_from_sample_rate`.
+pub fn elevenlabs_rate(sample_rate: u64) -> u64 {
+    match sample_rate { 8000 | 16000 | 22050 | 24000 | 32000 | 44100 | 48000 => sample_rate, _ => 24000 }
+}
+
+priv fn html_escape(text: str, quotes: bool) -> str {
+    let out = std.text.replace(std.text.replace(std.text.replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+    if quotes { out = std.text.replace(std.text.replace(out, "\"", "&quot;"), "'", "&#x27;") }
+    out
+}
+
+/// SSML phonemes, one IPA word to each word. Ports `format_elevenlabs_pronunciation`.
+pub fn format_elevenlabs_pronunciation(word: str, ipa: str) -> Option<str> {
+    let words = std.text.split_whitespace(word)
+    let normal = pipecat.text.normalize_ipa(ipa)
+    let spoken = std.text.split_whitespace(normal)
+    if words.is_empty() || words.len() != spoken.len() { return .None }
+    let out: Vec<str> = []
+    for i in 0..words.len() { out.push("<phoneme alphabet=\"ipa\" ph=\"${html_escape(spoken[i], true)}\">${html_escape(words[i], false)}</phoneme>") }
+    .Some(std.text.join(out, " "))
+}
+
+/// Words and their IPA, for `TtsOptions.text_transforms`. Only `eleven_flash_v2` and `eleven_turbo_v2` take
+/// them, over a WebSocket only with `enable_ssml_parsing`; other models speak the words as written.
+pub fn elevenlabs_pronunciations(words: [(str, str)]) -> TextTransformEntry { pronunciations(words, format_elevenlabs_pronunciation) }
+
+priv fn takes_phonemes(settings: pipecat.stt.SttSettings) -> bool {
+    let model = settings.text("model") ?? ""
+    model == "eleven_flash_v2" || model == "eleven_turbo_v2"
+}
+
+/// Ports `build_elevenlabs_voice_settings`.
+priv fn voice_settings(settings: pipecat.stt.SttSettings) -> Option<std.json.Value> {
+    let o: Vec<(str, std.json.Value)> = []
+    for name in VOICE_SETTINGS {
+        let v = settings.value(name)
+        if !v.is_null() { o.push((name.clone(), move v)) }
+    }
+    if o.is_empty() { .None } else { .Some(pipecat.stt.json_object(move o)) }
+}
+
+/// Whether words carry their own spacing, as in Chinese and Japanese.
+priv fn is_unspaced(language: Option<str>) -> bool {
+    let .Some(code) = language else { return false }
+    let base = std.text.lower(std.text.split(code, "-")[0])
+    base == "zh" || base == "yue" || base == "ja"
+}
+
+// Expression
+
+priv const AUDIO_TAG_SOUNDS: [(str, str); 24] = [
+    ("laughs", ""), ("laughs harder", ""), ("starts laughing", ""), ("laughing", ""),
+    ("wheezing", "a wheezing laugh"), ("giggles", ""), ("giggling", ""), ("chuckles", ""), ("snorts", ""), ("sighs", ""),
+    ("sighing", ""), ("exhales", ""), ("exhales sharply", ""), ("inhales deeply", ""), ("short breath", ""),
+    ("clears throat", ""), ("gulps", ""), ("swallows", ""), ("woo", "an excited whoop"),
+    ("applause", "sound effect"), ("clapping", "sound effect"), ("gunshot", "sound effect"), ("explosion", "sound effect"),
+    ("fart", "sound effect"),
+]
+
+priv const AUDIO_TAG_DELIVERY: [(str, str); 33] = [
+    ("happy", ""), ("excited", ""), ("delighted", ""), ("amazed", ""), ("impressed", ""), ("surprised", ""),
+    ("curious", ""), ("questioning", ""), ("thoughtful", ""), ("warmly", ""), ("sympathetic", ""),
+    ("reassuring", ""), ("professional", ""), ("cautiously", ""), ("nervously", ""), ("sheepishly", ""),
+    ("sad", ""), ("crying", "speaking while crying"), ("desperately", ""), ("panicking", ""),
+    ("frustrated", ""), ("annoyed", ""), ("angry", ""), ("appalled", ""), ("dismissive", ""), ("sarcastic", ""),
+    ("deadpan", ""), ("mischievously", ""), ("dramatically", ""), ("cute", ""),
+    ("whispers", "speaking in a whisper"), ("muttering", "speaking under one's breath"), ("singing", ""),
+]
+
+priv const AUDIO_TAG_SPEEDS: [(str, str); 2] = [("slow", "slowly"), ("fast", "quickly")]
+
+priv fn described_terms(terms: [(str, str)]) -> Vec<ExpressionTerm> { [ExpressionTerm { name: t.0.clone(), description: t.1.clone() } for t in terms] }
+
+priv fn audio_tag_capabilities() -> Option<ExpressionCapabilities> {
+    let delivery = described_terms(AUDIO_TAG_DELIVERY)
+    for t in speed_terms() { delivery.push(t.clone()) }
+    .Some(ExpressionCapabilities {
+        sounds: described_terms(AUDIO_TAG_SOUNDS), delivery: move delivery, allows_free_text_sounds: true, allows_free_text_delivery: true,
+        pause_range_ms: .Some((100, 3000)), emphasis: true,
+        service_vocabulary: [
+            ("calm", ["calm", "reassuring"]), ("apologetic", ["apologetic", "sheepishly"]), ("warm",
+            ["warmly"]), ("excited", ["excited", "delighted"]), ("grateful", ["grateful", "warmly"]),
+            ("confident", ["confident", "professional"]), ("laugh", ["laughs", "laughing"]), ("chuckle",
+            ["chuckles"]), ("sigh", ["sighs", "sighing"]), ("breath", ["quick breath"]), ("light breath",
+            ["quick breath", "short breath"]), ("deep breath", ["deep breath", "inhales deeply"]), ("exhale",
+            ["exhales softly", "exhales"]), ("cautious", ["cautiously"]), ("nervous", ["nervously"]),
+            ("sheepish", ["sheepishly"]), ("desperate", ["desperately"]), ("panicked", ["panicking"]),
+            ("mischievous", ["mischievously"]), ("dramatic", ["dramatically"]), ("whispering", ["whispers"]),
+            ("laugh harder", ["laughs harder"]), ("start laughing", ["starts laughing"]), ("wheeze",
+            ["wheezing"]), ("giggle", ["giggles", "giggling"]), ("snort", ["snorts"]), ("sharp exhale",
+            ["exhales sharply"]), ("clear throat", ["clears throat"]), ("gulp", ["gulps"]), ("swallow",
+            ["swallows"]),
+        ],
+    })
+}
+
+/// The letters whose capital is more than one letter, each followed by it. From Unicode's `SpecialCasing.txt`.
+priv const LONG_CAPITALS: str = "ßSS ŉʼN ǰJ̌ ΐΪ́ ΰΫ́ ևԵՒ ẖH̱ ẗT̈ ẘW̊ ẙY̊ ẚAʾ ὐΥ̓ ὒΥ̓̀ ὔΥ̓́ ὖΥ̓͂ ᾀἈΙ ᾁἉΙ ᾂἊΙ ᾃἋΙ ᾄἌΙ ᾅἍΙ ᾆἎΙ ᾇἏΙ ᾈἈΙ ᾉἉΙ ᾊἊΙ ᾋἋΙ ᾌἌΙ ᾍἍΙ ᾎἎΙ ᾏἏΙ ᾐἨΙ ᾑἩΙ ᾒἪΙ ᾓἫΙ ᾔἬΙ ᾕἭΙ ᾖἮΙ ᾗἯΙ ᾘἨΙ ᾙἩΙ ᾚἪΙ ᾛἫΙ ᾜἬΙ ᾝἭΙ ᾞἮΙ ᾟἯΙ ᾠὨΙ ᾡὩΙ ᾢὪΙ ᾣὫΙ ᾤὬΙ ᾥὭΙ ᾦὮΙ ᾧὯΙ ᾨὨΙ ᾩὩΙ ᾪὪΙ ᾫὫΙ ᾬὬΙ ᾭὭΙ ᾮὮΙ ᾯὯΙ ᾲᾺΙ ᾳΑΙ ᾴΆΙ ᾶΑ͂ ᾷΑ͂Ι ᾼΑΙ ῂῊΙ ῃΗΙ ῄΉΙ ῆΗ͂ ῇΗ͂Ι ῌΗΙ ῒΪ̀ ΐΪ́ ῖΙ͂ ῗΪ͂ ῢΫ̀ ΰΫ́ ῤΡ̓ ῦΥ͂ ῧΫ͂ ῲῺΙ ῳΩΙ ῴΏΙ ῶΩ͂ ῷΩ͂Ι ῼΩΙ ﬀFF ﬁFI ﬂFL ﬃFFI ﬄFFL ﬅST ﬆST ﬓՄՆ ﬔՄԵ ﬕՄԻ ﬖՎՆ ﬗՄԽ"
+
+/// Capitals, as Python's `upper` writes them: `std.text.upper` leaves these letters as they are.
+priv fn capitals(text: str) -> str {
+    let out = std.text.upper(text)
+    for entry in LONG_CAPITALS.split(" ") {
+        let letter = entry[0..char_len(std.text.decode_char(entry, 0).c)]
+        if out.contains(letter) { out = out.replace(letter, entry[letter.len()..]) }
+    }
+    out
+}
+
+priv fn audio_tag_text(text: str, delivery: Vec<str>, previous: Vec<str>) -> str {
+    let words = if delivery.contains(EMPHASIS_DELIVERY) { capitals(text) } else { text.clone() }
+    let tags = delivery_tags(delivery, AUDIO_TAG_SPEEDS)
+    if tags.is_empty() || tags == delivery_tags(previous, AUDIO_TAG_SPEEDS) { return words }
+    let out = ""
+    for tag in tags { out.push("[$tag] ") }
+    out.push(words)
+    out
+}
+
+priv fn audio_tag_pause(ms: u64) -> str { if ms < 1000 { " [short pause] " } else { " [long pause] " } }
+
+/// The audio tags of versions 3 and 4. Ports `ElevenLabsAudioTagExpressionAdapter`.
+pub fn elevenlabs_audio_tag_adapter() -> ExpressionAdapter {
+    ExpressionAdapter {
+        capabilities: audio_tag_capabilities, format_text: audio_tag_text, format_sound: bracketed_sound, format_pause: audio_tag_pause,
+        ..ExpressionAdapter.plain()
+    }
+}
+
+// Word times
+
+/// When each character is spoken, in seconds from the start of the response or message.
+priv struct Alignment {
+    chars: Vec<str>,
+    starts: Vec<f64>,
+    /// Durations over a WebSocket, end times over HTTP.
+    tails: Vec<f64>,
+}
+
+priv fn f64s(v: std.json.Value, name: str) -> Vec<f64> {
+    if v.get_view(name) is .Some(list) { [x.as_f64() ?? 0.0 for x in pipecat.stt.json_items(list)] } else { [] }
+}
+
+/// A message's alignment, or its normalized one if it has no other. Spaces that start an utterance are dropped.
+/// Ports `_select_alignment` and `_strip_utterance_leading_spaces`.
+priv fn alignment_of(m: std.json.Value, name: str, normalized: str, keys: [str; 3], first: bool) -> Option<Alignment> {
+    for key in [name.clone(), normalized.clone()] {
+        let .Some(v) = m.get_view(key) else { continue }
+        if !pipecat.stt.is_truthy(v) { continue }
+        let chars: Vec<str> = if v.get_view(keys[0]) is .Some(list) { [c.as_str() ?? "" for c in pipecat.stt.json_items(list)] } else { [] }
+        let a = Alignment { chars: move chars, starts: f64s(v, keys[1]), tails: f64s(v, keys[2]) }
+        if first {
+            let spaces: u64 = 0
+            while spaces < a.chars.len() && a.chars[spaces] == " " { spaces += 1 }
+            a = Alignment {
+                chars: [a.chars[i].clone() for i in spaces..a.chars.len()],
+                starts: [a.starts[i] for i in std.num.min(spaces, a.starts.len())..a.starts.len()],
+                tails: [a.tails[i] for i in std.num.min(spaces, a.tails.len())..a.tails.len()],
+            }
+        }
+        return .Some(move a)
+    }
+    .None
+}
+
+/// Whether an audio tag is open at the end of `word`.
+priv fn ends_in_tag(word: str) -> bool {
+    let open = false
+    for c in word.chars() {
+        if c == '[' { open = true }
+        if c == ']' { open = false }
+    }
+    open
+}
+
+/// The words `a` completes. A word can span messages, and with `tags` an audio tag is one word.
+/// `durations` are each character's, for the words' ends. Ports `calculate_word_times`.
+priv fn WordClock.words(mut k: WordClock, a: Alignment, tags: bool, durations: Option<Vec<f64>>) -> Vec<pipecat.text.WordTime> {
+    let out: Vec<pipecat.text.WordTime> = []
+    if a.chars.len() != a.starts.len() { return out }
+    let in_tag = tags && ends_in_tag(k.partial)
+    for i in 0..a.chars.len() {
+        let c = a.chars[i].clone()
+        if tags && (c == "[" || c == "]") { in_tag = c == "[" }
+        if c == " " && !in_tag {
+            if k.partial == "" { continue }
+            let end: Option<f64> = if durations is .Some(d) { .Some(k.elapsed + a.starts[i] + (if i < d.len() { d[i] } else { 0.0 })) } else { .None }
+            out.push(pipecat.text.WordTime { word: std.mem.take(mut k.partial), start: k.partial_start, end })
+        } else {
+            if k.partial == "" { k.partial_start = k.elapsed + a.starts[i] }
+            k.partial.push(c)
+        }
+    }
+    if k.partial == "" { k.partial_start = 0.0 }
+    out
+}
+
+priv fn python_bool(on: bool) -> str { if on { "true" } else { "false" } }
+
+// The WebSocket
+
+priv fn ElevenLabsDialect.clock(mut d: ElevenLabsDialect, context_id: str) -> u64 {
+    if d.clocks.find_index({ k => k.context_id == context_id }) is .Some(i) { return i }
+    d.clocks.push(WordClock { context_id: context_id.clone() })
+    d.clocks.len() - 1
+}
+
+/// The server forgets the context, and so does this. Ports `_reset_alignment_state`.
+priv fn ElevenLabsDialect.forget(mut d: ElevenLabsDialect, context_id: str) {
+    d.clocks.retain({ k => k.context_id != context_id })
+    d.opened.retain({ id => id != context_id })
+}
+
+priv fn close_context(context_id: str, link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+    let _ = link.send_text(pipecat.stt.json_object([("context_id", .Str(context_id.clone())), ("close_context", .Bool(true))]).encode(), mut ctx)
+}
+
+/// Ports `_build_websocket_url`.
+pub fn ElevenLabsDialect.url(d: ElevenLabsDialect, core: TtsCore) -> str {
+    let s = core.settings
+    let url = "${d.options.url}/v1/text-to-speech/${s.text("voice") ?? "None"}/multi-stream-input?model_id=${s.text("model") ?? "None"}&output_format=pcm_${elevenlabs_rate(core.sample_rate)}&auto_mode=${python_bool(d.options.auto_mode ?? false)}"
+    if d.options.enable_ssml_parsing is .Some(on) { url.push("&enable_ssml_parsing=${python_bool(on)}") }
+    if d.options.enable_logging is .Some(on) { url.push("&enable_logging=${python_bool(on)}") }
+    if s.text("apply_text_normalization") is .Some(t) { url.push("&apply_text_normalization=$t") }
+    if elevenlabs_language_code(s.text("model"), s.text("language")) is .Some(code) { url.push("&language_code=$code") }
+    url
+}
+
+impl TtsWsDialect for ElevenLabsDialect {
+    fn label(d: ElevenLabsDialect) -> str { "ElevenLabsTTSService" }
+    fn behavior(d: ElevenLabsDialect) -> TtsBehavior { TtsBehavior { push_text_frames: false } }
+    fn connect(mut d: ElevenLabsDialect, core: TtsCore) -> pipecat.stt.WsEndpoint {
+        pipecat.stt.WsEndpoint { url: d.url(core), headers: [pipecat.Header { name: "xi-api-key", value: d.options.api_key.clone() }] }
+    }
+    fn on_close(mut d: ElevenLabsDialect, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        core.stop_metrics(mut ctx)
+        d.opened.clear()
+    }
+    fn language(d: ElevenLabsDialect, code: str) -> Option<str> { .Some(elevenlabs_language(code)) }
+    fn supports_pronunciations(d: ElevenLabsDialect, settings: pipecat.stt.SttSettings) -> bool {
+        takes_phonemes(settings) && (d.options.enable_ssml_parsing ?? false)
+    }
+
+    fn speak(mut d: ElevenLabsDialect, text: str, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        if !link.is_open() {
+            core.append_error(context_id, "websocket unavailable", .Unknown, mut ctx)
+            return
+        }
+        if !core.is_available(context_id) {
+            core.open_started(context_id, mut ctx)
+            d.clocks.retain({ k => k.context_id != context_id })
+            d.opened.push(context_id.clone())
+            // The first text a context gets must be a space. Its voice settings go with it.
+            let o: Vec<(str, std.json.Value)> = [("text", .Str(" ")), ("context_id", .Str(context_id.clone()))]
+            if voice_settings(core.settings) is .Some(v) { o.push(("voice_settings", v)) }
+            let _ = link.send_text(pipecat.stt.json_object(move o).encode(), mut ctx)
+        }
+        let _ = link.send_text(pipecat.stt.json_object([("text", .Str(text.clone())), ("context_id", .Str(context_id.clone()))]).encode(), mut ctx)
+        core.report_usage(text, mut ctx)
+    }
+
+    fn on_message(mut d: ElevenLabsDialect, text: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> Option<str> {
+        let m = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Some("invalid JSON") }
+        let id = if m.get_view("contextId") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if m.get_view("isFinal") is .Some(v) && v.as_bool() == .Some(true) {
+            if core.is_available(id) { core.finish_context(id, mut ctx) }
+            return .None
+        }
+        if m.get_view("audio") is .Some(v) && pipecat.stt.is_truthy(v) {
+            let .Some(audio) = pipecat.context.base64_decode_loose(v.as_str() ?? "") else { return .Some("Incorrect padding") }
+            core.append_audio(id, move audio, elevenlabs_rate(core.sample_rate), mut ctx)
+        }
+        if !core.is_available(id) { return .None }
+        let k = d.clock(id)
+        let found = alignment_of(m, "alignment", "normalizedAlignment", ["chars", "charStartTimesMs", "charDurationsMs"], !d.clocks[k].started)
+        let .Some(a) = found else { return .None }
+        d.clocks[k].started = true
+        for i in 0..a.starts.len() { a.starts[i] = a.starts[i] / 1000.0 }
+        for i in 0..a.tails.len() { a.tails[i] = a.tails[i] / 1000.0 }
+        let words = d.clocks[k].words(a, false, .Some(a.tails.clone()))
+        if !a.starts.is_empty() && !a.tails.is_empty() {
+            d.clocks[k].elapsed += a.starts[a.starts.len() - 1] + a.tails[a.tails.len() - 1]
+        } else if !words.is_empty() {
+            d.clocks[k].elapsed = words[words.len() - 1].start
+        }
+        if !words.is_empty() { core.add_words(words, .Some(id.clone()), is_unspaced(core.settings.text("language")), mut ctx) }
+        .None
+    }
+
+    fn keepalive_interval(d: ElevenLabsDialect) -> Option<f64> { .Some(ELEVENLABS_KEEPALIVE) }
+    fn keep_alive(mut d: ElevenLabsDialect, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        let o: Vec<(str, std.json.Value)> = [("text", .Str(""))]
+        // Naming a context the server does not know opens it.
+        if core.active_context_id() is .Some(id) && d.opened.contains(id) { o.push(("context_id", .Str(id.clone()))) }
+        let _ = link.send_text(pipecat.stt.json_object(move o).encode(), mut ctx)
+    }
+
+    fn flush(mut d: ElevenLabsDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        let _ = link.send_text(pipecat.stt.json_object([("context_id", .Str(context_id.clone())), ("flush", .Bool(true))]).encode(), mut ctx)
+    }
+    /// The server then finishes the context's audio and reports it final.
+    fn on_turn_completed(mut d: ElevenLabsDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        close_context(context_id, link, mut ctx)
+    }
+    fn on_interrupted(mut d: ElevenLabsDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        close_context(context_id, link, mut ctx)
+        d.forget(context_id)
+    }
+    fn on_completed(mut d: ElevenLabsDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) { d.forget(context_id) }
+
+    fn on_settings(mut d: ElevenLabsDialect, changes: Vec<pipecat.stt.Change>, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        let voice = false
+        for c in changes {
+            match c.name {
+                "voice" | "model" | "language" | "apply_text_normalization" => {
+                    core.request_reconnect()
+                    return
+                }
+                _ => voice = voice || listed(VOICE_SETTINGS, c.name),
+            }
+        }
+        if !voice { return }
+        // A context keeps the voice settings it was opened with.
+        for id in core.context_ids() {
+            close_context(id, link, mut ctx)
+            d.forget(id)
+        }
+    }
+}
+
+// HTTP
+
+/// Ports `_reset_state`.
+priv fn ElevenLabsHttpDialect.reset(mut d: ElevenLabsHttpDialect) {
+    d.clock = WordClock {}
+    d.previous_text = ""
+}
+
+priv fn is_audio_tag_model(settings: pipecat.stt.SttSettings) -> bool {
+    let model = settings.text("model") ?? ""
+    model.starts_with("eleven_v3") || model.starts_with("eleven_v4")
+}
+
+/// One line of the response: audio, its alignment, or both.
+priv fn ElevenLabsHttpDialect.on_line(mut d: ElevenLabsHttpDialect, line: str, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+    let text = pipecat.text.strip(line).to_owned()
+    if text == "" { return }
+    // Upstream logs a line that is not JSON and moves on.
+    let m = std.json.Value.parse(text) catch { std.json.Bad { .. } => return }
+    if m.get_view("audio_base64") is .Some(v) {
+        core.stop_ttfb(mut ctx)
+        let .Some(audio) = pipecat.context.base64_decode_loose(v.as_str() ?? "") else {
+            core.append_error(r.context_id, "Unknown error occurred: Incorrect padding", .Unknown, mut ctx)
+            return
+        }
+        core.append_audio(r.context_id, move audio, elevenlabs_rate(core.sample_rate), mut ctx)
+    }
+    let keys: [str; 3] = ["characters", "character_start_times_seconds", "character_end_times_seconds"]
+    let .Some(a) = alignment_of(m, "alignment", "normalized_alignment", keys, !d.clock.started) else { return }
+    d.clock.started = true
+    if !a.tails.is_empty() { d.spoken_until = std.f64.max(d.spoken_until, a.tails[a.tails.len() - 1]) }
+    let words = d.clock.words(a, core.is_expressive(), .None)
+    if !words.is_empty() { core.add_words(words, .Some(r.context_id.clone()), is_unspaced(core.settings.text("language")), mut ctx) }
+}
+
+impl TtsHttpDialect for ElevenLabsHttpDialect {
+    fn label(d: ElevenLabsHttpDialect) -> str { "ElevenLabsHttpTTSService" }
+    fn behavior(d: ElevenLabsHttpDialect) -> TtsBehavior { TtsBehavior { push_text_frames: false, push_start_frame: true, push_stop_frames: true } }
+    fn language(d: ElevenLabsHttpDialect, code: str) -> Option<str> { .Some(elevenlabs_language(code)) }
+    fn adapter(d: ElevenLabsHttpDialect, settings: pipecat.stt.SttSettings) -> ExpressionAdapter {
+        if is_audio_tag_model(settings) { elevenlabs_audio_tag_adapter() } else { ExpressionAdapter.plain() }
+    }
+    fn supports_pronunciations(d: ElevenLabsHttpDialect, settings: pipecat.stt.SttSettings) -> bool { takes_phonemes(settings) }
+
+    fn request(mut d: ElevenLabsHttpDialect, r: TtsRequest, core: TtsCore) -> Result<pipecat.HttpRequest, str> {
+        d.line = []
+        d.spoken_until = 0.0
+        d.clock.started = false
+        let s = core.settings
+        let model = s.text("model") ?? ""
+        let o: Vec<(str, std.json.Value)> = [("text", .Str(r.text.clone())), ("model_id", s.value("model"))]
+        if d.previous_text != "" && model != "eleven_v3" && model != "eleven_v3_conversational" { o.push(("previous_text", .Str(d.previous_text.clone()))) }
+        if voice_settings(s) is .Some(v) { o.push(("voice_settings", v)) }
+        let normalization = s.value("apply_text_normalization")
+        if !normalization.is_null() { o.push(("apply_text_normalization", move normalization)) }
+        if elevenlabs_language_code(s.text("model"), s.text("language")) is .Some(code) { o.push(("language_code", .Str(code))) }
+        let query = "output_format=pcm_${elevenlabs_rate(core.sample_rate)}"
+        pipecat.stt.add_query(mut query, "optimize_streaming_latency", s.value("optimize_streaming_latency"))
+        if d.options.enable_logging is .Some(on) { query.push("&enable_logging=${python_bool(on)}") }
+        .Ok(pipecat.HttpRequest {
+            method: "POST", url: "${d.options.base_url}/v1/text-to-speech/${s.text("voice") ?? "None"}/stream/with-timestamps?$query",
+            headers: [
+                pipecat.Header { name: "xi-api-key", value: d.options.api_key.clone() },
+                pipecat.Header { name: "Content-Type", value: "application/json" },
+            ],
+            body: std.bytes.of_str(pipecat.stt.json_object(move o).encode()),
+        })
+    }
+    fn describe_status(d: ElevenLabsHttpDialect, status: u64, body: str) -> str { "ElevenLabs API error: $body" }
+
+    fn on_chunk(mut d: ElevenLabsHttpDialect, move data: Vec<u8>, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        for b in data {
+            d.line.push(b)
+            if b != 10 { continue }
+            let line = std.mem.take(mut d.line)
+            d.on_line(std.text.from_utf8_lossy(line), r, mut core, mut ctx)
+        }
+    }
+    fn on_end(mut d: ElevenLabsHttpDialect, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        let line = std.mem.take(mut d.line)
+        d.on_line(std.text.from_utf8_lossy(line), r, mut core, mut ctx)
+        if d.clock.partial != "" {
+            let last = pipecat.text.WordTime { word: std.mem.take(mut d.clock.partial), start: d.clock.partial_start }
+            core.add_words([move last], .Some(r.context_id.clone()), is_unspaced(core.settings.text("language")), mut ctx)
+            d.clock.partial_start = 0.0
+        }
+        d.clock.elapsed += d.spoken_until
+        if d.previous_text != "" { d.previous_text.push(" ") }
+        d.previous_text.push(r.text)
+    }
+    fn on_pushed(mut d: ElevenLabsHttpDialect, frame: pipecat.FrameClass) {
+        match frame {
+            .TTSStopped | .Interruption => d.reset(),
+            .LLMFullResponseEnd => d.previous_text = "",
+            _ => {}
+        }
+    }
+}

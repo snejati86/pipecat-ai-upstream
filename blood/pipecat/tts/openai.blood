@@ -1,0 +1,249 @@
+/// OpenAI's voices, over HTTP or its realtime API. Ports `services/openai/tts.py`.
+///
+/// Settings: `model`, `voice`, `instructions`, `speed`, and for realtime `reasoning_effort`.
+namespace pipecat.tts
+
+/// The rate of OpenAI's audio.
+pub const OPENAI_TTS_SAMPLE_RATE: u64 = 24000
+
+priv const OPENAI_VOICES: [str; 13] = [
+    "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage", "shimmer",
+    "verse",
+]
+
+/// Keeps the realtime model from answering the text.
+priv const REALTIME_INSTRUCTIONS: str = "You are a text-to-speech engine. Read the user's message aloud exactly as written, word for word, in the language it is written in. Do not answer it, comment on it, translate it, or add or leave out any words."
+
+pub struct OpenAITtsOptions {
+    pub api_key: str = "",
+    /// Changes to the default settings, by name.
+    pub settings: std.json.Value = .Null,
+    pub base_url: str = "https://api.openai.com/v1",
+}
+
+pub struct OpenAIRealtimeTtsOptions {
+    pub api_key: str = "",
+    /// Changes to the default settings, by name.
+    pub settings: std.json.Value = .Null,
+    pub base_url: str = "wss://api.openai.com/v1/realtime",
+}
+
+/// Ports `OpenAITTSService`'s requests.
+pub struct OpenAIHttpDialect {
+    pub options: OpenAITtsOptions,
+    /// Audio that does not fill a chunk.
+    priv rest: Vec<u8> = [],
+}
+
+/// Ports `OpenAIRealtimeTTSService`'s protocol.
+pub struct OpenAIRealtimeDialect {
+    pub options: OpenAIRealtimeTtsOptions,
+    /// The context each response speaks, by its id.
+    priv responses: Vec<(str, str)> = [],
+}
+
+/// Speech from the audio API, a request to a sentence. Deprecated upstream in favour of the realtime service.
+pub fn openai_tts(move options: OpenAITtsOptions, move tts: TtsOptions = TtsOptions {}) -> TtsService<HttpBackend<OpenAIHttpDialect>> {
+    let s = pipecat.stt.SttSettings.new([
+        ("model", .Str("gpt-4o-mini-tts")), ("voice", .Str("alloy")), ("language", .Null), ("instructions", .Null), ("speed", .Null),
+    ])
+    let _ = s.apply(options.settings)
+    tts_http(OpenAIHttpDialect { options: move options }, move tts, move s)
+}
+
+/// Speech from the realtime API, over a WebSocket.
+pub fn openai_realtime_tts(
+    move options: OpenAIRealtimeTtsOptions, move tts: TtsOptions = TtsOptions {}, move link: pipecat.stt.WsLinkOptions = tts_link_options(),
+) -> TtsService<WsBackend<OpenAIRealtimeDialect>> {
+    let s = pipecat.stt.SttSettings.new([
+        ("model", .Str("gpt-realtime-2.1-mini")), ("voice", .Str("marin")), ("language", .Null), ("instructions", .Null),
+        ("speed", .Null), ("reasoning_effort", .Str("minimal")),
+    ])
+    let _ = s.apply(options.settings)
+    tts_websocket(OpenAIRealtimeDialect { options: move options }, move tts, move s, move link)
+}
+
+impl TtsHttpDialect for OpenAIHttpDialect {
+    fn label(d: OpenAIHttpDialect) -> str { "OpenAITTSService" }
+    fn behavior(d: OpenAIHttpDialect) -> TtsBehavior { TtsBehavior { push_start_frame: true, push_stop_frames: true } }
+    fn uses_openai_client(d: OpenAIHttpDialect) -> bool { true }
+
+    fn request(mut d: OpenAIHttpDialect, r: TtsRequest, core: TtsCore) -> Result<pipecat.HttpRequest, str> {
+        d.rest = []
+        let s = core.settings
+        let .Some(voice) = s.text("voice") else { return .Err("OpenAI TTS voice must be specified") }
+        if !listed(OPENAI_VOICES, voice) {
+            let shown = pipecat.processors.python_str(pipecat.stt.json_strs([voice]))
+            return .Err("OpenAI TTS voice ${shown[1..shown.len() - 1]} is not supported (must be one of: ${std.text.join([v.clone() for v in OPENAI_VOICES], ", ")})")
+        }
+        let o: Vec<(str, std.json.Value)> = [
+            ("input", .Str(r.text.clone())), ("model", s.value("model")), ("voice", .Str(voice)), ("response_format", .Str("pcm")),
+        ]
+        for name in ["instructions", "speed"] {
+            let v = s.value(name)
+            if pipecat.stt.is_truthy(v) { o.push((name.clone(), move v)) }
+        }
+        .Ok(pipecat.HttpRequest {
+            method: "POST", url: "${std.text.trim_matches(d.options.base_url, "/")}/audio/speech",
+            headers: [
+                pipecat.Header { name: "Accept", value: "application/octet-stream" },
+                pipecat.Header { name: "Content-Type", value: "application/json" },
+                pipecat.Header { name: "Authorization", value: "Bearer ${d.options.api_key}" },
+            ],
+            body: std.bytes.of_str(pipecat.stt.json_object(move o).encode()),
+        })
+    }
+    /// The OpenAI client raises for these before the service sees them.
+    fn describe_status(d: OpenAIHttpDialect, status: u64, body: str) -> str { "Error getting audio (status: $status, error: $body)" }
+    /// Upstream only catches a bad request. The rest reach its frame processor.
+    fn describe_failure(d: OpenAIHttpDialect, failure: pipecat.llm.HttpFailure) -> str {
+        if failure.status == .Some(400) { "Unknown error occurred: ${failure.message}" } else { "Error processing frame: ${failure.message}" }
+    }
+
+    fn on_chunk(mut d: OpenAIHttpDialect, move data: Vec<u8>, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        d.rest.append_move(move data)
+        let size = core.chunk_size()
+        while size > 0 && d.rest.len() >= size {
+            let later = [d.rest[i] for i in size..d.rest.len()]
+            let chunk = std.mem.replace(mut d.rest, move later)
+            chunk.truncate(size)
+            core.stop_ttfb(mut ctx)
+            core.append_audio(r.context_id, move chunk, OPENAI_TTS_SAMPLE_RATE, mut ctx)
+        }
+    }
+    fn on_end(mut d: OpenAIHttpDialect, r: TtsRequest, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        if d.rest.is_empty() { return }
+        core.stop_ttfb(mut ctx)
+        core.append_audio(r.context_id, std.mem.take(mut d.rest), OPENAI_TTS_SAMPLE_RATE, mut ctx)
+    }
+    /// Upstream leaves the wait for audio running when none comes.
+    fn on_closed(mut d: OpenAIHttpDialect, mut core: TtsCore, mut ctx: pipecat.Ctx) {}
+}
+
+priv fn json(move members: Vec<(str, std.json.Value)>) -> std.json.Value { pipecat.stt.json_object(move members) }
+
+priv fn is_reasoning_model(model: str) -> bool {
+    model == "gpt-realtime-2" || model.starts_with("gpt-realtime-2.") || model.starts_with("gpt-realtime-2-")
+}
+
+/// Ports `_send_session_update`.
+priv fn send_session(core: TtsCore, link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+    let speed = core.settings.value("speed")
+    if speed.is_null() { speed = std.json.Value.from_f64(1.0) }
+    let format = json([("type", .Str("audio/pcm")), ("rate", std.json.Value.from_u64(OPENAI_TTS_SAMPLE_RATE))])
+    let audio = json([("input", json([("turn_detection", .Null)])), ("output", json([("format", move format), ("speed", move speed)]))])
+    let session = json([
+        ("type", .Str("realtime")), ("output_modalities", pipecat.stt.json_strs(["audio"])),
+        ("instructions", .Str(REALTIME_INSTRUCTIONS.clone())), ("audio", move audio),
+    ])
+    let _ = link.send_text(json([("type", .Str("session.update")), ("session", move session)]).encode(), mut ctx)
+}
+
+priv fn OpenAIRealtimeDialect.cancel(mut d: OpenAIRealtimeDialect, response_id: str, link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+    d.responses.retain({ r => r.0 != response_id })
+    let _ = link.send_text(json([("type", .Str("response.cancel")), ("response_id", .Str(response_id.clone()))]).encode(), mut ctx)
+}
+
+priv fn OpenAIRealtimeDialect.context_of(d: OpenAIRealtimeDialect, response_id: str) -> Option<str> {
+    for r in d.responses { if r.0 == response_id { return .Some(r.1.clone()) } }
+    .None
+}
+
+/// `v[name]`, if it is text.
+priv fn text_in(v: std.json.Value, name: str) -> Option<str> { if v.get_view(name) is .Some(x) { x.as_str() } else { .None } }
+
+/// `v[name]`, or null.
+priv fn member(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(x) { x.to_owned() } else { .Null } }
+
+impl TtsWsDialect for OpenAIRealtimeDialect {
+    fn label(d: OpenAIRealtimeDialect) -> str { "OpenAIRealtimeTTSService" }
+    fn behavior(d: OpenAIRealtimeDialect) -> TtsBehavior { TtsBehavior { push_start_frame: true, reuse_context_id_within_turn: false } }
+    fn connect(mut d: OpenAIRealtimeDialect, core: TtsCore) -> pipecat.stt.WsEndpoint {
+        d.responses.clear()
+        pipecat.stt.WsEndpoint {
+            url: "${d.options.base_url}?model=${core.settings.text("model") ?? "None"}",
+            headers: [pipecat.Header { name: "Authorization", value: "Bearer ${d.options.api_key}" }],
+        }
+    }
+    fn on_open(mut d: OpenAIRealtimeDialect, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) { send_session(core, link, mut ctx) }
+    fn on_close(mut d: OpenAIRealtimeDialect, mut core: TtsCore, mut ctx: pipecat.Ctx) {
+        core.stop_metrics(mut ctx)
+        d.responses.clear()
+    }
+    fn describe(d: OpenAIRealtimeDialect, error: pipecat.stt.ConnectError) -> str { "Error connecting to OpenAI Realtime TTS: ${error.message}" }
+
+    /// Every text is a response of its own, outside the server's conversation.
+    fn speak(mut d: OpenAIRealtimeDialect, text: str, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        let s = core.settings
+        let asked = s.value("instructions")
+        let instructions = REALTIME_INSTRUCTIONS.clone()
+        if pipecat.stt.is_truthy(asked) { instructions.push("\n\nDelivery instructions: ${asked.as_str() ?? ""}") }
+        let content = json([("type", .Str("input_text")), ("text", .Str(text.clone()))])
+        let message = json([("type", .Str("message")), ("role", .Str("user")), ("content", pipecat.stt.json_list([move content]))])
+        let o: Vec<(str, std.json.Value)> = [
+            ("conversation", .Str("none")), ("output_modalities", pipecat.stt.json_strs(["audio"])), ("instructions", .Str(move instructions)),
+            ("audio", json([("output", json([("voice", s.value("voice"))]))])), ("input", pipecat.stt.json_list([move message])),
+            ("metadata", json([("context_id", .Str(context_id.clone()))])),
+        ]
+        let effort = s.value("reasoning_effort")
+        if pipecat.stt.is_truthy(effort) && is_reasoning_model(s.text("model") ?? "") { o.push(("reasoning", json([("effort", move effort)]))) }
+        let _ = link.send_text(json([("type", .Str("response.create")), ("response", json(move o))]).encode(), mut ctx)
+        core.report_usage(text, mut ctx)
+    }
+
+    fn on_message(mut d: OpenAIRealtimeDialect, text: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) -> Option<str> {
+        // Upstream logs a message that is not JSON and moves on.
+        let m = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+        let response = member(m, "response")
+        match (text_in(m, "type") ?? "") {
+            "response.created" => {
+                let id = text_in(response, "id") ?? ""
+                let context_id = text_in(member(response, "metadata"), "context_id") ?? ""
+                if id == "" || context_id == "" { return .None }
+                d.responses.retain({ r => r.0 != id })
+                d.responses.push((id.clone(), context_id.clone()))
+                // The bot was interrupted before the server got to it.
+                if !core.is_available(context_id) { d.cancel(id, link, mut ctx) }
+            }
+            "response.output_audio.delta" => {
+                let .Some(context_id) = d.context_of(text_in(m, "response_id") ?? "") else { return .None }
+                let delta = text_in(m, "delta") ?? ""
+                if delta == "" || !core.is_available(context_id) { return .None }
+                core.stop_ttfb(mut ctx)
+                let .Some(audio) = pipecat.context.base64_decode_loose(delta) else { return .Some("Incorrect padding") }
+                core.append_audio(context_id, move audio, OPENAI_TTS_SAMPLE_RATE, mut ctx)
+            }
+            "response.done" => {
+                let id = text_in(response, "id") ?? ""
+                let .Some(context_id) = d.context_of(id) else { return .None }
+                d.responses.retain({ r => r.0 != id })
+                let status = text_in(response, "status") ?? ""
+                if status == "failed" || status == "incomplete" {
+                    let details = member(response, "status_details")
+                    let shown = if pipecat.stt.is_truthy(details) { pipecat.processors.python_str(details) } else { "{}" }
+                    core.error("OpenAI Realtime TTS response $status: $shown", .Unknown, false, mut ctx)
+                }
+                if core.is_available(context_id) { core.finish_context(context_id, mut ctx) }
+            }
+            "error" => {
+                let error = member(m, "error")
+                let code = if error.get_view("code") is .Some(c) { pipecat.processors.python_str(c) } else { "" }
+                // The response ended before its cancellation arrived.
+                if code == "response_cancel_not_active" { return .None }
+                let message = if error.get_view("message") is .Some(t) { pipecat.processors.python_str(t) } else { "Unknown error" }
+                core.error("OpenAI Realtime TTS error [$code]: $message", .Unknown, false, mut ctx)
+            }
+            _ => {}
+        }
+        .None
+    }
+
+    fn on_interrupted(mut d: OpenAIRealtimeDialect, context_id: str, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        core.stop_metrics(mut ctx)
+        let ids: Vec<str> = [r.0.clone() for r in d.responses if r.1 == context_id]
+        for id in ids { d.cancel(id, link, mut ctx) }
+    }
+    fn on_settings(mut d: OpenAIRealtimeDialect, changes: Vec<pipecat.stt.Change>, mut core: TtsCore, mut link: pipecat.stt.WsLink, mut ctx: pipecat.Ctx) {
+        if pipecat.stt.changed(changes, "model") { core.request_reconnect() } else if pipecat.stt.changed(changes, "speed") { send_session(core, link, mut ctx) }
+    }
+}
