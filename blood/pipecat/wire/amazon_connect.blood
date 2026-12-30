@@ -1,0 +1,946 @@
+/// Port of upstream `pipecat.serializers.amazon_connect`: Amazon Connect's agent-to-agent (A2A)
+/// protocol, JSON-RPC over a WebSocket, for voice and for chat.
+namespace pipecat.wire
+
+/// Value of the `A2A-Extensions` header; echo it on the WebSocket upgrade.
+pub const CONNECT_EXTENSION_URI: str = "https://docs.aws.amazon.com/connect/a2a/ext/v1"
+
+priv const EVENT_TYPE: str = "https://docs.aws.amazon.com/connect/a2a/ext/v1/eventType"
+priv const EMPTY_USER_INPUT: str = "<EMPTY_USER_INPUT>"
+
+// Keys of transport messages that carry commands to the codec through the pipeline.
+priv const RAW_KEY: str = "connect_a2a_raw"
+priv const FINISH_KEY: str = "connect_a2a_finish"
+priv const FAIL_KEY: str = "connect_a2a_fail"
+
+/// Port of `ConnectA2ASerializer.InputParams`.
+pub struct ConnectParams {
+    /// Agent name reported in tracing spans.
+    pub agent_name: str = "pipecat-agent",
+    /// Model name reported in tracing spans, if any.
+    pub model: Option<str> = .None,
+    /// Counter-propose this rate (8000, 16000 or 24000) for the audio sent to Connect. `.None`
+    /// accepts the rate Connect proposes.
+    pub preferred_output_rate: Option<u64> = .None,
+    /// User message added when Connect reports extended silence on chat.
+    pub silence_message: str = "(The customer has been silent. Check whether they are still there.)",
+    /// Largest audio payload of one message. Positive and even.
+    pub max_audio_chunk_bytes: u64 = 8000,
+    /// Rate of the audio received, until `INIT_SESSION` negotiates one.
+    pub audio_in_sample_rate: Option<u64> = .None,
+    /// Rate of the audio sent, until `INIT_SESSION` negotiates one.
+    pub audio_out_sample_rate: Option<u64> = .None,
+}
+
+/// Upstream's event handlers.
+pub enum ConnectEvent {
+    /// Connect sent `INIT_SESSION`, with this payload.
+    InitSession { init: std.json.Value },
+    /// The customer channel is live, and the agent may start speaking.
+    Ready,
+    /// A chat message; or, with `silence`, Connect's marker that the customer said nothing.
+    Text { text: str, silence: bool },
+    /// Connect reported a barge-in or keypress.
+    Interruption { interruption: std.json.Value },
+    /// Connect sent an informational error.
+    Error { error: std.json.Value },
+}
+
+/// Port of `finish_message`: hand the conversation back to the orchestrating Connect AI agent.
+/// `finish_type` is typically `COMPLETE` or `ESCALATE`. Nothing else is sent on the session after.
+pub fn finish_message(finish_type: str, reason: str) -> pipecat.FrameKind {
+    command_frame(FINISH_KEY, [("type", text_value(finish_type)), ("reason", text_value(reason))])
+}
+
+/// Port of `error_message`: fail the current task, which ends the collaboration. `code` is
+/// HTTP-style; `category` is `DEPENDENCY_FAILURE`, `INTERNAL_ERROR`, `TIMEOUT` or `BAD_REQUEST`.
+pub fn error_message(code: i64, reason: str, category: str) -> pipecat.FrameKind {
+    command_frame(FAIL_KEY, [
+        ("errorCode", std.json.Value.from_i64(code)),
+        ("errorReason", text_value(reason)),
+        ("errorCategory", text_value(category)),
+    ])
+}
+
+priv fn command_frame(key: str, move fields: Vec<(str, std.json.Value)>) -> pipecat.FrameKind {
+    let message = object_value([(key.clone(), object_value(move fields))])
+    .OutputTransportMessage(pipecat.OutputTransportMessageFrame { message: move message })
+}
+
+/// Port of `is_init_session`: whether a decoded message is Connect's `INIT_SESSION` request.
+pub fn is_init_session(message: std.json.Value) -> bool {
+    let params = message.get_view("params") ?? return false
+    let inner = params.get_view("message") ?? return false
+    let metadata = inner.get_view("metadata") ?? return false
+    let parts = inner.get_view("parts") ?? return false
+    let part = parts.at_view(0) ?? return false
+    let data = part.get_view("data") ?? return false
+    let init = data.get_view("initSession") ?? return false
+    is_text(message.get_view("method"), "SendMessage") && is_text(metadata.get_view(EVENT_TYPE), "INIT_SESSION") && init.is_object()
+}
+
+/// Port of `history_to_messages`: the `history` of a session as `user` and `assistant` messages.
+/// Items and texts of the wrong type, which upstream raises for, count as empty.
+pub fn history_to_messages(history: std.json.Value) -> Vec<std.json.Value> {
+    let messages: Vec<std.json.Value> = []
+    for i in 0..history.len() {
+        let .Some(item) = history.at_view(i) else { break }
+        let text = ""
+        if item.get_view("parts") is .Some(parts) {
+            for j in 0..parts.len() {
+                let .Some(part) = parts.at_view(j) else { break }
+                if part.get_view("text") is .Some(.Str(piece)) { text.push(piece) }
+            }
+        }
+        if text.is_empty() { continue }
+        let role = if is_text(item.get_view("role"), "ROLE_USER") { "user" } else { "assistant" }
+        messages.push(chat_message(role, .Str(move text)))
+    }
+    messages
+}
+
+priv fn chat_message(role: str, move content: std.json.Value) -> std.json.Value {
+    object_value([("role", text_value(role)), ("content", move content)])
+}
+
+/// One tool call, for its tracing span.
+priv struct ToolCall {
+    id: str,
+    name: str,
+    arguments: std.json.Value,
+    start_ns: u64,
+    result: std.json.Value = .Null,
+    error: Option<str> = .None,
+    end_ns: u64 = 0,
+}
+
+/// One agent response: the A2A task that carries it, and what its trace reports. It begins with
+/// the first frame of a response and is dropped when the response ends, is interrupted or fails.
+priv struct Response {
+    /// Set once the response has started its task.
+    task_id: Option<str> = .None,
+    artifact_id: str = "",
+    artifact_started: bool = false,
+    started_ns: u64 = 0,
+    pending_text: Option<str> = .None,
+    llm_text: Vec<str> = [],
+    tts_text: Vec<str> = [],
+    tools: Vec<ToolCall> = [],
+    pending_calls: Vec<str> = [],
+    followup_expected: bool = false,
+    end_deferred: bool = false,
+}
+
+/// What the agent said: the LLM's text, or the spoken words when no LLM wrote it.
+priv fn Response.agent_text(r: Response) -> str {
+    let written = std.text.join(r.llm_text, "")
+    if written.is_empty() { std.text.join(r.tts_text, " ") } else { written }
+}
+
+priv struct FragmentPart { number: str, payload: std.json.Value }
+priv struct Fragments { id: str, parts: Vec<FragmentPart> }
+
+/// Port of `ConnectA2ASerializer`: negotiates the session, drops output until Connect reports the
+/// channel ready, converts audio both ways, closes interrupted and completed responses, and sends
+/// the tracing span Connect requires for each response, with a child span for every tool call.
+///
+/// One frame can become several messages: `serialize` gives the first and `next_message` the
+/// rest, in order. Likewise `deserialize` and `next_frame` for a keypad entry of several keys.
+/// Call `set_time` before each of them.
+pub struct ConnectCodec {
+    priv params: ConnectParams,
+    priv audio: AudioLink = AudioLink {},
+    priv ids: Ids,
+    priv mono_ns: u64 = 0,
+    priv unix_ns: u64 = 0,
+    priv context_id: std.json.Value = .Null,
+    priv instance_arn: std.json.Value = .Null,
+    priv contact_arn: std.json.Value = .Null,
+    priv finish_types: std.json.Value,
+    priv mode: std.json.Value = .Str("HANDOFF"),
+    priv contact_context: std.json.Value = .Null,
+    priv history: std.json.Value,
+    priv audio_session: bool = false,
+    priv ready: bool = false,
+    priv finished: bool = false,
+    priv traceparent: Option<str> = .None,
+    priv user_text: std.json.Value = .Str(""),
+    /// ID of the newest withdrawn eager turn's cancel frame.
+    priv cancelled_through: u64 = 0,
+    priv running_tools: Map<str, ToolCall> = Map.new(),
+    priv response: Response = Response {},
+    /// Monotonic time at which the caller finishes hearing the audio sent.
+    priv playback_end_ns: u64 = 0,
+    priv fragments: Vec<Fragments> = [],
+    priv messages: std.VecDeque<Message> = std.VecDeque.new(),
+    priv frames: std.VecDeque<pipecat.Frame> = std.VecDeque.new(),
+    priv events: Vec<ConnectEvent> = [],
+    priv error: Option<str> = .None,
+}
+
+/// `seed` determines the IDs of tasks, messages and spans; draw it from a random source. Fails
+/// when `max_audio_chunk_bytes` is zero or odd.
+pub fn ConnectCodec.new(move params: ConnectParams, seed: u64) -> ConnectCodec fails { WireError } {
+    let size = params.max_audio_chunk_bytes
+    if size == 0 || size % 2 != 0 { fail .Value { message: "max_audio_chunk_bytes must be a positive even number of bytes" } }
+    ConnectCodec { params: move params, ids: Ids { rng: std.rand.seeded(seed) }, finish_types: list_value([]), history: list_value([]) }
+}
+
+/// Take the pipeline's input rate, which received audio is converted to.
+pub fn ConnectCodec.setup(mut c: ConnectCodec, start: pipecat.StartFrame) { c.audio.pipeline_rate = start.audio_in_sample_rate }
+
+/// Set the monotonic and Unix clocks, in nanoseconds.
+pub fn ConnectCodec.set_time(mut c: ConnectCodec, mono_ns: u64, unix_ns: u64) {
+    c.mono_ns = mono_ns
+    c.unix_ns = unix_ns
+}
+
+/// What the last call would have raised upstream, once. Upstream's receive loop ends the call.
+pub fn ConnectCodec.take_error(mut c: ConnectCodec) -> Option<str> { std.mem.replace(mut c.error, .None) }
+
+/// The events since the last call, oldest first.
+pub fn ConnectCodec.take_events(mut c: ConnectCodec) -> Vec<ConnectEvent> { std.mem.take(mut c.events) }
+
+pub fn ConnectCodec.audio_in_sample_rate(c: ConnectCodec) -> Option<u64> { c.params.audio_in_sample_rate }
+pub fn ConnectCodec.audio_out_sample_rate(c: ConnectCodec) -> Option<u64> { c.params.audio_out_sample_rate }
+
+/// The A2A session (context) ID.
+pub fn ConnectCodec.context_id(c: ConnectCodec) -> Option<str> { c.context_id.as_str() }
+/// ARN of the Connect instance the session belongs to.
+pub fn ConnectCodec.instance_arn(c: ConnectCodec) -> Option<str> { c.instance_arn.as_str() }
+/// ARN of the Connect contact the session belongs to.
+pub fn ConnectCodec.contact_arn(c: ConnectCodec) -> Option<str> { c.contact_arn.as_str() }
+/// Customer address, system address and channel, when Connect shares them; else null.
+pub fn ConnectCodec.contact_context(c: ConnectCodec) -> view std.json.Value { c.contact_context }
+/// Earlier turns sent in `INIT_SESSION`, oldest first, as A2A messages.
+pub fn ConnectCodec.history(c: ConnectCodec) -> view std.json.Value { c.history }
+/// The finish types the orchestrator can route on.
+pub fn ConnectCodec.supported_finish_types(c: ConnectCodec) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..c.finish_types.len() { if c.finish_types.at_view(i) is .Some(.Str(name)) { out.push(name.clone()) } }
+    out
+}
+/// `HANDOFF` when the agent talks to the customer, `DELEGATE` when it works for the orchestrator.
+pub fn ConnectCodec.interaction_mode(c: ConnectCodec) -> str { str_of(.Some(c.mode)) }
+/// Whether the agent only answers requests of Connect's own AI agent, and never the customer.
+pub fn ConnectCodec.is_delegated(c: ConnectCodec) -> bool { is_text(.Some(c.mode), "DELEGATE") }
+/// Whether Connect negotiated audio (voice) rather than text (chat).
+pub fn ConnectCodec.is_audio_session(c: ConnectCodec) -> bool { c.audio_session }
+/// Whether Connect reported the customer channel live.
+pub fn ConnectCodec.is_ready(c: ConnectCodec) -> bool { c.ready }
+
+/// Set the W3C `traceparent` header Connect sent on the WebSocket upgrade. Without one, trace IDs
+/// are generated.
+pub fn ConnectCodec.set_trace_context(mut c: ConnectCodec, traceparent: Option<str>) { c.traceparent = traceparent.clone() }
+
+/// Port of `take_raw_reply`: the JSON of a protocol reply that `deserialize` returned, for an
+/// application that feeds the first message itself and sends the answer on the socket.
+pub fn raw_reply(frame: pipecat.Frame) -> Option<str> {
+    let .OutputTransportMessageUrgent(m) = frame.kind else { return .None }
+    let .Some(raw) = m.message.get_view(RAW_KEY) else { return .None }
+    if truthy(.Some(raw)) { raw.as_str() } else { .None }
+}
+
+// ---- Outbound ----
+
+/// The first message to send for `frame`, or an earlier one not taken yet. `next_message` gives
+/// the rest.
+pub fn ConnectCodec.serialize(mut c: ConnectCodec, frame: pipecat.Frame) -> Option<Message> {
+    for m in move c.serialize_all(frame) { c.messages.push_back(move m) }
+    c.next_message()
+}
+
+/// The next message still to send.
+pub fn ConnectCodec.next_message(mut c: ConnectCodec) -> Option<Message> { c.messages.pop_front() }
+
+/// Every message to send for `frame`, in order: upstream's `serialize`.
+pub fn ConnectCodec.serialize_all(mut c: ConnectCodec, frame: pipecat.Frame) -> Vec<Message> {
+    c.error = .None
+    c.observe(frame)
+    let out: Vec<str> = []
+    c.write(frame, mut out) catch {
+        e => {
+            c.error = .Some(e.message())
+            return []
+        }
+    }
+    [Message.Text(text.clone()) for text in out]
+}
+
+priv fn ConnectCodec.write(mut c: ConnectCodec, frame: pipecat.Frame, mut out: Vec<str>) fails { WireError } {
+    if transport_message(frame) is .Some(message) {
+        c.command(message, mut out)?
+        return
+    }
+    if c.finished { return }
+    if frame.is_a(.OutputAudioRaw) {
+        c.write_audio(frame, mut out)?
+    } else if frame.is_a(.Interruption) && c.audio_session {
+        reset_out(mut c.audio)
+        c.interrupt(mut out)?
+    } else if frame.kind is .TTSText(t) {
+        // Words are written on the transport's clock, so those that trail the end of the speech
+        // belong to a response that is already closed.
+        if c.response.task_id.is_some() { c.response.tts_text.push(t.text.clone()) }
+    } else if frame.is_a(.LLMText) {
+        let text = match frame.text_of() { .Some(t) => t.to_owned(), .None => "" }
+        if c.ready {
+            c.response.llm_text.push(text.clone())
+        }
+        if !c.audio_session { c.write_text(text, mut out) }
+    } else if frame.is_a(.TTSStopped) && c.audio_session {
+        c.close(mut out, .Completed)?
+    } else if frame.kind is .FunctionCallsStarted(f) {
+        for call in f.function_calls {
+            if !c.response.pending_calls.contains(call.tool_call_id) { c.response.pending_calls.push(call.tool_call_id.clone()) }
+        }
+    } else if frame.is_a(.LLMFullResponseStart) {
+        c.response.followup_expected = false
+        c.response.end_deferred = false
+    } else if frame.is_a(.LLMFullResponseEnd) && !c.audio_session {
+        c.end_text_response(mut out)?
+    } else if frame.is_a(.FunctionCallResult) || frame.is_a(.FunctionCallCancel) {
+        // Close a response whose end waited for tool calls that no longer have an answer.
+        if c.response.end_deferred && c.response.pending_calls.is_empty() && !c.response.followup_expected {
+            c.close(mut out, .Completed)?
+        }
+    }
+}
+
+priv fn ConnectCodec.command(mut c: ConnectCodec, message: std.json.Value, mut out: Vec<str>) fails { WireError } {
+    if message.get_view(RAW_KEY) is .Some(raw) {
+        if raw is .Str(text) { out.push(text.clone()) }
+        return
+    }
+    if c.finished { return }
+    if message.get_view(FAIL_KEY) is .Some(error) {
+        c.close(mut out, .Failed(error.to_owned()))?
+        // A failed task ends the collaboration.
+        c.finished = true
+    } else if message.get_view(FINISH_KEY) is .Some(spec) {
+        let kind = index(spec, "type")?
+        if c.is_delegated() { return }
+        if truthy(.Some(c.finish_types)) && !(contains_value(c.finish_types, kind)?) { return }
+        let finish = object_value([("type", kind.to_owned()), ("reason", index(spec, "reason")?.to_owned())])
+        c.close(mut out, .Finished(move finish))?
+        c.finished = true
+    }
+}
+
+priv fn ConnectCodec.end_text_response(mut c: ConnectCodec, mut out: Vec<str>) fails { WireError } {
+    if c.response.pending_calls.is_empty() && !c.response.followup_expected {
+        c.close(mut out, .Completed)?
+        return
+    }
+    // The LLM answers again once its tool calls return, and that answer belongs to this response:
+    // Connect ends the conversation turn when the response closes.
+    c.response.end_deferred = true
+    if !c.response.llm_text.is_empty() {
+        c.response.llm_text.push(" ")
+        c.write_text(" ", mut out)
+    }
+}
+
+/// Record the customer's words and the tool calls that the response's trace reports.
+priv fn ConnectCodec.observe(mut c: ConnectCodec, frame: pipecat.Frame) {
+    let now = c.unix_ns
+    match frame.kind {
+        .LLMContextUserTurn(turn) => {
+            // The cancel frame is a system frame and can be written before the eager turn it
+            // withdraws; frame IDs grow in creation order, so an older turn is withdrawn. A later
+            // turn replaces an eager one that was answered speculatively.
+            if !turn.speculation || frame.meta.id >= c.cancelled_through { c.user_text = text_value(turn.text) }
+        }
+        .UserTurnResponseCancel(_) | .EagerEndOfTurnCancel(_) => {
+            c.user_text = text_value("")
+            c.cancelled_through = frame.meta.id
+        }
+        .FunctionCallInProgress(f) => c.running_tools.insert(f.tool_call_id.clone(), ToolCall {
+            id: f.tool_call_id.clone(), name: f.function_name.clone(), arguments: f.arguments.clone(), start_ns: now,
+        }),
+        .FunctionCallCancel(f) => {
+            let running = c.running_tools.remove(f.tool_call_id)
+            c.response.pending_calls.retain { id => id != f.tool_call_id }
+            if f.run_llm && c.ready {
+                // The call timed out: its trace reports the timeout, and the LLM answers in this
+                // response.
+                c.response.followup_expected = true
+                if move running is .Some(tool) {
+                    tool.error = .Some("Tool call timed out")
+                    tool.end_ns = now
+                    c.response.tools.push(move tool)
+                }
+            }
+        }
+        .FunctionCallResult(f) => {
+            // An intermediate update of an asynchronous call does not end it.
+            if f.properties is .Some(p) && !p.is_final { return }
+            let tool = c.running_tools.remove(f.tool_call_id) ?? ToolCall {
+                id: f.tool_call_id.clone(), name: f.function_name.clone(), arguments: f.arguments.clone(), start_ns: now,
+            }
+            tool.result = f.result.clone()
+            tool.error = f.error.clone()
+            tool.end_ns = now
+            if c.ready { c.response.tools.push(move tool) }
+            c.response.pending_calls.retain { id => id != f.tool_call_id }
+            if runs_llm(f) { c.response.followup_expected = true }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the assistant aggregator answers this tool result with another inference.
+priv fn runs_llm(f: pipecat.FunctionCallResultFrame) -> bool {
+    if f.result.is_null() { return false }
+    if f.properties is .Some(p) && p.run_llm is .Some(run) { return run }
+    f.run_llm != .Some(false)
+}
+
+priv fn ConnectCodec.write_audio(mut c: ConnectCodec, frame: pipecat.Frame, mut out: Vec<str>) fails { WireError } {
+    if !c.ready || !c.audio_session { return }
+    let rate = c.params.audio_out_sample_rate
+    let pcm = audio_out(mut c.audio, frame, rate)?
+    if pcm.is_empty() { return }
+    c.open_task("audio")
+    // Audio is sent faster than it plays; the caller hears it until all of it has played.
+    let hz = rate ?? 0
+    let played = if hz == 0 { 0 } else { pcm.len() * 500_000_000 / hz }
+    c.playback_end_ns = std.num.max(c.playback_end_ns, c.mono_ns) + played
+    let size = c.params.max_audio_chunk_bytes
+    let at: u64 = 0
+    while at < pcm.len() {
+        let end = std.num.min(at + size, pcm.len())
+        let part = audio_part(std.enc.base64_str(pcm.view_of()[at..end], .Standard))
+        out.push(c.chunk(move part, "AUDIO_RESPONSE_CHUNK", false))
+        at = end
+    }
+}
+
+priv fn ConnectCodec.write_text(mut c: ConnectCodec, text: str, mut out: Vec<str>) {
+    if !c.ready || text.is_empty() { return }
+    c.open_task("text")
+    // Hold the newest chunk back so the final one can carry lastChunk without being empty.
+    let previous = std.mem.replace(mut c.response.pending_text, .Some(text.clone()))
+    if previous is .Some(earlier) { out.push(c.text_chunk(earlier, false)) }
+}
+
+/// Start the response's task if it has not started.
+priv fn ConnectCodec.open_task(mut c: ConnectCodec, kind: str) {
+    if c.response.task_id.is_some() { return }
+    c.response.task_id = .Some("task-${short_id(mut c.ids, 8)}")
+    c.response.artifact_id = "resp-${short_id(mut c.ids, 8)}-$kind"
+    c.response.started_ns = c.unix_ns
+}
+
+priv fn audio_part(raw: str) -> std.json.Value {
+    object_value([("raw", text_value(raw)), ("mediaType", text_value("audio/lpcm"))])
+}
+
+priv fn data_part(move data: std.json.Value) -> std.json.Value {
+    object_value([("data", move data), ("mediaType", text_value("application/json"))])
+}
+
+priv fn ConnectCodec.text_chunk(mut c: ConnectCodec, text: str, last: bool) -> str {
+    c.chunk(object_value([("text", text_value(text)), ("mediaType", text_value("text/plain"))]), "TEXT_RESPONSE_CHUNK", last)
+}
+
+/// A piece of the response's artifact.
+priv fn ConnectCodec.chunk(mut c: ConnectCodec, move part: std.json.Value, event: str, last: bool) -> str {
+    let append = c.response.artifact_started
+    c.response.artifact_started = true
+    let artifact_id = c.response.artifact_id.clone()
+    c.artifact(move part, event, append, last, artifact_id)
+}
+
+/// How a response ends. A failure whose error is null is reported like a completed response, except
+/// for its state.
+priv enum Ending { Completed, Finished { finish: std.json.Value }, Failed { error: std.json.Value } }
+
+/// End the response: its last chunk, its trace, then the terminal status.
+priv fn ConnectCodec.close(mut c: ConnectCodec, mut out: Vec<str>, ending: Ending) fails { WireError } {
+    if c.response.task_id.is_none() {
+        // A finish, a failure, or tool calls without text need a task to carry their trace and
+        // status. Otherwise nothing was sent for the response.
+        let kind = match ending {
+            .Finished(_) => "finish",
+            .Failed(error) => {
+                if truthy(.Some(error)) { "error" }
+                else if error.is_null() && c.response.tools.is_empty() { "" }
+                else { "tools" }
+            }
+            .Completed => if c.response.tools.is_empty() { "" } else { "tools" },
+        }
+        if kind.is_empty() {
+            c.response = Response {}
+            return
+        }
+        c.open_task(kind)
+    }
+    let failed = ending is .Failed(error) && !error.is_null()
+    if !failed {
+        if c.audio_session && c.response.artifact_started {
+            let artifact_id = c.response.artifact_id.clone()
+            out.push(c.artifact(audio_part(""), "AUDIO_RESPONSE_CHUNK", true, true, artifact_id))
+        } else if c.response.pending_text.clone() is .Some(text) {
+            out.push(c.text_chunk(text, true))
+        }
+    }
+    // Traces follow the response and precede the terminal status.
+    let agent_text = c.response.agent_text()
+    out.push(c.trace(agent_text, ending)?)
+    out.push(c.status(ending))
+    // The answer to a tool result reports the customer's last message; any other response ends the
+    // turn it answered.
+    if c.response.tools.is_empty() && c.response.pending_calls.is_empty() { c.user_text = text_value("") }
+    c.response = Response {}
+}
+
+priv fn ConnectCodec.interrupt(mut c: ConnectCodec, mut out: Vec<str>) fails { WireError } {
+    let playing = c.mono_ns < c.playback_end_ns
+    c.response.llm_text = []
+    c.response.tts_text = []
+    let open = c.response.task_id.is_some()
+    if !open && !playing { return }
+    // Connect flushes buffered playback on this event, including audio from a response whose task
+    // already closed.
+    let what = object_value([("type", text_value("USER_AUDIO_INPUT")), ("reason", text_value("user_speech"))])
+    let message = c.agent_message(object_value([("interruption", move what)]), "INTERRUPTION")
+    out.push(c.rpc_result(object_value([("message", move message)]), .Null))
+    c.playback_end_ns = 0
+    if !open { return }
+    // The interrupted artifact is left without a final chunk, as the protocol requires.
+    out.push(c.trace("", .Completed)?)
+    out.push(c.status(.Completed))
+    c.user_text = text_value("")
+    c.response = Response {}
+}
+
+// ---- Inbound ----
+
+/// The first frame `message` carries, or an earlier one not taken yet: caller audio, a chat message
+/// that runs the LLM, a key of a keypad entry, or an urgent message with a protocol reply.
+/// `next_frame` gives the rest.
+pub fn ConnectCodec.deserialize(mut c: ConnectCodec, message: Message) -> Option<pipecat.Frame> {
+    for f in move c.deserialize_all(message) { c.frames.push_back(move f) }
+    c.next_frame()
+}
+
+/// The next frame received and not taken yet.
+pub fn ConnectCodec.next_frame(mut c: ConnectCodec) -> Option<pipecat.Frame> { c.frames.pop_front() }
+
+/// Every frame `message` carries, in order: upstream's `deserialize`.
+pub fn ConnectCodec.deserialize_all(mut c: ConnectCodec, message: Message) -> Vec<pipecat.Frame> {
+    c.error = .None
+    c.read(message) catch {
+        e => {
+            c.error = .Some(e.message())
+            []
+        }
+    }
+}
+
+priv fn ConnectCodec.read(mut c: ConnectCodec, message: Message) -> Vec<pipecat.Frame> fails { WireError } {
+    let request = loads_message(message) ?? .Null
+    if !request.is_object() { return [error_reply(.Null, -32700, "PARSE_ERROR", "Frame is not a JSON object")] }
+    let id = owned(request.get_view("id"))
+    if request.get_view("method") is .Some(method) && !is_text(.Some(method), "SendMessage") {
+        return [error_reply(id, -32601, "METHOD_NOT_FOUND", "Unknown method ${str_of(.Some(method))}")]
+    }
+    c.handle(request, id) catch {
+        WireError.Shape { .. } => [error_reply(id, -32602, "INVALID_PARAMS", "Request fields are malformed")],
+        _ => ?,
+    }
+}
+
+priv fn ConnectCodec.handle(mut c: ConnectCodec, request: std.json.Value, id: std.json.Value) -> Vec<pipecat.Frame> fails { WireError } {
+    let params = request.get_view("params")
+    if !truthy(params) { return [] }
+    let .Some(outer) = params else { return [] }
+    let .Some(message) = get(outer, "message")? else { return [] }
+    if message.is_null() { return [] }
+    if get(message, "contextId")? is .Some(context) && truthy(.Some(context)) { c.context_id = context.to_owned() }
+    let metadata = message.get_view("metadata")
+    let event: Option<view std.json.Value> =
+        if truthy(metadata) && metadata is .Some(m) { get(m, EVENT_TYPE)? } else { .None }
+    let parts = message.get_view("parts")
+    let part = if truthy(parts) && parts is .Some(p) { first_item(p)? } else { object_value([]) }
+    let name = match event { .Some(.Str(text)) => text.clone(), _ => "" }
+    match name {
+        "FRAGMENT" => c.read_fragment(index(index(part, "data")?, "fragment")?)?,
+        "INIT_SESSION" => c.read_init(index(index(part, "data")?, "initSession")?, id)?,
+        "CHANNEL_STATE" => {
+            if is_text(get(index(index(part, "data")?, "channelState")?, "state")?, "READY") {
+                c.ready = true
+                c.events.push(.Ready)
+            }
+            []
+        }
+        "INTERRUPTION" => {
+            c.events.push(.Interruption(index(index(part, "data")?, "interruption")?.to_owned()))
+            []
+        }
+        "DTMF_INPUT_COMPLETE" => {
+            c.user_text = index(index(index(part, "data")?, "dtmfInputComplete")?, "inputString")?.to_owned()
+            keypad_frames(c.user_text)?
+        }
+        "ERROR" => {
+            c.events.push(.Error(owned(get(part, "data")?)))
+            []
+        }
+        _ => c.read_content(part, id)?,
+    }
+}
+
+/// `value[0]`
+priv fn first_item(value: std.json.Value) -> std.json.Value fails { WireError } {
+    match value {
+        .List { .. } => owned(value.at_view(0)),
+        // A character of a text has none of the keys looked for.
+        .Str(_) => text_value(""),
+        .Object { .. } => fail .Shape { message: "0" },
+        _ => fail .Shape { message: "'${type_name(value)}' object is not subscriptable" },
+    }
+}
+
+/// One frame for each key of the keypad in `digits`.
+priv fn keypad_frames(digits: std.json.Value) -> Vec<pipecat.Frame> fails { WireError } {
+    // Python iterates the characters of a text, the items of a list and the keys of an object.
+    let entries: Vec<str> = match digits {
+        .Str(text) => [text[i..i + 1].clone() for i in 0..text.len() if text.byte(i) < 128],
+        .List { items } => {
+            // Looking a list or an object up in a set is a `TypeError`.
+            for i in 0..items.len() { let _ = dict_key(items[i])? }
+            [str_of(.Some(items[i])) for i in 0..items.len() if items[i].is_str()]
+        }
+        .Object { keys, .. } => [keys[i].clone() for i in 0..keys.len()],
+        _ => fail .Shape { message: "'${type_name(digits)}' object is not iterable" },
+    }
+    let frames: Vec<pipecat.Frame> = []
+    for entry in entries { if keypad_frame(entry) is .Some(frame) { frames.push(frame.clone()) } }
+    frames
+}
+
+/// Caller audio or customer text.
+priv fn ConnectCodec.read_content(mut c: ConnectCodec, part: std.json.Value, id: std.json.Value) -> Vec<pipecat.Frame> fails { WireError } {
+    if contains(part, "raw")? {
+        let media = match get(part, "mediaType")? {
+            .None => "",
+            .Some(.Str(text)) => text.clone(),
+            .Some(other) => fail .Shape { message: "'${type_name(other)}' object has no attribute 'startswith'" },
+        }
+        if media.starts_with("audio/") {
+            let .Str(raw) = index(part, "raw")? else { fail .Shape { message: "argument should be a bytes-like object or ASCII string" } }
+            let .Some(pcm) = unbase64(raw, false) else {
+                return [error_reply(id, -32602, "INVALID_PARAMS", "Audio is not valid base64")]
+            }
+            let audio = audio_in(mut c.audio, move pcm, c.params.audio_in_sample_rate)?
+            if audio.is_empty() { return [] }
+            let sample_rate = c.audio.pipeline_rate
+            return [pipecat.Frame.new(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: move audio, sample_rate, num_channels: 1 }))]
+        }
+    }
+    if !contains(part, "text")? { return [] }
+    let text = index(part, "text")?
+    // A silence event starts a turn with no customer words.
+    let silence = is_text(.Some(text), EMPTY_USER_INPUT)
+    c.user_text = if silence { text_value("") } else { text.to_owned() }
+    c.events.push(.Text { text: str_of(.Some(text)), silence })
+    let content = if silence { text_value(c.params.silence_message) } else { text.to_owned() }
+    let messages: Vec<std.json.Value> = [chat_message("user", move content)]
+    [pipecat.Frame.new(.LLMMessagesAppend(pipecat.LLMMessagesAppendFrame { messages: move messages, run_llm: .Some(true) }))]
+}
+
+priv fn ConnectCodec.read_init(mut c: ConnectCodec, init: std.json.Value, id: std.json.Value) -> Vec<pipecat.Frame> fails { WireError } {
+    c.instance_arn = owned(get(init, "instanceArn")?)
+    c.contact_arn = owned(init.get_view("contactArn"))
+    c.finish_types = match init.get_view("supportedFinishTypes") { .Some(types) => types.to_owned(), .None => list_value([]) }
+    c.contact_context = owned(init.get_view("contactContext"))
+    c.history = match init.get_view("history") { .Some(history) => history.to_owned(), .None => list_value([]) }
+    c.mode = match init.get_view("interactionMode") { .Some(mode) => mode.to_owned(), .None => text_value("HANDOFF") }
+    // A reconnect re-initializes the session and is followed by a new READY. A delegated session
+    // has no customer channel, so Connect never sends one.
+    c.ready = c.is_delegated()
+
+    let answer: Vec<(str, std.json.Value)> = [("statusCode", text_value("200"))]
+    let input_rate = c.params.audio_in_sample_rate
+    let output_rate = c.params.audio_out_sample_rate
+    let input_config = init.get_view("audioInputConfiguration")
+    let output_config = init.get_view("audioOutputConfiguration")
+    c.audio_session = truthy(input_config) || truthy(output_config)
+    if truthy(input_config) && input_config is .Some(config) {
+        let proposed = index(config, "sampleRateHertz")?
+        let rate = proposed.as_u64()
+        // Upstream takes any value here and fails on the audio that follows.
+        if rate.is_none() && !proposed.is_null() { fail .Shape { message: "not a sample rate: ${str_of(.Some(proposed))}" } }
+        c.params.audio_in_sample_rate = rate
+    }
+    if truthy(output_config) && output_config is .Some(config) {
+        let preferred = c.params.preferred_output_rate ?? 0
+        let wanted = if preferred != 0 { std.json.Value.from_u64(preferred) } else { index(config, "sampleRateHertz")?.to_owned() }
+        let rate = wanted.as_u64() ?? 0
+        if rate != 8000 && rate != 16000 && rate != 24000 {
+            fail .Value {
+                message: "Unsupported audio sample rate ${str_of(.Some(wanted))}; use one of (8000, 16000, 24000)",
+            }
+        }
+        c.params.audio_out_sample_rate = .Some(rate)
+        if !equal(index(config, "sampleRateHertz")?, wanted) {
+            // A counter-proposal re-declares the whole configuration.
+            answer.push(("audioOutputConfiguration", with_key(config, "sampleRateHertz", move wanted)))
+        }
+    }
+    // A stream resampler converts from one rate pair, so a changed rate starts a new one.
+    if c.params.audio_in_sample_rate != input_rate { c.audio.input = .None }
+    if c.params.audio_out_sample_rate != output_rate {
+        c.audio.output = .None
+        c.audio.output_rate = 0
+    }
+
+    c.events.push(.InitSession(init.clone()))
+    let message = c.agent_message(object_value([("initSessionResponse", object_value(move answer))]), "INIT_SESSION_RESPONSE")
+    let reply = c.rpc_result(object_value([("message", move message)]), id)
+    [raw_frame(move reply)]
+}
+
+/// `value` as the key of a Python dict, where `1`, `1.0` and `True` are one key.
+priv fn dict_key(value: std.json.Value) -> str fails { WireError } {
+    if value.is_array() || value.is_object() { fail .Shape { message: "unhashable type: '${type_name(value)}'" } }
+    if value is .Bool(b) { return if b { "1" } else { "0" } }
+    if value is .Number(n) && is_float_text(n.text) && value.as_f64() is .Some(x) && std.f64.trunc(x) == x {
+        return if x == 0.0 { "0" } else { std.text.fmt_f64_fixed_ties_even(x, 0) }
+    }
+    dumps(value)
+}
+
+/// Collect the parts of a split request, and read it once all have come.
+priv fn ConnectCodec.read_fragment(mut c: ConnectCodec, fragment: std.json.Value) -> Vec<pipecat.Frame> fails { WireError } {
+    let id = dict_key(index(fragment, "fragmentId")?)?
+    let slot = c.fragments.find_index { f => f.id == id } ?? c.fragments.len()
+    if slot == c.fragments.len() { c.fragments.push(Fragments { id, parts: [] }) }
+    let payload = index(fragment, "payload")?.to_owned()
+    let number = dict_key(index(fragment, "partNumber")?)?
+    let known = c.fragments[slot].parts.find_index { p => p.number == number }
+    if known is .Some(i) { c.fragments[slot].parts[i].payload = move payload }
+    else { c.fragments[slot].parts.push(FragmentPart { number, payload: move payload }) }
+    let wanted = index(fragment, "totalParts")?
+    let .Some(total) = number_of(wanted) else { fail .Shape { message: "'<' not supported between instances of 'int' and '${type_name(wanted)}'" } }
+    if c.fragments[slot].parts.len().to_f64() < total { return [] }
+    let done = c.fragments.remove(slot) catch { NotFound { .. } => return [] }
+    if wanted is .Number(n) && is_float_text(n.text) { fail .Shape { message: "'float' object cannot be interpreted as an integer" } }
+    let count: u64 = if total <= 0.0 { 0 } else { std.f64.trunc(total).to_i64().to_u64() }
+    let text = ""
+    for n in 0..count {
+        let i = done.parts.find_index { p => p.number == "$n" } ?? fail .Shape { message: "$n" }
+        let .Str(piece) = done.parts[i].payload else { fail .Shape { message: "sequence item $n: expected str instance" } }
+        text.push(piece)
+    }
+    let .Some(request) = unbase64(text, true) else {
+        return [error_reply(.Null, -32700, "PARSE_ERROR", "Fragments are not base64")]
+    }
+    // The reassembled request is validated and dispatched like any other.
+    c.read(.Binary(move request))?
+}
+
+priv fn raw_frame(move reply: str) -> pipecat.Frame { urgent(object_value([(RAW_KEY.clone(), .Str(move reply))])) }
+
+priv fn error_reply(id: std.json.Value, code: i64, reason: str, message: str) -> pipecat.Frame {
+    let info = object_value([
+        ("@type", text_value("type.googleapis.com/google.rpc.ErrorInfo")),
+        ("reason", text_value(reason)),
+        ("domain", text_value("a2a-protocol.org")),
+    ])
+    let error = object_value([
+        ("code", std.json.Value.from_i64(code)), ("message", text_value(message)), ("data", list_value([move info])),
+    ])
+    raw_frame(dumps(object_value([("jsonrpc", text_value("2.0")), ("id", id.clone()), ("error", move error)])))
+}
+
+// ---- Message builders ----
+
+/// A JSON-RPC result. A null `id` is replaced by a new one.
+priv fn ConnectCodec.rpc_result(mut c: ConnectCodec, move result: std.json.Value, id: std.json.Value) -> str {
+    let given = if id.is_null() { text_value(short_id(mut c.ids, 8)) } else { id.clone() }
+    dumps(object_value([("jsonrpc", text_value("2.0")), ("id", move given), ("result", move result)]))
+}
+
+priv fn event_metadata(event: str) -> std.json.Value { object_value([(EVENT_TYPE.clone(), text_value(event))]) }
+
+priv fn ConnectCodec.agent_message(mut c: ConnectCodec, move data: std.json.Value, event: str) -> std.json.Value {
+    object_value([
+        ("messageId", text_value("m-${short_id(mut c.ids, 8)}")),
+        ("contextId", c.context_id.clone()),
+        ("role", text_value("ROLE_AGENT")),
+        ("parts", list_value([data_part(move data)])),
+        ("extensions", list_value([text_value(CONNECT_EXTENSION_URI)])),
+        ("metadata", event_metadata(event)),
+    ])
+}
+
+priv fn ConnectCodec.task(c: ConnectCodec) -> std.json.Value {
+    match c.response.task_id { .Some(id) => text_value(id), .None => .Null }
+}
+
+priv fn ConnectCodec.artifact(
+    mut c: ConnectCodec, move part: std.json.Value, event: str, append: bool, last: bool, artifact_id: str,
+) -> str {
+    let artifact = object_value([
+        ("artifactId", text_value(artifact_id)), ("parts", list_value([move part])), ("metadata", event_metadata(event)),
+    ])
+    let update = object_value([
+        ("taskId", c.task()),
+        ("contextId", c.context_id.clone()),
+        ("artifact", move artifact),
+        ("append", .Bool(append)),
+        ("lastChunk", .Bool(last)),
+    ])
+    c.rpc_result(object_value([("artifactUpdate", move update)]), .Null)
+}
+
+/// The terminal status of the response's task.
+priv fn ConnectCodec.status(mut c: ConnectCodec, ending: Ending) -> str {
+    let state = if ending is .Failed(_) { "TASK_STATE_FAILED" } else { "TASK_STATE_COMPLETED" }
+    let fields: Vec<(str, std.json.Value)> = [("state", text_value(state)), ("timestamp", text_value(utc_millis(c.unix_ns)))]
+    let detail: Option<(std.json.Value, str)> = match ending {
+        .Finished(finish) => .Some((object_value([("finish", finish.clone())]), "FINISH")),
+        .Failed(error) => if truthy(.Some(error)) { .Some((object_value([("error", error.clone())]), "ERROR")) } else { .None },
+        .Completed => .None,
+    }
+    if move detail is .Some(found) {
+        let (data, event) = move found
+        fields.push(("message", object_value([
+            ("messageId", text_value("m-${short_id(mut c.ids, 8)}")),
+            ("role", text_value("ROLE_AGENT")),
+            ("parts", list_value([data_part(move data)])),
+            ("metadata", event_metadata(event)),
+        ])))
+    }
+    let update = object_value([("taskId", c.task()), ("contextId", c.context_id.clone()), ("status", object_value(move fields))])
+    c.rpc_result(object_value([("statusUpdate", move update)]), .Null)
+}
+
+/// `2026-01-01T00:00:00.000Z`
+priv fn utc_millis(unix_ns: u64) -> str {
+    // The milliseconds come from a float, as `int(time.time() * 1000) % 1000`.
+    let millis = (unix_ns.to_f64() / 1000000000.0 * 1000.0).to_u64()
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (unix_ns / 1_000_000_000 * 1_000_000_000).to_i64() })
+    let ms = "${millis % 1000 + 1000}"
+    "${whole[0..whole.len() - 1]}.${ms[1..4]}Z"
+}
+
+// ---- Tracing ----
+
+priv fn attribute(key: str, move value: std.json.Value) -> std.json.Value {
+    object_value([("key", text_value(key)), ("value", object_value([("stringValue", move value)]))])
+}
+
+priv fn text_attribute(key: str, value: str) -> std.json.Value { attribute(key, text_value(value)) }
+
+/// A message event of a tracing span.
+priv fn span_event(
+    role: str, kind: str, participant: str, move content: std.json.Value, at_ns: u64, tool_id: Option<str>,
+) -> std.json.Value {
+    let said = if truthy(.Some(content)) { move content } else { text_value("(no transcript)") }
+    let attributes: Vec<std.json.Value> = [
+        text_attribute("aws.connect.span.message.role", role),
+        text_attribute("aws.connect.span.message.type", kind),
+        text_attribute("aws.connect.span.message.participant", participant),
+        attribute("aws.connect.span.message.content", move said),
+    ]
+    if tool_id is .Some(id) && !id.is_empty() { attributes.push(text_attribute("aws.connect.span.message.tool_id", id)) }
+    object_value([
+        ("name", text_value("aws.connect.span.message")),
+        ("timeUnixNano", text_value("$at_ns")),
+        ("attributes", list_value(move attributes)),
+    ])
+}
+
+/// Text as it is, anything else as JSON.
+priv fn json_text(value: std.json.Value) -> std.json.Value { if value.is_str() { value.clone() } else { .Str(dumps(value)) } }
+
+priv fn span_status(error: Option<str>) -> std.json.Value {
+    match error {
+        .None => object_value([("code", std.json.Value.from_u64(1))]),
+        .Some(message) => object_value([("code", std.json.Value.from_u64(2)), ("message", text_value(message))]),
+    }
+}
+
+/// A child span for one tool call, with its input and its result.
+priv fn tool_span(tool: ToolCall, trace_id: str, parent: str, span_id: str) -> std.json.Value {
+    let attributes: Vec<std.json.Value> = [
+        text_attribute("gen_ai.operation.name", "execute_tool"),
+        text_attribute("gen_ai.tool.name", tool.name),
+        text_attribute("aws.connect.span.message.tool_id", tool.id),
+        text_attribute("aws.connect.span.message.tool_type", "function"),
+    ]
+    let error: Option<str> = match tool.error { .Some(e) => if e.is_empty() { .None } else { .Some(e.clone()) }, .None => .None }
+    if error.is_some() { attributes.push(text_attribute("aws.connect.error.type", "TOOL_ERROR")) }
+    let id: Option<str> = .Some(tool.id.clone())
+    object_value([
+        ("traceId", text_value(trace_id)),
+        ("spanId", text_value(span_id)),
+        ("parentSpanId", text_value(parent)),
+        ("name", text_value("execute_tool ${tool.name}")),
+        ("kind", std.json.Value.from_u64(3)),
+        ("startTimeUnixNano", text_value("${tool.start_ns}")),
+        ("endTimeUnixNano", text_value("${tool.end_ns}")),
+        ("attributes", list_value(move attributes)),
+        ("events", list_value([
+            span_event("input", "TOOL_USE", "assistant", json_text(tool.arguments), tool.start_ns, id),
+            span_event("output", "TOOL_RESULT", "tool", json_text(tool.result), tool.end_ns, id),
+        ])),
+        ("status", span_status(error)),
+    ])
+}
+
+/// The tracing span of the current response, with a child span for each tool call.
+priv fn ConnectCodec.trace(mut c: ConnectCodec, agent_text: str, ending: Ending) -> str fails { WireError } {
+    let end_ns = c.unix_ns
+    let start_ns = c.response.started_ns
+    let trace_id = next_hex(mut c.ids)
+    let parent = ""
+    if c.traceparent is .Some(header) {
+        let fields = header.split("-")
+        if fields.len() >= 3 {
+            trace_id = fields[1].clone()
+            parent = fields[2].clone()
+        }
+    }
+    let name = c.params.agent_name.clone()
+    let attributes: Vec<std.json.Value> = [
+        text_attribute("gen_ai.agent.name", name), text_attribute("gen_ai.operation.name", "invoke_agent"),
+    ]
+    if c.params.model is .Some(model) && !model.is_empty() { attributes.push(text_attribute("gen_ai.request.model", model)) }
+    let failure: Option<str> = .None
+    if ending is .Failed(error) && truthy(.Some(error)) {
+        attributes.push(text_attribute("aws.connect.error.type", str_of(get(error, "errorCategory")?)))
+        failure = .Some(str_of(get(error, "errorReason")?))
+    }
+    let span_id = short_id(mut c.ids, 16)
+    let span: Vec<(str, std.json.Value)> = [
+        ("traceId", text_value(trace_id)),
+        ("spanId", text_value(span_id)),
+        ("name", text_value("invoke_agent $name")),
+        ("kind", std.json.Value.from_u64(2)),
+        ("startTimeUnixNano", text_value("$start_ns")),
+        ("endTimeUnixNano", text_value("$end_ns")),
+        ("attributes", list_value(move attributes)),
+        ("events", list_value([
+            span_event("input", "TEXT_MESSAGE", "user", c.user_text.clone(), start_ns, .None),
+            span_event("output", "TEXT_MESSAGE", "assistant", text_value(agent_text), end_ns, .None),
+        ])),
+        ("status", span_status(failure)),
+    ]
+    if !parent.is_empty() { span.push(("parentSpanId", text_value(parent))) }
+    let spans: Vec<std.json.Value> = [object_value(move span)]
+    for tool in c.response.tools {
+        let child = short_id(mut c.ids, 16)
+        spans.push(tool_span(tool, trace_id, span_id, child))
+    }
+    let scope = object_value([("name", text_value("pipecat.amazon_connect")), ("version", text_value("1"))])
+    let scoped = object_value([("scope", move scope), ("spans", list_value(move spans))])
+    let resource = object_value([("attributes", list_value([text_attribute("service.name", name)]))])
+    let resource_spans = object_value([("resource", move resource), ("scopeSpans", list_value([move scoped]))])
+    let otlp = object_value([("otlp", object_value([("resourceSpans", list_value([move resource_spans]))]))])
+    let artifact_id = "trace-${short_id(mut c.ids, 6)}"
+    c.artifact(data_part(object_value([("tracingSpan", move otlp)])), "TRACING_SPAN", false, true, artifact_id)
+}
