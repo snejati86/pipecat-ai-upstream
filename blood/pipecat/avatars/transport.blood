@@ -1,0 +1,267 @@
+/// Transports that put an avatar and its users in one room with the bot. Ports `transports/heygen`,
+/// `transports/tavus` and `transports/lemonslice` below what `AvatarLink`s differ in.
+namespace pipecat.avatars
+
+/// What upstream calls event handlers for.
+@derive(Eq, Show) pub enum AvatarEvent {
+    /// The bot is in the room. Ports `on_connected`.
+    Connected,
+    ClientConnected { participant: RoomParticipant },
+    ClientDisconnected { participant: RoomParticipant },
+    /// Ports `on_avatar_connected`, which only LemonSlice has.
+    AvatarConnected { participant: RoomParticipant },
+    AvatarDisconnected { participant: RoomParticipant, reason: str },
+}
+
+/// What a link has for its transport.
+pub enum LinkNews {
+    /// The pipeline can start. A failure is one upstream raises.
+    Settled { failure: Option<str> },
+    /// Something happened to someone in the room.
+    Event { event: AvatarEvent },
+    /// What a user says.
+    Audio(RoomAudio),
+    Written { end: pipecat.transports.WriteEnd },
+}
+
+/// What the avatars' transports differ in: the client, and what it makes of the frames written.
+pub trait AvatarLink {
+    /// The pipeline is being set up. `LinkNews.Settled` ends the wait that begins here.
+    fn connect(mut l: Self, setup: pipecat.Setup, format: pipecat.transports.OutputFormat, in_sample_rate: u64, mut ctx: pipecat.Ctx)
+    /// Every frame on its way out of the output, just before it goes on.
+    fn write(mut l: Self, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> pipecat.transports.Written
+    fn interrupted(mut l: Self, mut ctx: pipecat.Ctx)
+    /// The input has seen the end. The output may still have audio to write.
+    fn input_done(mut l: Self, mut ctx: pipecat.Ctx) {}
+    /// Both ends are done.
+    fn stop(mut l: Self, mut ctx: pipecat.Ctx)
+    fn on_io(mut l: Self, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx)
+    fn on_timer(mut l: Self, mut ctx: pipecat.Ctx)
+    fn deadline(l: Self) -> Option<u64>
+    fn draining(l: Self) -> bool
+    fn take_news(mut l: Self, mut ctx: pipecat.Ctx) -> Vec<LinkNews>
+}
+
+/// Names the event that makes a node look at what the other end has left for it. Only `AvatarTransport` sends one.
+priv const NUDGE_OP: u64 = std.u64.MAX
+
+/// From the input end to the output end, which has the link.
+@derive(Copy, Eq) priv enum AvatarSignal { Connect, Finished }
+
+/// The output end's part of a link.
+pub struct AvatarWriter<L> {
+    pub link: L,
+    priv in_sample_rate: Option<u64>,
+    priv format: pipecat.transports.OutputFormat,
+    priv setup: pipecat.Setup,
+    priv signals: Vec<AvatarSignal>,
+    /// News for the input end.
+    priv arrivals: Vec<LinkNews>,
+    priv ends: Vec<pipecat.transports.WriteEnd>,
+}
+
+priv fn AvatarWriter.collect<L: AvatarLink>(mut w: AvatarWriter<L>, mut ctx: pipecat.Ctx) {
+    for n in move w.link.take_news(mut ctx) {
+        match move n {
+            .Written { end } => w.ends.push(end),
+            other => w.arrivals.push(move other),
+        }
+    }
+}
+
+impl<L: AvatarLink> pipecat.transports.FrameWriter for AvatarWriter<L> {
+    fn setup(mut w: AvatarWriter<L>, format: pipecat.transports.OutputFormat, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        w.format = format
+        w.setup = setup.clone()
+    }
+    fn write(mut w: AvatarWriter<L>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> pipecat.transports.Written {
+        let how = w.link.write(frame, mut ctx)
+        w.collect(mut ctx)
+        how
+    }
+    fn interrupted(mut w: AvatarWriter<L>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) { w.link.interrupted(mut ctx) }
+    fn finish(mut w: AvatarWriter<L>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) { w.link.stop(mut ctx) }
+    fn on_io(mut w: AvatarWriter<L>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<pipecat.transports.WriteEnd> {
+        for s in move std.mem.take(mut w.signals) {
+            match s {
+                .Connect => {
+                    let own = w.in_sample_rate ?? 0
+                    w.link.connect(w.setup, w.format, if own > 0 { own } else { w.setup.audio_in_sample_rate }, mut ctx)
+                },
+                .Finished => w.link.input_done(mut ctx),
+            }
+        }
+        if event.op() != NUDGE_OP {
+            w.link.on_io(move event, mut ctx)
+        } else if w.link.deadline() is .Some(at) && at <= ctx.now() {
+            w.link.on_timer(mut ctx)
+        }
+        w.collect(mut ctx)
+        if w.ends.is_empty() { return .None }
+        .Some(w.ends.remove(0) catch { NotFound { .. } => return .None })
+    }
+    fn draining(w: AvatarWriter<L>) -> bool { w.link.draining() }
+}
+
+/// The input end: an `InputTransport` that also takes what the link brings.
+pub struct AvatarInput<FI> {
+    pub base: pipecat.transports.InputTransport<FI>,
+    priv door: Doorway,
+    priv signals: Vec<AvatarSignal>,
+    priv arrivals: Vec<LinkNews>,
+    priv events: Vec<AvatarEvent>,
+}
+
+priv fn AvatarInput.take_in<FI: pipecat.audio.AudioFilter>(mut p: AvatarInput<FI>, move n: LinkNews, mut ctx: pipecat.Ctx) {
+    match move n {
+        .Settled { failure } => {
+            if failure is .Some(message) { ctx.push_permanent_error(message, .Unknown) }
+            if p.door.open(mut ctx) is .Some(f) { p.base.process(move f, .Downstream, mut ctx) }
+        },
+        .Event { event } => {
+            match event {
+                .Connected => ctx.down(.BotConnected(pipecat.BotConnectedFrame {})),
+                .ClientConnected { .. } => ctx.down(.ClientConnected(pipecat.ClientConnectedFrame {})),
+                _ => {},
+            }
+            p.events.push(move event)
+        },
+        .Audio(a) => {
+            let RoomAudio { audio, sample_rate, num_channels, source, .. } = move a
+            let f = pipecat.Frame.new(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: move audio, sample_rate, num_channels }))
+            if !source.is_empty() { f.meta.transport_source = .Some(move source) }
+            p.base.push_audio_frame(move f, mut ctx)
+        },
+        .Written { .. } => {},
+    }
+}
+
+impl<FI: pipecat.audio.AudioFilter> pipecat.Processor for AvatarInput<FI> {
+    fn name(p: AvatarInput<FI>) -> str { "AvatarInputTransport" }
+    fn setup(mut p: AvatarInput<FI>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) {
+        p.base.setup(setup, mut ctx)
+        p.signals.push(.Connect)
+        p.door.shut(mut ctx)
+    }
+    fn process(mut p: AvatarInput<FI>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let over = frame.kind is .End(_) | .Cancel(_)
+        p.base.process(move frame, dir, mut ctx)
+        if over { p.signals.push(.Finished) }
+    }
+    fn on_io(mut p: AvatarInput<FI>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        for n in move std.mem.take(mut p.arrivals) { p.take_in(move n, mut ctx) }
+    }
+    fn on_timer(mut p: AvatarInput<FI>, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: AvatarInput<FI>) -> Option<u64> { .None }
+}
+
+/// An avatar with the application's processors between its two ends, so
+/// `Pipeline([transport.input(), …, transport.output()])` as one stage. The pipeline must be set up before it starts.
+pub struct AvatarTransport<B, L, FI, FO, M> {
+    pub nodes: pipecat.Chain<pipecat.Node<AvatarInput<FI>>, pipecat.Chain<B, pipecat.Node<pipecat.transports.OutputTransport<AvatarWriter<L>, FO, M>>>>,
+    priv input_id: u64,
+    priv output_id: u64,
+    /// The output takes no more events, so there is nobody left to keep the link's time.
+    priv timeless: bool,
+}
+
+pub fn AvatarTransport.new<B: pipecat.Stage, L: AvatarLink, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>(
+    move link: L, params: pipecat.transports.TransportParams, move media: pipecat.transports.Media<FI, FO, M>, move body: B,
+) -> AvatarTransport<B, L, FI, FO, M> fails { pipecat.transports.TransportError } {
+    let pipecat.transports.Media { in_filter, out_filter, mixers } = move media
+    let none: Option<FI> = .None
+    let rest = pipecat.transports.Media<FI, FO, M> { in_filter: move none, out_filter: move out_filter, mixers: move mixers }
+    let input = AvatarInput<FI> { base: pipecat.transports.InputTransport.new(params, move in_filter)?, door: Doorway {}, signals: [], arrivals: [], events: [] }
+    let writer = AvatarWriter<L> {
+        link: move link, in_sample_rate: params.audio_in_sample_rate, format: pipecat.transports.OutputFormat {}, setup: pipecat.Setup {}, signals: [], arrivals: [], ends: [],
+    }
+    let output = pipecat.transports.OutputTransport.new(params, move writer, move rest)?
+    AvatarTransport<B, L, FI, FO, M> {
+        nodes: pipecat.chain(pipecat.Node.new(move input), pipecat.chain(move body, pipecat.Node.new(move output))), input_id: 0, output_id: 0, timeless: false,
+    }
+}
+
+/// What has happened since the last call, oldest first.
+pub fn AvatarTransport.take_events<B, L, FI, FO, M>(mut t: AvatarTransport<B, L, FI, FO, M>) -> Vec<AvatarEvent> { std.mem.take(mut t.nodes.first.inner.events) }
+
+pub fn AvatarTransport.link<B, L: AvatarLink, FI, FO, M>(t: AvatarTransport<B, L, FI, FO, M>) -> view L from { t } { t.nodes.second.second.inner.writer().link }
+
+/// What this transport offers. The avatar puts its picture into the room itself, so users get one though nothing
+/// here sends it. Ports `capabilities`.
+pub fn AvatarTransport.capabilities<B, L: AvatarLink, FI: pipecat.audio.AudioFilter, FO, M>(t: AvatarTransport<B, L, FI, FO, M>) -> pipecat.transports.BotCapabilities {
+    let out = t.nodes.second.second.inner.capabilities().replaced_by(pipecat.transports.BotCapabilities { video_out: .Some(true) })
+    t.nodes.first.inner.base.capabilities().combine(out)
+}
+
+/// Hand over what the ends have for each other until they have no more.
+priv fn AvatarTransport.sync<B: pipecat.Stage, L: AvatarLink, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer>(
+    mut t: AvatarTransport<B, L, FI, FO, M>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges,
+) {
+    while true {
+        let to: u64 = 0
+        if !t.nodes.first.inner.signals.is_empty() {
+            for signal in move std.mem.take(mut t.nodes.first.inner.signals) {
+                // A closure that changes the writer may not hold anything of ours, not even the signal.
+                match signal {
+                    .Connect => t.nodes.second.second.inner.with_writer({ (mut w: AvatarWriter<L>) -> () => w.signals.push(AvatarSignal.Connect) }),
+                    .Finished => t.nodes.second.second.inner.with_writer({ (mut w: AvatarWriter<L>) -> () => w.signals.push(AvatarSignal.Finished) }),
+                }
+            }
+            to = t.output_id
+        } else if !t.nodes.second.second.inner.writer().arrivals.is_empty() {
+            let news = t.nodes.second.second.inner.with_writer({ (mut w: AvatarWriter<L>) -> Vec<LinkNews> => std.mem.take(mut w.arrivals) })
+            t.nodes.first.inner.arrivals.append_move(move news)
+            to = t.input_id
+        } else if !t.nodes.second.second.inner.writer().ends.is_empty() {
+            to = t.output_id
+        } else {
+            return
+        }
+        let before = t.nodes.second.second.inner.writer().ends.len()
+        let _ = t.nodes.deliver(to, .HttpDone { op: NUDGE_OP }, mut ctx, mut edges)
+        // An output that is over takes nothing any more.
+        if to == t.output_id && before > 0 && t.nodes.second.second.inner.writer().ends.len() == before { return }
+    }
+}
+
+impl<B: pipecat.Stage, L: AvatarLink, FI: pipecat.audio.AudioFilter, FO: pipecat.audio.AudioFilter, M: pipecat.audio.AudioMixer> pipecat.Stage for AvatarTransport<B, L, FI, FO, M> {
+    fn assign(mut s: AvatarTransport<B, L, FI, FO, M>, next: u64) -> u64 {
+        let end = s.nodes.assign(next)
+        s.input_id = next
+        s.output_id = end - 1
+        end
+    }
+    fn entry(s: AvatarTransport<B, L, FI, FO, M>, dir: pipecat.Direction) -> str { s.nodes.entry(dir) }
+    fn feed(mut s: AvatarTransport<B, L, FI, FO, M>, move frame: pipecat.Frame, dir: pipecat.Direction) { s.nodes.feed(move frame, dir) }
+    fn setup(mut s: AvatarTransport<B, L, FI, FO, M>, setup: pipecat.Setup, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) {
+        s.nodes.setup(setup, mut ctx, mut edges)
+        s.sync(mut ctx, mut edges)
+    }
+    fn draining(s: AvatarTransport<B, L, FI, FO, M>) -> bool { s.nodes.draining() }
+    fn take_in(mut s: AvatarTransport<B, L, FI, FO, M>) { s.nodes.take_in() }
+    fn step(mut s: AvatarTransport<B, L, FI, FO, M>, system: bool, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let ran = s.nodes.step(system, mut ctx, mut edges)
+        if ran { s.sync(mut ctx, mut edges) }
+        ran
+    }
+    fn tick(mut s: AvatarTransport<B, L, FI, FO, M>, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> bool {
+        let ran = s.nodes.tick(mut ctx, mut edges)
+        let now = ctx.now()
+        if !s.timeless && s.nodes.second.second.inner.writer().link.deadline() is .Some(at) && at <= now {
+            let _ = s.nodes.deliver(s.output_id, .HttpDone { op: NUDGE_OP }, mut ctx, mut edges)
+            s.timeless = s.nodes.second.second.inner.writer().link.deadline() == .Some(at)
+            ran = true
+        }
+        s.sync(mut ctx, mut edges)
+        ran
+    }
+    fn deadline(s: AvatarTransport<B, L, FI, FO, M>) -> Option<u64> {
+        if s.timeless { return s.nodes.deadline() }
+        pipecat.earlier(s.nodes.deadline(), s.nodes.second.second.inner.writer().link.deadline())
+    }
+    fn deliver(mut s: AvatarTransport<B, L, FI, FO, M>, node: u64, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx, mut edges: pipecat.Edges) -> Option<pipecat.IoEvent> {
+        let left = s.nodes.deliver(node, move event, mut ctx, mut edges)
+        s.sync(mut ctx, mut edges)
+        left
+    }
+}

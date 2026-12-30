@@ -1,0 +1,133 @@
+/// A session that a provider opens over REST and that takes place in a Daily room, as with Tavus and LemonSlice.
+namespace pipecat.avatars
+
+@derive(Copy, Eq) enum SessionPhase { Idle, Opening, Joining, In, Over }
+
+/// The room of a session, and the requests that open and end it.
+struct RoomSession<R> {
+    room: R,
+    warnings: Vec<str> = [],
+    /// The bot's name in the room.
+    name: str,
+    format: RoomFormat = RoomFormat {},
+    phase: SessionPhase = .Idle,
+    opening: Option<RestCall> = .None,
+    ending: Option<RestCall> = .None,
+    /// The request to repeat if the one that ends the session fails.
+    again: Option<pipecat.HttpRequest> = .None,
+    news: Vec<AvatarNews> = [],
+}
+
+fn RoomSession.new<R: MediaRoom>(move room: R, name: str) -> RoomSession<R> { RoomSession<R> { room: move room, name: name.clone() } }
+
+/// Ask the provider for the session. `on_io` returns the answer.
+fn RoomSession.open<R>(mut s: RoomSession<R>, move request: pipecat.HttpRequest, mut ctx: pipecat.Ctx) {
+    s.phase = .Opening
+    s.opening = .Some(RestCall.start(move request, mut ctx))
+}
+
+/// Go into the session's room.
+fn RoomSession.enter<R: MediaRoom>(mut s: RoomSession<R>, url: str, mut ctx: pipecat.Ctx) {
+    s.phase = .Joining
+    s.room.join(url, .None, s.name, s.format, mut ctx)
+}
+
+/// Whether there is a room to talk to. It keeps what we say before we are in.
+fn RoomSession.has_room<R>(s: RoomSession<R>) -> bool { s.phase is .Joining | .In }
+
+fn RoomSession.send<R: MediaRoom>(mut s: RoomSession<R>, message: std.json.Value, mut ctx: pipecat.Ctx) { if s.has_room() { s.room.send_message(message, mut ctx) } }
+
+/// Leave the room and end the session with `request`, if there is still one to end.
+fn RoomSession.leave<R: MediaRoom>(mut s: RoomSession<R>, move request: Option<pipecat.HttpRequest>, retry: bool, mut ctx: pipecat.Ctx) {
+    abandon(mut s.opening, mut ctx)
+    if s.has_room() { s.room.leave(mut ctx) }
+    s.phase = .Over
+    let .Some(r) = move request else { return }
+    if retry { s.again = .Some(r.clone()) }
+    s.ending = .Some(RestCall.start(move r, mut ctx))
+}
+
+/// What came of ending the session.
+priv fn RoomSession.ended<R>(mut s: RoomSession<R>, end: RestEnd, mut ctx: pipecat.Ctx) {
+    let failure = match end {
+        .Reply(r) => if r.status >= 400 { "status ${r.status}" } else { "" },
+        .Lost { message } => message.clone(),
+    }
+    if failure.is_empty() {
+        s.again = .None
+        return
+    }
+    s.warnings.push("Failed to end the session: $failure")
+    if std.mem.replace(mut s.again, .None) is .Some(r) { s.ending = .Some(RestCall.start(move r, mut ctx)) }
+}
+
+priv fn RoomSession.on_room<R>(mut s: RoomSession<R>, move events: Vec<RoomEvent>) {
+    for e in move events {
+        if s.phase == .Over { return }
+        match move e {
+            .Joined => if s.phase == .Joining {
+                s.phase = .In
+                s.news.push(.Settled { failure: .None })
+                s.news.push(.Connected)
+            },
+            .Failed { message } => {
+                s.warnings.push("Error joining the room: $message")
+                let settled = s.phase == .Joining
+                s.phase = .Over
+                if settled { s.news.push(.Settled { failure: .None }) }
+            },
+            .Left => {},
+            .ParticipantJoined { participant } => s.news.push(.ParticipantJoined { participant: move participant }),
+            .ParticipantLeft { participant, reason } => s.news.push(.ParticipantLeft { participant: move participant, reason: move reason }),
+            .Audio(a) => s.news.push(.Audio(move a)),
+            .Video(v) => s.news.push(.Video(move v)),
+            .Written { end } => s.news.push(.Written { end }),
+        }
+    }
+}
+
+/// Take an event. Returns the provider's answer to `open`, once.
+fn RoomSession.on_io<R: MediaRoom>(mut s: RoomSession<R>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) -> Option<RestEnd> {
+    let op = event.op()
+    if is_for(s.opening, op) { return follow(mut s.opening, move event) }
+    if is_for(s.ending, op) {
+        if follow(mut s.ending, move event) is .Some(end) { s.ended(end, mut ctx) }
+        return .None
+    }
+    let events = s.room.on_io(move event, mut ctx)
+    s.on_room(move events)
+    .None
+}
+
+/// As `on_io`, for the time.
+fn RoomSession.on_timer<R: MediaRoom>(mut s: RoomSession<R>, mut ctx: pipecat.Ctx) -> Option<RestEnd> {
+    if overdue(mut s.ending, mut ctx) is .Some(end) { s.ended(end, mut ctx) }
+    if s.room.deadline() is .Some(at) && at <= ctx.now() {
+        let events = s.room.on_timer(mut ctx)
+        s.on_room(move events)
+    }
+    overdue(mut s.opening, mut ctx)
+}
+
+fn RoomSession.deadline<R: MediaRoom>(s: RoomSession<R>) -> Option<u64> {
+    pipecat.earlier(s.room.deadline(), pipecat.earlier(call_deadline(s.opening), call_deadline(s.ending)))
+}
+
+fn RoomSession.draining<R: MediaRoom>(s: RoomSession<R>) -> bool { s.ending.is_some() || s.room.draining() }
+
+/// The JSON of an answer. Ports `raise_for_status` and what follows it.
+priv fn checked_json(end: RestEnd) -> std.json.Value fails { ApiError } {
+    match end {
+        .Reply(r) => {
+            if r.status >= 400 { fail ApiError { message: "the server answered with status ${r.status}" } }
+            r.json()?
+        },
+        .Lost { message } => fail ApiError { message: message.clone() },
+    }
+}
+
+/// A string that must be in an answer. Upstream takes it out of a `dict`, whatever its type.
+priv fn member(v: std.json.Value, name: str) -> str fails { ApiError } {
+    if v.get_view(name) is .Some(s) && s.as_str_view() is .Some(t) { return t.to_owned() }
+    fail ApiError { message: "the answer has no `$name`" }
+}

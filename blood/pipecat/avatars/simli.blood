@@ -1,0 +1,406 @@
+/// A Simli face that speaks for the bot. Ports `services/simli/video.py` and what it uses of the `simli-ai` package.
+///
+/// Audio goes to Simli over a WebSocket, and the avatar appears in a LiveKit room of Simli's. The package first
+/// tries a WebRTC connection of its own and takes the room when that fails; this goes to the room at once.
+namespace pipecat.avatars
+
+/// Rate of the audio Simli takes, in mono.
+priv const SIMLI_SAMPLE_RATE: u64 = 16_000
+/// Rate of the avatar's audio.
+priv const SIMLI_VOICE_RATE: u64 = 48_000
+priv const SIMLI_MESSAGE_BYTES: u64 = 6_000
+/// How long `httpx` waits unless told otherwise.
+priv const SIMLI_TIMEOUT_SECS: u64 = 5
+priv const SIMLI_ATTEMPTS: u64 = 3
+
+@derive(Copy, Eq) priv enum SimliPhase { Idle, Token, Dialling, AwaitingRoom, Joining, AwaitingStart, Live, Resting, Over }
+
+/// Sends the bot's voice to a face and puts the face's voice and picture in its place. Ports `SimliVideoService`.
+pub struct SimliVideo<R> {
+    pub room: R,
+    /// What upstream logs as warnings.
+    pub warnings: Vec<str>,
+    priv api_key: str,
+    priv face_id: str,
+    priv options: SimliOptions,
+    priv door: Doorway,
+    priv phase: SimliPhase,
+    priv attempt: u64,
+    priv retry_at: Option<u64>,
+    priv call: Option<RestCall>,
+    priv socket: Option<u64>,
+    /// When the socket should have opened.
+    priv dial_by: Option<u64>,
+    priv in_room: bool,
+    /// The server has said that the session has started.
+    priv started: bool,
+    /// Why the session ended, as the server put it.
+    priv stop_reason: Option<str>,
+    /// The error that ended it, the first if there were more.
+    priv error: Option<SimliError>,
+    priv ids: std.rand.Rng,
+    /// The rate of the bot's voice, once it has spoken. The avatar's voice is given that too.
+    priv voice_rate: Option<u64>,
+    /// The bot's voice comes as `SpeechOutputAudioRawFrame`.
+    priv speech_stream: bool,
+    priv to_simli: pipecat.audio.SincStreamAudioResampler,
+    priv from_simli: pipecat.audio.SincStreamAudioResampler,
+}
+
+pub fn SimliVideo.new<R: MediaRoom>(api_key: str, face_id: str, move room: R, move options: SimliOptions = SimliOptions {}) -> SimliVideo<R> fails { ApiError } {
+    options.framing.validate()?
+    SimliVideo<R> {
+        room: move room, warnings: [], api_key: api_key.clone(), face_id: face_id.clone(), options: move options, door: Doorway {}, phase: .Idle, attempt: 0,
+        retry_at: .None, call: .None, socket: .None, dial_by: .None, in_room: false, started: false, stop_reason: .None, error: .None, ids: std.rand.seeded(0), voice_rate: .None,
+        speech_stream: false, to_simli: pipecat.audio.SincStreamAudioResampler.new(), from_simli: pipecat.audio.SincStreamAudioResampler.new(),
+    }
+}
+
+/// Whether the avatar takes audio.
+pub fn SimliVideo.is_live<R>(p: SimliVideo<R>) -> bool { p.phase == .Live }
+
+priv fn SimliVideo.connect<R>(mut p: SimliVideo<R>, mut ctx: pipecat.Ctx) {
+    p.attempt += 1
+    p.phase = .Token
+    p.started = false
+    p.stop_reason = .None
+    p.error = .None
+    let headers: Vec<pipecat.Header> = [header("x-simli-api-key", p.api_key), header("Content-Type", "application/json")]
+    let body = std.bytes.of_str(p.options.to_json(p.face_id).encode())
+    p.call = .Some(RestCall.start(pipecat.HttpRequest { url: "${p.options.simli_url}/compose/token", headers, body: move body, follow_redirects: false }, mut ctx, SIMLI_TIMEOUT_SECS))
+}
+
+/// Let go of this attempt's connections. Ports `LivekitTransport.stop`.
+priv fn SimliVideo.disconnect<R: MediaRoom>(mut p: SimliVideo<R>, mut ctx: pipecat.Ctx) {
+    abandon(mut p.call, mut ctx)
+    p.dial_by = .None
+    if std.mem.replace(mut p.in_room, false) { p.room.leave(mut ctx) }
+    if std.mem.replace(mut p.socket, .None) is .Some(op) {
+        ctx.start_io(.WsSendBinary { op, data: std.bytes.of_str("DONE") })
+        ctx.start_io(.Close { op })
+    }
+}
+
+/// An attempt to connect has come to nothing. Ports the loop of `SimliClient.start`, and what
+/// `_start_connection` makes of its failure.
+priv fn SimliVideo.fail<R: MediaRoom>(mut p: SimliVideo<R>, e: SimliError, mut ctx: pipecat.Ctx) {
+    p.disconnect(mut ctx)
+    if e.retryable && p.attempt < SIMLI_ATTEMPTS {
+        p.warnings.push("Failed to connect to Simli (attempt ${p.attempt} of $SIMLI_ATTEMPTS): ${e.message}, retrying")
+        // 1, 2, 4 seconds and so on, and up to a fifth more at random.
+        let jitter = p.ids.range_f64(1.0, 1.2)
+        p.phase = .Resting
+        p.retry_at = .Some(ctx.now() + ((1u64 << (p.attempt - 1)).to_f64() * jitter * 1.0e9).to_u64())
+        return
+    }
+    p.phase = .Over
+    ctx.push_error("Unable to start connection: ${e.message}", .Unknown)
+    p.settle(mut ctx)
+}
+
+priv fn SimliVideo.settle<R>(mut p: SimliVideo<R>, mut ctx: pipecat.Ctx) { if p.door.open(mut ctx) is .Some(f) { ctx.push(move f, .Downstream) } }
+
+/// The session ends while it runs, or before.
+priv fn SimliVideo.lose<R: MediaRoom>(mut p: SimliVideo<R>, e: SimliError, mut ctx: pipecat.Ctx) {
+    if p.error.is_none() { p.error = .Some(SimliError { message: e.message.clone(), retryable: e.retryable }) }
+    if p.phase != .Live { return p.fail(e, mut ctx) }
+    p.warnings.push("Simli session failed: ${e.message}")
+    p.disconnect(mut ctx)
+    p.phase = .Over
+}
+
+/// The server has ended the session in good order.
+priv fn SimliVideo.stopped<R: MediaRoom>(mut p: SimliVideo<R>, mut ctx: pipecat.Ctx) {
+    if p.phase == .Live {
+        p.disconnect(mut ctx)
+        p.phase = .Over
+        return
+    }
+    let what = if p.phase is .AwaitingRoom | .Dialling { "Getting the LiveKit room from Simli" } else { "Starting the Simli session" }
+    p.fail(p.ended_error(what), mut ctx)
+}
+
+/// Ports `endedError`.
+priv fn SimliVideo.ended_error<R>(p: SimliVideo<R>, what: str) -> SimliError {
+    if p.error is .Some(e) { return SimliError { message: e.message.clone(), retryable: e.retryable } }
+    let why = if p.stop_reason is .Some(r) { "the session ended: $r" } else { "the connection to Simli is closed" }
+    SimliError { message: "$what failed, $why", retryable: true }
+}
+
+/// Ports `createSessionToken`.
+priv fn SimliVideo.got_token<R: MediaRoom>(mut p: SimliVideo<R>, end: RestEnd, mut ctx: pipecat.Ctx) {
+    let what = "Creating the Simli session token"
+    let reply = match end {
+        .Reply(r) => r,
+        .Lost { message } => return p.fail(SimliError { message: "$what failed: $message", retryable: true }, mut ctx),
+    }
+    if reply.status < 200 || reply.status >= 300 { return p.fail(simli_api_error(what, reply), mut ctx) }
+    let v = reply.json() catch { ApiError { message } => return p.fail(SimliError { message: message.clone(), retryable: false }, mut ctx) }
+    if v.get_view("warnings") is .Some(list) { for w in pipecat.stt.json_items(list) { p.warnings.push(pipecat.context.python_str(w)) } }
+    let token = member(v, "session_token") catch { ApiError { message } => return p.fail(SimliError { message: message.clone(), retryable: false }, mut ctx) }
+    let ws = std.text.replace(p.options.simli_url, "http", "ws")
+    let query = ""
+    pipecat.stt.add_query(mut query, "session_token", .Str(token))
+    let url = "$ws/compose/webrtc/livekit?$query"
+    let op = ctx.next_id()
+    ctx.start_io(.WsConnect { op, url, headers: [], protocol: .None })
+    p.socket = .Some(op)
+    p.dial_by = .Some(ctx.now() + WS_OPEN_NS)
+    p.phase = .Dialling
+}
+
+priv fn SimliVideo.on_socket<R: MediaRoom>(mut p: SimliVideo<R>, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    match event {
+        .WsOpen { .. } => {
+            p.dial_by = .None
+            p.phase = .AwaitingRoom
+        },
+        .WsText { text, .. } => p.on_message(text, mut ctx),
+        .WsBinary { data, .. } => p.on_message(std.text.from_utf8(data) catch { _ => return }, mut ctx),
+        .WsRefused { status, body, .. } => {
+            p.socket = .None
+            p.fail(simli_api_error("Opening the Simli websocket", RestReply { status, body: body.clone() }), mut ctx)
+        },
+        .Failed { message, .. } => {
+            p.socket = .None
+            p.lose(SimliError { message: "Opening the Simli websocket failed: $message", retryable: true }, mut ctx)
+        },
+        .WsClosed { code, reason, .. } => {
+            p.socket = .None
+            if code == 1000 || code == 1001 { p.stopped(mut ctx) } else {
+                p.lose(SimliError { message: "Simli websocket closed unexpectedly: ${pipecat.stt.close_text(code, reason)}", retryable: true }, mut ctx)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Take a message of the server. Ports `handleMessages`.
+priv fn SimliVideo.on_message<R: MediaRoom>(mut p: SimliVideo<R>, message: str, mut ctx: pipecat.Ctx) {
+    if pipecat.stt.strip(message).is_empty() { return }
+    let upper = message.upper()
+    match simli_event(message) {
+        .Start => {
+            p.started = true
+            p.begin(mut ctx)
+        },
+        .Error => {
+            let text = message.clone()
+            if upper.starts_with("ERROR") {
+                let rest = message[5..].clone()
+                while rest.starts_with(":") || rest.starts_with(" ") { rest = rest[1..].clone() }
+                rest = pipecat.stt.strip(rest)
+                if !rest.is_empty() { text = move rest }
+            }
+            p.lose(SimliError { message: text, retryable: false }, mut ctx)
+        },
+        .Stop => {
+            // CLOSING REASON and STOP follow.
+            if upper.starts_with("ENDFRAME") { return }
+            if upper.starts_with("CLOSING REASON") || upper.starts_with("STOP REASON") {
+                let at = message.find(":") catch { NotFound { .. } => message.len() - 1 }
+                let after = message[at + 1..].clone()
+                let reason = pipecat.stt.strip(after)
+                if p.stop_reason.is_none() && !reason.is_empty() { p.stop_reason = .Some(move reason) }
+                if upper.starts_with("CLOSING") { return }
+            }
+            p.stopped(mut ctx)
+        },
+        .ConnectionInfo => if p.phase == .AwaitingRoom { p.join(message, mut ctx) } else if !is_json(message) { p.unknown(message, mut ctx) },
+        .Unknown => if upper.starts_with("CLIENT NOT CONNECTED TO LIVEKIT ROOM") {
+            p.lose(SimliError { message: message.clone(), retryable: true }, mut ctx)
+        } else if is_simli_notice(message) {
+            p.warnings.push("Simli: $message")
+        } else {
+            p.unknown(message, mut ctx)
+        },
+        // The size of the picture matters to whoever decodes it, and that is the room. It has to be there, though.
+        .VideoMeta => if !has_video_size(message) { p.unknown(message, mut ctx) },
+        .Silent | .Speak | .Destination | .Ack => {},
+    }
+}
+
+/// A message nobody knows ends a session that has not started. Ports `unknownMessage`.
+priv fn SimliVideo.unknown<R: MediaRoom>(mut p: SimliVideo<R>, message: str, mut ctx: pipecat.Ctx) {
+    if p.started { p.warnings.push("Simli: $message") } else { p.lose(SimliError { message: message.clone(), retryable: false }, mut ctx) }
+}
+
+priv fn is_json(text: str) -> bool {
+    let _ = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    true
+}
+
+/// Ports what `RegisterVideoInfo` reads.
+priv fn has_video_size(message: str) -> bool {
+    let v = std.json.Value.parse(message) catch { std.json.Bad { .. } => return false }
+    let .Some(m) = v.get_view("video_metadata") else { return false }
+    m.get_view("fps").is_some() && m.get_view("width").is_some() && m.get_view("height").is_some()
+}
+
+/// Go into the room the server names. Ports what follows `joinInfoReceived`.
+priv fn SimliVideo.join<R: MediaRoom>(mut p: SimliVideo<R>, message: str, mut ctx: pipecat.Ctx) {
+    let info = std.json.Value.parse(message) catch {
+        std.json.Bad { .. } => return p.unknown(message, mut ctx),
+    }
+    for name in ["livekit_url", "livekit_token"] {
+        if info.get_view(name).is_none() { return p.fail(SimliError { message: "Simli sent invalid LiveKit join info, missing '$name'", retryable: false }, mut ctx) }
+    }
+    p.phase = .Joining
+    p.in_room = true
+    p.room.join(member(info, "livekit_url") ?? "", .Some(member(info, "livekit_token") ?? ""), "", RoomFormat { in_sample_rate: SIMLI_VOICE_RATE, out_sample_rate: SIMLI_SAMPLE_RATE }, mut ctx)
+}
+
+/// Begin once we are in the room and the server is ready. Ports the end of `SimliClient.start` and `_start_connection`.
+priv fn SimliVideo.begin<R>(mut p: SimliVideo<R>, mut ctx: pipecat.Ctx) {
+    if p.phase != .AwaitingStart || !p.started { return }
+    p.phase = .Live
+    p.clear_buffer(mut ctx)
+    p.send(Vec.filled(SIMLI_SAMPLE_RATE * 2 * 1875 / 10_000, 0u8), mut ctx)
+    p.settle(mut ctx)
+}
+
+priv fn SimliVideo.clear_buffer<R>(p: SimliVideo<R>, mut ctx: pipecat.Ctx) { if p.socket is .Some(op) { ctx.start_io(.WsSendText { op, text: "SKIP" }) } }
+
+priv fn SimliVideo.send<R>(p: SimliVideo<R>, audio: [u8], mut ctx: pipecat.Ctx) {
+    let .Some(op) = p.socket else { return }
+    let from: u64 = 0
+    while from < audio.len {
+        let to = std.num.min(from + SIMLI_MESSAGE_BYTES, audio.len)
+        ctx.start_io(.WsSendBinary { op, data: audio[from..to].to_vec() })
+        from = to
+    }
+}
+
+/// Why nothing can be sent.
+priv fn SimliVideo.closed_reason<R>(p: SimliVideo<R>) -> str { p.ended_error("Sending to Simli").message.clone() }
+
+priv fn SimliVideo.on_room<R: MediaRoom>(mut p: SimliVideo<R>, move events: Vec<RoomEvent>, mut ctx: pipecat.Ctx) {
+    for e in move events {
+        match move e {
+            .Joined => if p.phase == .Joining {
+                p.phase = .AwaitingStart
+                p.begin(mut ctx)
+            },
+            .Failed { message } => {
+                p.in_room = false
+                p.lose(SimliError { message: "Joining the LiveKit room failed: $message", retryable: true }, mut ctx)
+            },
+            .ParticipantJoined { participant } => {
+                p.room.capture_audio(participant.id, "microphone", SIMLI_VOICE_RATE, mut ctx)
+                p.room.capture_video(participant.id, "camera", 30, mut ctx)
+            },
+            .Audio(a) => if p.phase == .Live { p.on_voice(move a, mut ctx) },
+            .Video(v) => if p.phase == .Live {
+                let pts = v.pts
+                v.source = ""
+                let f = image_frame(move v)
+                f.meta.pts = pts
+                ctx.push(move f, .Downstream)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Pass the avatar's voice on in the bot's format, unless it is silent. Ports `_consume_and_process_audio`.
+priv fn SimliVideo.on_voice<R>(mut p: SimliVideo<R>, move a: RoomAudio, mut ctx: pipecat.Ctx) {
+    // Before the bot has spoken there is only silence.
+    let .Some(rate) = p.voice_rate else { return }
+    let mono = to_mono(a.audio, a.num_channels)
+    let audio = restream(mut p.from_simli, mono, a.sample_rate, rate)
+    if !(audio.any { b => b != 0 }) { return }
+    if p.speech_stream {
+        ctx.down(.SpeechOutputAudioRaw(pipecat.SpeechOutputAudioRawFrame { audio: move audio, sample_rate: rate, num_channels: 1 }))
+    } else {
+        ctx.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate: rate, num_channels: 1 }))
+    }
+}
+
+/// One channel of 16-bit audio that is the mean of all.
+priv fn to_mono(audio: [u8], channels: u64) -> Vec<u8> {
+    if channels <= 1 { return audio.to_vec() }
+    let out = Vec.with_capacity<u8>(audio.len / channels)
+    for i in 0..audio.len / (channels * 2) {
+        let sum: i64 = 0
+        for c in 0..channels { sum += pipecat.audio.sample_at(audio, i * channels + c).to_i64() }
+        pipecat.audio.push_sample(mut out, (sum / channels.to_i64()).to_i16())
+    }
+    out
+}
+
+/// Send the bot's voice. Returns why it could not be sent.
+priv fn SimliVideo.speak<R>(mut p: SimliVideo<R>, frame: pipecat.Frame, mut ctx: pipecat.Ctx) -> Option<str> {
+    p.speech_stream = frame.is_a(.SpeechOutputAudioRaw)
+    let .Some(audio) = frame.audio_of() else { return .None }
+    let (rate, channels) = frame.audio_format() ?? (SIMLI_SAMPLE_RATE, 1)
+    if p.voice_rate.is_none() { p.voice_rate = .Some(rate) }
+    if p.phase != .Live { return .Some(p.closed_reason()) }
+    p.send(restream(mut p.to_simli, to_mono(audio.view_of(), channels), rate, SIMLI_SAMPLE_RATE), mut ctx)
+    .None
+}
+
+priv fn SimliVideo.open<R: MediaRoom>(mut p: SimliVideo<R>, mut ctx: pipecat.Ctx) {
+    p.ids = fresh_rng(mut ctx)
+    p.door.shut(mut ctx)
+    p.connect(mut ctx)
+}
+
+impl<R: MediaRoom> pipecat.Processor for SimliVideo<R> {
+    fn name(p: SimliVideo<R>) -> str { "SimliVideoService" }
+    fn setup(mut p: SimliVideo<R>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { p.open(mut ctx) }
+    fn process(mut p: SimliVideo<R>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .Start(_) => if !p.door.set_up {
+                p.open(mut ctx)
+                p.door.start = .Some(move frame)
+                return
+            },
+            .TTSAudioRaw(_) | .SpeechOutputAudioRaw(_) => {
+                let .Some(why) = p.speak(frame, mut ctx) else { return }
+                ctx.push_error("Error sending audio: $why", .Unknown)
+            },
+            // Simli sends the voice in real time, after a burst of audio has ended, so this would come too early.
+            .TTSStopped(_) => return,
+            .Interruption(_) => {
+                if p.phase == .Live { p.clear_buffer(mut ctx) } else { ctx.push_error("Error clearing the avatar's audio: ${p.closed_reason()}", .Unknown) }
+                // The next reply is not to start with the end of this one.
+                p.to_simli.reset()
+            },
+            .End(_) | .Cancel(_) => {
+                p.retry_at = .None
+                p.disconnect(mut ctx)
+                p.phase = .Over
+            },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: SimliVideo<R>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        let op = event.op()
+        if is_for(p.call, op) {
+            if follow(mut p.call, move event) is .Some(end) { p.got_token(end, mut ctx) }
+        } else if p.socket == .Some(op) {
+            p.on_socket(event, mut ctx)
+        } else {
+            let events = p.room.on_io(move event, mut ctx)
+            p.on_room(move events, mut ctx)
+        }
+    }
+    fn on_timer(mut p: SimliVideo<R>, mut ctx: pipecat.Ctx) {
+        if p.retry_at is .Some(at) && at <= ctx.now() {
+            p.retry_at = .None
+            p.connect(mut ctx)
+        }
+        if p.dial_by is .Some(at) && at <= ctx.now() {
+            if std.mem.replace(mut p.socket, .None) is .Some(op) { ctx.start_io(.Close { op }) }
+            p.lose(SimliError { message: "Opening the Simli websocket failed: TimeoutError('timed out during opening handshake')", retryable: true }, mut ctx)
+        }
+        if overdue(mut p.call, mut ctx) is .Some(end) { p.got_token(end, mut ctx) }
+        if p.room.deadline() is .Some(at) && at <= ctx.now() {
+            let events = p.room.on_timer(mut ctx)
+            p.on_room(move events, mut ctx)
+        }
+    }
+    fn deadline(p: SimliVideo<R>) -> Option<u64> { pipecat.earlier(p.room.deadline(), pipecat.earlier(pipecat.earlier(p.retry_at, p.dial_by), call_deadline(p.call))) }
+    fn draining(p: SimliVideo<R>) -> bool { p.room.draining() }
+}
