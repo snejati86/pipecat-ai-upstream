@@ -116,6 +116,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | A transport | `pipecat.transports.WebsocketTransport` (server, accepted client, client, RTVI client) between two ends of a pipeline; implement `FrameWriter` for `InputTransport` and `OutputTransport` on another kind of connection |
 | Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt` |
 | Files by URL, with checks of the host | `pipecat.extensions.FileResolver` |
+| Testing a bot with scenario files | `pipecat.evals`: `EvalScenarioFile.load`, `run_script`, `EvalJudge`, `EvalSuite`. Another way to play a conversation is an `EvalPlayer` in an `EvalCall` |
 
 ### Small things
 

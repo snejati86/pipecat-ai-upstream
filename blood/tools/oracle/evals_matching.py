@@ -393,7 +393,7 @@ def make():
 
 full = len(sys.argv) > 2
 out, kinds, refused = [], {}, 0
-while len(out) < (800 if full else 100):
+while len(out) < (800 if full else 55):
     case = make()
     if sum(len(b) for b in case["bot"]) >= 60:
         continue

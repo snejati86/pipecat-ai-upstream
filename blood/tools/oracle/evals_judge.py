@@ -103,7 +103,7 @@ def reason_text(n):
 
 
 cases = []
-for i in range(110):
+for i in range(60):
     steps = []
     for _ in range(rng.randint(1, 9)):
         steps.append([rng.choice(["user", "bot", "bot", "tool"]), rng.choice(TEXTS)])

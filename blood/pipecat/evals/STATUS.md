@@ -1,0 +1,47 @@
+# Status of the evals area
+
+Ports `pipecat/evals/` except the simulations, the rubrics and the persona, which are `pipecat.simulations`: `scenario.py`,
+`scenario_config.py`, `script.py`, `script_driver.py`, `matcher.py`, `events.py`, `judge.py`, `results.py`, `client.py`,
+`client_transport.py`, `conversation.py`, `conversation_observer.py`, `serializer.py`, `transport.py`, `audio.py`, `tts.py`,
+`services.py`, `session.py`, `script_session.py` and `suite.py`.
+
+- To test a bot, `EvalScenarioFile.load` a file and `run_script` an `EvalScriptPlayer` against the bot's address.
+  `eval_silent()` is a user who types and a bot that is read. `EvalVoice` around a `pipecat.tts` service speaks for the user;
+  `EvalBotSpeech` around a `SegmentedStt`, followed by an `EvalBotTurns`, hears the bot.
+- To be tested, a bot serves the transport of `transport.blood`.
+- `EvalSuite` runs a manifest. Its harness is a program of yours, which loads an `EvalWorkerJob`, plays it and saves the
+  result; upstream's own worker process does as well.
+- `EvalCall` with an `EvalPlayer` is the pipeline of any run, scripted or not.
+
+`tools/oracle/evals_{scenario,judge,matching,suite}.py` record upstream's results in `testdata/evals`. `evals_matching.py`
+takes `full` for 800 cases instead of the 55 kept here. `live_tests.blood` runs a session and a suite with real processes.
+
+## Not ported
+
+- The local models: Silero, smart turn, Whisper, Moonshine and Kokoro. A program brings its own, through the traits of
+  `pipecat.audio`, `pipecat.turns`, `pipecat.stt` and `pipecat.tts`. `eval_transcriber` and `eval_voice` read the settings
+  that a scenario has for them.
+- `factory:`, the dotted path of a Python function. The block comes back with the path, and the program builds the service.
+- `<run>.debug.log`, which is what upstream's logger writes during a run. A suite records the file if a harness writes one.
+- A harness program ready to run, and the `pipecat eval` command. A harness has to choose its services when it is compiled.
+- Recordings of the user in anything but WAV.
+- `harness.py` and the other deprecated names, settings and arguments: `stop_bot`, `trigger_disconnect`, `use_cache` and the
+  like as arguments of a run, `on_update` as a callback of its own. Deprecated forms of the files still load, with a
+  warning in `warnings`.
+- The flags in the query of the bot's address, on the bot's side. The kernel does not tell a server the address that was
+  asked for, so the bot takes the flags from the client's first message, which this client and upstream's both send.
+- Stopping a suite with Ctrl+C. The caller's own exit ends it, and leaves the processes to their process group.
+
+## Different from upstream
+
+- Loading a scenario checks more: `within_ms` is a whole number from 0, `text_contains` and `text_excludes` are text, a
+  function's `name` is text and its `args` a mapping. The details of YAML and regular expression errors are worded otherwise.
+- A file with a simulation that `pipecat.simulations` would refuse still loads here, so a suite gives it a run of that name,
+  and the harness reports what is wrong.
+- A manifest's numbers must be whole; upstream passes them to `int()`. Paths given to `EvalManifest.load` are absolute.
+- The bot is waited for with plain connections, and the WebSocket is opened once there is one. Reasons for a failure to
+  connect use the names of Python's exceptions for a refusal, a timeout and an unknown host, and `OSError` for the rest.
+- Speech of the bot that gives no audio to transcribe is settled at once. Upstream waits for a transcript until the
+  turn's budget is spent.
+- The last line of the trace is written once the bot is gone, for runs that failed to connect as well.
+- A suite's processes are polled every 10 ms. The cores that `OMP_NUM_THREADS` divides are counted on Linux; elsewhere it is 1.
