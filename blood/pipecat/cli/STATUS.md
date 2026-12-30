@@ -24,7 +24,9 @@ export PIPECAT_BLOOD_URL=<git repository with this package in blood/>
 ## Tests
 
 - `oracle_tests` replays `testdata/cli/`, recorded from upstream by `tools/oracle/cli.py`: 117 plans with every message of
-  the validator, command lines, 40 runs of the wizard, the settings of 40 projects and 49 states of the index.
+  the validator, command lines, 40 runs of the wizard, the settings of 40 projects and 49 states of the index. The files
+  called `-checks` are from `tools/oracle/cli_checks.py`: odd inputs, and random ones from a fixed seed. It was also run with
+  40 times as many.
 - `project_tests` writes projects, and has `blood pkg lock` and `blood check` accept them. One has every service that `code`
   can make. It is slow and tagged so. No generated bot has talked to a provider.
 
@@ -46,5 +48,9 @@ export PIPECAT_BLOOD_URL=<git repository with this package in blood/>
 - The wizard asks only about what a Blood project can have. `wizard_step(.., only_blood: false)` asks all.
 - The quickstart uses WebSocket instead of SmallWebRTC and Daily.
 - A wrong option name comes without a guess at the right one.
+- Values in a JSON file are taken as the type that they should have: `0` or `""` for a service is none, and `"daily"` for the
+  transports is one of them. Upstream repeats the value in the plan, and takes a text for a list of letters.
+- Times of the index's last refresh have to be sound. Python's `fromisoformat` also takes some that aren't, such as
+  `2026-11-20+1230-20,02`.
 - The hub's warning about a version older than the project's needs a version of `pipecat-ai`, which Blood projects don't have.
 - Files that are in the folder already are kept. Upstream overwrites a README.

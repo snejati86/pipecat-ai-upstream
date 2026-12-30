@@ -182,8 +182,10 @@ def settings():
     for argv, env in SETTINGS:
         with runner(argv, env, GROUPS) as r:
             row = {"argv": argv, "env": env}
-            if r.code is not None:
-                row["usage"] = r.err.getvalue().strip().splitlines()[-1]
+            if r.code == 0:
+                row["help"] = True
+            elif r.code is not None:
+                row["usage"] = r.err.getvalue().strip("\n").split("\n")[-1]
             elif r.how is None:
                 *warnings, (level, text) = r.log.lines
                 row.update(warnings=[t for _, t in warnings], error=text)
