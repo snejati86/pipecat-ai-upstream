@@ -1,0 +1,307 @@
+/// Ports `tests/test_s3_recording_storage.py`: recordings against an S3 in memory.
+namespace pipecat.tracing
+
+@derive(Eq, Show) priv struct Upload { id: str, parts: Vec<(u64, Vec<u8>)> = [] }
+
+/// Answers the requests of a storage, and keeps what it is sent.
+priv struct FakeS3 {
+    storage: pipecat.processors.QueuedStorage<S3RecordingStorage>,
+    ctx: pipecat.Ctx,
+    /// A call that fails.
+    fail_on: str = "",
+    fail_abort: bool = false,
+    /// A call that is never answered.
+    block_on: str = "",
+    /// The status a failing call has. 0 loses the connection.
+    status: u64 = 403,
+    /// How many failures there are, if not all.
+    failures: u64 = 1000,
+    calls: Vec<str> = [],
+    objects: Vec<(str, Vec<u8>)> = [],
+    uploads: Vec<Upload> = [],
+    opened: u64 = 0,
+    closed: u64 = 0,
+    outcomes: Vec<pipecat.processors.StorageOutcome> = [],
+}
+
+priv fn fake(part_size: u64 = PART_SIZE, key: str = "recordings/{start_time}-{recording_id}.wav", cleanup_timeout_secs: f64 = 60.0) -> FakeS3 {
+    let backend = S3RecordingStorage.new(
+        S3Options { bucket: "recordings", key: key.clone(), endpoint_url: .Some("https://s3.example.test") },
+        AwsCredentials { access_key_id: "id", secret_access_key: "secret", session_token: .Some("token"), aws_region: "eu-west-1" }, 7,
+    )
+    backend.part_size = part_size
+    let ctx = pipecat.Ctx.new()
+    ctx.set_time(0, 1769851805000)
+    FakeS3 { storage: pipecat.processors.QueuedStorage.new(move backend, cleanup_timeout_secs), ctx: move ctx }
+}
+
+priv fn query_value(url: str, name: str) -> str {
+    let at = std.text.find(url, "$name=") catch { NotFound => return "" }
+    let rest = url[at + name.len() + 1..].clone()
+    let parts = std.text.split(rest, "&")
+    parts[0].clone()
+}
+
+/// Which of the SDK's calls a request is.
+priv fn call_of(r: pipecat.HttpRequest) -> str {
+    if r.url.ends_with("?uploads") { return "create_multipart_upload" }
+    if std.text.contains(r.url, "partNumber=") { return "upload_part:${query_value(r.url, "partNumber")}" }
+    if r.method == "DELETE" { return "abort_multipart_upload" }
+    if std.text.contains(r.url, "uploadId=") { return "complete_multipart_upload" }
+    "put_object"
+}
+
+priv fn FakeS3.handle(mut f: FakeS3, r: pipecat.HttpRequest) -> (u64, Vec<pipecat.Header>, str) {
+    let call = call_of(r)
+    f.calls.push(call.clone())
+    if (call == f.fail_on || (f.fail_abort && call == "abort_multipart_upload")) && f.failures > 0 {
+        f.failures -= 1
+        return (f.status, [], "<Error><Code>Denied</Code><Message>$call failed</Message></Error>")
+    }
+    let path = std.text.split(std.text.replace(r.url, "https://s3.example.test/recordings/", ""), "?")
+    let key = path[0].clone()
+    let id = query_value(r.url, "uploadId")
+    if call == "put_object" { f.objects.push((key, r.body.clone())) }
+    else if call == "create_multipart_upload" {
+        let made = "upload-${f.calls.len()}"
+        f.uploads.push(Upload { id: made.clone() })
+        return (200, [], "<InitiateMultipartUploadResult><UploadId>$made</UploadId></InitiateMultipartUploadResult>")
+    } else if call == "abort_multipart_upload" { f.uploads.retain { u => u.id != id } }
+    else if call == "complete_multipart_upload" {
+        let xml = std.text.from_utf8_lossy(r.body)
+        for i in 0..f.uploads.len() {
+            if f.uploads[i].id != id { continue }
+            let whole: Vec<u8> = []
+            let listed = ""
+            for n in 1..f.uploads[i].parts.len() + 1 {
+                listed.push("<Part><PartNumber>$n</PartNumber><ETag>\"etag-$n\"</ETag></Part>")
+                for p in f.uploads[i].parts { if p.0 == n { whole.push_bytes(p.1) } }
+            }
+            assert std.text.contains(xml, ">$listed</CompleteMultipartUpload>")
+            f.objects.push((key.clone(), move whole))
+        }
+        f.uploads.retain { u => u.id != id }
+    } else {
+        let number = (std.json.Value.parse(query_value(r.url, "partNumber")) ?? .Null).as_u64() ?? 0
+        for i in 0..f.uploads.len() { if f.uploads[i].id == id { f.uploads[i].parts.push((number, r.body.clone())) } }
+        return (200, [pipecat.Header { name: "ETag", value: "\"etag-$number\"" }], "")
+    }
+    (200, [], "")
+}
+
+/// Do all there is to do.
+priv fn FakeS3.run(mut f: FakeS3) {
+    f.outcomes.append_move(f.storage.run(mut f.ctx))
+    while true {
+        let waiting = f.ctx.take_io()
+        if waiting.is_empty() { return }
+        for w in waiting {
+            match w.command {
+                .Http { op, request } => {
+                    f.opened += 1
+                    let call = call_of(request)
+                    if call == f.block_on {
+                        f.calls.push(call.clone())
+                        continue
+                    }
+                    let (status, headers, body) = f.handle(request)
+                    if status == 0 {
+                        f.outcomes.append_move(f.storage.on_io(.Failed { op, message: "network down" }, mut f.ctx))
+                        continue
+                    }
+                    f.outcomes.append_move(f.storage.on_io(.HttpHead { op, status, headers }, mut f.ctx))
+                    f.outcomes.append_move(f.storage.on_io(.HttpChunk { op, data: std.bytes.of_str(body) }, mut f.ctx))
+                    f.outcomes.append_move(f.storage.on_io(.HttpDone { op }, mut f.ctx))
+                },
+                .Close { .. } => { f.closed += 1 },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn FakeS3.record(mut f: FakeS3, chunks: Vec<Vec<u8>>, stop: bool = true) {
+    f.storage.start_recording(16000, 2)
+    for c in chunks { f.storage.write_audio(c.clone()) }
+    if stop { f.storage.stop_recording() }
+}
+
+priv fn audio(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..size { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// A recording of `data`, whole.
+priv fn wav(data: Vec<u8>) -> Vec<u8> {
+    let out = pipecat.audio.wav_header(16000, 2, data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn FakeS3.stored(f: FakeS3) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in f.outcomes { if o is .Stored(l) { out.push(std.text.replace(l, "s3://recordings/", "")) } }
+    out
+}
+
+priv fn FakeS3.errors(f: FakeS3) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in f.outcomes { if o is .Failed(m) { out.push(m.clone()) } }
+    out
+}
+
+test "a short recording is one put" {
+    let f = fake()
+    f.record([audio(4000)[..1000].to_vec(), audio(4000)[1000..].to_vec()])
+    f.run()
+    assert f.calls == ["put_object"]
+    assert f.objects.len() == 1 && f.objects[0].1 == wav(audio(4000))
+    assert f.stored() == [f.objects[0].0.clone()]
+    assert f.errors().is_empty()
+    // `recordings/20260131T093005Z-` and 32 digits.
+    let key = f.objects[0].0.clone()
+    assert key.starts_with("recordings/20260131T093005Z-") && key.len() == "recordings/20260131T093005Z-".len() + 32 + 4
+}
+
+test "a long recording uploads parts as it goes" {
+    let f = fake(1000)
+    let whole = audio(4500)
+    let chunks: Vec<Vec<u8>> = [whole[i * 300..i * 300 + 300].to_vec() for i in 0..15]
+    f.record(chunks, false)
+    f.run()
+    // Part 1 is held back for the header; full parts after it are already up.
+    assert f.calls == ["create_multipart_upload", "upload_part:2", "upload_part:3", "upload_part:4"]
+    assert [p.1.len() for p in f.uploads[0].parts] == [1000, 1000, 1000]
+    assert f.stored().is_empty()
+    f.storage.stop_recording()
+    f.run()
+    assert f.calls[4..].to_vec() == ["upload_part:5", "upload_part:1", "complete_multipart_upload"]
+    assert f.objects[0].1 == wav(whole)
+    assert f.stored() == [f.objects[0].0.clone()]
+    assert f.uploads.is_empty()
+}
+
+test "parts are 5 MiB" {
+    let f = fake()
+    // One byte short of a part and the held back part 1.
+    let two = std.Vec.filled(2 * 5 * 1024 * 1024 - 44 - 1, 0u8)
+    f.record([move two], false)
+    f.run()
+    assert f.calls.is_empty()
+    f.storage.write_audio([0u8])
+    f.run()
+    assert f.calls == ["create_multipart_upload", "upload_part:2"]
+}
+
+test "a failure aborts the upload and removes its parts" {
+    let f = fake(1000)
+    f.fail_on = "upload_part:3"
+    f.record([audio(3000)])
+    f.run()
+    assert f.calls == ["create_multipart_upload", "upload_part:2", "upload_part:3", "abort_multipart_upload"]
+    assert f.uploads.is_empty() && f.objects.is_empty() && f.stored().is_empty()
+    assert f.errors() == ["An error occurred (Denied) when calling the UploadPart operation: upload_part:3 failed"]
+}
+
+test "a failure before any part is uploaded has nothing to abort" {
+    let f = fake()
+    f.fail_on = "put_object"
+    f.record([audio(100)])
+    f.run()
+    assert f.calls == ["put_object"]
+    assert f.objects.is_empty() && f.stored().is_empty() && f.errors().len() == 1
+}
+
+test "a failed abort is told and the next recording is stored" {
+    let f = fake(1000)
+    f.fail_on = "upload_part:3"
+    f.fail_abort = true
+    f.record([audio(3000)])
+    f.record([audio(100)])
+    f.run()
+    // The next recording does not wait for the abort.
+    let calls = f.calls.clone()
+    calls.sort()
+    assert calls == ["abort_multipart_upload", "create_multipart_upload", "put_object", "upload_part:2", "upload_part:3"]
+    assert f.errors().len() == 1
+    let warnings = f.storage.backend.take_warnings()
+    assert warnings.len() == 1 && warnings[0].starts_with("unable to abort upload of s3://recordings/recordings/")
+    assert f.objects.len() == 1 && f.objects[0].1 == wav(audio(100))
+    assert f.stored() == [f.objects[0].0.clone()]
+}
+
+test "each recording gets its own key" {
+    let f = fake(1000, "calls/session-1/{recording_id}.wav")
+    f.record([audio(100)])
+    f.record([audio(100)])
+    f.run()
+    let keys = f.stored()
+    assert keys.len() == 2 && keys[0] != keys[1]
+    assert keys[0].starts_with("calls/session-1/") && keys[1].starts_with("calls/session-1/")
+}
+
+test "running out of time aborts the upload" {
+    let f = fake(1000, "k", 0.01)
+    f.block_on = "upload_part:1"
+    f.record([audio(3000)])
+    f.run()
+    assert f.storage.is_busy()
+    f.storage.finish_by_timeout(0)
+    assert f.storage.deadline() == .Some(10_000_000)
+    f.storage.on_timer(mut f.ctx)
+    f.run()
+    assert f.calls == ["create_multipart_upload", "upload_part:2", "upload_part:3", "upload_part:4", "upload_part:1", "abort_multipart_upload"]
+    // The request in progress is closed too.
+    assert f.closed == 1
+    assert f.uploads.is_empty() && f.objects.is_empty() && f.stored().is_empty()
+}
+
+test "a passing failure is tried three times" {
+    for status in [0u64, 500, 503, 429] {
+        let f = fake()
+        f.fail_on = "put_object"
+        f.status = status
+        f.failures = 2
+        f.record([audio(100)])
+        f.run()
+        assert f.calls.len() == 3 && f.stored().len() == 1
+        let g = fake()
+        g.fail_on = "put_object"
+        g.status = status
+        g.record([audio(100)])
+        g.run()
+        assert g.calls.len() == 3 && g.errors().len() == 1
+        if status == 503 { assert g.errors() == ["An error occurred (Denied) when calling the PutObject operation (reached max retries: 2): put_object failed"] }
+    }
+}
+
+test "joining the parts can fail with status 200" {
+    let f = fake(1000)
+    f.fail_on = "complete_multipart_upload"
+    f.status = 200
+    f.record([audio(3000)])
+    f.run()
+    assert f.stored().is_empty() && f.errors().len() == 1
+    assert f.calls[f.calls.len() - 1] == "abort_multipart_upload"
+}
+
+priv fn aws_environment(name: str) -> Option<str> {
+    match name {
+        "AWS_ACCESS_KEY_ID" => .Some("env-id"),
+        "AWS_SECRET_ACCESS_KEY" => .Some("env-secret"),
+        "AWS_SESSION_TOKEN" => .Some("env-token"),
+        "AWS_REGION" => .Some("eu-west-3"),
+        _ => .None,
+    }
+}
+
+priv fn no_aws(name: str) -> Option<str> { .None }
+
+test "credentials come from the arguments, then the environment" {
+    let given = AwsCredentials.resolve("id", "secret", .Some("token"), .Some("eu-west-1"), aws_environment)
+    assert given.access_key_id == "id" && given.secret_access_key == "secret" && given.session_token == .Some("token") && given.aws_region == "eu-west-1"
+    let found = AwsCredentials.resolve("", "", .None, .None, aws_environment)
+    assert found.access_key_id == "env-id" && found.secret_access_key == "env-secret" && found.session_token == .Some("env-token") && found.aws_region == "eu-west-3"
+    assert AwsCredentials.resolve("", "", .None, .None, no_aws).aws_region == "us-east-1"
+}

@@ -41,7 +41,7 @@ timers, storage failures and odd text, `tools/oracle/processors_timed.py`.
 ## Not ported
 
 - `audio/vad_processor.py`: belongs to the audio area.
-- `audio/recording/s3_recording_storage.py`: a provider integration. `StorageBackend` is where it fits.
+- `audio/recording/s3.py`: `pipecat.tracing.S3RecordingStorage`, a `StorageBackend`.
 - A mute filter, a vision aggregator and a user idle processor: this version of upstream has none among its
   processors. User idle is part of `turns`.
 - The log lines of these processors, apart from `FrameLogger`: there is no logger to write to.
