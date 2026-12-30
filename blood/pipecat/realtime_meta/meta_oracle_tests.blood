@@ -1,0 +1,134 @@
+/// Replays what upstream's Meta service did, as recorded by `tools/oracle/meta_realtime.py`.
+namespace pipecat.realtime_meta
+
+/// The backend at the other end of the requests.
+priv struct FakeBackend { session: u64 = 0, attached: bool = false, refusal: Option<str> = .None }
+
+priv fn delegation_of(d: std.json.Value) -> MetaDelegation {
+    if d.is_null() { return .Automatic }
+    if d == jt("off") { return .Off }
+    if field(d, "client").as_f64() is .Some(secs) { return .Client { backend: "backend", timeout_secs: secs } }
+    .Responses {
+        model: field(d, "model").as_str(), instructions: field(d, "instructions").as_str(), reasoning_effort: field(d, "reasoning_effort").as_str(),
+        web_search: field(d, "web_search").as_bool() ?? false, parallel_tool_calls: field(d, "parallel_tool_calls").as_bool(),
+        max_tool_calls_per_answer: field(d, "max_tool_calls_per_answer").as_u64(),
+    }
+}
+
+/// Carry out what the service asks of its backend, and write it down as the harness does.
+priv fn serve(mut p: pipecat.Pipeline<pipecat.Node<MetaRealtimeLLMService<Scripted>>>, mut b: FakeBackend) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    while true {
+        let requests = p.stage.inner.take_backend_requests()
+        if requests.is_empty() { return out }
+        for r in requests {
+            match r {
+                .Attach { session, backend } => {
+                    b = FakeBackend { session }
+                    out.push(jl([jt("backend"), jt("attach"), jt(backend)]))
+                },
+                .Send { session, request } => {
+                    let act = "Act on the user's most recent request in the conversation above. If it asks for something, tell the user the result as soon as you have it, before going on with other work, in a message that begins with >>. If it only stops or changes work already under way, tell them nothing: the assistant already has."
+                    out.push(jl([jt("backend"), jt("send"), jt(std.text.replace(request, act, "<act on it>"))]))
+                    if b.refusal.take() is .Some(why) { p.stage.inner.report_backend(session, .Refused { error: why }) }
+                },
+                .Detach { .. } => out.push(jl([jt("backend"), jt("detach")])),
+            }
+        }
+        p.advance(0)
+    }
+    out
+}
+
+priv fn FakeBackend.play(mut b: FakeBackend, step: std.json.Value, mut s: MetaRealtimeLLMService<Scripted>) {
+    let text = word(at(step, 2))
+    match word(at(step, 1)) {
+        "attached" => {
+            if !b.attached { s.report_backend(b.session, .Attached) }
+            b.attached = true
+        },
+        "refuse" => b.refusal = .Some(move text),
+        _ if !b.attached => {},
+        "output" => s.report_backend(b.session, .Output { text: move text, prefers_spoken: at(step, 3).as_bool() ?? true }),
+        "idle" => s.report_backend(b.session, .Idle),
+        "failed" => s.report_backend(b.session, .Failed { error: move text }),
+        "gone" => s.report_backend(b.session, .Gone),
+        _ => s.report_backend(b.session, .ToolCall { frame: .ExternalFunctionCallInProgress(pipecat.ExternalFunctionCallInProgressFrame { function_name: "f", tool_call_id: "x" }) }),
+    }
+}
+
+priv fn replay_meta(c: std.json.Value) -> str fails { pipecat.llm.RegisterError, MetaError } {
+    let options = field(c, "options")
+    let service = MetaRealtimeLLMService.new(" Bearer key ", Scripted {}, field(c, "settings"), MetaOptions {
+        delegation: delegation_of(field(c, "delegation")), manual_endpointing: field(options, "turn_detection") == jt("manual_endpointing"),
+        start_audio_paused: field(options, "start_audio_paused").as_bool() ?? false,
+    })?
+    for (name, o) in known_functions() { service.register_function(name, o)? }
+    let world = World {
+        p: pipecat.Pipeline.new(pipecat.Node.new(move service)), context: pipecat.LLMContext { tools: tools_named(field(c, "tools")) }, keeps_ids: ["response.cancel"], names: Names { cuts: true },
+    }
+    let backend = FakeBackend {}
+    world.p.set_time(0, 1_700_000_000_000)
+    world.p.setup(pipecat.Setup { enable_metrics: true, enable_usage_metrics: true })
+    world.p.send_kind(.Start(pipecat.StartFrame { enable_metrics: true, enable_usage_metrics: true }))
+    let steps: Vec<std.json.Value> = [jt("setup")]
+    steps.append_move(items_in(expand(field(c, "script"))))
+    let want = items_in(field(c, "want"))
+    for i in 0..steps.len() {
+        if i > 0 && !world.play(steps[i]) {
+            match word(at(steps[i], 0)) {
+                "result" => world.p.stage.inner.resolve_call(word(at(steps[i], 1)), at(steps[i], 2), result_properties(steps[i]), .None),
+                "reset" => world.p.stage.inner.reset_conversation(),
+                _ => backend.play(steps[i], mut world.p.stage.inner),
+            }
+        }
+        world.p.advance(0)
+        let asked = serve(mut world.p, mut backend)
+        world.pump()
+        asked.append_move(serve(mut world.p, mut backend))
+        // Work that failed may be followed by more.
+        let taken = world.take()
+        let problem = difference(c, i, steps[i], jl([at(taken, 0), at(taken, 1), jl(move asked)]), want[i], world.p.stage.inner.take_warnings())
+        if !problem.is_empty() { return problem }
+    }
+    ""
+}
+
+test "conversations with Meta match upstream step by step" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("META_CASES") ?? "testdata/realtime_meta/meta.json"
+        let wrong: Vec<str> = []
+        for c in items_in(std.json.Value.parse(std.sys.Fs.read_text(path)?)?) {
+            let problem = replay_meta(c)?
+            if !problem.is_empty() {
+                std.sys.Stdio.eprintln(problem)
+                wrong.push(word(field(c, "name")))
+            }
+        }
+        std.test.assert_eq_str("cases that differ", std.text.join(wrong, ", "), "")
+    }
+}
+
+test "odd events and contexts are read as upstream reads them" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("META_VALUES") ?? "testdata/realtime_meta/meta_values.json"
+        let values = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        for e in items_in(field(values, "events")) {
+            let got: std.json.Value = match read_meta_event(word(at(e, 0))) {
+                .Event { kind, event_id, .. } => jl([jt(kind), jt(event_id)]),
+                .Malformed { kind } => jt(kind),
+                .Unknown => .Null,
+            }
+            std.test.assert_eq_str(word(at(e, 0)), got.encode(), at(e, 1).encode())
+        }
+        for c in items_in(field(values, "contexts")) {
+            let tools = [pipecat.ToolSchema {
+                name: word(field(t, "name")), description: word(field(t, "description")), properties: field(t, "properties"), required: [word(r) for r in items_in(field(t, "required"))],
+            } for t in items_in(at(c, 1))]
+            let adapter = MetaAdapter.new()
+            let p = adapter.params(pipecat.LLMContext { messages: items_in(at(c, 0)), tools: move tools }, at(c, 2).as_str())
+            let got = jl([jo(p.system_instruction), jl([jl([jt(role), jt(text)]) for (role, text) in p.history]), jl(p.tools.clone())])
+            if !same(got, jl([at(c, 3), at(c, 4), at(c, 5)])) { std.test.assert_eq_str(at(c, 0).encode(), got.encode(), c.encode()) }
+        }
+    }
+}

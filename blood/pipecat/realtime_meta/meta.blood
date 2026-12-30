@@ -1,0 +1,1175 @@
+/// Meta's Muse Realtime Voice, a speech-to-speech model. Ports `services/meta/realtime/llm.py`.
+///
+/// A session keeps the configuration it opened with, so the first context opens it, and a change to the instructions,
+/// the functions or the settings opens a new one with the conversation so far. The service also replaces a session the
+/// server ends. The voice model calls no functions: it hands work to a backend. With `.Responses` that is a model of
+/// Meta's, whose function calls run here. With `.Client` it is a backend of the application's: carry out what
+/// `take_backend_requests` returns, and tell what comes of it with `report_backend`.
+namespace pipecat.realtime_meta
+
+pub const META_REALTIME_WS_URL: str = "wss://api.meta.ai/v1/voice/realtime"
+pub const META_REALTIME_MODEL: str = "muse-realtime-voice-1.0"
+/// The instructions of a session when none are set. The server replies only in a session that has some.
+pub const DEFAULT_META_INSTRUCTIONS: str = "You are a helpful, friendly voice assistant. Keep replies brief and natural."
+
+/// How long to wait for `session.created` once the handshake is sent.
+const HANDSHAKE_TIMEOUT_SECS: f64 = 30.0
+/// The waits before retrying a session that did not open, or closed right after.
+const RETRY_MIN_WAIT_SECS: f64 = 1.0
+const RETRY_MAX_WAIT_SECS: f64 = 4.0
+/// How much of the latest audio to keep while a session opens: one second. The server ends a session whose audio comes
+/// much faster than it is spoken.
+const PENDING_AUDIO_BYTES: u64 = 48000
+const MAX_APPEND_BYTES: u64 = 16384
+/// The server drops a client that sends nothing for two minutes. After this long without the user's audio, send silence.
+const IDLE_SILENCE_AFTER_SECS: f64 = 30.0
+const SILENCE_CHUNK_SECS: f64 = 0.1
+const SILENCE_CHUNK_BYTES: u64 = 4800
+/// A little under the 1024 tokens one conversation item takes, since tokens are estimated.
+const MAX_ITEM_TOKENS: u64 = 900
+const REMEMBERED_CANCELS: u64 = 8
+
+/// Who does the work the voice model hands off.
+pub enum MetaDelegation {
+    /// A model of Meta's choosing if the context has functions, and else nobody.
+    Automatic,
+    /// Nobody. The context's functions are not used.
+    Off,
+    /// A model at Meta. What is not set is up to the server. Ports `ResponsesDelegation`.
+    Responses {
+        model: Option<str> = .None, instructions: Option<str> = .None, reasoning_effort: Option<str> = .None, web_search: bool = false,
+        parallel_tool_calls: Option<bool> = .None, max_tool_calls_per_answer: Option<u64> = .None,
+    },
+    /// A backend, by name. Say what it can do in the `delegation_instructions` setting. Ports `ClientDelegation`.
+    Client { backend: str, timeout_secs: f64 = 120.0 },
+}
+
+/// Construction options that settings do not cover.
+pub struct MetaOptions {
+    pub name: str = "MetaRealtimeLLMService",
+    pub url: str = "wss://api.meta.ai/v1/voice/realtime",
+    pub delegation: MetaDelegation = .Automatic,
+    /// The pipeline's turn strategies end the user's turns, instead of the server.
+    pub manual_endpointing: bool = false,
+    pub start_audio_paused: bool = false,
+    pub run_in_parallel: bool = true,
+    pub group_parallel_tools: bool = true,
+    pub function_call_timeout_secs: Option<f64> = .None,
+    /// Keep what `take_events` returns.
+    pub record_events: bool = false,
+}
+
+/// Upstream's event handlers.
+pub enum MetaEvent { DelegationCreated { delegation_id: str } }
+
+/// Why a service could not be made.
+@derive(Eq, Show) pub struct MetaError { pub message: str }
+
+/// What a session is opened with. `key` is all but the credential and the history: another key needs another session.
+priv struct Handshake { text: str = "", key: str = "", wants_reply: bool = false }
+
+priv enum Session {
+    /// No session, and none on the way.
+    Down,
+    /// Connect at this time.
+    Due { at: u64 },
+    Dialing { handshake: Handshake },
+    /// The handshake is sent.
+    Asked { handshake: Handshake, deadline: u64 },
+    Open { key: str, since: u64 },
+}
+
+/// Why a session did not open. `refused` is a refusal that a retry can't change.
+priv struct SessionFailure { message: str, category: pipecat.ErrorCategory = .Unknown, refused: bool = false }
+
+priv struct Delegated { id: str, answered: bool = false, deadline: u64 }
+
+@derive(Copy) priv struct Attachment { id: u64, phase: AttachmentPhase = .Asked }
+@derive(Copy, Eq, Show) priv enum AttachmentPhase { Asked, Attached, Gone }
+
+/// Work for a backend that has yet to attach. `blocks` is whether what the server sends waits with it.
+priv struct WaitingWork { request: str, deadline: u64, blocks: bool }
+
+/// Something from the server that waits its turn.
+priv enum FromServer { Text { text: str }, Closed { code: u64, reason: str } }
+
+/// A result for the server's backend, and the delegation it belongs to.
+priv struct HeldResult { call_id: str, delegation: str, number: u64, output: str }
+
+/// A call the server's backend waits on.
+priv struct OpenCall { id: str, delegation: str, number: u64 }
+
+/// The service without its context sync, which calls back into it.
+priv struct MetaCore<H> {
+    base: pipecat.openai_realtime.RealtimeBase<H>,
+    adapter: MetaAdapter = MetaAdapter.new(),
+    api_key: str,
+    options: MetaOptions,
+    session: Session = .Down,
+    /// The I/O operation of the connection, 0 once it is gone.
+    op: u64 = 0,
+    /// The next session starts the conversation, so the model speaks first if there is something to answer.
+    opens_conversation: bool = false,
+    failures: pipecat.stt.QuickFailureTracker = pipecat.stt.QuickFailureTracker {},
+    audio_paused: bool = false,
+    user_audio: pipecat.openai_realtime.UserAudio = pipecat.openai_realtime.UserAudio.new(),
+    pending_audio: Vec<u8> = [],
+    last_audio_at: u64 = 0,
+    /// When to look whether silence is due.
+    idle_at: Option<u64> = .None,
+
+    response_pending: bool = false,
+    /// From asking for a reply, or `response.created`, until `response.done`.
+    response_active: bool = false,
+    /// From asking until `response.created`: an error meanwhile refuses the reply.
+    response_requested: bool = false,
+    response_id: Option<str> = .None,
+    /// A reply was asked for while one was running.
+    response_owed: bool = false,
+    response_started: bool = false,
+    tts_started: bool = false,
+    /// The server heard speech since the last commit.
+    user_turn_open: bool = false,
+    /// A committed turn waits for its transcript, after which the server takes a request for the reply.
+    reply_on_transcript: bool = false,
+    interrupted: Vec<str> = [],
+    cancel_next: bool = false,
+    cancel_ids: Vec<str> = [],
+
+    /// What was said since the last client delegation, by role.
+    fragments: Vec<(str, str)> = [],
+    delegated_before: bool = false,
+    backend: Option<Attachment> = .None,
+    current: Option<Delegated> = .None,
+    queued: Vec<(str, str)> = [],
+    waiting: Option<WaitingWork> = .None,
+    held: std.VecDeque<FromServer> = std.VecDeque.new<FromServer>(),
+    requests: Vec<pipecat.openai_realtime.BackendRequest> = [],
+    reports: Vec<(u64, pipecat.openai_realtime.BackendEvent)> = [],
+
+    open_calls: Vec<OpenCall> = [],
+    /// Delegations that may still announce calls.
+    announcing: Vec<str> = [],
+    /// Delegations with results since their last step.
+    answered: Vec<str> = [],
+    results: Vec<HeldResult> = [],
+    calls_made: u64 = 0,
+
+    events: Vec<MetaEvent> = [],
+    reset_wanted: bool = false,
+    warned_functions: bool = false,
+    warned_instructions: bool = false,
+    warned_audio: bool = false,
+    warned_no_turn_frames: bool = false,
+}
+
+/// The processor.
+pub struct MetaRealtimeLLMService<H> { priv core: MetaCore<H>, priv sync: pipecat.context.RealtimeContextSync }
+
+/// Why the server would refuse these settings, if it would. Ports `_validate_settings`.
+priv fn settings_problem(s: pipecat.llm.LLMSettings) -> Option<str> {
+    if s.get("endpointing_delay_ms") is .Some(d) && !d.is_null() && !is_endpointing_delay(d) {
+        return .Some("endpointing_delay_ms must be one of (200, 400, 600, 800, 1000, 1500), not ${pipecat.context.python_str(d)}")
+    }
+    for (name, limit) in [("system_instruction", MAX_INSTRUCTIONS_CHARS), ("delegation_instructions", MAX_DELEGATION_INSTRUCTIONS_CHARS)] {
+        if s.text(name) is .Some(t) {
+            let n = pipecat.context.char_len(t)
+            if n > limit { return .Some("$name is limited to $limit characters, not $n") }
+        }
+    }
+    .None
+}
+
+/// The key itself, which is what the handshake takes.
+priv fn bare_key(api_key: str) -> str {
+    let key = pipecat.context.python_strip(api_key)
+    if key.len() >= 7 && key.is_char_boundary(7) && std.text.lower(key[0..7]) == "bearer " { pipecat.context.python_strip(key[7..]) } else { key }
+}
+
+/// `settings` are a `MetaRealtimeLLMSettings` as JSON: `model`, `system_instruction`, `max_tokens`, `voice`,
+/// `endpointing_delay_ms` and `delegation_instructions`.
+pub fn MetaRealtimeLLMService.new<H: pipecat.llm.ToolHandler>(api_key: str, move handler: H, settings: std.json.Value, move options: MetaOptions) -> MetaRealtimeLLMService<H> fails { MetaError } {
+    let initial = pipecat.llm.LLMSettings.from_json(obj([
+        ("model", .Str(META_REALTIME_MODEL)), ("system_instruction", .Null), ("temperature", .Null), ("max_tokens", .Null), ("top_p", .Null),
+        ("top_k", .Null), ("frequency_penalty", .Null), ("presence_penalty", .Null), ("seed", .Null), ("filter_incomplete_user_turns", .Bool(false)),
+        ("user_turn_completion_config", .Null), ("voice", .Null), ("endpointing_delay_ms", .Null), ("delegation_instructions", .Null),
+    ]))
+    let _ = initial.apply_update(pipecat.llm.LLMSettings.from_json(settings))
+    if settings_problem(initial) is .Some(message) { fail MetaError { message } }
+    let service = pipecat.llm.ServiceOptions {
+        run_in_parallel: options.run_in_parallel, group_parallel_tools: options.group_parallel_tools,
+        function_call_timeout_secs: options.function_call_timeout_secs,
+    }
+    let name = options.name.clone()
+    let base = pipecat.openai_realtime.RealtimeBase.new(name, move handler, move initial, service)
+    base.settings_changed()
+    let paused = options.start_audio_paused
+    let core = MetaCore<H> { base: move base, api_key: api_key.clone(), options: move options, audio_paused: paused }
+    // The server takes developer instructions during a session and no user or assistant text, and adds only at the end.
+    let sync = pipecat.context.RealtimeContextSync.new(name, pipecat.context.SyncOptions {
+        function_call_results_trigger_response: true, can_delete: false, can_insert: false, cannot_add_roles: ["user", "assistant"],
+    })
+    MetaRealtimeLLMService<H> { core: move core, sync: move sync }
+}
+
+/// Let the server's backend call `name`. As `RealtimeLLMService.register_function`.
+pub fn MetaRealtimeLLMService.register_function<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>, name: str, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.core.base.calls.register(.Some(name.clone()), options)?
+}
+
+pub fn MetaRealtimeLLMService.register_catch_all<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>, options: pipecat.llm.FunctionOptions) fails { pipecat.llm.RegisterError } {
+    s.core.base.calls.register(.None, options)?
+}
+
+/// Report the result of a pending call, or its failure.
+pub fn MetaRealtimeLLMService.resolve_call<H: pipecat.llm.ToolHandler>(
+    mut s: MetaRealtimeLLMService<H>, id: str, value: std.json.Value, properties: Option<pipecat.FunctionCallResultProperties>, error: Option<str>,
+) { s.core.base.calls.queue_report(id, value, properties, error) }
+
+/// Replace the session with a new one that starts from the context. Takes effect when the pipeline next runs timers.
+pub fn MetaRealtimeLLMService.reset_conversation<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>) { s.core.reset_wanted = true }
+
+/// Whether to keep the user's audio from the server.
+pub fn MetaRealtimeLLMService.set_audio_input_paused<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>, paused: bool) { s.core.audio_paused = paused }
+
+/// What to do with the backend, since the last time.
+pub fn MetaRealtimeLLMService.take_backend_requests<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>) -> Vec<pipecat.openai_realtime.BackendRequest> { std.mem.take(mut s.core.requests) }
+
+/// Tell what the backend attached as `session` did. The service acts on it when the pipeline next runs timers.
+pub fn MetaRealtimeLLMService.report_backend<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>, session: u64, move event: pipecat.openai_realtime.BackendEvent) {
+    s.core.reports.push((session, move event))
+}
+
+/// The events since the last time, with `record_events` on.
+pub fn MetaRealtimeLLMService.take_events<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>) -> Vec<MetaEvent> { std.mem.take(mut s.core.events) }
+
+/// What the application should know, for its log, since the last time.
+pub fn MetaRealtimeLLMService.take_warnings<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>) -> Vec<str> {
+    let out = std.mem.take(mut s.core.base.warnings)
+    out.append_move(std.mem.take(mut s.core.adapter.base.warnings))
+    out
+}
+
+pub fn MetaRealtimeLLMService.is_usable<H: pipecat.llm.ToolHandler>(s: MetaRealtimeLLMService<H>) -> bool { s.core.base.out.is_usable() }
+
+// The handshake
+
+priv fn MetaCore.is_open<H: pipecat.llm.ToolHandler>(c: MetaCore<H>) -> bool { c.session is .Open { .. } }
+
+/// What the session starts with, for the context and settings as they are. Ports `_build_handshake`.
+priv fn MetaCore.handshake<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, sync: pipecat.context.RealtimeContextSync) -> Handshake {
+    c.adapter.base.builtin_tools = c.base.calls.cancel_tools()
+    let p = c.adapter.params(sync.current_context() ?? pipecat.LLMContext {}, c.base.system_instruction())
+    let own = c.base.settings
+    let manual = c.options.manual_endpointing
+    let vad = pipecat.openai_realtime.Fields {}
+    vad.put("type", .Str(if manual { "manual_endpointing" } else { "native_vad" }))
+    if !manual { vad.put("endpointing_delay_ms", setting(own, "endpointing_delay_ms")) }
+    let format = obj([("type", .Str("audio/pcm")), ("rate", std.json.Value.from_u64(META_SAMPLE_RATE))])
+    let output = pipecat.openai_realtime.Fields {}
+    output.put("format", format.clone())
+    output.put("voice", setting(own, "voice"))
+    let session = pipecat.openai_realtime.Fields {}
+    session.put("audio", obj([
+        ("input", obj([("format", move format), ("turn_detection", obj([("create_response", .Bool(!manual)), ("vad_settings", vad.done())]))])),
+        ("output", output.done()),
+    ]))
+    let max_tokens = setting(own, "max_tokens")
+    let instructions = p.system_instruction ?? DEFAULT_META_INSTRUCTIONS
+    session.put("instructions", .Str(if instructions.is_empty() { DEFAULT_META_INSTRUCTIONS } else { move instructions }))
+    let delegation = c.delegation_config(p.tools)
+    let told = setting(c.base.settings, "delegation_instructions")
+    if !delegation.is_null() { session.put("delegation_instructions", told.clone()) }
+    else if pipecat.context.python_truth(told) && !c.warned_instructions {
+        c.warned_instructions = true
+        c.base.warn("has a session without delegation, so delegation_instructions is unused")
+    } else if !pipecat.context.python_truth(told) { session.put("delegation_instructions", told.clone()) }
+    session.put("max_output_tokens", move max_tokens)
+    session.put("delegation", move delegation)
+    let model = c.base.settings.model()
+    if model.is_empty() { model = META_REALTIME_MODEL }
+    let whole = session.done()
+    let key = pipecat.context.json_dumps(obj([("model", .Str(model.clone())), ("session", whole.clone())]), true)
+    let wants_reply = false
+    if !p.history.is_empty() {
+        let turns: Vec<std.json.Value> = []
+        for (role, text) in p.history {
+            wants_reply = role != "assistant"
+            turns.push(obj([("role", text_value(role)), ("text", text_value(text))]))
+        }
+        whole = pipecat.context.with_field(whole, "preseeded_history", pipecat.context.list_value(turns))
+    }
+    let message = obj([("model", .Str(move model)), ("session", move whole), ("authorization", obj([("access_token", .Str(bare_key(c.api_key)))]))])
+    Handshake { text: pipecat.context.json_dumps(message, true), key: move key, wants_reply }
+}
+
+priv fn setting(s: pipecat.llm.LLMSettings, name: str) -> std.json.Value { if s.get(name) is .Some(v) { v.to_owned() } else { .Null } }
+
+/// Null for a session without delegation. Ports `_session_delegation` and `_delegation_config`.
+priv fn MetaCore.delegation_config<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, tools: Vec<std.json.Value>) -> std.json.Value {
+    let responses = pipecat.openai_realtime.Fields {}
+    match c.options.delegation {
+        .Off => {
+            if !tools.is_empty() && !c.warned_functions {
+                c.warned_functions = true
+                c.base.warn("has delegation off, so the context's functions are unused: the voice model calls functions only through a delegation backend")
+            }
+            return .Null
+        },
+        .Client { .. } => return obj([("type", .Str("CLIENT"))]),
+        .Automatic => {
+            if tools.is_empty() { return .Null }
+            responses.put("tools", pipecat.context.list_value(tools))
+        },
+        .Responses { model, instructions, reasoning_effort, web_search, parallel_tool_calls, max_tool_calls_per_answer } => {
+            if model is .Some(m) { responses.put("model", text_value(m)) }
+            if instructions is .Some(i) { responses.put("instructions", text_value(i)) }
+            let all = tools.clone()
+            if web_search { all.push(obj([("type", .Str("web_search"))])) }
+            if !all.is_empty() { responses.put("tools", pipecat.context.list_value(all)) }
+            if parallel_tool_calls is .Some(b) { responses.put("parallel_tool_calls", .Bool(b)) }
+            if max_tool_calls_per_answer is .Some(n) { responses.put("max_tool_calls_per_answer", std.json.Value.from_u64(n)) }
+            if reasoning_effort is .Some(e) && !e.is_empty() { responses.put("reasoning", obj([("effort", text_value(e))])) }
+        },
+    }
+    let out: Vec<(str, std.json.Value)> = [("type", .Str("RESPONSES"))]
+    if !responses.list.is_empty() { out.push(("responses", responses.done())) }
+    obj(move out)
+}
+
+// The session
+
+/// Open a session after `wait_secs`, unless one is open or on the way. False if there can be none. Ports `_start_session`.
+priv fn MetaCore.start_session<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, wait_secs: f64, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) -> bool {
+    if !(c.session is .Down) { return true }
+    if !sync.has_context() || c.base.stopped || !c.base.out.is_usable() { return false }
+    c.session = .Due { at: ctx.now() + pipecat.stt.nanos(wait_secs) }
+    true
+}
+
+/// Connect if it is time to.
+priv fn MetaCore.dial_when_due<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    if !(c.session is .Due { at } && at <= ctx.now()) { return }
+    let handshake = c.handshake(sync)
+    c.op = ctx.next_id()
+    let headers: Vec<pipecat.Header> = [pipecat.Header { name: "User-Agent", value: "Meta/1.0 (integration=Pipecat/${pipecat.llm_providers.SDK_VERSION})" }]
+    ctx.start_io(.WsConnect { op: c.op, url: c.options.url.clone(), headers: move headers, protocol: .None })
+    c.session = .Dialing { handshake: move handshake }
+}
+
+/// Send an event in a session that is open, and return its id.
+priv fn MetaCore.send<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, kind: str, move fields: Vec<(str, std.json.Value)>, mut ctx: pipecat.Ctx) -> str {
+    let id = "evt_pipecat_${ctx.next_id()}"
+    if c.is_open() && c.op != 0 { ctx.start_io(.WsSendText { op: c.op, text: pipecat.context.json_dumps(meta_event(id, kind, move fields), true) }) }
+    id
+}
+
+/// A session did not open: say so, and try again later unless that is hopeless. Ports `_report_session_failure`.
+priv fn MetaCore.session_failed<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, f: SessionFailure, mut ctx: pipecat.Ctx) {
+    c.session = .Down
+    if f.refused { return c.base.fail(f.message, f.category, true, mut ctx) }
+    if c.failures.record(0.0) {
+        return c.base.fail("${f.message} (giving up after ${c.failures.count} failures in a row)", f.category, true, mut ctx)
+    }
+    c.base.fail(f.message, f.category, false, mut ctx)
+    if !c.base.out.is_usable() { return }
+    c.session = .Due { at: ctx.now() + pipecat.stt.nanos(c.retry_delay()) }
+}
+
+priv fn MetaCore.retry_delay<H: pipecat.llm.ToolHandler>(c: MetaCore<H>) -> f64 { pipecat.stt.exponential_backoff(c.failures.count, RETRY_MIN_WAIT_SECS, RETRY_MAX_WAIT_SECS, 1.0) }
+
+/// The first message of the server's, which opens the session or refuses it. Ports the end of `_open_session`.
+priv fn MetaCore.on_answer<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, move message: MetaMessage, move handshake: Handshake, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    if message is .Event { kind: "session.created", .. } {
+        if c.handshake(sync).key != handshake.key {
+            // The context or settings changed while the session opened.
+            c.hang_up(mut ctx)
+            c.session = .Due { at: ctx.now() }
+            return
+        }
+        return c.opened(move handshake, mut sync, mut ctx)
+    }
+    c.hang_up(mut ctx)
+    let failure: SessionFailure = match message {
+        .Malformed { kind } => SessionFailure { message: "Muse Realtime Voice didn't open the session: malformed $kind event (ValidationError)" },
+        .Unknown => SessionFailure { message: "Muse Realtime Voice answered the handshake with an unrecognized frame", category: .Server },
+        .Event { kind, fields, .. } => if kind == "error" {
+            let error = fields.get("error") ?? .Null
+            let kind = error_type(error)
+            let message = "Muse Realtime Voice refused the session ($kind: ${pipecat.openai_realtime.text_of(error, "message")})"
+            if pipecat.openai_realtime.text_of(error, "param").starts_with("authorization") { SessionFailure { message, category: .Authentication, refused: true } }
+            else if kind == "invalid_request_error" { SessionFailure { message, category: .InvalidRequest, refused: true } }
+            else { SessionFailure { message, category: .Server } }
+        } else { SessionFailure { message: "Muse Realtime Voice answered the handshake with $kind", category: .Server } },
+    }
+    c.session_failed(failure, mut ctx)
+}
+
+priv fn error_type(error: std.json.Value) -> str { if pipecat.context.str_field(error, "type") is .Some(t) { t.to_owned() } else { "server_error" } }
+
+priv fn MetaCore.hang_up<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut ctx: pipecat.Ctx) {
+    ctx.start_io(.Close { op: c.op })
+    c.op = 0
+}
+
+/// The session is open: send what waited for it. Ports `_start_receiving`.
+priv fn MetaCore.opened<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, move handshake: Handshake, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let Handshake { key, wants_reply, .. } = move handshake
+    c.session = .Open { key: move key, since: ctx.now() }
+    // The history that came with the handshake set the conversation up.
+    sync.conversation_set_up()
+    if std.mem.replace(mut c.opens_conversation, false) && wants_reply { c.response_pending = true }
+    c.attach_backend(mut ctx)
+    c.last_audio_at = ctx.now()
+    c.idle_at = .Some(ctx.now())
+    if std.mem.replace(mut c.response_pending, false) { c.create_response(sync, mut ctx) }
+    let audio = std.mem.take(mut c.pending_audio)
+    c.append_audio(audio, mut ctx)
+}
+
+/// Open another session if the context or settings now need one. Ports `_update_session`.
+priv fn MetaCore.update_session<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    // A session that is opening is checked once it opens.
+    let .Open { key, .. } = c.session else { return }
+    let was = key.clone()
+    if c.handshake(sync).key == was { return }
+    c.reconnect(mut sync, mut ctx)
+}
+
+priv fn MetaCore.reconnect<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    c.end_response(mut ctx)
+    c.disconnect(mut sync, mut ctx)
+    let _ = c.start_session(0.0, sync, mut ctx)
+}
+
+priv fn MetaCore.disconnect<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    c.base.out.stop_clocks(mut ctx)
+    match c.session {
+        // Nobody waits for the answer to a handshake that is dropped.
+        .Dialing { .. } | .Asked { .. } => ctx.start_io(.Abort { op: c.op }),
+        .Open { .. } => if c.op != 0 { ctx.start_io(.Close { op: c.op }) },
+        _ => {},
+    }
+    c.forget_session(mut sync)
+    c.abandon_delegations()
+    if c.base.stopped {
+        c.pending_audio = []
+        c.response_pending = false
+    }
+}
+
+/// Forget what only the session that ended knew. Ports `_reset_session_state`.
+priv fn MetaCore.forget_session<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut sync: pipecat.context.RealtimeContextSync) {
+    c.session = .Down
+    c.op = 0
+    c.idle_at = .None
+    sync.session_ended()
+    c.user_turn_open = false
+    c.reply_on_transcript = false
+    c.response_active = false
+    c.response_requested = false
+    c.response_id = .None
+    c.response_owed = false
+    c.cancel_next = false
+    c.interrupted = []
+    c.cancel_ids = []
+    c.open_calls = []
+    c.announcing = []
+    c.answered = []
+    c.results = []
+}
+
+/// The server ended the session: open another. Ports `_handle_session_closed`.
+priv fn MetaCore.closed<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, code: u64, reason: str, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let .Open { since, .. } = c.session else { return }
+    let lasted = pipecat.stt.seconds(ctx.now() - since)
+    c.session = .Down
+    c.end_response(mut ctx)
+    c.base.out.stop_clocks(mut ctx)
+    c.forget_session(mut sync)
+    c.abandon_delegations()
+    let what = pipecat.context.python_strip("$code $reason")
+    if c.failures.record(lasted) {
+        return c.base.fail("Muse Realtime Voice closed ${c.failures.count} sessions in a row right after opening them ($what)", .Server, true, mut ctx)
+    }
+    let wait = if c.failures.count > 0 { c.retry_delay() } else { 0.0 }
+    c.base.warn("had its session closed by Muse Realtime Voice ($what); opening a new one")
+    let _ = c.start_session(wait, sync, mut ctx)
+}
+
+// Audio in
+
+/// Ports `_send_user_audio`.
+priv fn MetaCore.hear<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, audio: Vec<u8>, rate: u64, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    if c.audio_paused { return }
+    if !c.start_session(0.0, sync, mut ctx) {
+        if !sync.has_context() && !c.warned_audio {
+            c.warned_audio = true
+            c.base.warn("drops input audio until the first context arrives")
+        }
+        return
+    }
+    let pcm = c.user_audio.take(audio, rate, META_SAMPLE_RATE)
+    if pcm.is_empty() { return }
+    c.last_audio_at = ctx.now()
+    if c.is_open() { return c.append_audio(pcm, mut ctx) }
+    c.pending_audio.append_move(move pcm)
+    let n = c.pending_audio.len()
+    if n > PENDING_AUDIO_BYTES { c.pending_audio = c.pending_audio.slice(n - PENDING_AUDIO_BYTES, n) }
+}
+
+priv fn MetaCore.append_audio<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, audio: Vec<u8>, mut ctx: pipecat.Ctx) {
+    let at: u64 = 0
+    while at < audio.len() {
+        let end = std.num.min(at + MAX_APPEND_BYTES, audio.len())
+        let _ = c.send("input_audio_buffer.append", [("audio", pipecat.openai_realtime.encode_audio(audio.slice(at, end)))], mut ctx)
+        at = end
+    }
+}
+
+/// Send silence in real time while there is no audio of the user's. Ports `_idle_task_handler`.
+priv fn MetaCore.keep_alive<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut ctx: pipecat.Ctx) {
+    let now = ctx.now()
+    if !c.is_open() || !(c.idle_at is .Some(t) && t <= now) { return }
+    let limit = pipecat.stt.nanos(IDLE_SILENCE_AFTER_SECS)
+    let step = pipecat.stt.nanos(SILENCE_CHUNK_SECS)
+    let idle = now - c.last_audio_at
+    if idle < limit {
+        c.idle_at = .Some(now + std.num.max(step, limit - idle))
+        return
+    }
+    let _ = c.send("input_audio_buffer.append", [("audio", pipecat.openai_realtime.encode_audio([0u8 for _ in 0..SILENCE_CHUNK_BYTES]))], mut ctx)
+    c.idle_at = .Some(now + step)
+}
+
+/// The pipeline ended the user's turn. Ports `_commit_user_turn`.
+priv fn MetaCore.commit_turn<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut ctx: pipecat.Ctx) {
+    // The server takes a commit only after it heard speech in the turn.
+    if !c.options.manual_endpointing || !c.is_open() || !std.mem.replace(mut c.user_turn_open, false) { return }
+    c.reply_on_transcript = true
+    let _ = c.send("input_audio_buffer.commit", [], mut ctx)
+}
+
+// Replies
+
+/// Ports `_create_response`.
+priv fn MetaCore.create_response<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    if !c.is_open() {
+        c.response_pending = c.start_session(0.0, sync, mut ctx)
+        return
+    }
+    if c.response_active {
+        c.response_owed = true
+        return
+    }
+    c.response_active = true
+    c.response_requested = true
+    let _ = c.send("response.create", [], mut ctx)
+    c.start_response(mut ctx)
+    c.base.out.start_clocks(ctx.now())
+}
+
+priv fn MetaCore.start_response<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut ctx: pipecat.Ctx) {
+    if !std.mem.replace(mut c.response_started, true) { c.base.out.down(.LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), mut ctx) }
+}
+
+/// Close what a reply opened.
+priv fn MetaCore.end_response<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut ctx: pipecat.Ctx) {
+    if std.mem.replace(mut c.tts_started, false) { c.base.out.down(.TTSStopped(pipecat.TTSStoppedFrame {}), mut ctx) }
+    if std.mem.replace(mut c.response_started, false) { c.base.out.down(.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), mut ctx) }
+}
+
+/// Ports `_interrupt_response`.
+priv fn MetaCore.interrupt<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut ctx: pipecat.Ctx) {
+    // The user's turn makes a reply of its own.
+    c.response_owed = false
+    if c.response_active {
+        let id = c.response_id.clone()
+        if id is .Some(i) { c.mark_interrupted(i) } else { c.cancel_next = true }
+        c.cancel_response(id, mut ctx)
+    }
+    c.base.out.stop_clocks(mut ctx)
+    c.end_response(mut ctx)
+}
+
+priv fn MetaCore.mark_interrupted<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, id: str) { if !c.interrupted.contains(id) { c.interrupted.push(id.clone()) } }
+
+priv fn MetaCore.cancel_response<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, id: Option<str>, mut ctx: pipecat.Ctx) {
+    let fields: Vec<(str, std.json.Value)> = []
+    if id is .Some(i) { fields.push(("response_id", text_value(i))) }
+    c.cancel_ids.push(c.send("response.cancel", move fields, mut ctx))
+    if c.cancel_ids.len() > REMEMBERED_CANCELS { let _ = try c.cancel_ids.remove(0) }
+}
+
+/// Whether an event belongs to a reply that an interruption cancelled.
+priv fn MetaCore.was_interrupted<H: pipecat.llm.ToolHandler>(c: MetaCore<H>, event: std.json.Value) -> bool {
+    let id = pipecat.openai_realtime.text_of(event, "response_id")
+    if id.is_empty() { c.response_id is .Some(own) && c.interrupted.contains(own) } else { c.interrupted.contains(id) }
+}
+
+/// Add an item to the conversation.
+priv fn MetaCore.add_item<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, item: std.json.Value, mut ctx: pipecat.Ctx) { let _ = c.send("conversation.item.create", [("item", item.clone())], mut ctx) }
+
+// Function calls
+
+/// Give the server's backend a call's result once it can take it. Ports `_answer_call`.
+priv fn MetaCore.answer_call<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, id: str, text: str, mut ctx: pipecat.Ctx) {
+    let found: Option<u64> = .None
+    for i in 0..c.open_calls.len() { if c.open_calls[i].id == id { found = .Some(i) } }
+    // The session or delegation the call came from may have ended.
+    let .Some(i) = found else { return }
+    let .Ok(call) = try c.open_calls.remove(i) else { return }
+    let OpenCall { delegation, number, .. } = move call
+    if !c.answered.contains(delegation) { c.answered.push(delegation.clone()) }
+    c.results.retain { r => r.call_id != id }
+    c.results.push(HeldResult { call_id: id.clone(), delegation: move delegation, number, output: text.clone() })
+    c.step_delegations(mut ctx)
+}
+
+/// Run the backend's next step. It covers every delegation with a result and gives their other calls a placeholder, so
+/// it waits until all their calls are announced and answered. Ports `_step_delegations`.
+priv fn MetaCore.step_delegations<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut ctx: pipecat.Ctx) {
+    if c.answered.is_empty() { return }
+    for d in c.answered { if c.announcing.contains(d) || c.open_calls.any({ o => o.delegation == d }) { return } }
+    c.answered = []
+    // The server pairs results with calls by their order.
+    while !c.results.is_empty() {
+        let first: u64 = 0
+        for i in 1..c.results.len() { if c.results[i].number < c.results[first].number { first = i } }
+        let .Ok(r) = try c.results.remove(first) else { return }
+        let _ = c.send("delegation.item.create", [("item", call_output_item(r.call_id, r.output))], mut ctx)
+    }
+    let _ = c.send("delegation.response.create", [], mut ctx)
+}
+
+/// Ports `_handle_delegation_tool_call`.
+priv fn MetaCore.on_call<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, event: std.json.Value, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let id = pipecat.openai_realtime.text_of(event, "call_id")
+    let delegation = pipecat.openai_realtime.text_of(event, "delegation_id")
+    let name = pipecat.openai_realtime.text_of(event, "name")
+    c.calls_made += 1
+    c.open_calls.retain { o => o.id != id }
+    c.open_calls.push(OpenCall { id: id.clone(), delegation: delegation.clone(), number: c.calls_made })
+    // A result that waits goes in the place of the call that last had its id.
+    for r in mut c.results { if r.call_id == id { r.number = c.calls_made } }
+    if !c.announcing.contains(delegation) { c.announcing.push(move delegation) }
+    let arguments: std.json.Value = event.get("arguments") ?? .Null
+    if arguments is .Str(text) {
+        let given = text.clone()
+        arguments = std.json.Value.parse(if given.is_empty() { "{}" } else { given }) catch { std.json.Bad { .. } => .Bool(false) }
+    } else if arguments.is_null() { arguments = obj([]) }
+    if !arguments.is_object() {
+        c.base.warn("had $name called with arguments that aren't an object")
+        arguments = obj([])
+    }
+    if sync.current_context() is .Some(k) { c.base.context = k }
+    c.base.calls.request([pipecat.FunctionCall { function_name: move name, tool_call_id: move id, arguments: move arguments }], mut c.base.out, mut ctx)
+}
+
+/// Ports `_handle_delegation_response_done`.
+priv fn MetaCore.on_step_done<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, event: std.json.Value, mut ctx: pipecat.Ctx) {
+    let id = pipecat.openai_realtime.text_of(event, "delegation_id")
+    let status = if pipecat.context.str_field(event, "status") is .Some(t) { t.to_owned() } else { "completed" }
+    c.announcing.retain { d => d != id }
+    if status != "completed" || !pipecat.openai_realtime.text_of(event, "output_text").is_empty() {
+        // The delegation is over, and nobody waits for what it called.
+        c.open_calls.retain { o => o.delegation != id }
+        c.results.retain { r => r.delegation != id }
+        c.answered.retain { d => d != id }
+    }
+    if status == "failed" {
+        let message = if event.get_view("error") is .Some(e) && e.is_object() { pipecat.openai_realtime.text_of(e, "message") } else { "no details" }
+        c.base.fail("Muse Realtime Voice delegation failed: $message", .Unknown, false, mut ctx)
+    }
+    c.step_delegations(mut ctx)
+}
+
+// What the server says
+
+/// Ports `_handle_server_event`.
+priv fn MetaCore.on_event<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, kind: str, event: std.json.Value, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let manual = c.options.manual_endpointing
+    match kind {
+        "input_audio_buffer.speech_started" => {
+            c.user_turn_open = true
+            if !manual { c.base.out.broadcast(.ProposedUserStartedSpeaking(pipecat.ProposedUserStartedSpeakingFrame {}), mut ctx) }
+        },
+        "input_audio_buffer.speech_stopped" => if !manual {
+            c.base.out.start_clocks(ctx.now())
+            c.base.out.broadcast(.ProposedUserStoppedSpeaking(pipecat.ProposedUserStoppedSpeakingFrame {}), mut ctx)
+        },
+        "conversation.item.input_audio_transcription.delta" => {
+            let delta = pipecat.openai_realtime.text_of(event, "delta")
+            if delta.is_empty() { return }
+            c.remember("user", delta)
+            c.base.out.push(pipecat.Frame.new(.InterimTranscription(pipecat.InterimTranscriptionFrame { text: move delta, timestamp: pipecat.stt.iso_time(ctx), result: event.clone() })), .Upstream, mut ctx)
+        },
+        "conversation.item.input_audio_transcription.completed" => {
+            let text = pipecat.context.python_strip(pipecat.openai_realtime.text_of(event, "transcript"))
+            if !text.is_empty() {
+                c.base.out.push(pipecat.Frame.new(.Transcription(pipecat.TranscriptionFrame { text: move text, timestamp: pipecat.stt.iso_time(ctx), result: event.clone() })), .Upstream, mut ctx)
+            }
+            if std.mem.replace(mut c.reply_on_transcript, false) { c.create_response(sync, mut ctx) }
+        },
+        "conversation.item.input_audio_transcription.failed" => {
+            // A reply would answer a turn the server did not hear.
+            c.reply_on_transcript = false
+            let message = pipecat.openai_realtime.text_of(event.get("error") ?? .Null, "message")
+            c.base.warn("has a turn of the user's that the server couldn't transcribe: ${if message.is_empty() { "no details" } else { message }}")
+        },
+        "response.created" => c.on_response_created(event, mut sync, mut ctx),
+        "response.output_audio.delta" => {
+            if c.was_interrupted(event) { return }
+            let audio: Vec<u8> = pipecat.context.base64_decode_loose(pipecat.openai_realtime.text_of(event, "delta")) ?? []
+            if audio.is_empty() { return }
+            c.base.out.stop_ttfb(mut ctx)
+            c.start_response(mut ctx)
+            if !std.mem.replace(mut c.tts_started, true) { c.base.out.down(.TTSStarted(pipecat.TTSStartedFrame {}), mut ctx) }
+            c.base.out.down(.TTSAudioRaw(pipecat.TTSAudioRawFrame { audio: move audio, sample_rate: META_SAMPLE_RATE, num_channels: 1 }), mut ctx)
+        },
+        "response.output_audio_transcript.delta" => {
+            let delta = pipecat.openai_realtime.text_of(event, "delta")
+            if delta.is_empty() || c.was_interrupted(event) { return }
+            c.remember("assistant", delta)
+            c.base.push_spoken(delta, .None, mut ctx)
+        },
+        "response.done" => c.on_response_done(event, sync, mut ctx),
+        "delegation.tool_call" => c.on_call(event, sync, mut ctx),
+        "conversation.delegation.created" => c.on_delegation(pipecat.openai_realtime.text_of(event, "delegation_id"), mut ctx),
+        "delegation.response.done" => c.on_step_done(event, mut ctx),
+        "safety_violation" => c.base.warn("had the ${pipecat.openai_realtime.text_of(event, "violation_type")} blocked by a Muse Realtime Voice safety check"),
+        "error" => c.on_error(event.get("error") ?? .Null, mut ctx),
+        _ => {},
+    }
+}
+
+priv fn MetaCore.on_response_created<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, event: std.json.Value, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    c.response_active = true
+    c.response_requested = false
+    let response = event.get("response") ?? .Null
+    let id: Option<str> = if pipecat.context.str_field(response, "id") is .Some(i) { .Some(i.to_owned()) } else { .None }
+    c.response_id = id.clone()
+    sync.response_started()
+    if std.mem.replace(mut c.cancel_next, false) {
+        // The cancellation may have reached the server before the reply began, so it goes again.
+        if id is .Some(i) && !i.is_empty() {
+            c.mark_interrupted(i)
+            c.cancel_response(id, mut ctx)
+        }
+        return
+    }
+    c.start_response(mut ctx)
+}
+
+priv fn MetaCore.on_response_done<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, event: std.json.Value, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let response = event.get("response") ?? .Null
+    c.response_active = false
+    c.response_id = .None
+    let id = pipecat.openai_realtime.text_of(response, "id")
+    if !id.is_empty() { c.interrupted.retain { i => i != id } }
+    let usage = response.get("usage") ?? .Null
+    if whole_of(usage, "total_tokens") is .Some(total) && total > 0 {
+        c.base.out.report_usage(.Some(pipecat.TokenUsage {
+            prompt_tokens: whole_of(usage, "input_tokens") ?? 0, completion_tokens: whole_of(usage, "output_tokens") ?? 0, total_tokens: total,
+        }), mut ctx)
+    }
+    c.base.out.stop_processing(mut ctx)
+    c.end_response(mut ctx)
+    if pipecat.openai_realtime.text_of(response, "status") == "failed" {
+        let error = (response.get("status_details") ?? .Null).get("error") ?? .Null
+        let message = if error.is_object() { pipecat.openai_realtime.text_of(error, "message") } else { "no details" }
+        c.base.fail("Muse Realtime Voice reply failed: $message", .Unknown, false, mut ctx)
+    }
+    if std.mem.replace(mut c.response_owed, false) { c.create_response(sync, mut ctx) }
+}
+
+/// Whether an error answers a cancellation of a reply that had already ended.
+priv fn MetaCore.refuses_cancel<H: pipecat.llm.ToolHandler>(c: MetaCore<H>, error: std.json.Value) -> bool {
+    let cause = pipecat.openai_realtime.text_of(error, "event_id")
+    if !cause.is_empty() { return c.cancel_ids.contains(cause) }
+    // The server doesn't always name the event an error is about.
+    !c.cancel_ids.is_empty() && std.text.lower(pipecat.openai_realtime.text_of(error, "message")).contains("cancel")
+}
+
+priv fn MetaCore.on_error<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, error: std.json.Value, mut ctx: pipecat.Ctx) {
+    if c.refuses_cancel(error) { return }
+    if std.mem.replace(mut c.response_requested, false) {
+        // The server refused the reply asked for, so none is coming.
+        c.response_active = false
+        c.response_owed = false
+        c.cancel_next = false
+        c.base.out.stop_clocks(mut ctx)
+        c.end_response(mut ctx)
+    }
+    c.base.fail("Muse Realtime Voice error (${error_type(error)}): ${pipecat.openai_realtime.text_of(error, "message")}", .Unknown, false, mut ctx)
+}
+
+// Work for a backend of the application's
+
+/// Keep what was said, for the backend.
+priv fn MetaCore.remember<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, role: str, delta: str) {
+    if !(c.options.delegation is .Client { .. }) { return }
+    let n = c.fragments.len()
+    if n > 0 && c.fragments[n - 1].0 == role {
+        c.fragments[n - 1].1 = "${c.fragments[n - 1].1}$delta"
+        return
+    }
+    let text = pipecat.context.python_strip(delta)
+    if text.is_empty() { return }
+    // Only the space before it goes.
+    let from = std.text.find(delta, text) ?? 0
+    c.fragments.push((role.clone(), delta[from..].clone()))
+}
+
+/// Ports `_handle_delegation_created`.
+priv fn MetaCore.on_delegation<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, id: str, mut ctx: pipecat.Ctx) {
+    if c.options.record_events { c.events.push(.DelegationCreated { delegation_id: id.clone() }) }
+    if !(c.options.delegation is .Client { .. }) { return }
+    let said: Vec<(str, str)> = []
+    for (role, text) in std.mem.take(mut c.fragments) {
+        let clean = pipecat.context.python_strip(text)
+        if !clean.is_empty() { said.push((role.clone(), move clean)) }
+    }
+    let request = pipecat.openai_realtime.transcript_request(said, !c.delegated_before)
+    c.delegated_before = true
+    if c.current.is_none() { c.start_delegation(id, request, true, mut ctx) } else { c.queued.push((id.clone(), move request)) }
+}
+
+priv fn MetaCore.start_delegation<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, id: str, request: str, blocks: bool, mut ctx: pipecat.Ctx) {
+    let timeout = if c.options.delegation is .Client { timeout_secs, .. } { timeout_secs } else { 0.0 }
+    c.current = .Some(Delegated { id: id.clone(), deadline: std.u64.saturating_add(ctx.now(), pipecat.stt.nanos(timeout)) })
+    if c.backend is .Some(a) && a.phase == .Attached {
+        c.requests.push(.Send { session: a.id, request: request.clone() })
+    } else {
+        c.waiting = .Some(WaitingWork { request: request.clone(), deadline: ctx.now() + pipecat.stt.nanos(pipecat.openai_realtime.BACKEND_ATTACH_TIMEOUT_SECS), blocks })
+    }
+}
+
+priv fn MetaCore.finish_delegation<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, blocks: bool, mut ctx: pipecat.Ctx) {
+    c.current = .None
+    c.waiting = .None
+    let .Ok((id, request)) = try c.queued.remove(0) else { return }
+    c.start_delegation(id, request, blocks, mut ctx)
+}
+
+priv fn MetaCore.fail_delegation<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, why: str, category: pipecat.ErrorCategory, blocks: bool, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let .Some(current) = c.current else { return }
+    let id = current.id.clone()
+    c.give_output(.Some(id.clone()), "The delegated work could not be completed.", true, sync, mut ctx)
+    c.base.fail("Delegation $id failed: $why", category, false, mut ctx)
+    c.finish_delegation(blocks, mut ctx)
+}
+
+priv fn MetaCore.attach_backend<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut ctx: pipecat.Ctx) {
+    let .Client { backend, .. } = c.options.delegation else { return }
+    if c.backend.is_some() { return }
+    let session = ctx.next_id()
+    c.backend = .Some(Attachment { id: session })
+    c.requests.push(.Attach { session, backend: backend.clone() })
+}
+
+priv fn MetaCore.detach_backend<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>) {
+    let .Some(a) = c.backend.take() else { return }
+    if a.phase != .Gone { c.requests.push(.Detach { session: a.id }) }
+}
+
+/// The session that the delegations belong to is over.
+priv fn MetaCore.abandon_delegations<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>) {
+    c.queued = []
+    c.current = .None
+    c.waiting = .None
+    c.held = std.VecDeque.new<FromServer>()
+    c.detach_backend()
+}
+
+/// Tell the voice model what the backend produced. What is to be spoken is the delegation's result, and a reply that
+/// tells it is asked for. The rest is kept in mind. Ports `_send_delegation_output`.
+priv fn MetaCore.give_output<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, delegation: Option<str>, text: str, spoken: bool, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let chunks = pipecat.openai_realtime.chunk_text(text, MAX_ITEM_TOKENS)
+    if chunks.is_empty() { return }
+    if spoken && delegation is .Some(id) {
+        for chunk in chunks { c.add_item(delegation_output_item(id, chunk), mut ctx) }
+        // The server takes this even while a reply is running: the one with the result follows it.
+        let _ = c.send("response.create", [], mut ctx)
+        return
+    }
+    for chunk in chunks { c.add_item(instruction_item(chunk), mut ctx) }
+    if spoken { c.create_response(sync, mut ctx) }
+}
+
+/// Ports `_on_backend_event`, and `_run_backend_session` around it.
+priv fn MetaCore.on_backend<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, move event: pipecat.openai_realtime.BackendEvent, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    match move event {
+        .Attached => {
+            let .Some(a) = c.backend else { return }
+            let session = a.id
+            c.backend = .Some(Attachment { id: session, phase: .Attached })
+            if c.waiting.take() is .Some(w) { c.requests.push(.Send { session, request: w.request.clone() }) }
+        },
+        .Refused { error } => c.fail_delegation(error, .Unknown, true, sync, mut ctx),
+        .Failed { error } => c.fail_delegation(error, .Unknown, false, sync, mut ctx),
+        .ToolCall { frame } => c.base.out.down(move frame, mut ctx),
+        .Output { text, prefers_spoken } => {
+            if text.is_empty() { return }
+            let id: Option<str> = .None
+            if c.current.take() is .Some(d) {
+                id = .Some(d.id.clone())
+                if prefers_spoken { d.answered = true }
+                c.current = .Some(move d)
+            }
+            c.give_output(id, text, prefers_spoken, sync, mut ctx)
+        },
+        .Idle => {
+            let .Some(d) = c.current else { return }
+            let (id, answered) = (d.id.clone(), d.answered)
+            if !answered { c.give_output(.Some(id), "The delegated work finished without an answer.", true, sync, mut ctx) }
+            c.finish_delegation(false, mut ctx)
+        },
+        .Gone => {
+            c.base.warn("lost its backend")
+            if c.backend is .Some(a) { c.backend = .Some(Attachment { id: a.id, phase: .Gone }) }
+        },
+    }
+}
+
+/// Give up on work whose time is over, and leave the backend, so that it stops.
+priv fn MetaCore.expire_delegation<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    if c.current is .Some(d) && d.deadline <= ctx.now() {
+        let id = d.id.clone()
+        c.base.warn("abandons delegation $id, which timed out")
+        c.detach_backend()
+        c.attach_backend(mut ctx)
+        c.give_output(.Some(move id), "The delegated work could not be completed.", true, sync, mut ctx)
+        c.finish_delegation(false, mut ctx)
+    } else if c.waiting is .Some(w) && w.deadline <= ctx.now() {
+        let blocks = w.blocks
+        c.fail_delegation("", .Connectivity, blocks, sync, mut ctx)
+    }
+}
+
+priv fn MetaCore.is_blocked<H: pipecat.llm.ToolHandler>(c: MetaCore<H>) -> bool { c.waiting is .Some(w) && w.blocks }
+
+/// Take something from the server in an open session.
+priv fn MetaCore.receive<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, move what: FromServer, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    if c.is_blocked() { return c.held.push_back(move what) }
+    match what {
+        .Text { text } => match read_meta_event(text) {
+            .Event { kind, fields, .. } => c.on_event(kind, fields, mut sync, mut ctx),
+            .Malformed { kind } => c.base.warn("ignores a malformed $kind event"),
+            .Unknown => {},
+        },
+        .Closed { code, reason } => c.closed(code, reason, mut sync, mut ctx),
+    }
+}
+
+/// Handle what waited while the backend attached.
+priv fn MetaCore.catch_up<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    while !c.is_blocked() {
+        let .Some(what) = c.held.pop_front() else { return }
+        c.receive(move what, mut sync, mut ctx)
+    }
+}
+
+// The context sync's requests
+
+impl<H: pipecat.llm.ToolHandler> pipecat.context.SyncTarget for MetaCore<H> {
+    fn seed_session(mut c: MetaCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        c.opens_conversation = true
+        let _ = c.start_session(0.0, sync, mut ctx)
+    }
+
+    fn append_messages(mut c: MetaCore<H>, messages: Vec<pipecat.context.SyncMessage>, run_llm: Option<bool>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        for m in messages {
+            let text = pipecat.context.message_text(m.value)
+            if text.is_empty() { continue }
+            let n = pipecat.context.char_len(text)
+            if n > MAX_ITEM_TEXT_CHARS {
+                c.base.warn("cuts a $n-character message to the $MAX_ITEM_TEXT_CHARS characters a conversation item takes")
+                text = first_chars(text, MAX_ITEM_TEXT_CHARS)
+            }
+            c.add_item(instruction_item(text), mut ctx)
+        }
+    }
+
+    fn send_result(mut c: MetaCore<H>, result: pipecat.context.SyncResult, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) { c.answer_call(result.tool_call_id, result.result, mut ctx) }
+
+    fn cancel_call(mut c: MetaCore<H>, tool_call_id: str, run_llm: bool, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) { c.answer_call(tool_call_id, "CANCELLED", mut ctx) }
+
+    fn request_response(mut c: MetaCore<H>, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+        // The context may bring a change that needs another session before the reply.
+        c.update_session(mut sync, mut ctx)
+        c.create_response(sync, mut ctx)
+    }
+}
+
+/// The first `n` characters.
+priv fn first_chars(text: str, n: u64) -> str {
+    let out = ""
+    let left = n
+    for ch in text.chars() {
+        if left == 0 { break }
+        std.text.push_char(mut out, ch)
+        left -= 1
+    }
+    out
+}
+
+// The processor
+
+/// Ports `_update_settings`.
+priv fn MetaCore.update_settings<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>, delta: std.json.Value, mut sync: pipecat.context.RealtimeContextSync, mut ctx: pipecat.Ctx) {
+    let given = pipecat.llm.LLMSettings.from_json(delta)
+    if settings_problem(given) is .Some(why) { return c.base.fail("Ignoring the settings update: $why", .Application, false, mut ctx) }
+    let changed = c.base.settings.apply_update(given)
+    if changed.is_empty() { return }
+    c.base.settings_changed()
+    c.failures.count = 0
+    let shapes_session: Vec<str> = ["model", "system_instruction", "max_tokens", "voice", "endpointing_delay_ms", "delegation_instructions", "extensions"]
+    if changed.any({ n => shapes_session.contains(n) }) { c.update_session(mut sync, mut ctx) }
+    c.base.warn_unhandled([n.clone() for n in changed if !shapes_session.contains(n)])
+}
+
+/// Ports `service_metadata_frame`.
+priv fn MetaCore.metadata<H: pipecat.llm.ToolHandler>(mut c: MetaCore<H>) -> pipecat.LLMServiceMetadataFrame {
+    let manual = c.options.manual_endpointing
+    if manual && !std.mem.replace(mut c.warned_no_turn_frames, true) {
+        c.base.warn("is not emitting turn frames (UserStartedSpeakingFrame/UserStoppedSpeakingFrame): it isn't configured to emit them. Other processors may expect turn frames, which local VAD or turn detection in the user aggregator gives them.")
+    }
+    pipecat.LLMServiceMetadataFrame {
+        service_name: c.base.name.clone(), kind: .Some("realtime"), user_turn_strategies: if manual { .None } else { .Some(.External { enable_interruptions: true }) },
+    }
+}
+
+/// Tell the server's backend about the calls that were announced, and start those that may run.
+priv fn MetaRealtimeLLMService.settle_calls<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>, from: u64, mut ctx: pipecat.Ctx) {
+    s.core.base.start_calls(mut ctx)
+    s.hear_calls(from, mut ctx)
+    s.core.dial_when_due(s.sync, mut ctx)
+}
+
+priv fn MetaRealtimeLLMService.hear_calls<H: pipecat.llm.ToolHandler>(mut s: MetaRealtimeLLMService<H>, from: u64, mut ctx: pipecat.Ctx) {
+    for kind in pipecat.openai_realtime.call_frames_since(from, ctx) {
+        if kind is .FunctionCallResult(f) && f.properties is .Some(p) && !p.is_final {
+            s.core.base.warn("drops the intermediate result for ${f.function_name}: the server takes one result per delegated call")
+            continue
+        }
+        s.sync.on_pushed(kind, true, mut s.core, mut ctx)
+    }
+}
+
+impl<H: pipecat.llm.ToolHandler> pipecat.Processor for MetaRealtimeLLMService<H> {
+    fn name(s: MetaRealtimeLLMService<H>) -> str { s.core.base.name.clone() }
+
+    /// Nothing connects before there is a context.
+    fn setup(mut s: MetaRealtimeLLMService<H>, setup: pipecat.Setup, mut ctx: pipecat.Ctx) { s.core.base.out.configure(setup.start_frame()) }
+
+    fn process(mut s: MetaRealtimeLLMService<H>, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        if s.core.base.begin(frame, mut ctx) == .Consumed { return s.settle_calls(from, mut ctx) }
+        s.hear_calls(from, mut ctx)
+        match frame.kind {
+            .LLMUpdateSettings(f) => if s.core.base.delta_of(f) is .Some(delta) { s.core.update_settings(delta, mut s.sync, mut ctx) },
+            .LLMSetTools(f) => s.sync.set_tools(f),
+            // An aggregator wrote a turn to the context, which the next session starts with.
+            .LLMContextUserTurn(f) => { if !f.speculation { s.sync.note_turn("user", f.text) } },
+            .LLMContextAssistantTurn(f) => s.sync.note_turn("assistant", f.text),
+            .End(_) | .Cancel(_) => s.core.disconnect(mut s.sync, mut ctx),
+            _ => {},
+        }
+        let whole = s.sync.on_frame(move frame, dir, mut s.core, mut ctx)
+        match whole.kind {
+            .LLMContext(_) | .LLMSetTools(_) => s.core.update_session(mut s.sync, mut ctx),
+            .InputAudioRaw(f) => s.core.hear(f.audio, f.sample_rate, s.sync, mut ctx),
+            .UserAudioRaw(f) => s.core.hear(f.audio, f.sample_rate, s.sync, mut ctx),
+            .Interruption(_) => s.core.interrupt(mut ctx),
+            .UserStoppedSpeaking(_) => s.core.commit_turn(mut ctx),
+            _ => {},
+        }
+        let after = pipecat.openai_realtime.pushed_count(ctx)
+        let asked = whole.kind is .Start(_) || whole.kind is .ServiceSwitcherRequestMetadata(_)
+        let metadata = if asked { s.core.metadata() } else { pipecat.LLMServiceMetadataFrame {} }
+        let _ = s.core.base.finish(move whole, dir, metadata, mut ctx)
+        s.settle_calls(after, mut ctx)
+    }
+
+    fn on_io(mut s: MetaRealtimeLLMService<H>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+        if event.op() != s.core.op { return }
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        match std.mem.replace(mut s.core.session, .Down) {
+            .Dialing { handshake } => match move event {
+                .WsOpen { .. } => {
+                    ctx.start_io(.WsSendText { op: s.core.op, text: handshake.text.clone() })
+                    s.core.session = .Asked { handshake: move handshake, deadline: ctx.now() + pipecat.stt.nanos(HANDSHAKE_TIMEOUT_SECS) }
+                },
+                .WsRefused { status, .. } => s.core.session_failed(SessionFailure {
+                    message: "Unable to connect to Muse Realtime Voice: server rejected WebSocket connection: HTTP $status", category: pipecat.stt.classify_http_status(status),
+                }, mut ctx),
+                .Failed { message, .. } => s.core.session_failed(SessionFailure { message: "Unable to connect to Muse Realtime Voice: $message", category: .Connectivity }, mut ctx),
+                .WsClosed { code, reason, .. } => s.core.session_failed(SessionFailure { message: "Unable to connect to Muse Realtime Voice: ${pipecat.openai_realtime.closed_text(code, reason)}" }, mut ctx),
+                _ => s.core.session = .Dialing { handshake: move handshake },
+            },
+            .Asked { handshake, deadline } => match move event {
+                .WsText { text, .. } => s.core.on_answer(read_meta_event(text), move handshake, mut s.sync, mut ctx),
+                .WsBinary { .. } => s.core.on_answer(.Unknown, move handshake, mut s.sync, mut ctx),
+                .WsClosed { code, reason, .. } => {
+                    let how = pipecat.openai_realtime.closed_text(code, reason)
+                    s.core.session_failed(if code == CLOSE_POLICY_VIOLATION {
+                        SessionFailure { message: "Muse Realtime Voice refused the session: $how", category: .Authentication, refused: true }
+                    } else { SessionFailure { message: "Muse Realtime Voice closed the connection: $how" } }, mut ctx)
+                },
+                .Failed { message, .. } => s.core.session_failed(SessionFailure { message: "Muse Realtime Voice didn't open the session: $message" }, mut ctx),
+                _ => s.core.session = .Asked { handshake: move handshake, deadline },
+            },
+            other => {
+                s.core.session = move other
+                match move event {
+                    .WsText { text, .. } => s.core.receive(.Text { text: move text }, mut s.sync, mut ctx),
+                    .WsClosed { code, reason, .. } => {
+                        s.core.op = 0
+                        s.core.receive(.Closed { code, reason: move reason }, mut s.sync, mut ctx)
+                    },
+                    .Failed { .. } => {
+                        s.core.op = 0
+                        s.core.receive(.Closed { code: 1006, reason: "" }, mut s.sync, mut ctx)
+                    },
+                    _ => {},
+                }
+            },
+        }
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn on_timer(mut s: MetaRealtimeLLMService<H>, mut ctx: pipecat.Ctx) {
+        let from = pipecat.openai_realtime.pushed_count(ctx)
+        if std.mem.replace(mut s.core.reset_wanted, false) {
+            s.core.failures.count = 0
+            s.core.opens_conversation = true
+            s.core.reconnect(mut s.sync, mut ctx)
+        }
+        for (session, event) in move std.mem.take(mut s.core.reports) {
+            // An attachment that was left, or a backend that went, has nothing more to say.
+            if s.core.backend is .Some(a) && a.id == session && a.phase != .Gone { s.core.on_backend(move event, s.sync, mut ctx) }
+        }
+        s.core.keep_alive(mut ctx)
+        s.core.expire_delegation(s.sync, mut ctx)
+        s.core.catch_up(mut s.sync, mut ctx)
+        if s.core.session is .Asked { deadline, .. } && deadline <= ctx.now() {
+            s.core.hang_up(mut ctx)
+            s.core.session_failed(SessionFailure { message: "Muse Realtime Voice didn't open the session: ", category: .Connectivity }, mut ctx)
+        }
+        s.core.base.tick(mut ctx)
+        s.settle_calls(from, mut ctx)
+    }
+
+    fn deadline(s: MetaRealtimeLLMService<H>) -> Option<u64> {
+        if s.core.reset_wanted || !s.core.reports.is_empty() { return .Some(0) }
+        let out = pipecat.earlier(s.core.base.calls.deadline(), s.core.idle_at)
+        if s.core.current is .Some(d) { out = pipecat.earlier(out, .Some(d.deadline)) }
+        if s.core.waiting is .Some(w) { out = pipecat.earlier(out, .Some(w.deadline)) }
+        match s.core.session {
+            .Due { at } => pipecat.earlier(out, .Some(at)),
+            .Asked { deadline, .. } => pipecat.earlier(out, .Some(deadline)),
+            _ => out,
+        }
+    }
+}
