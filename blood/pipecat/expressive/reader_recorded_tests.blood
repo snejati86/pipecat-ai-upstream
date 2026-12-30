@@ -1,0 +1,137 @@
+/// Whole calls through the perception reader against upstream's, recorded in virtual time by
+/// `tools/oracle/expressive_reader.py`.
+namespace pipecat.expressive
+
+@derive(std.Json) priv struct RecordedQuestion { name: str, kind: str, description: str, max_labels: u64 }
+
+@derive(std.Json) priv struct RecordedSource {
+    hears: bool, min: f64, max: Option<f64>, preferred: f64, timeout: Option<f64>, delays: Vec<f64>, setup_ms: u64, setup_fails: bool,
+    questions: Vec<RecordedQuestion>,
+}
+
+@derive(std.Json) priv struct RecordedStepIn { wait: u64, kind: str, text: str, n: f64, read: str }
+
+@derive(std.Json) priv struct RecordedCall { sources: Vec<RecordedSource>, replace: bool, steps: Vec<RecordedStepIn>, usable: bool, log: Vec<str> }
+
+priv fn question_of(kind: str) -> ClassifierQuestion {
+    if kind == "choice" { return ClassifierQuestion.choice("Which?", ["a", "b", "c"]) }
+    if kind == "yes" { ClassifierQuestion.yes_no("Is it?") } else { ClassifierQuestion.score("How much?", ["low", "high"]) }
+}
+
+priv fn reader_of(call: RecordedCall) -> PerceptionReader<FakeClassifier> fails { PerceptionReaderError } {
+    let sources: Vec<PerceptionSource<FakeClassifier>> = []
+    for i in 0..call.sources.len() {
+        let s = call.sources[i]
+        let questions: Vec<(str, PerceptionQuestion)> = []
+        for q in s.questions {
+            questions.push((q.name.clone(), PerceptionQuestion { question: question_of(q.kind), description: q.description.clone(), max_labels: q.max_labels }))
+        }
+        let c = FakeClassifier {
+            index: i, hears: s.hears, min_secs: s.min, max_secs: s.max, preferred_secs: s.preferred, delays: s.delays.clone(),
+            setup_ms: s.setup_ms, setup_fails: s.setup_fails,
+        }
+        sources.push(PerceptionSource.new(move c, move questions, s.timeout)?)
+    }
+    PerceptionReader.new(move sources, call.replace)?
+}
+
+priv fn frame_of(step: RecordedStepIn) -> pipecat.FrameKind {
+    match step.kind {
+        "start" => .VADUserStartedSpeaking(pipecat.VADUserStartedSpeakingFrame {}),
+        "stop" => .VADUserStoppedSpeaking(pipecat.VADUserStoppedSpeakingFrame { stop_secs: step.n }),
+        "audio" => {
+            let audio: Vec<u8> = []
+            let value = (std.text.parse_u64(step.text) ?? 0).to_u8()
+            for _ in 0..step.n.to_u64() * 2 { audio.push(value) }
+            .InputAudioRaw(pipecat.InputAudioRawFrame { audio, sample_rate: 100, num_channels: 1 })
+        }
+        "text" | "blank" => {
+            let perception: Vec<std.json.Value> = []
+            if step.read == "rate" { perception = signals_json([PerceptionSignal { name: "rate", value: .Some(2.5) }]) }
+            if step.read == "tone" { perception = signals_json([PerceptionSignal { name: "tone", labels: [("b", 0.6), ("z", 0.4)] }]) }
+            .Transcription(pipecat.TranscriptionFrame { text: step.text.clone(), finalized: step.n > 0.0, perception })
+        }
+        "reply" => .LLMContextAssistantTurn(pipecat.LLMContextAssistantTurnFrame { text: step.text.clone() }),
+        "stt" => .STTMetadata(pipecat.STTMetadataFrame { service_name: "stt", ttfs_p99_latency: step.n }),
+        "declared" => .PerceptionMetadata(pipecat.PerceptionMetadataFrame {
+            service_name: "stt", perception: terms_to_json([PerceptionTerm { name: step.text.clone(), description: "Before.", labels: ["z"] }]),
+        }),
+        "interim" => .InterimTranscription(pipecat.InterimTranscriptionFrame { text: "i" }),
+        "interrupt" => .Interruption(pipecat.InterruptionFrame {}),
+        "mute" => .UserMuteStarted(pipecat.UserMuteStartedFrame {}),
+        "unmute" => .UserMuteStopped(pipecat.UserMuteStoppedFrame {}),
+        "bot" => .BotStoppedSpeaking(pipecat.BotStoppedSpeakingFrame {}),
+        "cancel" => .Cancel(pipecat.CancelFrame {}),
+        _ => .End(pipecat.EndFrame {}),
+    }
+}
+
+/// Note what came out, and which questions were asked, at the time it is now.
+priv fn take_log(mut p: pipecat.Pipeline<pipecat.Node<PerceptionReader<FakeClassifier>>>, mut asked: Vec<u64>, mut log: Vec<str>) {
+    let ms = p.now() / 1_000_000
+    for i in 0..asked.len() {
+        let c = p.stage.inner.sources()[i].classifier
+        while asked[i] < c.asked.len() {
+            log.push("$ms ask $i ${c.asked[asked[i]]}")
+            asked[i] += 1
+        }
+    }
+    for f in p.take_down() { if !(f.kind is .InputAudioRaw(_)) { log.push("$ms down ${shown_frame(f)}") } }
+    for f in p.take_up() { log.push("$ms up ${shown_frame(f)}") }
+}
+
+/// Go on to a time, noting everything on the way.
+priv fn play_until(mut p: pipecat.Pipeline<pipecat.Node<PerceptionReader<FakeClassifier>>>, at: u64, mut asked: Vec<u64>, mut log: Vec<str>) {
+    while p.deadline() is .Some(next) {
+        if next > at { break }
+        p.advance(next.saturating_sub(p.now()))
+        take_log(mut p, mut asked, mut log)
+    }
+    p.advance(at - p.now())
+    take_log(mut p, mut asked, mut log)
+}
+
+/// What happened, with what happened in the same millisecond in a fixed order: questions, then each direction's frames.
+priv fn in_order(log: Vec<str>) -> str {
+    let keyed: Vec<(u64, u64, str)> = []
+    for line in log {
+        let parts = pipecat.text.split_words(line)
+        let kind: u64 = if parts[1] == "ask" { 0 } else if parts[1] == "down" { 1 } else { 2 }
+        keyed.push((std.text.parse_u64(parts[0]) ?? 0, kind, line.clone()))
+    }
+    keyed.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { if a.1 != b.1 || a.1 > 0 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } } }
+    std.text.join([k.2.clone() for k in keyed], "\n")
+}
+
+test "the reader asks, waits, broadcasts and passes transcriptions on as upstream does" {
+    provide { std.sys.Host } {
+        let calls: Vec<RecordedCall> = std.json.decode(std.sys.Fs.read_text("testdata/expressive/reader.json")?)?
+        assert calls.len() >= 40
+        let wrong: Vec<str> = []
+        for n in 0..calls.len() {
+            let call = calls[n]
+            let p = pipecat.Pipeline.new(pipecat.Node.new(reader_of(call)?))
+            let setup = pipecat.Setup { audio_in_sample_rate: 100, enable_expressive_conversation: true }
+            let log: Vec<str> = []
+            let asked: Vec<u64> = [0 for _ in call.sources]
+            p.setup(setup)
+            p.send_kind(.Start(setup.start_frame()))
+            take_log(mut p, mut asked, mut log)
+            while !started_in(log) && p.deadline() is .Some(at) { play_until(mut p, at, mut asked, mut log) }
+            for step in call.steps {
+                play_until(mut p, p.now() + step.wait * 1_000_000, mut asked, mut log)
+                if step.kind != "settle" { p.send_kind(frame_of(step)) }
+                take_log(mut p, mut asked, mut log)
+            }
+            play_until(mut p, p.now() + 15_000_000_000, mut asked, mut log)
+            note(mut wrong, "call $n", in_order(log), in_order(call.log))
+            assert p.stage.inner.is_usable() == call.usable
+        }
+        assert_none_differ(wrong)
+    }
+}
+
+priv fn started_in(log: Vec<str>) -> bool {
+    for line in log { if line.ends_with("down StartFrame") { return true } }
+    false
+}

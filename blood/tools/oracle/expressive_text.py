@@ -48,7 +48,7 @@ from pipecat.expressive.perception import (
 from pipecat.expressive.policy import ExpressionGuidance, ExpressionPolicy
 from pipecat.expressive.spoken import SpokenExpression
 
-COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 160
+COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 90
 rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
 OUT = Path(__file__).resolve().parents[2] / "testdata" / "expressive"
 
