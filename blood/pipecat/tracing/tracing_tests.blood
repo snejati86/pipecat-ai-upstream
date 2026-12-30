@@ -144,6 +144,36 @@ test "settings frames change what later spans say" {
     assert spans.len() == 1 && text_attribute(spans[0], "gen_ai.request.model") == "new"
 }
 
+priv fn failed_span(message: str, processor: Option<str>) -> bool {
+    let o = TracingObserver.new(clock(), 1, [TracedService.new("OpenAILLMService", .Llm)])
+    let context = pipecat.LLMContextFrame { context: pipecat.LLMContext {} }
+    let events: Vec<pipecat.FrameEvent> = [
+        handled("OpenAILLMService", .LLMContext(move context), 2),
+        pushed("OpenAILLMService", .Error(pipecat.ErrorFrame { error: message.clone(), processor: processor.clone() }), 3),
+        pushed("OpenAILLMService", .LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}), 4),
+    ]
+    for e in events { pipecat.observers.Observer.on_event(mut o, e) }
+    let spans = o.take_spans()
+    spans.len() == 1 && spans[0].status == .Error(message.clone())
+}
+
+test "only the service's own errors are those of its response" {
+    assert failed_span("boom", .Some("OpenAILLMService")) && failed_span("boom", .None)
+    // One of the voice after it, on its way up.
+    assert !failed_span("boom", .Some("OpenAITTSService"))
+    // One of the application's function.
+    assert !failed_span("Error executing function call [f]: boom", .Some("OpenAILLMService"))
+}
+
+test "token counts beyond all bounds are still counts" {
+    let most = pipecat.TokenUsage { prompt_tokens: std.u64.MAX, completion_tokens: std.u64.MAX, total_tokens: std.u64.MAX, reasoning_tokens: .Some(std.u64.MAX) }
+    let sum = sum_token_usage(most, most)
+    assert sum.prompt_tokens == std.u64.MAX && sum.reasoning_tokens == .Some(std.u64.MAX)
+    let span = some_spans(1)[0].clone()
+    add_token_usage(mut span, sum)
+    assert span.attribute("gen_ai.usage.input_tokens") == .Some(.Int(std.i64.MAX))
+}
+
 test "a realtime reply ends by time, and the pipeline's end closes what is open" {
     let o = TracingObserver.new(clock(), 1, [TracedService.new("GrokRealtimeLLMService", .Realtime)])
     pipecat.observers.Observer.on_event(mut o, pushed("GrokRealtimeLLMService", .LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}), 0))
@@ -213,8 +243,8 @@ test "the exporter's options come from the environment" {
     assert a.endpoint == "https://otel.example.test/v1/traces" && a.timeout_secs == 3.0 && a.schedule_delay_secs == 0.25 && a.max_export_batch_size == 5
     assert a.headers.len() == 1 && a.headers[0].name == "authorization" && a.headers[0].value == "Basic abc"
     let b = OtlpOptions.from_env(traces_environment)
-    // This one is the whole URL.
-    assert b.endpoint == "https://t.example.test/x" && b.timeout_secs == 3.0
+    // This one is the whole URL. A timeout that is no number does not leave it to the general one.
+    assert b.endpoint == "https://t.example.test/x" && b.timeout_secs == 10.0
     let c = OtlpOptions.from_env(no_environment)
     assert c.endpoint == "http://localhost:4318/v1/traces" && c.timeout_secs == 10.0 && c.max_queue_size == 2048 && c.max_export_batch_size == 512 && c.schedule_delay_secs == 5.0
     let r = resource_attributes("bot", environment)
@@ -350,7 +380,7 @@ test "a refusal is final" {
     reply(mut p, op, 401)
     // On to the next.
     assert done(mut p).0 == "POST 1"
-    assert p.stage.inner.take_warnings() == ["Failed to export spans batch code: 401, reason: HTTP status"]
+    assert p.stage.inner.take_warnings() == ["Failed to export spans batch code: 401, reason: Unauthorized"]
 }
 
 test "a lost connection is repeated at once, then after a wait" {
@@ -374,7 +404,71 @@ test "a silent collector is given up on" {
     let _ = done(mut p)
     p.advance(10 * SEC)
     assert done(mut p).0 == "close"
-    assert p.stage.inner.take_warnings() == ["Failed to export spans batch code: None, reason: Read timed out."]
+    assert p.stage.inner.take_warnings() == ["Failed to export spans batch due to timeout, max retries or shutdown."]
+}
+
+test "a request that timed out is repeated while there is time" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+    p.stage.inner.export(some_spans(1))
+    p.advance(0)
+    let (_, op) = done(mut p)
+    p.advance(SEC)
+    p.deliver(1, .Failed { op, message: "connect timed out", why: .TimedOut })
+    assert done(mut p).0 == "POST 1" && p.stage.inner.take_warnings().is_empty()
+}
+
+test "a redirect is an answer, not a way to somewhere else" {
+    assert !export_request(OtlpOptions {}, [], some_spans(1)).follow_redirects
+}
+
+test "no wait is too long to count" {
+    for value in ["1e300", "18446744073", "99999999999999999999"] {
+        let p = exporting(OtlpOptions { max_export_batch_size: 1 })
+        p.advance(SEC)
+        p.stage.inner.export(some_spans(1))
+        p.advance(0)
+        let op = done(mut p).1
+        reply(mut p, op, 503, [pipecat.Header { name: "Retry-After", value: value.clone() }])
+        assert p.stage.inner.take_warnings() == ["Failed to export spans batch due to timeout, max retries or shutdown."]
+    }
+    let endless = 1.0 / 0.0
+    let p = exporting(OtlpOptions { timeout_secs: endless, schedule_delay_secs: endless, shutdown_timeout_secs: endless })
+    p.advance(SEC)
+    p.stage.inner.export(some_spans(1))
+    p.advance(SEC)
+    assert done(mut p).0 == ""
+    p.send_kind(.End(pipecat.EndFrame {}))
+    let (what, op) = done(mut p)
+    assert what == "POST 1" && p.draining()
+    reply(mut p, op, 200)
+    assert !p.draining()
+}
+
+test "batches of nothing are not sent" {
+    let p = exporting(OtlpOptions { max_export_batch_size: 0, max_queue_size: 0 })
+    p.stage.inner.export(some_spans(1))
+    p.advance(0)
+    let (what, op) = done(mut p)
+    assert what == "POST 1"
+    reply(mut p, op, 200)
+    assert done(mut p).0 == "" && p.stage.inner.queued() == 0
+}
+
+priv fn odd_batches(name: str) -> Option<str> {
+    if name == "OTEL_BSP_MAX_QUEUE_SIZE" { .Some("100") } else if name == "OTEL_BSP_SCHEDULE_DELAY" { .Some("1.5") } else if name == "OTEL_EXPORTER_OTLP_TRACES_HEADERS" { .Some("") }
+        else if name == "OTEL_EXPORTER_OTLP_HEADERS" { .Some("k=v") } else { .None }
+}
+
+priv fn no_batches(name: str) -> Option<str> { if name.starts_with("OTEL_BSP_") { .Some("0") } else { .None } }
+
+test "sizes from the environment are ones that work" {
+    // Upstream reads whole numbers only.
+    let a = OtlpOptions.from_env(odd_batches)
+    assert a.max_queue_size == 100 && a.max_export_batch_size == 100 && a.schedule_delay_secs == 5.0
+    // Empty headers for traces leave it to the general ones.
+    assert a.headers.len() == 1
+    let b = OtlpOptions.from_env(no_batches)
+    assert b.max_queue_size == 2048 && b.max_export_batch_size == 512
 }
 
 test "the pipeline's end waits for the spans, for a while" {

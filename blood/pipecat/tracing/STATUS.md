@@ -34,6 +34,8 @@ Ported from upstream `7d96b51`: `utils/tracing/{service_attributes,service_decor
     as much earlier as the measured TTFB says.
   - The text of a `tts` span is that of the `AggregatedTextFrame`s, before filters and transforms.
   - An interruption ends the spans of all interruptible contexts. Upstream leaves those not yet playing to a later clean-up.
+  - Only errors of the service itself fail its span, not those that pass on their way up nor those of the application's
+    functions.
   - An `llm` span that failed has the error of the `ErrorFrame`, and an `exception` event without a stack trace.
   - `llm_setup` has no length. It is made when the `StartFrame` leaves the service.
 - Metrics are matched by the processor's name. Upstream's STT and TTS decorators take any that the service pushes on, so
@@ -41,8 +43,13 @@ Ported from upstream `7d96b51`: `utils/tracing/{service_attributes,service_decor
 - A repeated VAD stop without a start between restarts the wait for a transcript. Upstream loses track of the first wait's
   timer, which then ends the wait early.
 - The model is that of the settings, or `TracedService.model` for one that only the provider knows.
-- `OtlpOptions` has no compression and no client certificates. A request that timed out is not repeated.
+- `OtlpOptions` has no compression and no client certificates.
+- Sizes in `OTEL_BSP_*` that upstream refuses to start with become the default, or the queue's size for a batch. An
+  exporter given none takes 1.
+- `telemetry.sdk.language` is `blood`, and a service without a name is `unknown_service:blood`.
 - The time a batch waits runs from the first span in the queue. Upstream looks at the queue at fixed intervals.
+- An answer that breaks off after a head with a 2xx or 3xx status counts as success, as the collector has the spans.
+- Whether an S3 answer is whole XML is told from its first and last tags. The SDK parses it.
 - S3 requests that fail in passing are tried again at once, three times in all. The SDK waits between them.
 - An S3 recording given up as the pipeline ends asks for its parts to be removed, but the pipeline does not wait for the
   answer. The bucket's lifecycle rule for incomplete uploads takes care of what is left.
@@ -61,6 +68,7 @@ Ported from upstream `7d96b51`: `utils/tracing/{service_attributes,service_decor
 | Importing `PIPECAT_SETUP_FILES` and running the hooks in them | Blood cannot load code at run time. `setup_file_paths` lists them |
 | `processors/frameworks/langchain.py`, `strands_agents.py` | They run a LangChain runnable or a Strands agent, which are Python objects. An agent behind HTTP is a `pipecat.llm.Dialect` |
 | AWS credentials from instance roles, profiles and credential files | `AwsCredentials.resolve` takes them from the caller or the environment |
+| Asking an S3 bucket for its region (`HeadBucket`) when a redirect names none | S3 names it in the answer. Such a redirect fails the recording |
 | `utils/models.py`, `utils/types.py`, `utils/frame_queue.py`, `utils/yaml.py`, `utils/image.py`, `utils/file_storage.py` | The first shares local models, which need a runtime Blood lacks. `Option` is the second and the queues of `Node` the third. The rest are in `pipecat.flows`, `pipecat.context` and `pipecat.extensions` |
 
 ## Checked against upstream
@@ -71,6 +79,11 @@ speech to text, 25 of language models, 20 of text to speech and 75 of realtime. 
 names, parents, times, errors and every attribute. While porting, 1,550 more cases with other seeds agreed. The
 recording also holds `llm_setup` spans, upstream's encoding of spans, header and environment values, and the requests that
 the AWS SDK signs for eight kinds of bucket and endpoint.
+
+`tools/oracle/tracing_exporter.py` records what the AWS SDK makes of 69 calls with odd answers (retries, failures with
+status 200, buckets in other regions, error texts), and how the OTLP exporter and SDK read header, timeout and resource
+variables and `Retry-After`. `exporter_oracle_tests.blood` replays them. A second check with 1,200 span cases of new seeds
+agreed too.
 
 No collector, bucket or Sentry project was contacted. The exporter and the storage are tested against scripted answers.
 `tools/coverage.py` writes `COVERAGE.md`.

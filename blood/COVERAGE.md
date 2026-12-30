@@ -99,7 +99,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `mixers/base_audio_mixer.py` | Ported | `audio/mixer.blood` |  |
 | `mixers/soundfile_mixer.py` | Partly ported | `audio/mixer.blood` | Reads WAV only, not FLAC, Ogg or MP3 |
 | `recording/base_recording_storage.py` | Ported | `processors/recording_storage.blood` |  |
-| `recording/s3.py` | Partly ported | `tracing/s3.blood` | Credentials come from the caller or `AWS_*` variables, not from roles or credential files; tries again at once, not after a wait |
+| `recording/s3.py` | Partly ported | `tracing/s3.blood` | Credentials come from the caller or `AWS_*` variables, not from roles or credential files; tries again at once, not after a wait; does not ask a bucket for its region |
 | `resamplers/base_audio_resampler.py` | Ported | `audio/resampler.blood` |  |
 | `resamplers/resampy_resampler.py` | Not ported |  | Deprecated upstream, wraps a Python library; use the sinc resamplers |
 | `resamplers/sinc_resampler.py` | Ported | `audio/resampler.blood` | The `generic` kernel; upstream's SIMD kernels round a few samples differently |
