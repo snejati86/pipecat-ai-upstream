@@ -1,0 +1,313 @@
+/// Replays what upstream did, as recorded by `tools/oracle/anthropic_llm.py`.
+namespace pipecat.anthropic
+
+priv fn load_cases(file: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    items_of(std.json.Value.parse(std.sys.Fs.read_text("testdata/anthropic/$file.json")?)?)
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    if v is .List { items } { [x.clone() for x in items.view_of()] } else { [] }
+}
+
+priv fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+priv fn text_at(v: std.json.Value, key: str) -> str { at(v, key).as_str() ?? "" }
+
+priv fn index_at(v: std.json.Value, key: str) -> u64 { at(v, key).as_u64() ?? 0 }
+
+priv fn flag_at(v: std.json.Value, key: str, missing: bool) -> bool { at(v, key).as_bool() ?? missing }
+
+priv fn context_at(v: std.json.Value, key: str) -> pipecat.LLMContext {
+    let c = at(v, key)
+    if c.is_null() { return pipecat.LLMContext { messages: [pipecat.context.text_message("user", "Hi")] } }
+    pipecat.LLMContext {
+        messages: items_of(at(c, "messages")),
+        tools: [pipecat.ToolSchema {
+            name: text_at(t, "name"), description: text_at(t, "description"), properties: at(t, "properties"),
+            required: [r.as_str() ?? "" for r in items_of(at(t, "required"))],
+        } for t in items_of(at(c, "tools"))],
+        tool_choice: at(c, "tool_choice"),
+    }
+}
+
+priv fn dialect_for(options: std.json.Value) -> AnthropicDialect {
+    let d = AnthropicDialect { api_key: "sk-test" }
+    if at(options, "base_url").as_str() is .Some(u) { d.base_url = u }
+    if at(options, "default_headers") is .Object { keys, values } {
+        for i in 0..keys.len() { d.default_headers.push(pipecat.Header { name: keys[i].clone(), value: values[i].as_str() ?? "" }) }
+    }
+    d
+}
+
+priv fn settings_at(v: std.json.Value, key: str) -> pipecat.llm.LLMSettings {
+    let s = anthropic_settings(ANTHROPIC_DEFAULT_MODEL)
+    let _ = s.apply_update(pipecat.llm.LLMSettings.from_json(at(v, key)))
+    s
+}
+
+/// Every difference found, for one assertion at the end of a test.
+priv fn check_same(mut wrong: Vec<str>, label: str, got: std.json.Value, want: std.json.Value) {
+    if !pipecat.context.values_equal(got, want) { wrong.push("$label\n got  ${got.encode()}\n want ${want.encode()}") }
+}
+
+priv fn assert_none(wrong: Vec<str>) needs { std.test.Asserts } { std.test.assert_eq_str("differences", std.text.join(wrong, "\n\n"), "") }
+
+/// `text` with this port's words for what Python's parser says about broken JSON, and for a file that nobody fetched.
+priv fn own_words(message: str) -> str {
+    let broken = message.contains(" (char ")
+    let cause = if message.contains("mapping context") { "The arguments of a tool call are not JSON" }
+        else if message.contains("property name") { "The response stream holds an event that is not JSON" }
+        else { "The arguments of a tool call are not JSON" }
+    if broken { return "${message[0..message.find(": ") ?? 0]}: $cause" }
+    if message.contains("Unresolved file URL") { return "${message[0..message.find(" (await") ?? 0]} (store it in the adapter's FileCache, as pending_files asks)" }
+    message.clone()
+}
+
+test "model ids are read as upstream reads them" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for c in load_cases("models")? {
+            let id = text_at(c, "id")
+            let thinking: std.json.Value = if thinking_default(id) is .Some((name, value)) { object([(name.clone(), value.clone())]) } else { .Null }
+            let got = object([
+                ("id", text(id)), ("name", text(model_name(id))), ("thinking", move thinking), ("schema", .Bool(model_supports_response_schema(id))),
+                ("prefill", .Bool(prefill_models().any { p => id.starts_with(p) })),
+            ])
+            check_same(mut wrong, id, got, c)
+        }
+        assert_none(wrong)
+    }
+}
+
+/// The request as the oracle records it, or the error that kept it from being sent.
+priv fn request_for(c: std.json.Value) -> std.json.Value {
+    let service = pipecat.llm.LLMService.new(dialect_for(at(c, "options")), pipecat.llm.NoTools {}, settings_at(c, "settings"), pipecat.llm.ServiceOptions {})
+    let context = context_at(c, "context")
+    let inference = at(c, "inference")
+    if inference.is_null() {
+        let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+        p.send_kind(.Start(pipecat.StartFrame {}))
+        p.send_kind(.LLMContext(pipecat.LLMContextFrame { context: move context }))
+        for io in move p.take_io() {
+            if move io.command is .Http { op: _, request } { return describe_request(request) }
+        }
+        for f in p.take_up() {
+            if f.kind is .Error(e) { return object([("error", text(e.error))]) }
+        }
+        return .Null
+    }
+    let r = service.inference_request(context, pipecat.llm.InferenceOptions {
+        max_tokens: at(inference, "max_tokens").as_u64(), system_instruction: at(inference, "system_instruction").as_str(), response_schema: at(inference, "response_schema"),
+    }) catch { e => return object([("error", text(e.text()))]) }
+    describe_request(r)
+}
+
+priv fn describe_request(r: pipecat.HttpRequest) -> std.json.Value {
+    let headers = [(std.text.ascii_lower_str(h.name), text(h.value)) for h in r.headers]
+    object([("method", text(r.method)), ("url", text(r.url)), ("headers", object(move headers)), ("body", body_of(r))])
+}
+
+priv fn body_of(r: pipecat.HttpRequest) -> std.json.Value { std.json.Value.parse(std.text.from_utf8_lossy(r.body)) catch { std.json.Bad {..} => .Null } }
+
+test "requests match the ones upstream's Anthropic client sends" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let cases = load_cases("requests")?
+        for c in cases {
+            let want = at(c, "request")
+            if at(want, "error").as_str() is .Some(e) { want = object([("error", text(own_words(e)))]) }
+            check_same(mut wrong, "${text_at(c, "name")} ${at(c, "inference").encode()} ${at(c, "context").encode()}", request_for(c), want)
+        }
+        assert cases.len() > 200
+        assert_none(wrong)
+    }
+}
+
+test "contexts are logged as upstream logs them" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for c in load_cases("logging")? {
+            let a = AnthropicAdapter {}
+            check_same(mut wrong, at(c, "context").encode(), list(a.messages_for_logging(context_at(c, "context"))?), at(c, "log"))
+        }
+        assert_none(wrong)
+    }
+}
+
+/// Leaves every call pending for the script to finish.
+priv struct Pending {}
+
+impl pipecat.llm.ToolHandler for Pending {
+    fn call(mut h: Pending, call: pipecat.FunctionCall, context: pipecat.LLMContext) -> pipecat.llm.ToolOutcome { .Pending }
+    fn client_result(mut h: Pending, call: pipecat.FunctionCall, result: std.json.Value) -> pipecat.llm.ToolOutcome { .Result(result.clone()) }
+    fn cancelled(mut h: Pending, call: pipecat.FunctionCall) {}
+}
+
+priv fn optional_flag(v: Option<bool>) -> std.json.Value { if v is .Some(b) { .Bool(b) } else { .Null } }
+
+priv fn optional_text(v: Option<str>) -> std.json.Value { if v is .Some(s) { text(s) } else { .Null } }
+
+priv fn optional_count(v: Option<u64>) -> std.json.Value { if v is .Some(n) { std.json.Value.from_u64(n) } else { .Null } }
+
+/// What a frame holds beside its name, in the order of the oracle's `describe`. `.None` for a frame that no script of
+/// the oracle is about in detail, which is then compared by its name alone.
+priv fn fields_of(kind: pipecat.FrameKind) -> Option<Vec<(str, std.json.Value)>> {
+    let fields: Vec<(str, std.json.Value)> = match kind {
+        .LLMText(v) => [("text", text(v.text)), ("skip_tts", optional_flag(v.skip_tts))],
+        .LLMFullResponseStart(v) => [("skip_tts", optional_flag(v.skip_tts))],
+        .LLMFullResponseEnd(v) => [("skip_tts", optional_flag(v.skip_tts))],
+        .LLMThoughtStart(v) => [("append_to_context", .Bool(v.append_to_context)), ("llm", optional_text(v.llm))],
+        .LLMThoughtText(v) => [("text", text(v.text))],
+        .LLMThoughtEnd(v) => [("signature", v.signature.clone())],
+        .Text(v) => [("text", text(v.text))],
+        .Error(v) => [("error", text(v.error)), ("category", text(category_name(v.category ?? .Unknown)))],
+        .Metrics(v) => [("data", list([describe_metric(d) for d in v.data]))],
+        .FunctionCallsStarted(v) => [
+            ("calls", list([object([("name", text(c.function_name)), ("id", text(c.tool_call_id)), ("arguments", c.arguments.clone())]) for c in v.function_calls])),
+            ("grouped", .Bool(v.group_id.is_some())),
+        ],
+        .LLMContextSummaryResult(v) => [
+            ("request_id", text(v.request_id)), ("summary", text(v.summary)), ("last_summarized_index", std.json.Value.from_i64(v.last_summarized_index)), ("error", optional_text(v.error)),
+        ],
+        _ => return .None,
+    }
+    .Some(move fields)
+}
+
+priv fn category_name(c: pipecat.ErrorCategory) -> str {
+    match c {
+        .Unknown => "UNKNOWN", .Authentication => "AUTHENTICATION", .Authorization => "AUTHORIZATION",
+        .InvalidRequest => "INVALID_REQUEST", .RateLimit => "RATE_LIMIT", .Quota => "QUOTA", .Connectivity => "CONNECTIVITY",
+        .Server => "SERVER", .Application => "APPLICATION", .ContentFiltered => "CONTENT_FILTERED",
+    }
+}
+
+priv fn describe_metric(d: pipecat.MetricsData) -> std.json.Value {
+    let kind = match d.value {
+        .Ttfb { .. } => "TTFBMetricsData", .Processing { .. } => "ProcessingMetricsData", .LlmUsage { .. } => "LLMUsageMetricsData", .Ttfat { .. } => "TTFATMetricsData", _ => "other",
+    }
+    let fields: Vec<(str, std.json.Value)> = [("type", text(kind)), ("processor", text(d.processor)), ("model", optional_text(d.model))]
+    if d.value is .LlmUsage { usage: u } {
+        fields.push(("usage", object([
+            ("prompt_tokens", std.json.Value.from_u64(u.prompt_tokens)), ("completion_tokens", std.json.Value.from_u64(u.completion_tokens)),
+            ("total_tokens", std.json.Value.from_u64(u.total_tokens)), ("cache_read_input_tokens", optional_count(u.cache_read_input_tokens)),
+            ("cache_creation_input_tokens", optional_count(u.cache_creation_input_tokens)), ("reasoning_tokens", optional_count(u.reasoning_tokens)),
+        ])))
+    }
+    object(move fields)
+}
+
+priv fn describe(f: pipecat.Frame) -> std.json.Value {
+    let name = text(f.kind.class_name())
+    let fields = fields_of(f.kind) ?? []
+    let out = object([("frame", move name)])
+    for x in fields { out = pipecat.context.with_field(out, x.0, x.1) }
+    out
+}
+
+/// Whether `fields_of` leaves these frames to the tests of `pipecat.llm`.
+priv fn is_named_only(name: str) -> bool {
+    match name {
+        "FunctionCallInProgressFrame" | "FunctionCallResultFrame" | "FunctionCallCancelFrame" | "LLMServiceMetadataFrame" => true,
+        _ => false,
+    }
+}
+
+/// The recorded frames in this port's words, those compared by name without the rest.
+priv fn expected(frames: Vec<std.json.Value>) -> std.json.Value {
+    list([
+        if is_named_only(text_at(f, "frame")) { object([("frame", at(f, "frame"))]) }
+        else if at(f, "error").as_str() is .Some(e) { pipecat.context.with_field(f, "error", text(own_words(e))) }
+        else { f.clone() }
+        for f in frames
+    ])
+}
+
+priv fn frame_of(step: std.json.Value) -> pipecat.FrameKind {
+    match text_at(step, "frame") {
+        "context" => .LLMContext(pipecat.LLMContextFrame { context: context_at(step, "context"), speculation: flag_at(step, "speculation", false) }),
+        "text" => .Text(pipecat.TextFrame { text: text_at(step, "text") }),
+        "interruption" => .Interruption(pipecat.InterruptionFrame {}),
+        "cancel" => .Cancel(pipecat.CancelFrame {}),
+        "configure" => .LLMConfigureOutput(pipecat.LLMConfigureOutputFrame { skip_tts: flag_at(step, "skip_tts", false) }),
+        "caching" => .LLMEnablePromptCaching(pipecat.LLMEnablePromptCachingFrame { enable: flag_at(step, "enable", false) }),
+        "settings" => .LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: at(step, "delta") }),
+        "user_stopped" => .UserStoppedSpeaking(pipecat.UserStoppedSpeakingFrame {}),
+        _ => .LLMContextSummaryRequest(pipecat.LLMContextSummaryRequestFrame {
+            request_id: "r1", context: context_at(step, "context"), min_messages_to_keep: index_at(step, "keep"),
+            target_context_tokens: index_at(step, "tokens"), summarization_prompt: "Summarize.",
+        }),
+    }
+}
+
+/// Run one recorded script, noting where it differs.
+priv fn replay(c: std.json.Value, mut wrong: Vec<str>) {
+    let options = at(c, "options")
+    let service = pipecat.llm.LLMService.new(dialect_for(options), Pending {}, settings_at(c, "settings"), pipecat.llm.ServiceOptions {
+        name: "llm", retry_on_timeout: flag_at(options, "retry_on_timeout", false), retry_timeout_secs: at(options, "retry_timeout_secs").as_f64() ?? 5.0,
+    })
+    for f in items_of(at(c, "functions")) {
+        service.register_function(text_at(f, "name"), pipecat.llm.FunctionOptions {}) catch { e => return wrong.push(e.message.clone()) }
+    }
+    let p = pipecat.Pipeline.new(pipecat.Node.new(move service))
+    let requests: Vec<(u64, pipecat.HttpRequest)> = []
+    let closed: Vec<u64> = []
+    let metrics = flag_at(c, "metrics", false)
+    for r in items_of(at(c, "record")) {
+        let step = at(r, "step")
+        let label = "${text_at(c, "name")}: ${step.encode()}"
+        let i = index_at(step, "request")
+        let op: u64 = if step.get_view("request").is_some() && i < requests.len() && !closed.contains(requests[i].0) { requests[i].0 } else { 0 }
+        match text_at(step, "op") {
+            "start" => p.send_kind(.Start(pipecat.StartFrame { enable_metrics: metrics, enable_usage_metrics: metrics })),
+            "send" => p.send(pipecat.Frame.new(frame_of(step)), if text_at(step, "dir") == "up" { .Upstream } else { .Downstream }),
+            "head" if op != 0 => {
+                let headers: Vec<pipecat.Header> = []
+                if at(step, "headers") is .Object { keys, values } {
+                    for k in 0..keys.len() { headers.push(pipecat.Header { name: keys[k].clone(), value: values[k].as_str() ?? "" }) }
+                }
+                p.deliver(1, .HttpHead { op, status: at(step, "status").as_u64() ?? 200, headers: move headers })
+            },
+            "chunk" if op != 0 => {
+                let data = std.bytes.of_str(text_at(step, "data"))
+                if at(step, "b64").as_str() is .Some(b) { data = pipecat.context.base64_decode_loose(b) ?? [] }
+                p.deliver(1, .HttpChunk { op, data: move data })
+            },
+            "close" if op != 0 => p.deliver(1, .HttpDone { op }),
+            // The oracle's transport raises the timeout of 600 seconds at once.
+            "fail" if op != 0 && text_at(step, "error") == "timeout" => p.advance(600_000_000_000),
+            "fail" if op != 0 => p.deliver(1, .Failed { op, message: if text_at(step, "error") == "read" { "reset" } else { "refused" } }),
+            "finish" => {
+                p.stage.inner.resolve_call(text_at(step, "id"), at(step, "result"), .None)
+                p.advance(0)
+            },
+            "sleep" => p.advance((((at(step, "secs").as_f64() ?? 0.0) + 0.02) * 1_000_000_000.0).to_u64()),
+            _ => {},
+        }
+        for io in move p.take_io() {
+            match move io.command {
+                .Http { op: own, request } => requests.push((own, move request)),
+                .Close { op: own } => closed.push(own),
+                _ => {},
+            }
+        }
+        check_same(mut wrong, "$label, downstream", list([describe(f) for f in p.take_down()]), expected(items_of(at(r, "down"))))
+        check_same(mut wrong, "$label, upstream", list([describe(f) for f in p.take_up()]), expected(items_of(at(r, "up"))))
+        check_same(mut wrong, "$label, requests", std.json.Value.from_u64(requests.len()), at(r, "requests"))
+        check_same(mut wrong, "$label, usable", .Bool(p.stage.inner.is_usable()), at(r, "usable"))
+    }
+    let bodies = items_of(at(c, "bodies"))
+    if requests.len() < bodies.len() { return }
+    for i in 0..bodies.len() { check_same(mut wrong, "${text_at(c, "name")}, body $i", body_of(requests[i].1), bodies[i]) }
+    check_same(mut wrong, "${text_at(c, "name")}, warnings", list([text(w) for w in p.stage.inner.dialect.warnings]), at(c, "warnings"))
+}
+
+test "streamed replies match upstream step by step" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let cases = load_cases("streams")?
+        for c in cases { replay(c, mut wrong) }
+        assert cases.len() > 100
+        assert_none(wrong)
+    }
+}

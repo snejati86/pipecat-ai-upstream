@@ -71,7 +71,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | A wire format | Implement `pipecat.serializers.FrameSerializer`, with `serialize_all` and `deserialize_all` when one frame or message can become several. `Wire` is the message type everywhere; `pipecat.audio.WireAudio` converts the rates; events wait in a `take_events` of your own |
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
 | A WebSocket service | `pipecat.stt.WsLink`: connecting, backoff, keepalive, replies to refusals. `pipecat.stt.SttStream` runs a streaming speech-to-text provider, `SegmentedStt` one with a request per utterance, and `pipecat.stt.multipart_body` writes an upload |
-| An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect`; `pipecat.llm.SseParser` for server-sent events |
+| An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect` (`OpenAIDialect`, `pipecat.anthropic.AnthropicDialect`); `pipecat.llm.SseParser` for server-sent events |
 | Contexts and tools in a provider's format | `pipecat.context`: `LLMAdapter`, `OpenAIAdapter`, `provider_tools`, `tool_to_json`, `FileCache` |
 | Cutting streamed text into sentences | `pipecat.text`: `SimpleTextAggregator`, `SkipTagsAggregator`, `PatternPairAggregator`, `match_endofsentence` |
 | Following spoken words | `pipecat.textctx.AggregatedFrameSequencer`, with `SentenceMatcher.standard()` |

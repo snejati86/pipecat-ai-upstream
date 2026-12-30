@@ -1,0 +1,226 @@
+/// Anthropic's Messages API as a dialect of `pipecat.llm.LLMService`. Ports `services/anthropic/llm.py` and what it
+/// relies on in Anthropic's Python SDK.
+namespace pipecat.anthropic
+
+/// Upstream's `max_tokens`, which the API requires.
+pub const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 4096
+
+/// Allows thinking between the function calls of one response.
+const THINKING_BETA: str = "interleaved-thinking-2025-05-14"
+
+/// More tokens than this may take over ten minutes, and the SDK refuses to ask for them without streaming.
+const MAX_WHOLE_RESPONSE_TOKENS: u64 = 21_333
+
+/// The arguments of the SDK's `messages.create` that become fields of the request.
+priv fn is_body_field(name: str) -> bool {
+    match name {
+        "max_tokens" | "messages" | "model" | "cache_control" | "compaction" | "container" | "context_management" | "diagnostics"
+        | "fallback_credit_token" | "fallbacks" | "inference_geo" | "mcp_servers" | "metadata" | "output_config" | "service_tier"
+        | "speed" | "stop_sequences" | "stream" | "system" | "thinking" | "tool_choice" | "tools" => true,
+        _ => false,
+    }
+}
+
+/// `AnthropicLLMService` as a dialect: `pipecat.llm.LLMService.new(AnthropicDialect { api_key }, ..)`.
+///
+/// Besides the common settings it reads `enable_prompt_caching`, `system_prompt_cache_ttl`, `thinking`, `effort` and
+/// `use_provider_thinking_default`. Any other setting is an argument of the SDK's `messages.create`; what that does not
+/// know goes in `extra_body`.
+pub struct AnthropicDialect {
+    pub api_key: str = "",
+    pub base_url: str = "https://api.anthropic.com",
+    pub default_headers: Vec<pipecat.Header> = [],
+    /// Holds the files to inline.
+    pub adapter: AnthropicAdapter = AnthropicAdapter {},
+    /// Responses that ended early and why, as upstream logs them. Drain with `std.mem.take`.
+    pub warnings: Vec<str> = [],
+    /// What the ids of models begin with that go on from a last message of the assistant's. Any other model gets a
+    /// message of the user's after it.
+    pub prefill_models: Vec<str> = prefill_models(),
+    priv response: Reply = Reply {},
+}
+
+/// The settings of a service that chooses nothing but its model.
+pub fn anthropic_settings(model: str) -> pipecat.llm.LLMSettings {
+    pipecat.llm.LLMSettings.from_json(object([("model", text(model)), ("max_tokens", std.json.Value.from_u64(ANTHROPIC_DEFAULT_MAX_TOKENS))]))
+}
+
+impl pipecat.llm.Dialect for AnthropicDialect {
+    fn stream_request(d: AnthropicDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let params = d.params(context, tools, settings, .None, true)?
+        apply_extras(mut params, settings)
+        apply_thinking_default(mut params, settings)
+        params.insert("betas", list([text(THINKING_BETA)]))
+        d.request(move params)?
+    }
+    fn begin_response(mut d: AnthropicDialect) { d.response = Reply {} }
+    fn map_event(mut d: AnthropicDialect, event: pipecat.llm.SseEvent) -> Vec<pipecat.llm.LlmDelta> { d.response.take_event(event, mut d.warnings) }
+    fn inference_request(d: AnthropicDialect, context: pipecat.LLMContext, settings: pipecat.llm.LLMSettings, options: pipecat.llm.InferenceOptions) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+        let own = settings.clone()
+        if options.system_instruction is .Some(i) && !i.is_empty() { own.set("system_instruction", text(i)) }
+        if options.max_tokens is .Some(n) { own.set("max_tokens", std.json.Value.from_u64(n)) }
+        let schema: Option<std.json.Value> = if !options.response_schema.is_null() && model_supports_response_schema(settings.model()) { .Some(options.response_schema.clone()) } else { .None }
+        let params = d.params(context, context.tools, own, schema, false)?
+        params.insert("betas", list([text(THINKING_BETA)]))
+        apply_extras(mut params, own)
+        apply_thinking_default(mut params, own)
+        let has_timeout = params.get_view("timeout").is_some()
+        if !has_timeout && params.get_view("max_tokens") is .Some(n) && n.as_u64() is .Some(most) && most > MAX_WHOLE_RESPONSE_TOKENS {
+            fail oversight("Streaming is required for operations that may take longer than 10 minutes. See https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python#long-requests for more details")
+        }
+        d.request(move params)?
+    }
+    fn inference_text(d: AnthropicDialect, body: std.json.Value) -> Option<str> {
+        let .Some(content) = body.get_view("content") else { return .None }
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(block) && pipecat.context.field_is(block, "type", "text") { return (block.get("text") ?? .Null).as_str() }
+        }
+        .None
+    }
+    fn classify(d: AnthropicDialect, status: u64, body: std.json.Value) -> Option<pipecat.ErrorCategory> { .None }
+    fn style(d: AnthropicDialect) -> pipecat.llm.ServiceStyle {
+        pipecat.llm.ServiceStyle {
+            error_prefix: "Unknown error occurred: ",
+            timeout_text: "Request timed out or interrupted. This could be due to a network timeout, dropped connection, or request cancellation. See https://docs.anthropic.com/en/api/errors#long-requests for more details.",
+            max_retry_after: .None,
+            wraps_stream_errors: false,
+            reports_stall: false,
+            usage_last: true,
+            ttfb_after_conversion: true,
+        }
+    }
+    fn error_text(d: AnthropicDialect, failure: pipecat.llm.HttpFailure) -> str {
+        let status = failure.status ?? 0
+        let raw = pipecat.context.python_strip(failure.text)
+        let body = pipecat.llm.parse_json(raw) catch { std.json.Bad {..} => return if raw.is_empty() { "Error code: $status" } else { raw } }
+        "Error code: $status - ${pipecat.context.python_str(body)}"
+    }
+    fn final_usage(d: AnthropicDialect, seen: Option<pipecat.TokenUsage>, cut: bool) -> Option<pipecat.TokenUsage> { d.response.usage(cut) }
+    fn settings_frame(d: AnthropicDialect, kind: pipecat.FrameKind) -> Option<pipecat.llm.LLMSettings> {
+        let .LLMEnablePromptCaching(f) = kind else { return .None }
+        .Some(pipecat.llm.LLMSettings.from_json(object([("enable_prompt_caching", .Bool(f.enable))])))
+    }
+}
+
+/// Why a whole response stopped short, or `.None` when it did not. `message` is the body of an inference response, or
+/// the delta of a streamed `message_delta`. Ports `_handle_stop_reason`.
+pub fn stop_warning(message: std.json.Value) -> Option<str> {
+    let reason = pipecat.context.str_field(message, "stop_reason")?.to_owned()
+    if reason == "end_turn" || reason == "tool_use" || reason == "stop_sequence" { return .None }
+    let detail = ""
+    if message.get_view("stop_details") is .Some(details) && pipecat.context.str_field(details, "category") is .Some(category) && !category.is_empty() {
+        detail = " ($category)"
+    }
+    .Some("response incomplete, the model stopped for $reason$detail")
+}
+
+/// What `name` is set to, unless that is null or empty.
+priv fn chosen(settings: pipecat.llm.LLMSettings, name: str) -> Option<view std.json.Value> {
+    let v = settings.get(name)?
+    if is_empty_value(v) { .None } else { .Some(v) }
+}
+
+/// The arguments of a call before the extra settings.
+priv fn AnthropicDialect.params(
+    d: AnthropicDialect, context: pipecat.LLMContext, tools: Vec<pipecat.ToolSchema>, settings: pipecat.llm.LLMSettings,
+    schema: Option<std.json.Value>, stream: bool,
+) -> std.OrderedMap<str, std.json.Value> fails { pipecat.llm.ConversionError } {
+    let whole = pipecat.LLMContext { messages: context.messages.clone(), tools: tools.clone(), custom_tools: context.custom_tools.clone() }
+    let adapter = AnthropicAdapter { base: d.adapter.base.clone() }
+    let own = adapter.invocation_params(whole, AnthropicOptions {
+        system_instruction: if settings.text("system_instruction") is .Some(i) { .Some(i.to_owned()) } else { .None },
+        enable_prompt_caching: chosen(settings, "enable_prompt_caching").is_some(),
+        system_prompt_cache_ttl: if settings.text("system_prompt_cache_ttl") is .Some(t) { .Some(t.to_owned()) } else { .None },
+        ensure_last_message_is_user: !d.prefill_models.any { p => settings.model().starts_with(p) },
+    })?
+    let params = std.OrderedMap.new<str, std.json.Value>()
+    params.insert("model", settings.get("model").map { move v => v.to_owned() } ?? text(ANTHROPIC_DEFAULT_MODEL))
+    params.insert("max_tokens", settings.get("max_tokens").map { move v => v.to_owned() } ?? std.json.Value.from_u64(ANTHROPIC_DEFAULT_MAX_TOKENS))
+    params.insert("stream", .Bool(stream))
+    params.insert("messages", list(own.messages.clone()))
+    if !own.system.is_null() { params.insert("system", own.system.clone()) }
+    params.insert("tools", list(own.tools.clone()))
+    if chosen(settings, "thinking") is .Some(t) { params.insert("thinking", t.to_owned()) }
+    let output = object([])
+    if chosen(settings, "effort") is .Some(e) { output = pipecat.context.with_field(output, "effort", e.to_owned()) }
+    if schema is .Some(s) { output = pipecat.context.with_field(output, "format", object([("type", text("json_schema")), ("schema", s.clone())])) }
+    if output.len() > 0 { params.insert("output_config", move output) }
+    params
+}
+
+/// Let the extra settings replace any argument, and put the sampling settings, which the SDK has no arguments for,
+/// into `extra_body`. Ports `_apply_sampling_settings` too.
+priv fn apply_extras(mut params: std.OrderedMap<str, std.json.Value>, settings: pipecat.llm.LLMSettings) {
+    for e in settings.extra() {
+        match e.0 {
+            "enable_prompt_caching" | "system_prompt_cache_ttl" | "thinking" | "effort" => {},
+            _ => params.insert(e.0.clone(), e.1.clone()),
+        }
+    }
+    let body = object([])
+    for name in ["temperature", "top_k", "top_p"] {
+        if settings.get(name) is .Some(v) { body = pipecat.context.with_field(body, name, v.to_owned()) }
+    }
+    if params.get_view("extra_body") is .Some(own) && own is .Object { keys, values } {
+        for i in 0..keys.len() { body = pipecat.context.with_field(body, keys[i], values[i]) }
+    }
+    if body.len() > 0 { params.insert("extra_body", move body) }
+}
+
+/// Have the model think as little as it can, for the fastest response, unless anything says how much to think.
+/// Ports `_maybe_apply_thinking_default`.
+priv fn apply_thinking_default(mut params: std.OrderedMap<str, std.json.Value>, settings: pipecat.llm.LLMSettings) {
+    if params.get_view("thinking").is_some() || chosen(settings, "use_provider_thinking_default").is_some() { return }
+    let output = if params.get_view("output_config") is .Some(o) { o.to_owned() } else { object([]) }
+    if output.get_view("effort").is_some() { return }
+    let .Some((name, value)) = thinking_default(settings.model()) else { return }
+    // The two settings there are share no field, so merging into `output_config` keeps a schema that is there.
+    if name == "output_config" && value.get_view("effort") is .Some(effort) { value = pipecat.context.with_field(output, "effort", effort) }
+    params.insert(name.clone(), move value)
+}
+
+/// The HTTP request the SDK makes of its arguments.
+priv fn AnthropicDialect.request(d: AnthropicDialect, move params: std.OrderedMap<str, std.json.Value>) -> pipecat.HttpRequest fails { pipecat.llm.ConversionError } {
+    let headers: Vec<pipecat.Header> = [
+        pipecat.Header { name: "Content-Type", value: "application/json" },
+        pipecat.Header { name: "Accept", value: "application/json" },
+        pipecat.Header { name: "anthropic-version", value: "2023-06-01" },
+    ]
+    if !d.api_key.is_empty() { set_header(mut headers, "X-Api-Key", .Some(d.api_key.clone())) }
+    for h in d.default_headers { set_header(mut headers, h.name, .Some(h.value.clone())) }
+    if params.remove("betas") is .Some(betas) && betas.is_array() {
+        let names: Vec<str> = []
+        for i in 0..betas.len() { names.push(pipecat.context.python_str(betas.at(i) ?? .Null)) }
+        set_header(mut headers, "anthropic-beta", .Some(std.text.join(names, ",")))
+    }
+    for (argument, name) in [("user_profile_id", "anthropic-user-profile-id"), ("workspace_id", "anthropic-workspace-id")] {
+        if params.remove(argument) is .Some(v) && v.as_str() is .Some(id) { set_header(mut headers, name, .Some(id)) }
+    }
+    if params.remove("extra_headers") is .Some(own) && own is .Object { keys, values } {
+        for i in 0..keys.len() { set_header(mut headers, keys[i], values[i].as_str()) }
+    }
+    let url = "${d.base_url.trim_bytes { b => b == '/' }}/v1/messages?beta=true"
+    if params.remove("extra_query") is .Some(own) && own is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value = values[i].as_str() ?? values[i].encode()
+            url.push("&${pipecat.llm.percent_encode(keys[i])}=${pipecat.llm.percent_encode(value)}")
+        }
+    }
+    let _ = params.remove("timeout")
+    let extra_body = params.remove("extra_body") ?? .Null
+    for e in params.entries() {
+        if !is_body_field(e.0) { fail oversight("AsyncMessages.create() got an unexpected keyword argument '${e.0}'") }
+    }
+    let body = object(params.entries())
+    if extra_body is .Object { keys, values } {
+        for i in 0..keys.len() { body = pipecat.context.with_field(body, keys[i], values[i]) }
+    }
+    pipecat.HttpRequest { method: "POST", url: move url, headers: move headers, body: std.bytes.of_str(body.encode()) }
+}
+
+/// Set the header `name` in the place of any it has, or remove it.
+priv fn set_header(mut headers: Vec<pipecat.Header>, name: str, value: Option<str>) {
+    let lower = std.text.ascii_lower_str(name)
+    headers.retain { h => std.text.ascii_lower_str(h.name) != lower }
+    if value is .Some(v) { headers.push(pipecat.Header { name: name.clone(), value: v.clone() }) }
+}

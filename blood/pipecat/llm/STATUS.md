@@ -16,6 +16,8 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 - Functions run in a `ToolHandler`. A call that returns `.Pending` is finished with `LLMService.resolve_call` or
   `fail_call` followed by `Pipeline.advance(0)`, or with a `DeferredFunctionCallResult` frame carrying its id: a system
   frame, so it does not wait while a response streams. An id the service does not know passes on.
+- A dialect whose service differs from OpenAI's in error texts, retry limits or the order of reports says so in `Dialect.style`,
+  and may override `error_text`, `final_usage` and `settings_frame`. `pipecat.anthropic` does all of it.
 - A dialect outside this namespace builds on `SseParser.new()`, and a service that is no `LLMService` on `Output.new`,
   `Calls.new` and `SpeculationGate.new`.
 - `inference_request` and `inference_text` are the two halves of upstream's `run_inference`.
