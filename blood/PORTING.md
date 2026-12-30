@@ -80,7 +80,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 
 | Need | Use |
 |---|---|
-| A text-to-speech provider | A dialect for `pipecat.tts`: `TtsWsDialect` with `tts_websocket`, or `TtsHttpDialect` with `tts_http`. `label`, `behavior`, how to connect or request, and how to read the answer have no default. Two complete ones are in its STATUS.md. Existing: `cartesia_tts`, `cartesia_http_tts`, `elevenlabs_tts`, `elevenlabs_http_tts`, `openai_tts`, `openai_realtime_tts` |
+| A text-to-speech provider | A dialect for `pipecat.tts`: `TtsWsDialect` with `tts_websocket`, or `TtsHttpDialect` with `tts_http`. `label`, `behavior`, how to connect or request, and how to read the answer have no default. Two complete ones are in its STATUS.md. Existing: `cartesia_tts`, `cartesia_http_tts`, `elevenlabs_tts`, `elevenlabs_http_tts`, `openai_tts`, `openai_realtime_tts`, and `heygen_tts` and `heygen_http_tts` in `pipecat.avatars` |
 | A speech-to-text provider | `SttDialect` for `pipecat.stt.SttStream` on a WebSocket, or `SegmentDialect` for `SegmentedStt` with a request per utterance; `multipart_body` writes an upload. Existing: `deepgram_stt`, `deepgram_flux_stt`, `openai_stt`, `groq_stt` there, and more in `pipecat.stt_streaming` and `pipecat.stt_more` |
 | An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect`: `OpenAIDialect`, `pipecat.anthropic.AnthropicDialect`, `pipecat.google.GeminiDialect`; `SseParser` reads server-sent events. For what is compatible with OpenAI, `pipecat.llm_providers.chat_service`; for the Responses API, `responses_service` and `responses_http_service` |
 | Functions the model calls | A `pipecat.llm.ToolHandler`, given to any LLM service; `register_function` with `FunctionOptions` |
@@ -115,6 +115,8 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
 | A transport | `pipecat.transports.WebsocketTransport` (server, accepted client, client, RTVI client) between two ends of a pipeline; implement `FrameWriter` for `InputTransport` and `OutputTransport` on another kind of connection |
 | Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt` |
+| An avatar | `pipecat.avatars`: `HeyGenVideo`, `TavusVideo` or `SimliVideo` in the pipeline, or `AvatarTransport` around it with a `HeyGenLink`, `TavusLink` or `LemonSliceLink`. Its media need an implementation of `MediaRoom` |
+| Rooms and tokens of Daily and LiveKit, calls over WhatsApp | `pipecat.avatars`: `DailyRest`, `DailySetup`, `livekit_token`, `configure_livekit`, `WhatsAppClient` |
 | Files by URL, with checks of the host | `pipecat.extensions.FileResolver` |
 
 ### Small things

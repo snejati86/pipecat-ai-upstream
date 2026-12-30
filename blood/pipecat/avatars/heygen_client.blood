@@ -1,0 +1,301 @@
+/// A HeyGen session: the REST calls that open and close it, the WebSocket that drives the avatar, and the LiveKit
+/// room it appears in. Ports `services/heygen/client.py`.
+namespace pipecat.avatars
+
+/// Rate of the audio HeyGen takes, in mono.
+pub const HEYGEN_SAMPLE_RATE: u64 = 24_000
+
+priv const HEYGEN_KEEP_ALIVE_NS: u64 = 150_000_000_000
+/// Audio sent ahead of its time at the start of an utterance, in seconds.
+priv const HEYGEN_HEAD_START_SECS: f64 = 3.0
+
+@derive(Copy, Eq) priv enum HeyGenPhase { Idle, Opening, Dialling, Joining, Ready, Over }
+
+/// Drives one avatar. The owner hands it every I/O event and every timer, and collects its news.
+pub struct HeyGenClient<R> {
+    pub room: R,
+    /// What upstream logs as warnings and errors.
+    pub warnings: Vec<str>,
+    priv api: HeyGenApi,
+    priv request: HeyGenRequest,
+    /// Enter the room as its user instead of the bot. HeyGen ends a session after five minutes without a user.
+    priv as_user: bool,
+    priv format: RoomFormat,
+    priv phase: HeyGenPhase,
+    /// A request that opens the session.
+    priv call: Option<RestCall>,
+    /// The request that closes it.
+    priv closing: Option<RestCall>,
+    priv session: Option<HeyGenSession>,
+    priv socket: Option<u64>,
+    /// Messages can be sent.
+    priv connected: bool,
+    priv in_room: bool,
+    priv keep_alive_at: Option<u64>,
+    /// When the audio sent so far has played, and how much of it went before there was a pace.
+    priv next_send: u64,
+    priv secs_sent: f64,
+    priv transport_ready: bool,
+    priv ids: std.rand.Rng,
+    priv news: Vec<AvatarNews>,
+}
+
+/// A client for the session `request` describes. A `service` that does not match the request wins over it, and gets
+/// its default session. Without either, it is an Interactive Avatar.
+pub fn HeyGenClient.new<R: MediaRoom>(
+    api_key: str, move room: R, move request: Option<HeyGenRequest> = .None, service: Option<HeyGenService> = .None, as_user: bool = false,
+) -> HeyGenClient<R> {
+    let warnings: Vec<str> = []
+    let own = service ?? .InteractiveAvatar
+    let wanted = match move request {
+        .Some(r) => if service is .Some(s) && r.service() != s {
+            warnings.push("The service type and the session request do not match. Ignoring the session request.")
+            HeyGenRequest.default_for(s)
+        } else {
+            own = r.service()
+            r
+        },
+        .None => HeyGenRequest.default_for(own),
+    }
+    HeyGenClient<R> {
+        room: move room, warnings: move warnings, api: HeyGenApi.new(api_key, own), request: move wanted, as_user, format: RoomFormat {}, phase: .Idle,
+        call: .None, closing: .None, session: .None, socket: .None, connected: false, in_room: false, keep_alive_at: .None, next_send: 0, secs_sent: 0.0,
+        transport_ready: false, ids: std.rand.seeded(0), news: [],
+    }
+}
+
+/// The session, while there is one.
+pub fn HeyGenClient.session<R>(c: HeyGenClient<R>) -> Option<HeyGenSession> { c.session.clone() }
+
+/// Where a user can watch the avatar. Ports `join_url`.
+pub fn HeyGenClient.join_url<R>(c: HeyGenClient<R>) -> Option<str> { if c.session is .Some(s) { .Some(s.join_url()) } else { .None } }
+
+/// What has happened since the last call.
+pub fn HeyGenClient.take_news<R>(mut c: HeyGenClient<R>) -> Vec<AvatarNews> { std.mem.take(mut c.news) }
+
+/// Open the session and connect to it. `AvatarNews.Settled` tells when that is over, whatever came of it: upstream
+/// goes on without an avatar. Ports `setup`.
+pub fn HeyGenClient.connect<R: MediaRoom>(mut c: HeyGenClient<R>, format: RoomFormat, mut ctx: pipecat.Ctx) {
+    if c.phase != .Idle && c.phase != .Over { return }
+    c.format = format
+    c.ids = fresh_rng(mut ctx)
+    c.phase = .Opening
+    c.call = .Some(RestCall.start(c.api.open(c.request), mut ctx))
+}
+
+/// Pass on what is heard and seen from now on. Before that the output has no use for it.
+pub fn HeyGenClient.transport_ready<R>(mut c: HeyGenClient<R>) { c.transport_ready = true }
+
+priv fn HeyGenClient.fail_setup<R: MediaRoom>(mut c: HeyGenClient<R>, message: str, mut ctx: pipecat.Ctx) {
+    c.warnings.push("Failed to setup HeyGenClient: $message")
+    c.stop(mut ctx)
+    c.news.push(.Settled { failure: .None })
+}
+
+/// The answer to a request that opens the session.
+priv fn HeyGenClient.opened<R: MediaRoom>(mut c: HeyGenClient<R>, end: RestEnd, mut ctx: pipecat.Ctx) {
+    let reply = match end {
+        .Reply(r) => r,
+        .Lost { message } => {
+            c.fail_setup(message, mut ctx)
+            return
+        },
+    }
+    let next = c.api.on_reply(reply) catch {
+        ApiError { message } => {
+            c.fail_setup(message, mut ctx)
+            return
+        },
+    }
+    match move next {
+        .Send(request) => { c.call = .Some(RestCall.start(move request, mut ctx)) },
+        .Open(session) => {
+            let op = ctx.next_id()
+            ctx.start_io(.WsConnect { op, url: session.ws_url.clone(), headers: [], protocol: .None })
+            c.socket = .Some(op)
+            c.session = .Some(move session)
+            c.phase = .Dialling
+        },
+    }
+}
+
+/// The WebSocket is open or never will be. Upstream goes on either way.
+priv fn HeyGenClient.dialled<R: MediaRoom>(mut c: HeyGenClient<R>, mut ctx: pipecat.Ctx) {
+    let .Some(s) = c.session else { return }
+    c.phase = .Joining
+    c.in_room = true
+    c.room.join(s.livekit_url, .Some(if c.as_user { s.access_token.clone() } else { s.livekit_agent_token.clone() }), "", c.format, mut ctx)
+}
+
+/// We are in the room or never will be.
+priv fn HeyGenClient.joined<R>(mut c: HeyGenClient<R>, ctx: pipecat.Ctx) {
+    if c.phase != .Joining { return }
+    c.phase = .Ready
+    if c.connected { c.keep_alive_at = .Some(ctx.now() + HEYGEN_KEEP_ALIVE_NS) }
+    c.news.push(.Settled { failure: .None })
+    c.news.push(.Connected)
+}
+
+/// Take an event that is this client's or its room's.
+pub fn HeyGenClient.on_io<R: MediaRoom>(mut c: HeyGenClient<R>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    let op = event.op()
+    if is_for(c.call, op) {
+        if follow(mut c.call, move event) is .Some(end) { c.opened(end, mut ctx) }
+    } else if is_for(c.closing, op) {
+        if follow(mut c.closing, move event) is .Some(end) { c.closed(end) }
+    } else if c.socket == .Some(op) {
+        c.on_socket(event, mut ctx)
+    } else {
+        let events = c.room.on_io(move event, mut ctx)
+        c.on_room(move events, ctx)
+    }
+}
+
+/// Ports what follows a request to close the session.
+priv fn HeyGenClient.closed<R>(mut c: HeyGenClient<R>, end: RestEnd) {
+    match end {
+        .Reply(r) => if r.status >= 400 { c.warnings.push("Exception during cleanup: API request failed with status ${r.status}") },
+        .Lost { message } => c.warnings.push("Exception during cleanup: $message"),
+    }
+}
+
+priv fn HeyGenClient.on_socket<R: MediaRoom>(mut c: HeyGenClient<R>, event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {
+    match event {
+        .WsOpen { .. } => {
+            c.connected = true
+            c.dialled(mut ctx)
+        },
+        // Upstream reads the states of session and avatar only to log them. What it cannot read ends its loop, and
+        // nothing is sent any more.
+        .WsText { text, .. } => if !is_object(text) { c.connected = false },
+        .WsBinary { data, .. } => if !is_object(std.text.from_utf8_lossy(data)) { c.connected = false },
+        .WsClosed { .. } => {
+            c.connected = false
+            c.socket = .None
+        },
+        .WsRefused { status, .. } => c.refused("the server refused the WebSocket with HTTP $status", mut ctx),
+        .Failed { message, .. } => c.refused(message, mut ctx),
+        _ => {},
+    }
+}
+
+priv fn HeyGenClient.refused<R: MediaRoom>(mut c: HeyGenClient<R>, message: str, mut ctx: pipecat.Ctx) {
+    c.connected = false
+    c.socket = .None
+    c.warnings.push("initialization error: $message")
+    if c.phase == .Dialling { c.dialled(mut ctx) }
+}
+
+priv fn is_object(text: str) -> bool {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    v.is_object()
+}
+
+priv fn HeyGenClient.on_room<R>(mut c: HeyGenClient<R>, move events: Vec<RoomEvent>, ctx: pipecat.Ctx) {
+    for e in move events {
+        match move e {
+            .Joined => c.joined(ctx),
+            .Failed { message } => {
+                c.warnings.push("LiveKit initialization error: $message")
+                c.in_room = false
+                c.joined(ctx)
+            },
+            .Left => {},
+            .ParticipantJoined { participant } => c.news.push(.ParticipantJoined { participant: move participant }),
+            .ParticipantLeft { participant, reason } => c.news.push(.ParticipantLeft { participant: move participant, reason: move reason }),
+            .Audio(a) => if c.transport_ready { c.news.push(.Audio(move a)) },
+            .Video(v) => if c.transport_ready { c.news.push(.Video(move v)) },
+            .Written { end } => c.news.push(.Written { end }),
+        }
+    }
+}
+
+pub fn HeyGenClient.deadline<R: MediaRoom>(c: HeyGenClient<R>) -> Option<u64> {
+    pipecat.earlier(pipecat.earlier(c.room.deadline(), c.keep_alive_at), pipecat.earlier(call_deadline(c.call), call_deadline(c.closing)))
+}
+
+pub fn HeyGenClient.on_timer<R: MediaRoom>(mut c: HeyGenClient<R>, mut ctx: pipecat.Ctx) {
+    if c.keep_alive_at is .Some(at) && at <= ctx.now() {
+        c.keep_alive_at = if c.connected { .Some(at + HEYGEN_KEEP_ALIVE_NS) } else { .None }
+        c.command("session.keep_alive", mut ctx)
+    }
+    if overdue(mut c.call, mut ctx) is .Some(end) { c.opened(end, mut ctx) }
+    if overdue(mut c.closing, mut ctx) is .Some(end) { c.closed(end) }
+    if c.room.deadline() is .Some(at) && at <= ctx.now() {
+        let events = c.room.on_timer(mut ctx)
+        c.on_room(move events, ctx)
+    }
+}
+
+/// Whether the session is still being closed.
+pub fn HeyGenClient.draining<R: MediaRoom>(c: HeyGenClient<R>) -> bool { c.closing.is_some() || c.room.draining() }
+
+/// Ports `_ws_send`.
+priv fn HeyGenClient.send<R>(c: HeyGenClient<R>, message: std.json.Value, mut ctx: pipecat.Ctx) {
+    if !c.connected { return }
+    if c.socket is .Some(op) { ctx.start_io(.WsSendText { op, text: pipecat.context.json_dumps(message, true) }) }
+}
+
+/// Send a message that is nothing but its type and an id of its own.
+priv fn HeyGenClient.command<R>(mut c: HeyGenClient<R>, name: str, mut ctx: pipecat.Ctx) {
+    if !c.connected { return }
+    let id = uuid4(mut c.ids)
+    c.send(pipecat.context.object_value([("type", .Str(name.clone())), ("event_id", .Str(id))]), mut ctx)
+}
+
+/// Break off what the avatar says. Ports `interrupt`.
+pub fn HeyGenClient.interrupt<R>(mut c: HeyGenClient<R>, event_id: Option<str>, mut ctx: pipecat.Ctx) {
+    c.reset_pace()
+    c.send(pipecat.context.object_value([("type", .Str("agent.interrupt")), ("event_id", or_null(event_id))]), mut ctx)
+}
+
+/// Make the avatar look as if it listened. Ports `start_agent_listening`.
+pub fn HeyGenClient.start_listening<R>(mut c: HeyGenClient<R>, mut ctx: pipecat.Ctx) { c.command("agent.start_listening", mut ctx) }
+
+/// Ports `stop_agent_listening`.
+pub fn HeyGenClient.stop_listening<R>(mut c: HeyGenClient<R>, mut ctx: pipecat.Ctx) { c.command("agent.stop_listening", mut ctx) }
+
+/// Have the avatar say `audio`, part of the utterance `event_id`. Returns when the next part may follow: at once for
+/// the first three seconds, then as fast as it plays. Ports `agent_speak`.
+pub fn HeyGenClient.speak<R>(mut c: HeyGenClient<R>, audio: [u8], event_id: str, mut ctx: pipecat.Ctx) -> u64 {
+    c.send(pipecat.context.object_value([
+        ("type", .Str("agent.speak")), ("audio", .Str(std.enc.base64_str(audio, .Standard))), ("event_id", .Str(event_id.clone())),
+    ]), mut ctx)
+    let now = ctx.now()
+    let bytes_a_second = HEYGEN_SAMPLE_RATE * 2
+    let length = audio.len * 1_000_000_000 / bytes_a_second
+    if c.secs_sent < HEYGEN_HEAD_START_SECS {
+        c.secs_sent += audio.len.to_f64() / bytes_a_second.to_f64()
+        c.next_send = now + length
+        return now
+    }
+    if c.next_send > now {
+        let over = c.next_send
+        c.next_send += length
+        return over
+    }
+    c.next_send = now + length
+    now
+}
+
+/// The utterance is complete. Ports `agent_speak_end`.
+pub fn HeyGenClient.speak_end<R>(mut c: HeyGenClient<R>, event_id: str, mut ctx: pipecat.Ctx) {
+    c.reset_pace()
+    c.send(pipecat.context.object_value([("type", .Str("agent.speak_end")), ("event_id", .Str(event_id.clone()))]), mut ctx)
+}
+
+priv fn HeyGenClient.reset_pace<R>(mut c: HeyGenClient<R>) {
+    c.secs_sent = 0.0
+    c.next_send = 0
+}
+
+/// Disconnect and close the session. Harmless when there is none. Ports `_teardown`.
+pub fn HeyGenClient.stop<R: MediaRoom>(mut c: HeyGenClient<R>, mut ctx: pipecat.Ctx) {
+    c.phase = .Over
+    c.keep_alive_at = .None
+    c.connected = false
+    abandon(mut c.call, mut ctx)
+    if std.mem.replace(mut c.socket, .None) is .Some(op) { ctx.start_io(.Close { op }) }
+    if std.mem.replace(mut c.in_room, false) { c.room.leave(mut ctx) }
+    if std.mem.replace(mut c.session, .None) is .Some(s) { c.closing = .Some(RestCall.start(c.api.close(s.session_id), mut ctx)) }
+}

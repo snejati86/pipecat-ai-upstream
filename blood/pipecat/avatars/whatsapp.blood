@@ -1,0 +1,316 @@
+/// Voice calls over WhatsApp: webhooks, and the signalling that answers a call. Ports
+/// `pipecat/transports/whatsapp/{api,client}.py`.
+///
+/// The client does no I/O. It returns `WhatsAppStep`s: requests to make, and what to ask of the WebRTC peer
+/// connection of a call, which is the application's. Answers come back through `on_answer` and `on_reply`.
+namespace pipecat.avatars
+
+/// Where WhatsApp's API is.
+pub const WHATSAPP_API_URL: str = "https://graph.facebook.com/v23.0/"
+
+/// Someone calls. Ports `WhatsAppConnectCall`.
+pub struct WhatsAppConnectCall {
+    pub id: str,
+    /// The caller's number.
+    pub from: str,
+    pub to: str,
+    pub timestamp: str,
+    pub direction: Option<str>,
+    pub sdp: str,
+    pub sdp_type: str,
+}
+
+/// A call is over. Ports `WhatsAppTerminateCall`.
+pub struct WhatsAppTerminateCall {
+    pub id: str,
+    pub from: str,
+    pub to: str,
+    pub timestamp: str,
+    pub direction: Option<str>,
+    pub biz_opaque_callback_data: Option<str>,
+    /// `FAILED`, `COMPLETED` or `REJECTED`.
+    pub status: Option<str>,
+    pub start_time: Option<str>,
+    pub end_time: Option<str>,
+    /// In seconds, for a completed call.
+    pub duration: Option<i64>,
+}
+
+/// The first event of a webhook request that upstream acts on.
+pub enum WhatsAppCallEvent { Connect(WhatsAppConnectCall), Terminate(WhatsAppTerminateCall) }
+
+priv fn need_field(v: std.json.Value, name: str) -> std.json.Value fails { ApiError } {
+    if v.get_view(name) is .Some(x) { return x.to_owned() }
+    fail invalid(name, "present")
+}
+
+priv fn read_list(v: std.json.Value, name: str) -> Vec<std.json.Value> fails { ApiError } {
+    let x = need_field(v, name)?
+    if !x.is_array() { fail invalid(name, "a list") }
+    pipecat.stt.json_items(x)
+}
+
+/// The `event` of a call, and the call if it is of the `connect` form.
+priv fn read_connect_calls(value: std.json.Value) -> Vec<(str, WhatsAppConnectCall)> fails { ApiError } {
+    for c in read_list(value, "contacts")? {
+        need_object(c, "contact")?
+        read_str(c, "wa_id")?
+        read_str(need_field(c, "profile")?, "name")?
+    }
+    let out: Vec<(str, WhatsAppConnectCall)> = []
+    for c in read_list(value, "calls")? {
+        need_object(c, "call")?
+        need_field(c, "direction")?
+        let session = need_field(c, "session")?
+        out.push((read_str(c, "event")?, WhatsAppConnectCall {
+            id: read_str(c, "id")?, from: read_str(c, "from")?, to: read_str(c, "to")?, timestamp: read_str(c, "timestamp")?,
+            direction: read_opt_str(c, "direction")?, sdp: read_str(session, "sdp")?, sdp_type: read_str(session, "sdp_type")?,
+        }))
+    }
+    out
+}
+
+priv fn read_terminate_calls(value: std.json.Value) -> Vec<(str, WhatsAppTerminateCall)> fails { ApiError } {
+    if given(value, "errors").is_some() {
+        for e in read_list(value, "errors")? {
+            if read_int(e, "code")?.is_none() { fail invalid("code", "a whole number") }
+            read_str(e, "message")?
+            read_str(e, "href")?
+            need_object(need_field(e, "error_data")?, "error_data")?
+        }
+    }
+    let out: Vec<(str, WhatsAppTerminateCall)> = []
+    for c in read_list(value, "calls")? {
+        need_object(c, "call")?
+        need_field(c, "direction")?
+        out.push((read_str(c, "event")?, WhatsAppTerminateCall {
+            id: read_str(c, "id")?, from: read_str(c, "from")?, to: read_str(c, "to")?, timestamp: read_str(c, "timestamp")?,
+            direction: read_opt_str(c, "direction")?, biz_opaque_callback_data: read_opt_str(c, "biz_opaque_callback_data")?,
+            status: read_opt_str(c, "status")?, start_time: read_opt_str(c, "start_time")?, end_time: read_opt_str(c, "end_time")?,
+            duration: read_int(c, "duration")?,
+        }))
+    }
+    out
+}
+
+/// Read a webhook request and find the event in it to act on. The whole request has to be well formed, as upstream
+/// has it validated. `.None` when there is nothing to act on. Ports `WhatsAppWebhookRequest`.
+pub fn read_whatsapp_webhook(request: std.json.Value) -> Option<WhatsAppCallEvent> fails { ApiError } {
+    need_object(request, "the request")?
+    read_str(request, "object")?
+    let found: Option<WhatsAppCallEvent> = .None
+    for entry in read_list(request, "entry")? {
+        need_object(entry, "entry")?
+        read_str(entry, "id")?
+        for change in read_list(entry, "changes")? {
+            need_object(change, "change")?
+            read_str(change, "field")?
+            let value = need_field(change, "value")?
+            need_object(value, "value")?
+            read_str(value, "messaging_product")?
+            let metadata = need_field(value, "metadata")?
+            read_str(metadata, "display_phone_number")?
+            read_str(metadata, "phone_number_id")?
+            // Either form will do. Upstream takes the one that fits, and the first if both do.
+            let connects: Option<Vec<(str, WhatsAppConnectCall)>> = try read_connect_calls(value)
+            if connects is .Some(calls) {
+                for (event, call) in calls { if event == "connect" && found.is_none() { found = .Some(.Connect(call.clone())) } }
+                continue
+            }
+            for (event, call) in read_terminate_calls(value)? { if event == "terminate" && found.is_none() { found = .Some(.Terminate(call.clone())) } }
+        }
+    }
+    found
+}
+
+/// Check a request to verify the webhook, given the parameters of its query, and return the challenge to answer
+/// with. Ports `handle_verify_webhook_request`.
+pub fn verify_whatsapp_webhook(params: [(str, str)], expected_token: str) -> i64 fails { ApiError } {
+    let mode = ""
+    let challenge = ""
+    let token = ""
+    for (name, value) in params {
+        match name { "hub.mode" => { mode = value.clone() }, "hub.challenge" => { challenge = value.clone() }, "hub.verify_token" => { token = value.clone() }, _ => {} }
+    }
+    if mode.is_empty() || challenge.is_empty() || token.is_empty() { fail ApiError { message: "Missing required webhook verification parameters" } }
+    if mode != "subscribe" { fail ApiError { message: "Invalid hub mode: expected 'subscribe', got '$mode'" } }
+    if !std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(expected_token)) { fail ApiError { message: "Webhook verification token mismatch" } }
+    std.num.parse_i64(pipecat.stt.strip(challenge)) catch {
+        _ => fail ApiError { message: "invalid literal for int() with base 10: ${pipecat.context.python_repr(challenge)}" }
+    }
+}
+
+/// Check that WhatsApp signed the body of a webhook request with the app's secret.
+pub fn check_whatsapp_signature(secret: str, raw_body: Option<Vec<u8>>, signature: Option<str>) fails { ApiError } {
+    let .Some(body) = raw_body else { fail ApiError { message: "Missing raw request body" } }
+    let given = signature ?? ""
+    if given.is_empty() { fail ApiError { message: "Missing X-Hub-Signature-256 header" } }
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(secret))
+    mac.update(body)
+    let parts: Vec<str> = given.split("sha256=")
+    let received = parts[parts.len() - 1].clone()
+    if !std.crypto.ct_eq(std.bytes.of_str(std.enc.hex_32(mac.finish())), std.bytes.of_str(received)) {
+        fail ApiError { message: "Invalid webhook signature" }
+    }
+}
+
+/// An SDP answer with only the SHA-256 fingerprints, the one kind WhatsApp takes.
+pub fn whatsapp_sdp(sdp: str) -> str {
+    let lines: Vec<str> = sdp.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let kept: Vec<str> = [l.clone() for l in lines if !l.starts_with("a=fingerprint:") || l.starts_with("a=fingerprint:sha-256")]
+    "${std.text.join(kept, "\r\n")}\r\n"
+}
+
+/// Builds requests to WhatsApp's API. Ports `WhatsAppApi`.
+pub struct WhatsAppApi { pub token: str, priv url: str }
+
+pub fn WhatsAppApi.new(token: str, phone_number_id: str) -> WhatsAppApi {
+    WhatsAppApi { token: token.clone(), url: "$WHATSAPP_API_URL${path_part(phone_number_id)}/calls" }
+}
+
+priv fn WhatsAppApi.request(a: WhatsAppApi, move fields: Vec<(str, std.json.Value)>) -> pipecat.HttpRequest {
+    let headers: Vec<pipecat.Header> = [header("Authorization", "Bearer ${a.token}"), header("Content-Type", "application/json")]
+    json_request("POST", a.url, headers, pipecat.context.object_value(move fields))
+}
+
+/// Take a call, in two steps: `action` is `pre_accept`, then `accept`.
+pub fn WhatsAppApi.answer(a: WhatsAppApi, call_id: str, action: str, sdp: str, to: str) -> pipecat.HttpRequest {
+    a.request([
+        ("messaging_product", .Str("whatsapp")), ("to", .Str(to.clone())), ("action", .Str(action.clone())), ("call_id", .Str(call_id.clone())),
+        ("session", pipecat.context.object_value([("sdp", .Str(sdp.clone())), ("sdp_type", .Str("answer"))])),
+    ])
+}
+
+/// Turn a call away that has not been accepted.
+pub fn WhatsAppApi.reject(a: WhatsAppApi, call_id: str) -> pipecat.HttpRequest {
+    a.request([("messaging_product", .Str("whatsapp")), ("action", .Str("reject")), ("call_id", .Str(call_id.clone()))])
+}
+
+/// End a call that has been accepted.
+pub fn WhatsAppApi.terminate(a: WhatsAppApi, call_id: str) -> pipecat.HttpRequest {
+    a.request([("messaging_product", .Str("whatsapp")), ("action", .Str("terminate")), ("call_id", .Str(call_id.clone()))])
+}
+
+/// What to do next about a call. Ports the use of `SmallWebRTCConnection` by `WhatsAppClient`.
+pub enum WhatsAppStep {
+    /// Make a peer connection for the call from this offer, and give its SDP answer to `on_answer`.
+    Offer { call_id: str, sdp: str, sdp_type: str, ice_servers: Vec<str> },
+    /// Make this request, and give its answer to `on_reply`.
+    Request { call_id: str, request: pipecat.HttpRequest },
+    /// Make this request; nobody waits for the answer.
+    Notify { request: pipecat.HttpRequest },
+    /// The call is on: run a bot on its peer connection.
+    Connected { call: WhatsAppConnectCall },
+    /// Close the call's peer connection.
+    Disconnect { call_id: str },
+    /// The other side ended the call.
+    Terminated { call: WhatsAppTerminateCall },
+    /// Taking the call failed.
+    Failed { call_id: str, message: str },
+}
+
+priv enum AnswerStage { Offered, PreAccepting, Accepting }
+
+priv struct PendingCall { call: WhatsAppConnectCall, stage: AnswerStage, sdp: str = "" }
+
+/// Answers calls and keeps track of them. Ports `WhatsAppClient`.
+pub struct WhatsAppClient {
+    pub api: WhatsAppApi,
+    /// Checks webhook signatures when it is not empty.
+    pub secret: str = "",
+    pub ice_servers: Vec<str> = ["stun:stun.l.google.com:19302"],
+    priv pending: Vec<PendingCall> = [],
+    priv ongoing: Vec<str> = [],
+}
+
+pub fn WhatsAppClient.new(token: str, phone_number_id: str, secret: str = "") -> WhatsAppClient {
+    WhatsAppClient { api: WhatsAppApi.new(token, phone_number_id), secret: secret.clone() }
+}
+
+/// The calls that are on.
+pub fn WhatsAppClient.ongoing(c: WhatsAppClient) -> [str] from { c } { c.ongoing.view_of() }
+
+/// Handle a webhook request: its JSON, and what checking its signature takes.
+pub fn WhatsAppClient.on_webhook(mut c: WhatsAppClient, request: std.json.Value, raw_body: Option<Vec<u8>> = .None, signature: Option<str> = .None) -> Vec<WhatsAppStep> fails { ApiError } {
+    if !c.secret.is_empty() { check_whatsapp_signature(c.secret, raw_body, signature)? }
+    let .Some(event) = read_whatsapp_webhook(request)? else { fail ApiError { message: "No supported event found in webhook request" } }
+    match event {
+        .Connect(call) => {
+            c.pending.push(PendingCall { call: call.clone(), stage: .Offered })
+            [.Offer { call_id: call.id.clone(), sdp: call.sdp.clone(), sdp_type: call.sdp_type.clone(), ice_servers: c.ice_servers.clone() }]
+        }
+        .Terminate(call) => {
+            let steps: Vec<WhatsAppStep> = []
+            if c.forget(call.id) { steps.push(.Disconnect { call_id: call.id.clone() }) }
+            steps.push(.Terminated { call: call.clone() })
+            steps
+        }
+    }
+}
+
+priv fn WhatsAppClient.forget(mut c: WhatsAppClient, call_id: str) -> bool {
+    let had = c.ongoing.contains(call_id)
+    c.ongoing.retain { id => id != call_id }
+    had
+}
+
+priv fn WhatsAppClient.pending_at(c: WhatsAppClient, call_id: str) -> Option<u64> {
+    for i in 0..c.pending.len() { if c.pending[i].call.id == call_id { return .Some(i) } }
+    .None
+}
+
+/// Give up on taking a call.
+priv fn WhatsAppClient.give_up(mut c: WhatsAppClient, at: u64, move message: str) -> Vec<WhatsAppStep> {
+    let p = c.pending.remove(at) catch { NotFound { .. } => return [] }
+    [.Disconnect { call_id: p.call.id.clone() }, .Failed { call_id: p.call.id.clone(), message }]
+}
+
+/// The peer connection's SDP answer to an offer, or `.None` if it has none.
+pub fn WhatsAppClient.on_answer(mut c: WhatsAppClient, call_id: str, sdp: Option<str>) -> Vec<WhatsAppStep> {
+    let .Some(at) = c.pending_at(call_id) else { return [] }
+    if !(c.pending[at].stage is .Offered) { return [] }
+    let .Some(answer) = sdp else { return c.give_up(at, "SmallWebRTC connection produced no SDP answer") }
+    c.pending[at].sdp = whatsapp_sdp(answer)
+    c.pending[at].stage = .PreAccepting
+    [c.answer_request(at, "pre_accept")]
+}
+
+priv fn WhatsAppClient.answer_request(c: WhatsAppClient, at: u64, action: str) -> WhatsAppStep {
+    let p = c.pending[at].clone()
+    .Request { call_id: p.call.id.clone(), request: c.api.answer(p.call.id, action, p.sdp, p.call.from) }
+}
+
+/// The answer to a call's request.
+pub fn WhatsAppClient.on_reply(mut c: WhatsAppClient, call_id: str, reply: RestEnd) -> Vec<WhatsAppStep> {
+    let .Some(at) = c.pending_at(call_id) else { return [] }
+    let what = if c.pending[at].stage is .PreAccepting { "Failed to pre-accept call" } else { "Failed to accept call" }
+    let v = match reply {
+        .Lost { message } => return c.give_up(at, "$what: $message"),
+        .Reply(r) => r.json() catch { ApiError { message } => return c.give_up(at, "$what: $message") },
+    }
+    if !v.is_object() { return c.give_up(at, "$what: '${pipecat.context.python_type(v)}' object has no attribute 'get'") }
+    let good = if v.get_view("success") is .Some(s) { pipecat.context.python_truth(s) } else { false }
+    if !good { return c.give_up(at, "$what: $what: ${pipecat.context.python_str(v)}") }
+    if c.pending[at].stage is .PreAccepting {
+        c.pending[at].stage = .Accepting
+        return [c.answer_request(at, "accept")]
+    }
+    let p = c.pending.remove(at) catch { NotFound { .. } => return [] }
+    let _ = c.forget(p.call.id)
+    c.ongoing.push(p.call.id.clone())
+    [.Connected { call: p.call.clone() }]
+}
+
+/// The peer connection of a call closed.
+pub fn WhatsAppClient.on_closed(mut c: WhatsAppClient, call_id: str) { let _ = c.forget(call_id) }
+
+/// End every call that is on.
+pub fn WhatsAppClient.terminate_all(mut c: WhatsAppClient) -> Vec<WhatsAppStep> {
+    let steps: Vec<WhatsAppStep> = []
+    for id in std.mem.take(mut c.ongoing) {
+        steps.push(.Notify { request: c.api.terminate(id) })
+        steps.push(.Disconnect { call_id: id.clone() })
+    }
+    steps
+}
