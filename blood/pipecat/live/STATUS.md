@@ -5,7 +5,9 @@ Runs a kernel `Pipeline` against real sockets and the real clock. Every other na
 - `Runtime` performs `IoCommand`s, returns `IoEvent`s to the processor that asked, and runs processor timers.
 - `Net` is the readiness loop underneath: HTTP(S) client, WebSocket client, WebSocket server.
 - `Resolver` looks names up in other tasks; `Resolver.in_place()` blocks and suits literals and tests.
-- `Session` is upstream's `SingleClientWebsocketServerTransport`; give it a `FrameCodec`.
+- `Session` is upstream's `SingleClientWebsocketServerTransport`; give it any `pipecat.serializers.FrameSerializer`. It
+  sets the serializer's clock, performs the requests it asks for, and ends the call when reading a message fails.
+- `Runtime.request` performs an HTTP request of the driver's own.
 - `Playout` is the part of upstream's `BaseOutputTransport` that chunks and paces audio and tracks bot speech.
 
 ## Tests
@@ -46,7 +48,8 @@ Recorded behaviour, in `testdata/live/`:
   `audio_out_enabled` default to off.
 - A client's `InputTransportMessageFrame` enters the top of the pipeline only. Upstream also pushes a sibling
   upstream from the input transport, where nothing but the pipeline's edge is left.
-- An ended session waits for its clients and for connections already closing, not for ones a processor left open.
+- An ended session waits for its clients, for connections already closing, and for processors that say they have
+  work left (`draining`). It does not wait for connections a processor merely left open.
 - `NetConfig.ws_max_message` is 16 MiB for every connection; upstream sets it service by service.
 - The HTTP client ignores bytes after a complete body and accepts a `Content-Length` given twice with one value,
   which aiohttp refuses; it wants CRLF line ends in a response head, which aiohttp does not.
@@ -57,5 +60,6 @@ Recorded behaviour, in `testdata/live/`:
 - `localhost` listens on 127.0.0.1 only; upstream also listens on ::1.
 - `session_timeout_secs` applies to every client. Upstream starts its monitor for the first client only.
 - A client that stops reading is dropped by the keepalive ping or at `NetConfig.max_queued` unsent bytes;
-  upstream times out a single write after 10 s.
+  upstream times out a single write after 10 s. A server that stops reading is dropped as upstream does: when
+  more than 32 KiB have waited for 5 s.
 - Bot speaking frames go upstream only, because the session sits at the end of the pipeline.

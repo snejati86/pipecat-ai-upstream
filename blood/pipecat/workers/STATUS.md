@@ -35,8 +35,6 @@ Ports `bus/`, `registry/`, `pipeline/job_context.py`, `pipeline/job_decorator.py
 
 ## Lost on the wire
 
-- `ToolsSchema.custom_tools`, and the metrics Blood's `MetricsValue` has no variant for (TTFA, TTFAT, STT usage, turn
-  metrics) or no field for (audio tokens). They are dropped when read.
 - Python objects in frames (`processor`, `service`, `exception`, `tracing_context`, `request`, `transform`), as upstream.
 - Tagged objects inside free-form values (settings, `config`, `expression`, `realtime_patch`, `turn_params`) stay as the
   JSON upstream wrote.

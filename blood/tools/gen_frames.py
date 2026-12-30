@@ -8,7 +8,7 @@ import pipecat.frames.frames as F
 
 SKIP_FIELDS = {"id", "name", "pts", "broadcast_sibling_id", "metadata", "transport_source",
                "transport_destination", "interruptible", "num_frames", "result_callback", "event",
-               "on_context_updated", "is_realtime_service", "user_turn_strategies"}
+               "on_context_updated", "is_realtime_service"}
 # Fields whose Python type has no value equivalent in Blood.
 OVERRIDE = {
     "context": "LLMContext", "processor": "Option<str>", "service": "Option<str>",
@@ -23,7 +23,31 @@ OVERRIDE = {
     "delta": "std.json.Value", "config": "std.json.Value", "properties": "Option<FunctionCallResultProperties>",
     "expression": "std.json.Value", "speakers": "Vec<str>", "delivery": "Vec<str>",
     "reason": "Option<str>", "language": "Option<str>",
+    "user_turn_strategies": "Option<RecommendedTurnStrategies>",
 }
+# Fields Blood adds, after upstream's own: (name, type, default, doc).
+EXTRA_FIELDS = {
+    "StartFrame": [
+        ("enable_expressive_conversation", "bool", "false", "Upstream passes this in `FrameProcessorSetup`."),
+        ("expression_policy", "Option<ExpressionPolicy>", ".None", "Upstream passes this in `FrameProcessorSetup`."),
+    ],
+    "LLMSetToolsFrame": [
+        ("custom_tools", "Vec<CustomTools>", "[]", "Upstream's `tools` is a `ToolsSchema`, which holds these too."),
+    ],
+    "ErrorFrame": [
+        ("permanent", "bool", "false",
+         "The processor cannot recover, whatever the category. Ports `push_error(force_treat_as_permanent)`."),
+    ],
+}
+# Frames Blood adds: (name, base class, doc, fields).
+EXTRA_FIELDS["FatalErrorFrame"] = EXTRA_FIELDS["ErrorFrame"]
+EXTRA_FRAMES = [
+    ("DeferredFunctionCallResultFrame", "SystemFrame",
+     "The result of a function call whose handler deferred it. Upstream's handler calls `result_callback` instead.",
+     [("tool_call_id", "str", '""'), ("result", "std.json.Value", ".Null"),
+      ("properties", "Option<FunctionCallResultProperties>", ".None"),
+      ("error", "Option<str>", ".None")]),
+]
 DEFAULTS = {"Option": ".None", "Vec": "[]", "std.json.Value": ".Null", "str": '""', "bool": "false",
             "i64": "0", "u64": "0", "f64": "0.0", "LLMContext": "LLMContext {}",
             "ImageSize": "ImageSize {}", "FileSourceType": ".Bytes", "VADParams": "VADParams {}",
@@ -94,32 +118,43 @@ for c in concrete:
             d = None
         if d is None: d = zero(t)
         if f.name == "includes_inter_frame_spaces":
-            d = "true" if issubclass(c, F.LLMTextFrame) else "false"
+            d = "true" if issubclass(c, (F.LLMTextFrame, F.LLMThoughtTextFrame)) else "false"
         if f.name == "append_to_context" and not f.init: d = "true"
         fs.append((f.name, t, d))
+    extras = EXTRA_FIELDS.get(c.__name__, [])
     fielded[c] = fs
     doc = (inspect.getdoc(c) or "").split("\n")[0]
     w(f"/// {doc}")
-    if fs:
+    if fs or extras:
         w(f"pub struct {c.__name__} {{")
         for n, t, d in fs: w(f"    pub {n}: {t} = {d},")
+        for n, t, d, about in extras: w(f"    /// Not in upstream's class. {about}\n    pub {n}: {t} = {d},")
         w("}\n")
     else:
         w(f"@derive(Copy) pub struct {c.__name__} {{}}\n")
-w("/// The payload of a frame: one variant for each concrete upstream frame class.")
+for name, base, about, fields in EXTRA_FRAMES:
+    w(f"/// Not an upstream class. {about}")
+    w(f"pub struct {name} {{")
+    for n, t, d in fields: w(f"    pub {n}: {t} = {d},")
+    w("}\n")
+added = [name for name, *_ in EXTRA_FRAMES]
+w("/// The payload of a frame: one variant for each concrete upstream frame class, then those Blood adds.")
 w("pub enum FrameKind {")
 for c in concrete: w(f"    {short(c)} {{ v: {c.__name__} }},")
+for a in added: w(f"    {a[:-5]} {{ v: {a} }},")
 w("}\n")
 w("/// Every upstream frame class, abstract bases and mixins included, for `is_a` checks.")
 w("@derive(Copy, Eq, Show, Hash) pub enum FrameClass {")
-for t in tags: w(f"    {t[:-5] if t not in ('Frame',) else 'Any'},")
+for t in tags + added: w(f"    {t[:-5] if t not in ('Frame',) else 'Any'},")
 w("}\n")
 w("/// The upstream class name of this payload.")
 w("pub fn FrameKind.class_name(k: FrameKind) -> str {\n    match k {")
 for c in concrete: w(f'        .{short(c)}(_) => "{c.__name__}",')
+for a in added: w(f'        .{a[:-5]}(_) => "{a}",')
 w("    }\n}\n")
 w("pub fn FrameKind.class_of(k: FrameKind) -> FrameClass {\n    match k {")
 for c in concrete: w(f"        .{short(c)}(_) => .{short(c)},")
+for a in added: w(f"        .{a[:-5]}(_) => .{a[:-5]},")
 w("    }\n}\n")
 w("/// Whether upstream's class initially marks this frame as droppable on interruption.")
 w("pub fn FrameClass.interruptible_by_default(c: FrameClass) -> bool {\n    match c {")
@@ -131,9 +166,10 @@ w("    if c == base || base == .Any { return true }\n    match base {")
 for t in tags:
     if t == "Frame": continue
     b = getattr(F, t)
-    subs = [c for c in classes if issubclass(c, b) and c is not b]
+    subs = [c.__name__ for c in classes if issubclass(c, b) and c is not b]
+    subs += [name for name, base, *_ in EXTRA_FRAMES if issubclass(getattr(F, base), b)]
     if subs:
-        w(f"        .{t[:-5]} => match c {{\n            " + "\n            | ".join("." + c.__name__[:-5] for c in subs)
+        w(f"        .{t[:-5]} => match c {{\n            " + "\n            | ".join("." + c[:-5] for c in subs)
           + " => true,\n            _ => false,\n        },")
 w("        _ => false,\n    }\n}\n")
 w("pub fn Frame.is_a(f: Frame, base: FrameClass) -> bool { f.kind.class_of().is_a(base) }\n")
@@ -151,9 +187,10 @@ w("pub fn Frame.audio_format(f: Frame) -> Option<(u64, u64)> {\n    match f.kind
 for c in concrete:
     if issubclass(c, F.AudioRawFrame): w(f"        .{short(c)}(v) => .Some((v.sample_rate, v.num_channels)),")
 w("        _ => .None,\n    }\n}\n")
-w("/// One default-constructed frame of every class, in upstream order.")
+w("/// One default-constructed frame of every class, in upstream order, then those Blood adds.")
 w("pub fn all_default_kinds() -> Vec<FrameKind> {\n    let out: Vec<FrameKind> = []")
 for c in concrete: w(f"    out.push(.{short(c)}({c.__name__} {{}}))")
+for a in added: w(f"    out.push(.{a[:-5]}({a} {{}}))")
 w("    out\n}")
 open(sys.argv[1], "w").write("\n".join(out) + "\n")
 print(len(concrete), "concrete,", len(tags), "classes", file=sys.stderr)

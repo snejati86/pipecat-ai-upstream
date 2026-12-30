@@ -8,6 +8,9 @@ pub const SECOND_NS: u64 = 1_000_000_000
 priv const MAX_HEAD: u64 = 65_536
 /// How long to wait for the peer to close its side after everything has been said.
 priv const LINGER_NS: u64 = 1_000_000_000
+/// Unsent bytes above which sending on a WebSocket blocks, and below which it no longer does, as in `websockets`.
+priv const WRITE_HIGH: u64 = 32_768
+priv const WRITE_LOW: u64 = 8_192
 /// The poller token of the wake-up channel. Connections count from 1.
 priv const WAKE_TOKEN: u64 = 0
 
@@ -25,8 +28,13 @@ priv const WAKE_TOKEN: u64 = 0
     pub ws_open_timeout_ns: u64 = 10_000_000_000,
     pub ws_ping_interval_ns: u64 = 20_000_000_000,
     pub ws_ping_timeout_ns: u64 = 20_000_000_000,
-    /// How long to wait for the peer's answer to our close frame.
-    pub ws_close_timeout_ns: u64 = 10_000_000_000,
+    /// How long to wait for a server's answer to our close frame, as upstream's `WebsocketService`.
+    pub ws_close_timeout_ns: u64 = 2_000_000_000,
+    /// How long a server may leave more than 32 KiB unread before the connection is dropped, as
+    /// upstream's `WebsocketService`.
+    pub ws_send_timeout_ns: u64 = 5_000_000_000,
+    /// How long to wait for a client's answer to our close frame.
+    pub peer_close_timeout_ns: u64 = 10_000_000_000,
     /// Longest message accepted from a WebSocket server. `websockets` allows 1 MiB by default, but
     /// upstream's services with long messages ask for this much or lift the limit.
     pub ws_max_message: u64 = 16_777_216,
@@ -39,7 +47,7 @@ priv const WAKE_TOKEN: u64 = 0
 /// What happened on the listening side. `client` names the connection.
 pub enum ServerEvent {
     Connected { client: u64 },
-    Message { client: u64, message: WsMessage },
+    Message { client: u64, message: pipecat.serializers.Wire },
     Disconnected { client: u64, code: u64, reason: str },
 }
 
@@ -95,10 +103,14 @@ priv struct Link {
     exchange: Exchange = Exchange {},
     ws: http.WsClient = http.WsClient.closed(),
     /// Messages sent before the WebSocket opened.
-    backlog: Vec<WsMessage> = [],
+    backlog: Vec<pipecat.serializers.Wire> = [],
     peer: WsPeer = WsPeer {},
     ping_at: Option<u64> = .None,
     pong_by: Option<u64> = .None,
+    /// When a server that stopped reading is given up on.
+    drain_by: Option<u64> = .None,
+    /// What a WebSocket server has answered to the handshake.
+    reply: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
 pub struct Net {
@@ -231,7 +243,7 @@ priv fn Net.watch(mut n: Net, i: u64) needs { std.sys.Poll } fails { NetError } 
 pub fn Net.deadline(n: Net) -> Option<u64> {
     let best = std.u64.MAX
     for l in n.links.view_linear() {
-        for at in [l.deadline, l.attempt_by, l.ping_at, l.pong_by] {
+        for at in [l.deadline, l.attempt_by, l.ping_at, l.pong_by, l.drain_by] {
             if at is .Some(t) { best = std.num.min(best, t) }
         }
     }
@@ -312,6 +324,7 @@ priv fn Net.settle(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, std.sy
         // The server may have answered before it hung up. Reading tells, and ends the request if not.
         n.links[i].wire.drop_output()
     }
+    n.mind_drain(i)
     if n.links[i].stage is .Draining && !n.links[i].wire.wants_write() && !n.links[i].wire.ended && n.said_goodbye(i) {
         if n.links[i].wire.eof || !n.links[i].wire.half_close() {
             n.remove(i)
@@ -322,6 +335,17 @@ priv fn Net.settle(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, std.sy
     }
     let watching = try n.watch(i)
     if watching is .Err(e) { n.lose(i, e.message) }
+}
+
+/// Time a server that is not reading what we send.
+priv fn Net.mind_drain(mut n: Net, i: u64) needs { std.sys.Clock } {
+    if n.links[i].kind != .Ws { return }
+    let queued = n.links[i].wire.queued()
+    if n.links[i].stage != .Live || queued <= WRITE_LOW {
+        n.links[i].drain_by = .None
+    } else if queued > WRITE_HIGH && n.links[i].drain_by.is_none() {
+        n.links[i].drain_by = .Some(std.sys.Clock.now() + n.config.ws_send_timeout_ns)
+    }
 }
 
 /// Nothing more is expected from the peer of a draining link.
@@ -335,18 +359,23 @@ priv fn Net.said_goodbye(n: Net, i: u64) -> bool {
 
 /// The connection failed: tell its owner, unless it already heard the end, and drop it.
 priv fn Net.lose(mut n: Net, i: u64, message: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    if !(n.links[i].stage is .Draining | .Parked) { n.report_loss(i, message) }
+    let opening = n.links[i].stage is .Resolving | .Connecting | .Handshaking
+    n.give_up(i, message, if opening { .NotOpened } else { .Dropped })
+}
+
+priv fn Net.give_up(mut n: Net, i: u64, message: str, why: pipecat.IoFailure) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if !(n.links[i].stage is .Draining | .Parked) { n.report_loss(i, message, why) }
     n.remove(i)
 }
 
-priv fn Net.report_loss(mut n: Net, i: u64, message: str) {
+priv fn Net.report_loss(mut n: Net, i: u64, message: str, why: pipecat.IoFailure) {
     let (node, op) = (n.links[i].node, n.links[i].op)
     match n.links[i].kind {
-        .Http => n.emit(node, .Failed { op, message: message.clone() }),
+        .Http => n.emit(node, .Failed { op, message: message.clone(), why }),
         .Ws => if n.links[i].stage is .Live {
             n.emit(node, .WsClosed { op, code: 1006, reason: message.clone() })
         } else {
-            n.emit(node, .Failed { op, message: message.clone() })
+            n.emit(node, .Failed { op, message: message.clone(), why })
         },
         .Peer => if n.links[i].peer.phase() is .Open | .Closing {
             let client = n.links[i].token
@@ -373,7 +402,10 @@ priv fn Net.expire(mut n: Net)
                 .Resolving | .Connecting | .Handshaking => "timed out while connecting to ${n.links[i].url.host}",
                 _ => "timed out waiting for ${n.links[i].url.host}",
             }
-            n.lose(i, why)
+            n.give_up(i, why, .TimedOut)
+        } else if is_due(n.links[i].drain_by, now) {
+            let limit = std.text.fmt_f64_fixed(n.config.ws_send_timeout_ns.to_f64() / 1.0e9, 1)
+            n.give_up(i, "send did not complete within ${limit}s; the peer has stopped reading", .TimedOut)
         } else if is_due(n.links[i].attempt_by, now) {
             n.links[i].last_error = "connection timed out"
             n.dial(i)
@@ -447,7 +479,8 @@ priv fn op_of(event: pipecat.IoEvent) -> u64 {
         .HttpHead { op, .. } => op,
         .HttpChunk { op, .. } => op,
         .HttpDone { op } => op,
-        .WsOpen { op } => op,
+        .WsOpen { op, .. } => op,
+        .WsRefused { op, .. } => op,
         .WsText { op, .. } => op,
         .WsBinary { op, .. } => op,
         .WsClosed { op, .. } => op,
@@ -827,7 +860,7 @@ priv fn Net.redirect(mut n: Net, i: u64, status: u16, move to: http.Url) {
 
 // ---- WebSocket client ----
 
-priv fn Net.ws_send(mut n: Net, node: u64, op: u64, move message: WsMessage)
+priv fn Net.ws_send(mut n: Net, node: u64, op: u64, move message: pipecat.serializers.Wire)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     // A connection that is gone has already said so.
     let .Some(i) = n.find(node, op) else { return }
@@ -840,7 +873,7 @@ priv fn Net.ws_send(mut n: Net, node: u64, op: u64, move message: WsMessage)
     if queued is .Err(e) { n.lose(i, e.message) } else { n.settle(i) }
 }
 
-priv fn Net.queue_ws(mut n: Net, i: u64, message: WsMessage) needs { std.sys.Random, tls.Tls } fails { NetError } {
+priv fn Net.queue_ws(mut n: Net, i: u64, message: pipecat.serializers.Wire) needs { std.sys.Random, tls.Tls } fails { NetError } {
     let mask = new_mask()?
     let sent = match message {
         .Text(text) => try n.links[i].ws.send_text(text, mask),
@@ -866,11 +899,12 @@ priv fn Net.pump_ws(mut n: Net, i: u64) needs { std.sys.Random, tls.Tls } fails 
 /// Send a close frame, and give the peer a while to answer it. Its owner hears of a failure once.
 priv fn Net.hang_up(mut n: Net, i: u64, code: u64, reason: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
-    if n.links[i].stage != .Draining { n.report_loss(i, reason) }
+    if n.links[i].stage != .Draining { n.report_loss(i, reason, .TimedOut) }
     n.links[i].stage = .Draining
     n.links[i].ping_at = .None
     n.links[i].pong_by = .None
-    n.links[i].deadline = .Some(std.sys.Clock.now() + n.config.ws_close_timeout_ns)
+    n.links[i].drain_by = .None
+    n.links[i].deadline = .Some(std.sys.Clock.now() + n.close_timeout(i))
     if n.links[i].kind is .Peer {
         n.links[i].peer.close(code, reason)
         let tx = std.mem.take(mut n.links[i].peer.tx)
@@ -909,6 +943,7 @@ priv fn Net.advance_ws(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, std
     let events: Vec<http.WsEvent> = []
     let broken: Option<http.WsError> = .None
     let data = std.mem.take(mut n.links[i].wire.plain)
+    if n.links[i].stage is .Handshaking { n.links[i].reply.push_bytes(data) }
     if data.len() > 0 && !(n.links[i].ws.phase() is .Closed) {
         n.links[i].ws.receive(data, mut events) catch { e => { broken = .Some(e) } }
     }
@@ -919,7 +954,8 @@ priv fn Net.advance_ws(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, std
                 n.links[i].stage = .Live
                 n.links[i].deadline = .None
                 n.links[i].ping_at = .Some(std.sys.Clock.now() + n.config.ws_ping_interval_ns)
-                n.emit(node, .WsOpen { op })
+                let headers = if n.take_reply(i) is .Some((_, h)) { h } else { [] }
+                n.emit(node, .WsOpen { op, headers })
                 for m in move std.mem.take(mut n.links[i].backlog) { n.queue_ws(i, m)? }
             },
             .Message(.Text(text)) => if n.links[i].stage is .Live { n.emit(node, .WsText { op, text: move text }) },
@@ -943,10 +979,11 @@ priv fn Net.advance_ws(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, std
     }
     if broken is .Some(e) {
         if n.links[i].stage is .Handshaking {
-            match e {
-                .BadUpgrade { status, .. } if status != 101 => fail net_error("server rejected WebSocket connection: HTTP $status"),
-                _ => fail net_error("WebSocket handshake failed: $e"),
+            if e is .BadUpgrade { status, .. } && status != 101 && n.take_reply(i) is .Some((_, headers)) {
+                n.emit(node, .WsRefused { op, status: status.to_u64(), headers })
+                return .Remove
             }
+            fail net_error("WebSocket handshake failed: $e")
         }
         if n.links[i].stage is .Live { n.emit(node, .WsClosed { op, code: 1006, reason: "protocol error: $e" }) }
         n.end_ws(i)
@@ -955,12 +992,25 @@ priv fn Net.advance_ws(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, std
     if n.links[i].stage is .Draining && n.links[i].wire.eof { .Remove } else { .Keep }
 }
 
+/// The status and headers a server answered the handshake with.
+priv fn Net.take_reply(mut n: Net, i: u64) -> Option<(u64, Vec<pipecat.Header>)> {
+    let reply = std.mem.take(mut n.links[i].reply)
+    tidy_head(mut reply)
+    let head = http.parse_reply_head(reply, true) catch { _ => return .None }
+    .Some((head.status.to_u64(), split_headers(head.headers)))
+}
+
 /// The conversation is over; only queued bytes are left to send.
 priv fn Net.end_ws(mut n: Net, i: u64) needs { std.sys.Clock } {
     n.links[i].stage = .Draining
     n.links[i].ping_at = .None
     n.links[i].pong_by = .None
-    n.links[i].deadline = .Some(std.sys.Clock.now() + n.config.ws_close_timeout_ns)
+    n.links[i].drain_by = .None
+    n.links[i].deadline = .Some(std.sys.Clock.now() + n.close_timeout(i))
+}
+
+priv fn Net.close_timeout(n: Net, i: u64) -> u64 {
+    if n.links[i].kind is .Peer { n.config.peer_close_timeout_ns } else { n.config.ws_close_timeout_ns }
 }
 
 // ---- WebSocket server ----
@@ -1051,7 +1101,7 @@ priv fn Net.advance_peer(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, t
 }
 
 /// Queue a message for a client. False when it is not connected.
-pub fn Net.send_client(mut n: Net, client: u64, message: WsMessage) -> bool
+pub fn Net.send_client(mut n: Net, client: u64, message: pipecat.serializers.Wire) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .Some(i) = n.by_token(client) else { return false }
     if n.links[i].kind != .Peer || !n.links[i].peer.send(message) { return false }

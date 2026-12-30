@@ -17,7 +17,7 @@ Ports `pipecat/turns/` from upstream, except for what is listed here.
   before its verdict.
 - The default stop strategy needs a turn analyzer from the caller (`make_analyzer`); upstream loads its own model.
 - `ClassifierStop` returns `TurnAction.Classify`, and the host asks the classifier and pushes its metrics.
-- Turn prediction metrics are whatever `MetricsData` the analyzer returns: the kernel has no variant for them.
+- Turn prediction metrics are the `MetricsData` the analyzer returns, with `MetricsValue.Turn`.
 - The LLM extensions are plain structs that an LLM service hosts. `LLMTurnCompletionStop` describes the one it needs as
   JSON in `LLMUpdateSettingsFrame.delta`, because a frame can't carry the extension itself.
 - `PerceptionMetadataFrame.perception` is taken as the list of signals the producer reports.

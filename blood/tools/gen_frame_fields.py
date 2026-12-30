@@ -9,9 +9,11 @@ import re, sys
 
 source = open(sys.argv[1]).read()
 fields = {
-    name: re.findall(r"^    pub (\w+): ", body, re.M)
+    # Fields that only Blood has are marked, and stay out of a log that has to read like upstream's.
+    name: re.findall(r"^    pub (\w+): ", re.sub(r"^    /// Not in upstream's class.*\n.*\n", "", body, flags=re.M), re.M)
     for name, body in re.findall(r"^(?:@derive\(Copy\) )?pub struct (\w+) \{(\}|.*?^\})", source, re.S | re.M)
 }
+added = set(re.findall(r"^/// Not an upstream class.*\npub struct (\w+)", source, re.M))
 kinds = re.findall(r"^    (\w+) \{ v: (\w+) \},", source, re.M)
 
 # Upstream mixes these in ahead of `Frame`, so they come before the common fields.

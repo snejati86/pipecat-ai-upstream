@@ -31,6 +31,8 @@ pub struct SegmentFailure {
     /// The response's body, or what went wrong without one.
     pub detail: str = "",
     pub timed_out: bool = false,
+    /// The connection was made, and ended before any response.
+    pub dropped: bool = false,
 }
 
 /// One provider's request and response. A new provider needs `label`, `request` and `parse`.
@@ -87,7 +89,7 @@ pub struct SegmentedStt<D> {
     pub trailing_silence: f64,
     /// Seconds of audio kept from before the VAD reports speech.
     pub pre_speech: f64,
-    priv speech: SegmentBuffer,
+    priv speech: pipecat.audio.SpeechSegmentBuffer,
     /// Numbers the user's segments, to tell whether a transcript's is the latest.
     priv latest: u64,
     priv queue: std.VecDeque<Segment>,
@@ -107,7 +109,7 @@ pub fn SegmentedStt.new<D: SegmentDialect>(move dialect: D, move options: SttOpt
     }
     SegmentedStt<D> {
         dialect: move dialect, core: SttCore.new(move name, move options, move settings, ttfs_p99), trailing_silence: 0.5,
-        pre_speech: 1.0, speech: SegmentBuffer {}, latest: 0, queue: std.VecDeque.new<Segment>(), pending: .None,
+        pre_speech: 1.0, speech: pipecat.audio.SpeechSegmentBuffer.new(1.0, .None), latest: 0, queue: std.VecDeque.new<Segment>(), pending: .None,
         response: Response {}, last_op: 0, ending: .None,
     }
 }
@@ -115,12 +117,12 @@ pub fn SegmentedStt.new<D: SegmentDialect>(move dialect: D, move options: SttOpt
 priv fn SegmentedStt.hear<D: SegmentDialect>(mut p: SegmentedStt<D>, audio: Vec<u8>, user_id: str) {
     if p.core.muted { return }
     p.core.set_user(user_id)
-    append_audio(mut p.speech, audio)
+    p.speech.append(audio)
 }
 
 /// The user stopped: queue what they said.
 priv fn SegmentedStt.end_segment<D: SegmentDialect>(mut p: SegmentedStt<D>, mut ctx: pipecat.Ctx) {
-    let pcm = take_segment(mut p.speech)
+    let pcm = p.speech.stop()
     // Nothing was kept, as when the whole turn was spoken while muted, so the segment before is
     // still the latest.
     if pcm.is_empty() {
@@ -132,10 +134,10 @@ priv fn SegmentedStt.end_segment<D: SegmentDialect>(mut p: SegmentedStt<D>, mut 
     push_bytes(mut pcm, Vec.filled(silence, 0u8))
     // The provider bills the padded segment. Usage goes out before the transcript it belongs to.
     p.core.record_usage(pcm.len())
-    p.core.emit_usage()
+    p.core.emit_usage(mut ctx)
     let rate = p.dialect.segment_rate(p.core.sample_rate)
     let resampled = resample_clip(pcm, p.core.sample_rate, rate)
-    let audio = if p.dialect.wants_wav() { pcm_to_wav(resampled, rate) } else { resampled }
+    let audio = if p.dialect.wants_wav() { pipecat.audio.pcm_to_wav(resampled, rate, 1) } else { resampled }
     p.queue.push_back(Segment { audio: move audio, number: p.latest })
     p.next_request(mut ctx)
 }
@@ -145,7 +147,7 @@ priv fn SegmentedStt.next_request<D: SegmentDialect>(mut p: SegmentedStt<D>, mut
     if p.pending.is_some() { return }
     let .Some(segment) = p.queue.pop_front() else {
         if std.mem.replace(mut p.ending, .None) is .Some(frame) {
-            p.core.emit_usage()
+            p.core.emit_usage(mut ctx)
             p.core.cancel_ttfb()
             ctx.push(move frame, .Downstream)
             ctx.release_frames()
@@ -225,7 +227,7 @@ impl<D: SegmentDialect> pipecat.Processor for SegmentedStt<D> {
         match frame.kind {
             .Start(f) => {
                 p.core.start(f)
-                p.speech.pre_size = (p.core.sample_rate.to_f64() * p.pre_speech).to_u64() * 2
+                p.speech.set_pre_speech(p.pre_speech, p.core.sample_rate)
                 ctx.push(move frame, dir)
                 p.core.push_metadata(mut ctx)
                 return
@@ -240,7 +242,7 @@ impl<D: SegmentDialect> pipecat.Processor for SegmentedStt<D> {
             }
             .VADUserStartedSpeaking(_) => {
                 p.core.speech_started()
-                p.speech.speaking = true
+                p.speech.start()
                 p.latest += 1
             }
             .VADUserStoppedSpeaking(f) => {
@@ -258,14 +260,10 @@ impl<D: SegmentDialect> pipecat.Processor for SegmentedStt<D> {
                 p.core.mute(f.mute)
                 // The audio from before speech would open the next segment, so a turn spoken
                 // entirely while muted would still be transcribed.
-                if f.mute && !p.speech.speaking { let _ = take_segment(mut p.speech) }
+                if f.mute && !p.speech.is_speaking() { let _ = p.speech.stop() }
                 return
             }
-            .Interruption(_) => {
-                p.core.cancel_ttfb()
-                // An interruption lifts a hold, but not the one the end frame keeps.
-                if p.ending.is_some() { ctx.hold_frames() }
-            }
+            .Interruption(_) => p.core.cancel_ttfb(),
             .ServiceSwitcherRequestMetadata(_) => p.core.push_metadata(mut ctx),
             .End(_) => if p.pending.is_some() {
                 // Everything said is transcribed before the pipeline ends.
@@ -273,14 +271,14 @@ impl<D: SegmentDialect> pipecat.Processor for SegmentedStt<D> {
                 ctx.hold_frames()
                 return
             } else {
-                p.core.emit_usage()
+                p.core.emit_usage(mut ctx)
                 p.core.cancel_ttfb()
             },
             .Cancel(_) => {
                 if p.pending is .Some(r) && !r.waiting { ctx.start_io(.Close(r.op)) }
                 p.pending = .None
                 p.queue.clear()
-                p.core.emit_usage()
+                p.core.emit_usage(mut ctx)
             }
             _ => {}
         }
@@ -296,7 +294,10 @@ impl<D: SegmentDialect> pipecat.Processor for SegmentedStt<D> {
             },
             .HttpChunk { op, data } => if op == current { push_bytes(mut p.response.body, data) },
             .HttpDone(op) => if op == current { p.finish(mut ctx) },
-            .Failed { op, message } => if op == current { p.failed(SegmentFailure { detail: move message }, mut ctx) },
+            .Failed { op, message, why } => if op == current {
+                let dropped = why == .Dropped && p.response.status == 0
+                p.failed(SegmentFailure { detail: move message, timed_out: why == .TimedOut, dropped }, mut ctx)
+            },
             _ => {}
         }
     }

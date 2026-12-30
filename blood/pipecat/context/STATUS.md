@@ -14,8 +14,7 @@ Ported from upstream `7d96b51`: `llm_context.py`, `llm_context_realtime_patch.py
   though which of several equal messages it keeps can differ when upstream is given the same objects. Adding a
   message before, or removing, one of several equal messages between diffing and applying can shift which one a
   patch means.
-- The kernel's `LLMContext` has no place for custom tools or applied patches: `OpenAIOptions.custom_tools` and
-  `PatchLog` hold them.
+- The kernel's `LLMContext` has no place for applied patches: `PatchLog` holds them.
 - The summarizer returns a `SummarizerEvent` where upstream calls an event handler, takes request ids from `Ctx`
   instead of UUIDs, and names a dedicated LLM instead of holding it. It recognises its last summary message by
   value, not identity.

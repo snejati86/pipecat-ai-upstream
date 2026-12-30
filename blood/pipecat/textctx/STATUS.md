@@ -5,9 +5,8 @@ Ports `utils/context/` except `llm_context_summarization.py`, with the parts of 
 
 ## Differences from upstream
 
-- **Sentence boundaries are passed in.** `AggregatedFrameSequencer.new` takes a `SentenceMatcher` holding upstream's
-  `match_endofsentence`. That function needs the `sentencex` language rules, which are outside this area. It is
-  only called when streaming.
+- **Sentence boundaries are passed in.** `AggregatedFrameSequencer.new` takes a `SentenceMatcher`;
+  `SentenceMatcher.standard()` is upstream's `match_endofsentence`, from `pipecat.text`. It is only called when streaming.
 - **`llm_markup` is a function, not a regular expression.** `LlmMarkup.expression()` implements the only pattern
   upstream sets, `EXPRESSION_TAG_PATTERN`.
 - **Queues are polled.** `AudioContextManager.next_for_playback` and `poll` return at once where upstream awaits;

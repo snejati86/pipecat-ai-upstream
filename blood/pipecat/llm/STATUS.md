@@ -14,8 +14,10 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 - `LLMService.new(dialect, handler, settings, options)` is the processor. `OpenAIDialect` is a config struct for any
   Chat Completions provider; another wire format implements `Dialect`. `NoTools` is the handler for a service without functions.
 - Functions run in a `ToolHandler`. A call that returns `.Pending` is finished with `LLMService.resolve_call` or
-  `fail_call` followed by `Pipeline.advance(0)`, or with a `FunctionCallResult` frame carrying its id. The frame is an ordinary
-  one, so it waits while a response streams; the method does not.
+  `fail_call` followed by `Pipeline.advance(0)`, or with a `DeferredFunctionCallResult` frame carrying its id: a system
+  frame, so it does not wait while a response streams. An id the service does not know passes on.
+- A dialect outside this namespace builds on `SseParser.new()`, and a service that is no `LLMService` on `Output.new`,
+  `Calls.new` and `SpeculationGate.new`.
 - `inference_request` and `inference_text` are the two halves of upstream's `run_inference`.
 
 ## Different by design
@@ -46,10 +48,8 @@ which contexts queue, requests fail and frames are uninterruptible. `oracle_test
 
 | Upstream | Reason |
 |---|---|
-| Time to first answer token | The kernel's `MetricsValue` has no variant for it; replays leave it out of the comparison |
 | `BaseLLMExtension` in general, turn completion, expressive conversation | Separate features built on the service; the async tool extension is built in |
 | Handlers carried by `FunctionSchema` and direct functions, with their automatic registration, tool cleanup and `@tool_options` | The kernel's `ToolSchema` has no handler, and Blood cannot inspect a function |
-| Custom provider tools in a context | The kernel's `LLMContext` has no place for them; `extra` settings can add request fields |
 | Downloading `file_url` attachments and checking hosts | Needs I/O while building a request; the context area lists what to fetch. An image URL passes through, and data URLs work |
 | Removing a rejected attachment from the shared context | A context travels by value. The error's category (`Application`) tells the owner to do it |
 | Event handlers such as `on_function_calls_started` and `on_completion_timeout` | The frames and errors carry the same facts |

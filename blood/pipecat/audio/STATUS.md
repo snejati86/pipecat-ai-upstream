@@ -8,13 +8,16 @@ Ports `pipecat/audio/` and `processors/audio/vad_processor.py`. Expected values 
 | `audio/g711.py` | `g711.blood` |
 | `audio/utils.py` | `pcm.blood`, `loudness.blood`, `wav.blood` |
 | `audio/volume.py` | `loudness.blood` |
-| `resamplers/sinc_*` | `resampler.blood`: same filter as the `pipecat-resampler` extension, within 1 unit |
+| `resamplers/sinc_*` | `resampler.blood`: sample for sample the `generic` kernel of `pipecat-resampler` 0.4.0. The SIMD kernels upstream picks on most CPUs differ by one unit in about 1 sample in 2000 |
 | `dtmf/` | `dtmf.blood`: generated tones, within 2 units of the bundled files (3 when resampled) |
 | `mixers/`, `filters/base_audio_filter.py` | `mixer.blood` |
 | `speech_segment_buffer.py` | `speech_segment.blood` |
 | `vad/vad_analyzer.py` | `vad.blood` |
 | `vad/vad_controller.py`, `processors/audio/vad_processor.py` | `vad_controller.blood` |
 | `turn/base_turn_analyzer.py`, `smart_turn/base_smart_turn.py`, `smart_turn/http_smart_turn.py` | `turn.blood` |
+| `FrameSerializer`'s resamplers | `wire_audio.blood`: `WireAudio`, for serializers |
+
+This is the only copy of G.711, resampling and WAV code; other areas call it.
 
 ## Not ported
 
@@ -28,9 +31,8 @@ Ports `pipecat/audio/` and `processors/audio/vad_processor.py`. Expected values 
 | `resamplers/soxr_*`, `resampy_resampler.py` | Deprecated upstream, and wrap native or Python libraries; use the sinc resamplers |
 | `clear_after_secs` on the stream resampler | Deprecated upstream; call `reset` or `flush` |
 | `utils.ulaw_to_pcm` and its three siblings that also resample | Deprecated upstream; use the G.711 functions, then a resampler |
-| `processors/audio/audio_buffer_processor.py`, `audio/recording/` | Outside this area's task. The mixing, interleaving, resampling and WAV functions they need are here |
-
-| `create_file_resampler`, `create_stream_resampler` | Construct `SincAudioResampler {}` or `SincStreamAudioResampler {}` |
+| `processors/audio/audio_buffer_processor.py`, `audio/recording/` | In `pipecat.processors`, built on this area |
+| `create_file_resampler`, `create_stream_resampler` | Call `SincAudioResampler.new()` or `SincStreamAudioResampler.new()` |
 | `cleanup` on analyzers, and their thread executors | Models run inline, so there is nothing to release |
 | `VADController`'s `on_push_frame` | Nothing upstream raises it but callers of `push_frame`, which can push through their own `Ctx` |
 

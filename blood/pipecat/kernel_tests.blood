@@ -95,14 +95,15 @@ test "observed events name both ends of each hop" {
     p.observe(true)
     p.send_kind(.Start(StartFrame {}))
     let hops = [e.source.clone() for e in p.take_events() if e.destination.is_some()]
-    assert std.text.join(hops, ">") == "a>Shout"
+    assert std.text.join(hops, ">") == "Pipeline#0::Source>a>Shout>z"
 }
 
 test "frame classes follow upstream inheritance" {
     let f = Frame.new(.TTSText(TTSTextFrame { text: "x" }))
     assert f.is_a(.AggregatedText) && f.is_a(.Text) && f.is_a(.Data) && !f.is_a(.System)
     assert !Frame.new(.End(EndFrame {})).meta.interruptible
-    assert all_default_kinds().len() == 147
+    // 147 of upstream's, and one that Blood adds.
+    assert all_default_kinds().len() == 148
 }
 
 test "named ends show up as hops and as processors" {
@@ -132,4 +133,121 @@ test "step runs one frame, system frames first" {
     }
     assert steps == 6
     assert class_names(p.take_down()) == "TextFrame"
+}
+
+/// Uploads when the pipeline finishes, and connects in `setup` when told to.
+priv struct Uploader { early: bool = false, pending: bool = false, log: Vec<str> = [] }
+
+impl Processor for Uploader {
+    fn name(p: Uploader) -> str { "Uploader" }
+    fn setup(mut p: Uploader, setup: Setup, mut ctx: Ctx) {
+        if !p.early { return }
+        ctx.start_io(.WsConnect { op: 1, url: "ws://${setup.audio_in_sample_rate}", headers: [], protocol: .None })
+        ctx.hold_frames()
+    }
+    fn process(mut p: Uploader, move frame: Frame, dir: Direction, mut ctx: Ctx) {
+        p.log.push(frame.kind.class_name().clone())
+        if frame.kind is .End(_) | .Cancel(_) { p.pending = true }
+        if frame.kind is .Text(t) && t.text == "drop" { ctx.drop_queued() }
+        if frame.kind is .Text(t) && t.text == "hold" { ctx.hold_frames() }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: Uploader, move event: IoEvent, mut ctx: Ctx) {
+        p.pending = false
+        p.log.push("io")
+        ctx.release_frames()
+        ctx.push_permanent_error("done", .Unknown)
+    }
+    fn on_timer(mut p: Uploader, mut ctx: Ctx) {}
+    fn deadline(p: Uploader) -> Option<u64> { .None }
+    fn draining(p: Uploader) -> bool { p.pending }
+}
+
+test "a processor can connect before the start, which waits for it" {
+    let p = Pipeline.new(chain(Node.new(Uploader { early: true }), Node.new(Passthrough { label: "z" })))
+    p.setup(Setup { audio_in_sample_rate: 8000 })
+    assert p.take_io()[0].command is .WsConnect { url, .. } && url == "ws://8000"
+    p.send_kind(text("early"))
+    p.send_kind(.UserStartedSpeaking(UserStartedSpeakingFrame {}))
+    p.send_kind(.Start(StartFrame {}))
+    assert p.take_down().is_empty()
+    p.deliver(1, .WsOpen { op: 1 })
+    assert class_names(p.take_down()) == "StartFrame UserStartedSpeakingFrame TextFrame"
+    assert class_names(p.take_up()) == "ErrorFrame"
+    // A processor that is not set up does without.
+    let q = Pipeline.new(Node.new(Uploader { early: true }))
+    q.send_kind(.Start(StartFrame {}))
+    assert class_names(q.take_down()) == "StartFrame"
+}
+
+test "work left at the end or a cancellation gets its events, for a limited time" {
+    for cancel in [true, false] {
+        let p = Pipeline.new(Node.new(Uploader {}))
+        p.send_kind(.Start(StartFrame {}))
+        assert !p.draining()
+        p.send_kind(if cancel { .Cancel(CancelFrame {}) } else { .End(EndFrame {}) })
+        assert p.draining() && p.deadline() == .Some(DRAIN_LIMIT_NS)
+        p.deliver(1, .HttpDone(1))
+        assert !p.draining() && class_names(p.take_up()) == "ErrorFrame"
+        // The time runs out.
+        let q = Pipeline.new(Node.new(Uploader {}))
+        q.send_kind(.Start(StartFrame {}))
+        q.send_kind(if cancel { .Cancel(CancelFrame {}) } else { .End(EndFrame {}) })
+        q.advance(DRAIN_LIMIT_NS)
+        assert !q.draining() && q.deadline().is_none()
+    }
+    // A finished processor hears nothing more after a cancellation.
+    let p = Pipeline.new(Node.new(Uploader {}))
+    p.send_kind(.Start(StartFrame {}))
+    p.send_kind(.Cancel(CancelFrame {}))
+    p.deliver(1, .HttpDone(1))
+    p.deliver(1, .HttpDone(1))
+    assert p.stage.inner.log == ["StartFrame", "CancelFrame", "io"]
+}
+
+test "a processor can drop its queue and keep the frame in progress" {
+    let p = Pipeline.new(Node.new(Uploader {}))
+    p.send_kind(.Start(StartFrame {}))
+    for t in ["drop", "gone"] { p.enqueue(Frame.new(text(t)), .Downstream) }
+    let kept = Frame.new(text("kept"))
+    kept.meta.interruptible = false
+    p.enqueue(move kept, .Downstream)
+    p.settle()
+    let said: Vec<str> = []
+    for f in p.take_down() { if f.kind is .Text(t) { said.push(t.text.clone()) } }
+    assert said == ["drop", "kept"]
+}
+
+test "frames get what upstream's constructors fill in" {
+    let p = Pipeline.new(Node.new(Passthrough { label: "a" }))
+    p.set_time(0, 1_500)
+    p.send_kind(.Start(StartFrame {}))
+    p.send_kind(.VADUserStartedSpeaking(VADUserStartedSpeakingFrame { start_secs: 0.2 }))
+    p.send_kind(.VADUserStoppedSpeaking(VADUserStoppedSpeakingFrame { timestamp: 9.0 }))
+    let out = p.take_down()
+    assert out[1].kind is .VADUserStartedSpeaking(v) && v.timestamp == 1.5 && v.start_secs == 0.2
+    assert out[2].kind is .VADUserStoppedSpeaking(v) && v.timestamp == 9.0
+}
+
+test "a whole frame is broadcast with its metadata" {
+    let c = Ctx.new()
+    let f = Frame.new(text("x"))
+    f.meta.pts = .Some(5)
+    c.broadcast_frame(move f)
+    let out = c.take_frames()
+    let (a, first) = out[0]
+    let (b, second) = out[1]
+    assert first == .Downstream && second == .Upstream && a.meta.pts == .Some(5) && b.meta.pts == .Some(5)
+    assert a.meta.broadcast_sibling_id == .Some(b.meta.id) && b.meta.broadcast_sibling_id == .Some(a.meta.id)
+}
+
+test "an error leaves its processor unusable by category or by flag" {
+    let cases: Vec<(ErrorCategory, bool, bool)> = [(.Unknown, false, false), (.Unknown, true, true), (.Authentication, false, true), (.RateLimit, false, false)]
+    for (category, permanent, unusable) in cases {
+        let c = Ctx.new()
+        if permanent { c.push_permanent_error("x", category) } else { c.push_error("x", category) }
+        let out = c.take_frames()
+        let (f, _) = out[0]
+        assert f.leaves_unusable() == unusable
+    }
 }
