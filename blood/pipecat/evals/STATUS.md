@@ -17,7 +17,7 @@ session, the judge and the results of this area: `scenario.py`,
 - `EvalCall` with an `EvalPlayer` is the pipeline of any run, scripted or not.
 
 `tools/oracle/evals_{scenario,judge,matching,suite}.py` record upstream's results in `testdata/evals`. `evals_matching.py`
-takes `full` for 800 cases instead of the 55 kept here. `live_tests.blood` runs a session and a suite with real processes.
+takes `full` for 800 cases instead of the 57 kept here. `live_tests.blood` runs a session and a suite with real processes.
 
 ## Not ported
 

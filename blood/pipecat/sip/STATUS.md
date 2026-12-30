@@ -53,7 +53,7 @@ upstream reports to event handlers comes from `SipTransport.take_events`.
 | `Replaces` in a call that comes in | baresip's answer to it is outside what upstream uses |
 | `audio_warning` | It reports trouble in baresip's audio threads, which are not here |
 | `SIPCallTransferFrame` | The kernel's frames do not have it. `call_transfer_frame` makes a message frame that takes its place in the queue |
-| The part of `runner/run.py` that starts a bot, and `call_data`, `cli_args`, `file_storage` of the arguments | The development server is not ported |
+| The part of `runner/run.py` that starts a bot, and `call_data`, `cli_args`, `file_storage` of the arguments | The runner makes the account and its arguments; nothing connects a call to a session there yet. See `pipecat/runner/STATUS.md` |
 | `DailyRESTHelper`'s other calls for SIP clients (get, list, rotate) | Nothing in the SIP transport uses them |
 
 ## Different

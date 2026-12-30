@@ -12,8 +12,8 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 
 | | Modules | Lines of Python |
 |---|---:|---:|
-| Ported | 492 | 201794 |
-| Partly ported | 66 | 35899 |
+| Ported | 478 | 193750 |
+| Partly ported | 80 | 43943 |
 | Not ported | 51 | 25479 |
 | Nothing to port | 236 | 2044 |
 | All | 845 | 265216 |
@@ -135,7 +135,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `network/redis.py` | Partly ported | `workers/redis.blood`, `workers/redis_link.blood` | Plain TCP: no TLS, no reconnection |
 | `queue.py` | Ported | `workers/bus.blood` |  |
 | `serializers/base.py` | Partly ported | `workers/serializer.blood` | Functions in place of an interface |
-| `serializers/json.py` | Ported | `workers/serializer.blood` |  |
+| `serializers/json.py` | Partly ported | `workers/serializer.blood` | A closed set of types; no `register_adapter` |
 | `subscriber.py` | Ported | `workers/bus.blood` |  |
 | `ui/messages.py` | Ported | `workers/messages.blood` |  |
 
@@ -157,11 +157,11 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `nvidia/nemotron_decision/client.py` | Ported | `classifiers/nemotron.blood` |  |
 | `openai/decisions/classifier.py` | Ported | `classifiers/openai.blood` |  |
 | `openai/decisions/client.py` | Ported | `classifiers/openai.blood` |  |
-| `tone/classifier.py` | Ported | `classifiers/tone.blood` |  |
+| `tone/classifier.py` | Partly ported | `classifiers/tone.blood` | No choice of variant, threads or shared model: the application brings the network |
 | `tone/model.py` | Partly ported | `classifiers/tone.blood` | The network is the application's, as a `ToneNetwork`: there is no ONNX runtime |
 | `typesafe/jev/classifier.py` | Ported | `classifiers/jev.blood` |  |
 | `typesafe/jev/client.py` | Ported | `classifiers/jev.blood` |  |
-| `voice/classifier.py` | Ported | `classifiers/voice.blood` |  |
+| `voice/classifier.py` | Partly ported | `classifiers/voice.blood` | No choice of variant, threads or shared model: the application brings the network |
 | `voice/model.py` | Partly ported | `classifiers/voice.blood` | The network is the application's, as a `VoiceNetwork`: there is no ONNX runtime |
 | `zoom/decisions/classifier.py` | Ported | `classifiers/zoom.blood` |  |
 | `zoom/decisions/client.py` | Ported | `classifiers/zoom.blood` |  |
@@ -174,12 +174,12 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `commands/init.py` | Partly ported | `cli/init.blood` | Writes projects in Blood, without web clients or upstream's guide for agents |
 | `config_validator.py` | Partly ported | `cli/config.blood` | Refuses what a Blood project can't have, after upstream's checks |
 | `generators/project.py` | Partly ported | `cli/project.blood` | Writes projects in Blood, without web clients, `Dockerfile` or deployment files |
-| `hub_status.py` | Ported | `cli/hub.blood` |  |
+| `hub_status.py` | Partly ported | `cli/hub.blood` | No `project_pipecat_version`, which reads a Python virtual environment |
 | `main.py` | Ported | `cli/main.blood` |  |
 | `prompts/questions.py` | Partly ported | `cli/wizard.blood` | Questions on a line, without menus |
 | `registry/_configs.py` | Partly ported | `cli/code.blood` | The services that exist in Blood |
 | `registry/_imports.py` | Not ported |  | Python's import statements |
-| `registry/service_loader.py` | Ported | `cli/registry.blood` |  |
+| `registry/service_loader.py` | Partly ported | `cli/registry.blood` | Lists and finds services; none of its Python imports, configuration or package extras |
 | `registry/service_metadata.py` | Ported | `cli/services_generated.blood` |  |
 | `scaffold.py` | Partly ported | `cli/init.blood`, `cli/args.blood` | Writes projects in Blood, without web clients |
 
@@ -205,7 +205,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `events.py` | Ported | `evals/events.blood` |  |
 | `fastapi_transport.py` | Ported | `evals/transport.blood` | The same transport: it takes the flags from the address or from the first message |
 | `harness.py` | Nothing to port |  | Deprecated name |
-| `judge.py` | Ported | `evals/judge.blood`, `evals/explainer.blood` |  |
+| `judge.py` | Partly ported | `evals/judge.blood`, `evals/explainer.blood` | No `factory:`; the program builds the service |
 | `matcher.py` | Ported | `evals/matcher.blood` |  |
 | `persona.py` | Ported | `simulations/persona.blood` |  |
 | `results.py` | Ported | `evals/results.blood`, `evals/records.blood` |  |
@@ -221,7 +221,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `simulation_driver.py` | Ported | `simulations/driver.blood` |  |
 | `simulation_judge.py` | Ported | `simulations/simulation_judge.blood` |  |
 | `simulation_session.py` | Ported | `simulations/session.blood`, `simulations/player.blood`, `simulations/caller.blood` |  |
-| `suite.py` | Ported | `evals/suite.blood`, `evals/manifest.blood` |  |
+| `suite.py` | Partly ported | `evals/suite.blood`, `evals/manifest.blood` | No debug log of a run, as there is no logger |
 | `transport.py` | Ported | `evals/transport.blood` |  |
 | `tts.py` | Ported | `evals/tts.blood` |  |
 
@@ -235,12 +235,12 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `perception.py` | Ported | `expressive/perception.blood` |  |
 | `policy.py` | Ported | `expressive/policy.blood` |  |
 | `processors/perception_reader.py` | Ported | `expressive/perception_reader.blood` |  |
-| `processors/tone_reader.py` | Ported | `expressive/tone_reader.blood` |  |
+| `processors/tone_reader.py` | Partly ported | `expressive/tone_reader.blood` | No choice of size, threads or shared model: the application brings the network |
 | `processors/tone_tagger/_input.py` | Ported | `expressive/tagger_input.blood` |  |
 | `processors/tone_tagger/_labels.py` | Ported | `expressive/tagger_labels.blood` |  |
 | `processors/tone_tagger/model.py` | Partly ported | `expressive/tagger_model.blood` | The network and its tokenizer are the application's: there is no ONNX runtime |
-| `processors/tone_tagger/processor.py` | Ported | `expressive/tone_tagger.blood` |  |
-| `processors/voice_reader.py` | Ported | `expressive/voice_reader.blood` |  |
+| `processors/tone_tagger/processor.py` | Partly ported | `expressive/tone_tagger.blood` | No choice of size, threads or shared model: the application brings the network |
+| `processors/voice_reader.py` | Partly ported | `expressive/voice_reader.blood` | No choice of size, threads or shared model: the application brings the network |
 | `spoken.py` | Ported | `expressive/spoken.blood` |  |
 
 ## extensions
@@ -259,7 +259,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `config.py` | Ported | `flows/config.blood` |  |
 | `exceptions.py` | Ported | `flows/errors.blood` |  |
 | `flow.py` | Ported | `flows/flow.blood` |  |
-| `manager.py` | Ported | `flows/manager.blood` |  |
+| `manager.py` | Partly ported | `flows/manager.blood` | No `transport`; summaries are asked of the application, and handlers are names |
 | `types.py` | Partly ported | `flows/types.blood` | Handlers are names; Blood cannot inspect a function |
 
 ## frames
@@ -313,7 +313,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `parallel_pipeline.py` | Ported | `flow_control/parallel.blood` |  |
 | `pipeline.py` | Ported | `pipeline.blood`, `stage.blood` |  |
 | `runner.py` | Nothing to port |  | Deprecated name |
-| `service_switcher.py` | Ported | `flow_control/service_switcher.blood` |  |
+| `service_switcher.py` | Partly ported | `flow_control/service_switcher.blood` | No failover when a service fails to set up, as a `Processor` cannot fail there |
 | `service_switcher_request_tracker.py` | Ported | `flow_control/request_tracker.blood` |  |
 | `sync_parallel_pipeline.py` | Ported | `flow_control/sync_parallel.blood` |  |
 | `task.py` | Nothing to port |  | Deprecated name |
@@ -346,7 +346,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `filters/null_filter.py` | Ported | `processors/filters.blood`, `processors/predicate.blood` |  |
 | `filters/wake_check_filter.py` | Ported | `processors/wake_check.blood` |  |
 | `filters/wake_notifier_filter.py` | Ported | `processors/filters.blood`, `processors/predicate.blood` |  |
-| `frame_processor.py` | Ported | `processor.blood`, `stage.blood` | Event handlers and tasks are data, timers and `draining` |
+| `frame_processor.py` | Partly ported | `processor.blood`, `stage.blood` | No `pause_processing_all_frames_until`, pausing of system frames, `has_queued_frame`, `is_usable` or frame callbacks; see `STATUS.md` |
 | `frameworks/langchain.py` | Not ported |  | Runs a LangChain runnable, a Python object |
 | `frameworks/rtvi/frames.py` | Ported | `rtvi/frames.blood`, `frames.blood` |  |
 | `frameworks/rtvi/models.py` | Ported | `rtvi/server_messages.blood`, `rtvi/client_messages.blood`, `rtvi/validation.blood` |  |
@@ -378,7 +378,7 @@ Every module of upstream Pipecat's `src/pipecat` (`7d96b51`), and where it lives
 | `moq.py` | Ported | `runner/moq.blood` | The settings; there is no MoQ transport to use them |
 | `run.py` | Partly ported | `runner/` | WebSocket and telephony sessions; no WebRTC, WhatsApp or prebuilt page, and Daily, LiveKit, SIP, Vonage and MoQ need a transport of the bot's |
 | `sip.py` | Ported | `sip/runner.blood` |  |
-| `types.py` | Ported | `runner/session.blood`, `runner/options.blood`, `runner/daily.blood`, `sip/runner.blood` |  |
+| `types.py` | Partly ported | `runner/session.blood`, `runner/options.blood`, `runner/daily.blood`, `sip/runner.blood` | One `Session` in place of a class of arguments for each transport, and none for WebRTC |
 | `utils.py` | Partly ported | `transports/telephony.blood`, `runner/session.blood` | WebSocket and telephony; nothing for the native SDKs' transports, and no SDP changes |
 | `vonage.py` | Ported | `runner/rooms.blood` | The settings; there is no Vonage transport to use them |
 

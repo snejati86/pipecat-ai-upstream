@@ -14,8 +14,8 @@ Ports `bus/`, `registry/`, `pipeline/job_context.py`, `pipeline/job_decorator.py
   writes after reading them (`tools/oracle/workers_wire_fuzz.py`).
 - `testdata/workers/wire.jsonl`: 717 messages written by upstream's `JSONMessageSerializer`
   (`tools/oracle/workers_wire.py`), read and written back byte for byte by `serializer_tests.blood`.
-- `RedisLink` was run by hand against a local redis-server, two runners' buses with 201 messages. No automatic test does
-  this, since it needs a server.
+- `RedisLink` was run by hand against a local redis-server, two runners' buses with 201 messages. The automatic test has a
+  stand-in on a local port instead.
 - `codec_generated.blood` comes from `tools/gen_bus_codec.py`.
 
 ## Not ported
