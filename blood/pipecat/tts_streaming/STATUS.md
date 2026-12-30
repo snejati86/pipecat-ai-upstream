@@ -41,9 +41,9 @@ The scenarios cover the cases of upstream's own tests for these services, apart 
 | --- | --- |
 | Event handlers (`on_connected`, `on_disconnected` and the like) | The kernel has no event handlers. |
 | Logging: warnings about settings, voices and sample rates, and Gradium's messages of the server's log | The core does no I/O. `log_level` is still sent, and `log` messages are ignored. |
-| Tracing | There is no tracing here yet. |
+| Tracing decorators | `pipecat.tracing` observes the services instead. |
 | Instructions that teach the LLM a service's markup or its speakers | They belong to the LLM side. |
-| Deepgram on SageMaker (`sagemaker/tts.py`, `flux/sagemaker/tts.py`) | It is another transport, not in this area. |
+| Deepgram on SageMaker (`sagemaker/tts.py`, `flux/sagemaker/tts.py`) | In `pipecat.aws`. |
 | Deprecated API (`InputParams`, constructor arguments that became settings) | Upstream is removing it. |
 | A send that stalls (Inworld's test `a_stalled_send_fails_its_turn`) | A processor hands messages to its driver, which does not report how long a send takes. |
 
@@ -60,8 +60,7 @@ The scenarios cover the cases of upstream's own tests for these services, apart 
 - When all of one HTTP response arrives at once with the next text waiting, upstream's playback may end the measurement
   of the next request with the audio of this one. Here each request is measured by its own audio.
 - After an interruption, Deepgram Flux corrects the assistant's message to what was heard. Upstream pushes a function in
-  `LLMMessagesTransform`. The kernel has a closed set of them, so the frame's metadata says it (`assistant_heard`), and
-  the aggregators apply it.
+  `LLMMessagesTransform`; here it is `pipecat.MessageTransform.KeepHeard`.
 - `RimeTTSService`'s methods `PRONOUNCE` and `INLINE_SPEED` change the service. Here `rime_pronounce` and
   `rime_inline_speed` are used in the function `RimeOptions.markup`. It is applied to each text as it is sent, so sentences
   are found and words are tracked in the text without the markup.

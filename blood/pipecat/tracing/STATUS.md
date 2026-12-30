@@ -54,8 +54,7 @@ Ported from upstream `7d96b51`: `utils/tracing/{service_attributes,service_decor
 - An S3 recording given up as the pipeline ends asks for its parts to be removed, but the pipeline does not wait for the
   answer. The bucket's lifecycle rule for incomplete uploads takes care of what is left.
 - `{start_time}` and `{recording_id}` in a key are replaced, without the rest of Python's `format`.
-- `s3.blood` signs its requests itself, with unsigned payloads as the SDK does here. `pipecat.aws`, written at the same
-  time, has a general signature; one of the two should go.
+- `s3.blood` signs with `pipecat.aws.Signer.sign_s3`, with unsigned payloads as the SDK does here.
 
 ## Not ported
 
@@ -67,7 +66,7 @@ Ported from upstream `7d96b51`: `utils/tracing/{service_attributes,service_decor
 | Sending transactions to Sentry | The SDK does it upstream: envelopes, sampling and its own context. `take_transactions` gives the records |
 | Importing `PIPECAT_SETUP_FILES` and running the hooks in them | Blood cannot load code at run time. `setup_file_paths` lists them |
 | `processors/frameworks/langchain.py`, `strands_agents.py` | They run a LangChain runnable or a Strands agent, which are Python objects. An agent behind HTTP is a `pipecat.llm.Dialect` |
-| AWS credentials from instance roles, profiles and credential files | `AwsCredentials.resolve` takes them from the caller or the environment |
+| AWS credentials from instance roles, profiles and credential files | `pipecat.aws.resolve_credentials` takes them from the caller or the environment |
 | Asking an S3 bucket for its region (`HeadBucket`) when a redirect names none | S3 names it in the answer. Such a redirect fails the recording |
 | `utils/models.py`, `utils/types.py`, `utils/frame_queue.py`, `utils/yaml.py`, `utils/image.py`, `utils/file_storage.py` | The first shares local models, which need a runtime Blood lacks. `Option` is the second and the queues of `Node` the third. The rest are in `pipecat.flows`, `pipecat.context` and `pipecat.extensions` |
 

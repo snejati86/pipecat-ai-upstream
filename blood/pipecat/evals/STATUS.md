@@ -1,6 +1,7 @@
 # Status of the evals area
 
-Ports `pipecat/evals/` except the simulations, the rubrics and the persona, which are `pipecat.simulations`: `scenario.py`,
+Ports `pipecat/evals/` except the simulations, the rubrics and the persona, which are `pipecat.simulations` and run on the
+session, the judge and the results of this area: `scenario.py`,
 `scenario_config.py`, `script.py`, `script_driver.py`, `matcher.py`, `events.py`, `judge.py`, `results.py`, `client.py`,
 `client_transport.py`, `conversation.py`, `conversation_observer.py`, `serializer.py`, `transport.py`, `audio.py`, `tts.py`,
 `services.py`, `session.py`, `script_session.py` and `suite.py`.
@@ -8,8 +9,10 @@ Ports `pipecat/evals/` except the simulations, the rubrics and the persona, whic
 - To test a bot, `EvalScenarioFile.load` a file and `run_script` an `EvalScriptPlayer` against the bot's address.
   `eval_silent()` is a user who types and a bot that is read. `EvalVoice` around a `pipecat.tts` service speaks for the user;
   `EvalBotSpeech` around a `SegmentedStt`, followed by an `EvalBotTurns`, hears the bot.
-- To be tested, a bot serves the transport of `transport.blood`.
-- `EvalSuite` runs a manifest. Its harness is a program of yours, which loads an `EvalWorkerJob`, plays it and saves the
+- To be tested, a bot serves the transport of `transport.blood`. It takes the flags from the query of the address that the
+  harness asked for (`eval_query_flags`), or from its first message.
+- `pipecat eval run` and `pipecat eval suite` (`pipecat.cli`) do the same from a terminal, for scenarios in text.
+- `EvalSuite` runs a manifest. Its harness is a program, which loads an `EvalWorkerJob`, plays it and saves the
   result; upstream's own worker process does as well.
 - `EvalCall` with an `EvalPlayer` is the pipeline of any run, scripted or not.
 
@@ -23,13 +26,11 @@ takes `full` for 800 cases instead of the 55 kept here. `live_tests.blood` runs 
   that a scenario has for them.
 - `factory:`, the dotted path of a Python function. The block comes back with the path, and the program builds the service.
 - `<run>.debug.log`, which is what upstream's logger writes during a run. A suite records the file if a harness writes one.
-- A harness program ready to run, and the `pipecat eval` command. A harness has to choose its services when it is compiled.
+- A ready harness for scenarios with audio. A harness has to choose its ears and its voice when it is compiled, and
+  `pipecat eval` has neither.
 - Recordings of the user in anything but WAV.
-- `harness.py` and the other deprecated names, settings and arguments: `stop_bot`, `trigger_disconnect`, `use_cache` and the
-  like as arguments of a run, `on_update` as a callback of its own. Deprecated forms of the files still load, with a
+- `harness.py` and the other deprecated names and arguments of a run: `stop_bot`, `use_cache` and the like, `on_update` as a callback of its own. Deprecated forms of the files still load, with a
   warning in `warnings`.
-- The flags in the query of the bot's address, on the bot's side. The kernel does not tell a server the address that was
-  asked for, so the bot takes the flags from the client's first message, which this client and upstream's both send.
 - Stopping a suite with Ctrl+C. The caller's own exit ends it, and leaves the processes to their process group.
 
 ## Different from upstream

@@ -52,7 +52,6 @@ OpenClaw:
 - What a run says is taken with `take_output`, as the kernel has no frames for it.
 - A run asked for while reconnecting waits for the connection. A timeout says "timed out", where upstream's text is empty.
 - `Cancel` does not wait for the abort's answer, and aborts without an answer at the `End` or `Cancel` are not reported after it.
-- There is no limit on the size of a message (upstream: 25 MiB), as `WsConnect` has none.
 
 Others:
 

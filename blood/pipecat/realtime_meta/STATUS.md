@@ -76,5 +76,5 @@ What `openai_realtime/STATUS.md` says of copies of the context holds here too. B
   service's own limits come before. So is the limit of 1 MiB for a message, which is up to the transport.
 - A Rime client of the application's own.
 - `register_direct_function`, and handlers within a context's tools. Functions are registered with the service.
-- Meta's `llm_with_backend_role_objection`: there is no `LLMWithBackend` here that could ask.
+- Meta's `llm_with_backend_role_objection`: `pipecat.llm_workers.LLMWithBackend` does not ask a service whether it objects.
 - Tracing decorators.

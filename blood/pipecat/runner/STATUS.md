@@ -34,6 +34,9 @@ ones from a fixed seed. It was also run with 40 times as many. `runner_tests` ha
 requests, tokens and links. `server_tests` runs the server on real sockets with the client
 `tools/oracle/runner_client.py` (`PIPECAT_ORACLE_PYTHON`, or `python3`). No test talked to Daily, LiveKit or a phone company.
 
+An eval harness, such as `pipecat eval`, connects to `/ws`. `Session.open` recognizes it, `Talk.run` talks to it with the
+transport of `pipecat.evals`, and `Talk.eval` tells the bot. It gets the parameters that the bot gave for everyone.
+
 ## Not ported
 
 | What | Why |
@@ -42,7 +45,6 @@ requests, tokens and links. `server_tests` runs the server on real sockets with 
 | Sessions on Daily, LiveKit, SIP, Vonage and MoQ | The runner makes the room, token or account; the bot has to bring the transport (`Bot.transports`, `Session.meeting`) |
 | Vonage at `/start` | As above. `vonage.py`'s configuration is read |
 | Waiting for a transferred SIP call | Nothing connects `pipecat.sip` to the runner yet |
-| The `eval` transport | Nothing connects `pipecat.evals` to the runner yet |
 | Loading `bot.py` by name | A Blood bot is linked in |
 | `utils.py`: `create_transport` with its parameters, `get_transport_client_id`, `maybe_capture_participant_*`, the SDP functions | A bot opens its session with `Session.open`, which does WebSockets and telephony. The rest is about transports of the bot's own |
 | `livekit.configure` and `configure_with_args` | For scripts without the runner. `LiveKitProject.from_env` and `session_tokens` do the work |

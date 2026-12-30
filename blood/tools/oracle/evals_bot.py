@@ -43,6 +43,7 @@ async def converse(reader, writer):
             elif message["type"] == "send-text":
                 content = message["data"]["content"]
                 await say("llm-function-call-in-progress", function_name="note", tool_call_id="1", arguments={"text": content})
+                await say("llm-function-call-stopped", function_name="note", tool_call_id="1", cancelled=False)
                 await reply(f"You said {content}")
             elif message["type"] == "client-message" and message["data"]["t"] == "eval-cancel":
                 await ws.close()
@@ -68,10 +69,11 @@ def harness(seconds, path):
         json.dump({"scenario_name": job["scenario_name"], "passed": True, "debug_log": [job["bot_url"]]}, f)
 
 
-if sys.argv[1] == "harness":
-    harness(*sys.argv[2:])
-else:
-    try:
-        asyncio.run(bot(sys.argv[1:]))
-    except KeyboardInterrupt:
-        pass
+if __name__ == "__main__":
+    if sys.argv[1] == "harness":
+        harness(*sys.argv[2:])
+    else:
+        try:
+            asyncio.run(bot(sys.argv[1:]))
+        except KeyboardInterrupt:
+            pass

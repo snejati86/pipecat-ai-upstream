@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 STATUSES = {
     "ported": "Ported",
     "partial": "Partly ported",
-    "parallel": "In an area written in parallel",
     "missing": "Not ported",
     "shim": "Nothing to port",
 }
@@ -88,9 +87,6 @@ def main() -> int:
         "  different. Those files have the details, and say how each area was compared with upstream. No provider's live API was",
         "  called by the tests.",
         "- **Partly ported**: the note says what is missing.",
-        "- **In an area written in parallel**: given to the namespace named, whose code was not here when this list was made.",
-        "  The list says nothing about how far it got, and which of the areas took a module is told by its name alone. Give",
-        "  the module a row of its own once the area is merged.",
         "- **Not ported**: the note says why.",
         "- **Nothing to port**: package files and deprecated names.",
         "",
@@ -108,8 +104,8 @@ def main() -> int:
         if top != package:
             package = top
             out += ["", f"## {top}", "", "| Module | | Where | Note |", "|---|---|---|---|"]
-        where = ", ".join(f"`{p}`" for p in places) if status != "parallel" else " or ".join(f"`pipecat.{p}`" for p in places)
-        out.append(f"| `{m.split('/', 1)[-1]}` | {STATUSES[status] if status != 'parallel' else 'In parallel'} | {where} | {note} |")
+        where = ", ".join(f"`{p}`" for p in places)
+        out.append(f"| `{m.split('/', 1)[-1]}` | {STATUSES[status]} | {where} | {note} |")
     out += ["", f"Left out above: {plain} package files (`__init__.py`), which only import names.", ""]
     text = "\n".join(out)
     target = ROOT / "COVERAGE.md"

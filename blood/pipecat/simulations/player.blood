@@ -1,0 +1,117 @@
+/// Plays a simulation in an `EvalCall`: has the persona hear the bot, watches the conversation, and has it judged.
+namespace pipecat.simulations
+
+/// Ports the persona's part of `EvalClient` and `_BotFrameSink`, with `EvalSimulationDriver.run`.
+pub struct SimulationPlayer<J> {
+    pub persona: Persona,
+    pub driver: Driver,
+    /// At most one.
+    priv judge: Vec<SimulationJudge<J>>,
+    priv judging: bool = false,
+    priv started: bool = false,
+    /// The id of the frame with the bot's turn that nobody answers, the persona having hung up. The turn ends once the bot
+    /// has stopped speaking.
+    priv closing: Option<u64> = .None,
+}
+
+/// A player of `scenario`. Without a judge, the run reports no verdict.
+pub fn SimulationPlayer.new<J: Judge>(move scenario: Scenario, move judge: Option<J>) -> SimulationPlayer<J> {
+    let judges: Vec<SimulationJudge<J>> = []
+    if move judge is .Some(j) { judges.push(SimulationJudge.of_scenario(move j, scenario)) }
+    SimulationPlayer<J> { persona: Persona.new(scenario.persona, scenario.goal), driver: Driver.new(move scenario, !judges.is_empty()), judge: move judges }
+}
+
+/// End the bot's last turn in the place of the persona's LLM, which decides that otherwise. Before the bot has stopped, a
+/// pause between two of its sentences would end it.
+priv fn SimulationPlayer.close_bot_turn<J: Judge>(mut p: SimulationPlayer<J>, stream: pipecat.evals.EvalEventStream, mut ctx: pipecat.Ctx) {
+    if stream.bot_speaking { return }
+    let .Some(id) = p.closing.take() else { return }
+    ctx.up(.UserTurnCompletion(pipecat.UserTurnCompletionFrame { kind: .Some("complete"), context_frame_id: .Some(id) }))
+}
+
+/// Have the persona answer.
+priv fn SimulationPlayer.ask<J: Judge>(mut p: SimulationPlayer<J>, move frame: pipecat.Frame, mut stream: pipecat.evals.EvalEventStream, mut ctx: pipecat.Ctx) {
+    stream.persona_asked(ctx.now())
+    ctx.push(move frame, .Downstream)
+}
+
+impl<J: Judge> pipecat.evals.EvalPlayer for SimulationPlayer<J> {
+    fn step(mut p: SimulationPlayer<J>, mut stream: pipecat.evals.EvalEventStream, mut ctx: pipecat.Ctx) -> pipecat.evals.DriverStep {
+        if !p.started {
+            p.started = true
+            p.driver.start(mut stream, ctx.now())
+        }
+        if p.driver.pump(mut stream, ctx.now()) {
+            p.persona.hang_up()
+            // A reply still being written must not reach the bot.
+            if stream.persona_asked_at.is_some() { ctx.push(pipecat.Frame.new(.Interruption(pipecat.InterruptionFrame {})), .Downstream) }
+        }
+        if p.driver.wants_verdicts() && !p.judge.is_empty() {
+            if !p.judging {
+                p.judging = true
+                p.judge[0].start(p.driver.conversation.messages(), mut stream.trace, mut ctx)
+            }
+            if p.judge[0].take_judgement(mut stream.trace, ctx.now()) is .Some(j) { p.driver.judged(Judgement { goal: j.goal.clone(), metrics: j.metrics.clone() }, mut stream, ctx.now()) }
+        }
+        if p.driver.is_done() { .Done } else { .Waiting { until: p.driver.deadline(stream) } }
+    }
+    fn sent(mut p: SimulationPlayer<J>, mut stream: pipecat.evals.EvalEventStream, now: u64) {}
+    fn on_io(mut p: SimulationPlayer<J>, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) { if !p.judge.is_empty() { p.judge[0].on_io(move event, mut ctx) } }
+    fn on_timer(mut p: SimulationPlayer<J>, mut ctx: pipecat.Ctx) { if !p.judge.is_empty() && p.judge[0].deadline() is .Some(at) && at <= ctx.now() { p.judge[0].on_timer(mut ctx) } }
+    fn deadline(p: SimulationPlayer<J>) -> Option<u64> { if p.judge.is_empty() { .None } else { p.judge[0].deadline() } }
+    fn failures(p: SimulationPlayer<J>) -> Vec<pipecat.evals.EvalAssertionFailure> { p.driver.failures.clone() }
+    fn record_failure(mut p: SimulationPlayer<J>, f: pipecat.evals.EvalAssertionFailure) { p.driver.failures.push(f.clone()) }
+    fn take_progress(mut p: SimulationPlayer<J>) -> Vec<pipecat.evals.EvalProgress> { p.driver.take_progress() }
+    fn close(mut p: SimulationPlayer<J>, mut ctx: pipecat.Ctx) {
+        p.persona.hang_up()
+        if !p.judge.is_empty() { p.judge[0].close(mut ctx) }
+    }
+
+    fn has_persona(p: SimulationPlayer<J>) -> bool { true }
+    fn first_context(p: SimulationPlayer<J>) -> pipecat.LLMContext { persona_context() }
+    fn begin(mut p: SimulationPlayer<J>, mut ctx: pipecat.Ctx) {
+        let delta = pipecat.context.object_value([("system_instruction", .Str(p.persona.instruction()))])
+        ctx.down(.LLMUpdateSettings(pipecat.LLMUpdateSettingsFrame { delta: move delta }))
+        ctx.down(.LLMConfigureOutput(pipecat.LLMConfigureOutputFrame { skip_tts: !p.driver.scenario.media.user_audio }))
+    }
+    fn heard(mut p: SimulationPlayer<J>, event: std.json.Value, mut conversation: pipecat.aggregators.Conversation, mut stream: pipecat.evals.EvalEventStream, mut ctx: pipecat.Ctx) {
+        // A bot that speaks is heard through its transcription.
+        if !p.driver.scenario.media.bot_audio && p.persona.hear(event) is .Some(turn) {
+            conversation.context.messages.push(pipecat.context.text_message("user", turn))
+            p.ask(conversation.frame(), mut stream, mut ctx)
+        }
+        p.close_bot_turn(stream, mut ctx)
+    }
+    fn handed(mut p: SimulationPlayer<J>, move frame: pipecat.Frame, mut stream: pipecat.evals.EvalEventStream, mut ctx: pipecat.Ctx) {
+        if p.persona.hung_up {
+            p.closing = .Some(frame.meta.id)
+            p.close_bot_turn(stream, mut ctx)
+        } else {
+            p.ask(move frame, mut stream, mut ctx)
+        }
+    }
+    fn noted(mut p: SimulationPlayer<J>, kind: str, note: std.json.Value, mut stream: pipecat.evals.EvalEventStream, now: u64) -> Option<(str, std.json.Value)> {
+        let text = field(note, "text").as_str() ?? ""
+        stream.touch(now)
+        match kind {
+            "persona-wrote" => {
+                stream.log(now, "send: ${pipecat.context.python_repr(text)} (persona, text)")
+                let options = pipecat.context.object_value([("run_immediately", .Bool(true)), ("audio_response", .Bool(p.driver.scenario.media.bot_audio))])
+                return .Some(("send-text", pipecat.context.object_value([("content", .Str(text)), ("options", move options)])))
+            },
+            "persona-spoke" => stream.log(now, "send: ${pipecat.context.python_repr(text)} (persona, audio)"),
+            "persona-replied" => {
+                stream.persona_answered()
+                if !text.is_empty() { stream.append(pipecat.evals.text_event(PERSONA_TURN_EVENT, text), now) }
+            },
+            "persona-hung-up" => {
+                p.driver.claim(claim_of(field(note, "arguments")))
+                p.persona.hang_up()
+            },
+            "persona-event" => stream.append(field(note, "event"), now),
+            _ => {},
+        }
+        .None
+    }
+    fn bot_left(mut p: SimulationPlayer<J>) { p.persona.hang_up() }
+}

@@ -14,6 +14,7 @@ stay behind the trait `MediaRoom`.
 | `transports/lemonslice/` | `LemonSliceApi`, `LemonSliceClient`, `LemonSliceLink` |
 | `transports/daily/utils.py` | `DailyRest` makes the requests, `read_*` read the answers |
 | `runner/daily.py`, `runner/livekit.py` | `DailySetup`, `livekit_token`, `livekit_agent_token`, `livekit_session_tokens`, `configure_livekit`, `sign_hs256` |
+| `transports/livekit/utils.py` | `LiveKitRest`, `read_deleted_livekit_room` |
 | `transports/whatsapp/{api,client}.py` | `WhatsAppApi`, `WhatsAppClient`, `verify_whatsapp_webhook` |
 
 A video service (`HeyGenVideo`, `TavusVideo`, `SimliVideo`) is a processor. A transport is
@@ -41,7 +42,7 @@ played by a test.
 | What | Why |
 | --- | --- |
 | `services/moonshine`, `services/moondream` | They run a model in the process (`moonshine_voice`, PyTorch). Neither speaks HTTP or a WebSocket |
-| `transports/daily/transport.py`, `transports/livekit/`, `transports/smallwebrtc/` | Clients of native WebRTC SDKs |
+| `transports/daily/transport.py`, `transports/livekit/transport.py`, `transports/smallwebrtc/` | Clients of native WebRTC SDKs |
 | Command line of `runner/livekit.py` | `configure_livekit` takes what it would have parsed |
 | Deprecated arguments: `is_trinity_avatar`, `audio_out_faster_than_realtime`, `InputParams` | Use what replaced them |
 | Keeping one session for two transport objects | One `AvatarTransport` has both ends. The session ends when both have stopped |

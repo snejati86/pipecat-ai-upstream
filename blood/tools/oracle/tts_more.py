@@ -28,7 +28,10 @@ from unittest.mock import MagicMock
 # Only Piper's local service needs its library, and only its HTTP service is recorded.
 for name in ("piper", "piper.download_voices", "piper_tts", "piper_tts.download_voices"):
     sys.modules.setdefault(name, MagicMock())
-# The same goes for the two-way streams of SageMaker.
+# Speechmatics' library is only for its recognition.
+for name in ("speechmatics", "speechmatics.rt"):
+    sys.modules.setdefault(name, MagicMock())
+# So are the two-way streams of SageMaker.
 sys.modules["pipecat.services.aws.sagemaker.bidi_client"] = MagicMock()
 
 import aiobotocore.session
@@ -50,6 +53,7 @@ arguments, sys.argv = sys.argv[1:], sys.argv[:1]
 spec.loader.exec_module(h)
 
 import pipecat.services.speechify.tts as speechify
+import pipecat.services.speechmatics.tts as speechmatics
 import pipecat.services.zoom_ai.tts as zoom
 from pipecat.adapters.tts.services.camb_adapter import CambExpressionAdapter
 from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
@@ -75,6 +79,7 @@ from pipecat.services.piper.tts import PiperHttpTTSService
 from pipecat.services.plivo.tts import PlivoHttpTTSService, PlivoTTSService, format_plivo_pronunciation, language_to_plivo_language
 from pipecat.services.resembleai.tts import ResembleAITTSService
 from pipecat.services.speechify.tts import SpeechifyHttpTTSService, language_to_speechify_language
+from pipecat.services.speechmatics.tts import SpeechmaticsTTSService
 from pipecat.services.together.tts import TogetherTTSService, language_to_together_language
 from pipecat.services.xai.tts import XAIHttpTTSService, XAITTSService, language_to_xai_language
 from pipecat.services.xtts.tts import XTTSService, language_to_xtts_language
@@ -84,6 +89,7 @@ from pipecat.transcriptions.language import Language
 OUT = Path(__file__).resolve().parents[2] / "testdata" / "tts_more"
 say, server, do, b64, INTERRUPT, END = h.say, h.server, h.do, h.b64, h.INTERRUPT, h.END
 speechify.CALLER_HEADERS["Speechify-Caller-Version"] = "0.1.0"
+speechmatics.pipecat_version = lambda: "0.1.0"
 
 
 OVER = object()
@@ -255,8 +261,7 @@ class SageMaker:
         return AWSResponse(request.url, status, {"content-type": "application/json"}, MagicMock(stream=lambda *a, **k: iter([body])))
 
     async def invoke_endpoint(self, Body, **given):
-        # The port's JSON has no spaces, which the signature covers.
-        given["Body"] = json.dumps(json.loads(Body), ensure_ascii=False, separators=(",", ":"))
+        given["Body"] = Body
         self.answer = 200, b""
         self.runtime.invoke_endpoint(**given)
         headers = {n: v if isinstance(v, str) else v.decode() for n, v in self.sent.headers.items() if not n.lower().startswith("amz-sdk")}
@@ -294,6 +299,7 @@ SERVICES = {
     "bland_http": (BlandHttpTTSService, KEY, True),
     "zoom_ai": (ZoomAIHttpTTSService, KEY, True),
     "piper": (PiperHttpTTSService, {"base_url": "http://piper/"}, True),
+    "speechmatics": (SpeechmaticsTTSService, KEY, True),
     "xtts": (XTTSService, {"base_url": "http://xtts"}, True),
     "gemini": (GeminiTTSService, KEY, False),
     "google_http": (GoogleHttpTTSService, {}, False),
@@ -641,6 +647,19 @@ def zoom_ai() -> list:
     ]
 
 
+def speechmatics_() -> list:
+    busy = [do("head", status=503), DONE]
+    odd = do("data", b64=base64.b64encode(b"abc").decode())
+    return [
+        *http_basics("speechmatics", {}, [AUDIO, odd, odd]),
+        ("settings", "speechmatics", {"settings": {"voice": "theo", "max_retries": 2}, "options": {"base_url": "https://x"}, "sample_rate": 24000, **SHORT}, [*say("Hi."), *busy, do("wait", secs=0.3), *busy, WAIT]),
+        ("busy", "speechmatics", {**SHORT, "metrics": True}, [*TWO, *busy, do("wait", secs=0.1), do("wait", secs=0.2), *busy, do("wait", secs=0.6), OK, AUDIO, DONE, OK, AUDIO, DONE]),
+        ("always busy", "speechmatics", SHORT, [*say("Hi."), *[s for secs in (0.3, 0.6, 1.1, 2.1, 0.3) for s in (*busy, do("wait", secs=secs))], *say("Again."), OK, AUDIO, DONE]),
+        ("no limit", "speechmatics", {"settings": {"max_retries": None}, **SHORT}, [*say("Hi."), *[s for secs in (0.3, 0.6, 1.1, 2.1, 4.1, 8.1, 8.1) for s in (*busy, do("wait", secs=secs))], OK, AUDIO, DONE]),
+        ("interrupted while it waits", "speechmatics", SHORT, [*say("Hi."), *busy, do("wait", secs=0.1), INTERRUPT, do("wait", secs=0.5), *say("Again."), OK, AUDIO, DONE]),
+    ]
+
+
 def nvidia() -> list:
     v = {}
     basics = http_basics("nvidia", v, [AUDIO, do("data", b64=b64(50))], '{"message":"no such endpoint","code":"ValidationError"}')
@@ -764,7 +783,7 @@ def verify() -> list:
 
 SCENARIOS = {
     "fish": fish, "minimax": minimax, "neuphonic": neuphonic, "asyncai": asyncai, "resembleai": resembleai, "speechify": speechify_, "camb": camb, "xai": xai,
-    "together": together, "mistral": mistral, "groq": groq, "plivo": plivo, "bland": bland, "zoom_ai": zoom_ai, "piper": piper, "nvidia": nvidia, "xtts": xtts, "gemini": gemini,
+    "together": together, "mistral": mistral, "groq": groq, "plivo": plivo, "bland": bland, "zoom_ai": zoom_ai, "piper": piper, "speechmatics": speechmatics_, "nvidia": nvidia, "xtts": xtts, "gemini": gemini,
     "google_http": google_http, "verify": verify,
 }
 

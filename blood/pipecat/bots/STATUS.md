@@ -55,7 +55,7 @@ four times, because an overloaded machine makes both bots late in real time; a r
 - The realtime bot's first `session.update` has the tools already. Upstream holds the `StartFrame` until the socket is open,
   so its context may come after the session, and the tools follow in a second update. The comparison allows either.
 - The bot's goodbye and the end of the call come from the application here, after the function's result. Upstream's
-  function handler pushes both itself; a `ToolHandler` can't push frames.
+  function handler pushes both itself, as a `ToolHandler` could with `take_frames`.
 - Across processors, frames of the same moment can come in another order: `BotStartedSpeakingFrame` against the
   first word, an error against the end of the response. Upstream's processors are tasks; ours take turns.
 - When the caller interrupts a model that is still writing, upstream's voice gets the unfinished sentence and in the same

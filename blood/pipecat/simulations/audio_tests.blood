@@ -1,0 +1,192 @@
+/// A spoken simulation in virtual time: the bot is heard through its transcription, and the persona speaks. Ports
+/// `TestPersonaTurnRelay`, `TestClosingBotTurn` and the persona's part of `TestBotFrameSink`.
+namespace pipecat.simulations
+
+// The relay
+
+/// What the relay tells the conductor of these frames, one line a note, and how many of the frames went on.
+priv fn relayed(move kinds: Vec<pipecat.FrameKind>, skip_tts: bool) -> (Vec<str>, u64) {
+    let p = pipecat.Pipeline.new(pipecat.Node.new(PersonaRelay {}))
+    p.send_kind(.Start(pipecat.StartFrame {}))
+    let _ = p.take_down()
+    for k in move kinds {
+        let kind = match k {
+            .LLMText(f) => pipecat.FrameKind.LLMText(pipecat.LLMTextFrame { skip_tts: .Some(skip_tts), ..f.clone() }),
+            .LLMFullResponseEnd(f) => pipecat.FrameKind.LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame { skip_tts: .Some(skip_tts), ..f.clone() }),
+            _ => k.clone(),
+        }
+        p.send_kind(move kind)
+    }
+    let notes: Vec<str> = []
+    for f in p.take_up() {
+        let .InputTransportMessage(m) = f.kind else { continue }
+        let kind = field(m.message, "eval").as_str() ?? ""
+        if kind == "persona-active" { continue }
+        let event = field(m.message, "event")
+        notes.push("$kind ${if event.is_null() { text_in(m.message) } else { "${type_of(event)} ${text_in(event)}" }}")
+    }
+    (notes, p.take_down().len())
+}
+
+priv fn starts() -> pipecat.FrameKind { .LLMFullResponseStart(pipecat.LLMFullResponseStartFrame {}) }
+priv fn ends() -> pipecat.FrameKind { .LLMFullResponseEnd(pipecat.LLMFullResponseEndFrame {}) }
+priv fn writes(text: str) -> pipecat.FrameKind { .LLMText(pipecat.LLMTextFrame { text: text.clone() }) }
+priv fn voiced(text: str) -> pipecat.FrameKind { .TTSText(pipecat.TTSTextFrame { text: text.clone() }) }
+priv fn cuts() -> pipecat.FrameKind { .Interruption(pipecat.InterruptionFrame {}) }
+priv fn hangs_up(reason: str) -> pipecat.FrameKind {
+    .FunctionCallsStarted(pipecat.FunctionCallsStartedFrame { function_calls: [pipecat.FunctionCall { function_name: END_CALL_FUNCTION, tool_call_id: "c", arguments: claims(true, reason) }] })
+}
+
+test "the persona's replies are one turn each, with the hanging up behind" {
+    let cases: Vec<(str, bool, Vec<pipecat.FrameKind>, Vec<str>)> = [
+        ("written", true, [starts(), writes("Hi "), writes("there."), ends()], ["persona-wrote Hi there.", "persona-replied Hi there."]),
+        ("spoken", false, [starts(), writes("Hi"), voiced("Hi"), ends()], ["persona-spoke Hi", "persona-replied Hi"]),
+        ("without words", true, [starts(), ends()], ["persona-replied "]),
+        ("cut off before a word", false, [starts(), writes("Could you"), cuts()], ["persona-replied "]),
+        ("an end_call while it is spoken", false, [starts(), hangs_up("done"), voiced("Goodbye!"), ends()],
+            ["persona-hung-up ", "persona-spoke Goodbye!", "persona-replied Goodbye!", "persona-event end_call done"]),
+        ("an end_call afterwards", true, [starts(), ends(), hangs_up("first")], ["persona-replied ", "persona-hung-up ", "persona-event end_call first"]),
+        ("an end_call and then a cut", true, [starts(), hangs_up("second"), cuts()], ["persona-hung-up ", "persona-replied ", "persona-event end_call second"]),
+        ("the words before a cut", false, [starts(), hangs_up("done"), voiced("Well,"), voiced("I"), cuts()],
+            ["persona-hung-up ", "persona-spoke Well,", "persona-spoke I", "persona-replied Well, I", "persona-event end_call done"]),
+    ]
+    for (name, skip_tts, kinds, want) in cases {
+        let (notes, passed) = relayed(kinds.clone(), skip_tts)
+        std.test.assert_eq_str(name, std.text.join(notes, "\n"), std.text.join(want, "\n"))
+        // The frames go on, for the assistant aggregator.
+        assert passed == kinds.len()
+    }
+}
+
+// The whole call
+
+const MS: u64 = 1_000_000
+
+/// A speech timeout stands in for smart turn, hearing an end at every sentence.
+priv fn ears() -> pipecat.Chain<pipecat.Node<pipecat.evals.EvalBotSpeech<pipecat.stt.WhisperDialect>>, pipecat.Node<pipecat.evals.EvalBotTurns<pipecat.audio.VADAnalyzer<pipecat.audio.EnergyConfidence>, pipecat.turns.NoTurnAnalyzer, pipecat.turns.NoTurnClassifier>>> {
+    let vad = pipecat.audio.VADAnalyzer.new(pipecat.audio.EnergyConfidence.new(), .None, pipecat.VADParams { stop_secs: 0.4 })
+    let stop: Vec<pipecat.turns.StopKind<pipecat.turns.NoTurnAnalyzer>> = [.SpeechTimeout(pipecat.turns.SpeechTimeoutStop { user_speech_timeout: 0.1 })]
+    let strategies = persona_strategies(pipecat.turns.UserTurnStrategies.new([], move stop, { => pipecat.turns.NoTurnAnalyzer {} }))
+    let params = pipecat.aggregators.LLMUserAggregatorParams<pipecat.turns.NoTurnAnalyzer> { user_turn_strategies: .Some(move strategies) }
+    let turns = pipecat.evals.EvalBotTurns.new(move vad, { => pipecat.turns.NoTurnAnalyzer {} }, pipecat.turns.NoTurnClassifier {}, move params)
+    pipecat.chain(pipecat.Node.new(pipecat.evals.EvalBotSpeech.new(pipecat.stt.openai_stt(pipecat.stt.WhisperOptions { api_key: "k" }))), pipecat.Node.new(move turns))
+}
+
+priv fn voice() -> pipecat.Node<pipecat.evals.EvalVoice<pipecat.tts.HttpBackend<pipecat.tts.CartesiaHttpDialect>>> {
+    pipecat.Node.new(pipecat.evals.EvalVoice.new(pipecat.tts.cartesia_http_tts(pipecat.tts.CartesiaHttpOptions { api_key: "k", settings: pipecat.context.object_value([("voice", .Str("v"))]) }), false))
+}
+
+priv fn sound(ms: u64, rate: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..ms * rate / 1000 { pipecat.audio.push_sample(mut out, if i % 20 < 10 { 8000 } else { -8000 }) }
+    out
+}
+
+priv fn spoken_scenario() -> Scenario fails { pipecat.evals.EvalError, std.json.Bad } {
+    Scenario.from_json(std.json.Value.parse("{\"name\":\"table\",\"persona\":\"A guest.\",\"goal\":\"Book a table.\",\"success\":\"it is booked\",\"user\":{\"modality\":\"audio\",\"speech\":{\"service\":\"cartesia\",\"voice\":\"v\"}},\"judge\":{\"modality\":\"audio\",\"transcription\":{\"service\":\"whisper\"}}}")?, "s.yaml")?
+}
+
+priv fn Bench.pass<L: pipecat.Stage + pipecat.evals.EvalListener, V: pipecat.Stage + pipecat.evals.EvalSpeaker>(mut b: Bench<L, V>, ms: u64) {
+    for _ in 0..ms / 5 {
+        b.run.advance(5 * MS)
+        let _ = b.collect()
+    }
+}
+
+/// The bot says `text`, taking `ms` over it. It is transcribed once it has.
+priv fn Bench.speaks<L: pipecat.Stage + pipecat.evals.EvalListener, V: pipecat.Stage + pipecat.evals.EvalSpeaker>(mut b: Bench<L, V>, text: str, ms: u64) {
+    let _ = b.says(report("eval-bot-audio", pipecat.context.object_value([("audio", .Str(std.enc.base64_str(sound(ms, 16_000), .Standard))), ("sampleRate", std.json.Value.from_u64(16_000))])))
+    let before = b.others.len()
+    for _ in 0..ms + 1000 {
+        if b.others.len() > before { break }
+        b.pass(5)
+    }
+    b.serve(std.bytes.of_str("{\"text\":${std.json.Value.Str(text.clone()).encode()}}"))
+}
+
+/// The last request of the ears' or the voice's is answered.
+priv fn Bench.serve<L: pipecat.Stage + pipecat.evals.EvalListener, V: pipecat.Stage + pipecat.evals.EvalSpeaker>(mut b: Bench<L, V>, body: Vec<u8>) {
+    let (node, op, _) = b.others[b.others.len() - 1].clone()
+    b.run.deliver(node, .HttpHead { op, status: 200, headers: [] })
+    b.run.deliver(node, .HttpChunk { op, data: body.clone() })
+    b.run.deliver(node, .HttpDone { op })
+    let _ = b.collect()
+}
+
+test "a persona that speaks hears the bot, answers it aloud, and hangs up" {
+    let b = bench_of(spoken_scenario()?, "ws://bot/ws", .Some(yes_judge()), pipecat.evals.EvalSessionParams {}, ears(), persona_speaker(persona_service(), voice())?)?
+    std.test.assert_eq_str("url", b.url, "ws://bot/ws?capture_bot_audio=true")
+    b.ready()
+    let _ = b.says(report("bot-llm-started", .Null))
+    let _ = b.says(report("bot-started-speaking", .Null))
+    b.speaks("Welcome! What can I do for you?", 800)
+    let _ = b.says(report("bot-stopped-speaking", .Null))
+    b.pass(500)
+    assert b.asks.len() == 1
+    assert b.stream().persona_asked_at.is_some()
+    assert b.contexts[0].encode().contains("Welcome! What can I do for you?")
+    // The persona's LLM is told how to say whether the turn is over, on top of who it is.
+    assert b.systems[0].starts_with(Persona.new("A guest.", "Book a table.").instruction()) && b.systems[0].len() > Persona.new("A guest.", "Book a table.").instruction().len()
+    let _ = b.replies("● A table for two, please.", .Null)
+    b.pass(50)
+    // The voice says it without the marker, and the bot gets no text.
+    let asked = std.text.from_utf8_lossy(b.others[b.others.len() - 1].2.body)
+    assert asked.contains("A table for two, please.") && !asked.contains("●")
+    b.serve(sound(200, 24_000))
+    b.pass(1_000)
+    assert b.audio.len() > 0 && !b.types_sent().contains("send-text")
+    std.test.assert_eq_str("events", std.text.join(b.events(), " "), "llm_started bot_started_speaking bot_stopped_speaking response persona_turn")
+    assert [role_of(m) for m in b.run.stage.context().messages] == ["user", "assistant"]
+    assert b.stream().persona_asked_at.is_none()
+
+    // The persona hangs up as it says the last of it, before the voice has spoken.
+    let _ = b.says(report("bot-llm-started", .Null))
+    let _ = b.says(report("bot-started-speaking", .Null))
+    b.speaks("It is booked.", 600)
+    let _ = b.says(report("bot-stopped-speaking", .Null))
+    b.pass(500)
+    let _ = b.replies("● Thanks, bye!", claims(true, "booked"))
+    b.pass(50)
+    assert !b.events().contains(END_CALL_EVENT)
+    b.serve(sound(200, 24_000))
+    b.pass(1_000)
+    assert b.events()[b.events().len() - 2..b.events().len()].to_vec() == ["persona_turn", "end_call"]
+
+    // A pause between the bot's sentences does not end its closing turn, and no one answers it.
+    let asked_before = b.contexts.len()
+    let _ = b.says(report("bot-llm-started", .Null))
+    let _ = b.says(report("bot-started-speaking", .Null))
+    b.speaks("Your table for two is booked.", 600)
+    b.pass(300)
+    b.speaks("See you Friday at seven.", 600)
+    b.pass(300)
+    assert b.take_result().is_none()
+    let _ = b.says(report("bot-stopped-speaking", .Null))
+    b.pass(50)
+    let .Some(r) = b.take_result() else { fail pipecat.evals.EvalError { message: "the call goes on after ${std.text.join(b.events(), " ")}" } }
+    assert b.contexts.len() == asked_before
+    assert r.ended_by == .EndCall && r.turns == 2 && r.passed()
+    let last = r.conversation[r.conversation.len() - 1]
+    std.test.assert_eq_str("closing", content_of(last), "Your table for two is booked. See you Friday at seven.")
+    assert r.debug_log.any({ l => l.contains("send: 'Thanks, bye!' (persona, audio)") })
+}
+
+test "the bot talking on cuts the persona off, at the words that went out" {
+    let b = bench_of(spoken_scenario()?, "ws://bot/ws", .None, pipecat.evals.EvalSessionParams {}, ears(), persona_speaker(persona_service(), voice())?)?
+    b.ready()
+    let _ = b.says(report("bot-llm-started", .Null))
+    let _ = b.says(report("bot-started-speaking", .Null))
+    b.speaks("Welcome!", 800)
+    let _ = b.says(report("bot-stopped-speaking", .Null))
+    b.pass(500)
+    assert b.asks.len() == 1
+    // The persona has said nothing yet when the bot goes on.
+    let _ = b.says(report("bot-started-speaking", .Null))
+    b.speaks("What can I do for you?", 600)
+    let _ = b.says(report("bot-stopped-speaking", .Null))
+    b.pass(500)
+    assert b.asks.len() == 1 && b.contexts.len() == 2
+    assert b.contexts[1].encode().contains("What can I do for you?")
+    assert !b.events().contains(PERSONA_TURN_EVENT)
+    let _ = b.take_result()
+}

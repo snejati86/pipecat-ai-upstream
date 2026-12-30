@@ -7,6 +7,9 @@ and the span semantics of `utils/tracing/turn_trace_observer.py` and `tracing_co
 `oracle_tests.blood` replays them.
 `tools/gen_frame_fields.py` writes `frame_fields.blood` and must be run again when `frames.blood` changes.
 
+To attach one to a `pipecat.flow_control.PipelineWorker`, wrap it with `pipecat.flow_control.watch(observer)`. Several go in
+`pipecat.flow_control.both(..)`.
+
 ## Not ported
 
 | Upstream | Reason |
@@ -35,4 +38,5 @@ and the span semantics of `utils/tracing/turn_trace_observer.py` and `tracing_co
 - Log lines escape control, format, separator and private-use characters as Python does, but not code points that have no
   character assigned.
 - `FirstPush` keeps one bit for each frame id seen for as long as the observer lives; upstream forgets frames once they are freed.
-- Turn timeouts have no timer. They take effect at the first event past the deadline, or on `tick`.
+- Turn timeouts have no timer. They take effect at the first event past the deadline, or on `tick`,
+  which a `PipelineWorker` calls after each step.

@@ -1,7 +1,8 @@
 # Porting contract
 
 A rewrite of upstream Python Pipecat (`7d96b51`) in [Blood](https://github.com/anomalyco/blood) 0.0.27.
-Upstream's behaviour is the specification: read the Python, port what it does, and check against it.
+Upstream's behaviour is the specification: read the Python, port what it does, and check against it. `README.md` is for users,
+`COVERAGE.md` lists what became of every upstream module.
 
 ## Kernel
 
@@ -58,6 +59,7 @@ Upstream's behaviour is the specification: read the Python, port what it does, a
 | `FunctionCallResultProperties.on_context_updated` | `report_context_update`: the assistant aggregator pushes a `FunctionCallContextUpdatedFrame` once the result is in the context |
 | `getaddrinfo` | `ctx.start_io(.Resolve { op, host })`, answered by `.Resolved` |
 | A child process | `.Spawn`, `.WriteInput` and `.Close`, answered by `.Output` and `.Exited` |
+| `max_size` of a WebSocket | `WsConnect.max_message`, `pipecat.stt.WsEndpoint.max_message` |
 | A WebSocket's `transport.abort()` | `.Abort { op }`: no closing handshake |
 
 `VADUserStartedSpeakingFrame` and its counterpart get the current wall time when pushed, unless they have a time.
@@ -80,10 +82,10 @@ a default: a literal works only inside its own namespace, so give yours one.
 
 | Need | Use |
 |---|---|
-| A text-to-speech provider | A dialect for `pipecat.tts`: `TtsWsDialect` with `tts_websocket`, or `TtsHttpDialect` with `tts_http`. `label`, `behavior`, how to connect or request, and how to read the answer have no default. Two complete ones are in its STATUS.md. Existing: `cartesia_tts`, `cartesia_http_tts`, `elevenlabs_tts`, `elevenlabs_http_tts`, `openai_tts`, `openai_realtime_tts` there, more in `pipecat.tts_streaming` and `pipecat.tts_more`; `heygen_tts` and `heygen_http_tts` are in `pipecat.avatars` |
+| A text-to-speech provider | A dialect for `pipecat.tts`: `TtsWsDialect` with `tts_websocket`, or `TtsHttpDialect` with `tts_http`. `label`, `behavior`, how to connect or request, and how to read the answer have no default. Two complete ones are in its STATUS.md. Existing: `cartesia_tts`, `cartesia_http_tts`, `elevenlabs_tts`, `elevenlabs_http_tts`, `openai_tts`, `openai_realtime_tts` there, more in `pipecat.tts_streaming`, `pipecat.tts_more`, `pipecat.aws` and `pipecat.azure`. A provider that makes you wait between requests says so in `TtsHttpDialect.follow_up_wait`; `heygen_tts` and `heygen_http_tts` are in `pipecat.avatars` |
 | A speech-to-text provider | `SttDialect` for `pipecat.stt.SttStream` on a WebSocket, or `SegmentDialect` for `SegmentedStt` with a request per utterance; `multipart_body` writes an upload. Existing: `deepgram_stt`, `deepgram_flux_stt`, `openai_stt`, `groq_stt` there, and more in `pipecat.stt_streaming` and `pipecat.stt_more` |
-| An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect`: `OpenAIDialect`, `pipecat.anthropic.AnthropicDialect`, `pipecat.google.GeminiDialect`; `SseParser` reads server-sent events. For what is compatible with OpenAI, `pipecat.llm_providers.chat_service`; for the Responses API, `responses_service` and `responses_http_service` |
-| Functions the model calls | A `pipecat.llm.ToolHandler`, given to any LLM service; `register_function` with `FunctionOptions` |
+| An LLM over HTTP | `pipecat.llm.LLMService` with a `Dialect`: `OpenAIDialect`, `pipecat.anthropic.AnthropicDialect`, `pipecat.google.GeminiDialect`, `pipecat.aws.BedrockDialect.new`; `SseParser` reads server-sent events. For what is compatible with OpenAI, `pipecat.llm_providers.chat_service`; for the Responses API, `responses_service` and `responses_http_service` |
+| Functions the model calls | A `pipecat.llm.ToolHandler`, given to any LLM service; `register_function` with `FunctionOptions`. Frames it wants pushed come from `take_frames` |
 | A speech-to-speech provider with OpenAI's protocol | `RealtimeDialect` for `pipecat.openai_realtime.RealtimeLLMService`: only `label` and `endpoint` have no default |
 | Grok or Inworld, speech to speech | `pipecat.realtime_xai.VoiceLLMService` with `GrokRealtime` or `InworldRealtime` |
 | One with a protocol of its own | `pipecat.openai_realtime.RealtimeBase` (connection, prompt, settings, functions, metrics), as `pipecat.azure.AzureVoiceLiveLLMService` does with a context sync, or `pipecat.llm.Output` and `Calls` by themselves, as `pipecat.gemini_live` does. Ask `Output.watch_calls` and `take_call_news` for the calls to report |
@@ -95,6 +97,7 @@ a default: a literal works only inside its own namespace, so give yours one.
 | Azure's speech services, which speak the Speech SDK's protocol | `pipecat.azure`: `azure_tts`, `azure_http_tts`, `azure_stt`, `AzureSpeechResource`, `construct_ssml` |
 | Reaching Google with an API key, or Vertex AI with a token | `pipecat.google.GoogleClient` |
 | An addition to an LLM service (turn completion, an MCP server's tools, web search) | `pipecat.extensions.ExtendedLLM` with an `LLMExtension`; `MCPTools` over HTTP, SSE or a child process (`MCPServer.stdio`) |
+| Requests to AWS | `pipecat.aws`: `AwsCredentials`, `resolve_credentials`, `Signer` (`sign_s3` for S3), `EventDecoder`, `DuplexStream`; `SageMaker.new` runs a WebSocket service on an endpoint |
 | Images and vision | `pipecat.extensions`: `ImageGenerator`, `VisionModel`. For an image that is made while you ask again, `GeneratedImage.Later` |
 | Expression tags and readings of how the user spoke | `pipecat.expressive`: `strip_expression_tags`, `ToneTagger`, `merge_perception` |
 
@@ -104,8 +107,9 @@ a default: a literal works only inside its own namespace, so give yours one.
 |---|---|
 | Collecting a conversation: user turns, replies, function calls, context edits | `pipecat.aggregators`: `LLMContextAggregatorPair.new(..).around(llm_and_the_rest)`, with `PairOptions.realtime_service_mode` for a speech-to-speech service. `assistant.behind(..)` if the user half is inside a transport |
 | A conversation as a graph of nodes | `pipecat.flows`: `FlowManager` with a `FlowHandler`, `FlowRunner` to run it on a `PipelineWorker`, `FlowConfig` and `Flow` for one written in JSON or YAML. An action of the app is a `FunctionActionFrame` |
-| Evals: a simulated caller, judged | `pipecat.simulations`: `Scenario.from_json`, `SimulationSession.new` with the persona's LLM and an `EvalJudge`, and `run_simulation` to hold the call with a live bot. Text mode. `SimulationJudge` scores a recorded conversation |
+| Evals: a simulated caller, judged | `pipecat.simulations`: `Scenario.of_file`, `persona_llm`, an `EvalJudge`, and `run_simulation` to hold the call with a live bot, in text or in audio with `persona_strategies` and an `EvalVoice`. `SimulationJudge` scores a recorded conversation |
 | Talking to a client | `pipecat.rtvi`: `RTVIProcessor` first in the pipeline and an `RTVIObserver` on its `PipelineWorker`. Push an `RTVIServerMessageFrame` to tell the client something, and an `RTVIBotReadyFrame` when the bot is ready if `auto_bot_ready` is off. RTVI frames are kinds like all others |
+| Watching the frames of a `PipelineWorker` | Any observer of `pipecat.observers`, wrapped in `pipecat.flow_control.watch(..)`; `both(..)` for two. One of your own implements `pipecat.flow_control.Observer` |
 | Spans for OpenTelemetry | `pipecat.tracing`: a `TracingObserver` on the `PipelineWorker`, and a `TraceExporter` in the pipeline to send them |
 | Running a pipeline as upstream's worker does | `pipecat.flow_control.PipelineWorker`; `pipecat.workers` for several on a bus |
 | Several LLM workers, or a UI worker, in one session | `pipecat.llm_workers`: a `Session` of `Member`s, each a `PipelineHost` with a `WorkerApp`. `llm_context_worker`, `backend_worker` and `ui_worker` build the usual ones; `WebSocketProxyClient` and `WebSocketProxyServer` join two processes |
@@ -120,15 +124,16 @@ a default: a literal works only inside its own namespace, so give yours one.
 | G.711, resampling, WAV, mixing, silence, DTMF tones | `pipecat.audio`: `pcm_to_ulaw`, `SincAudioResampler.new()` for clips, `SincStreamAudioResampler.new()` for streams, `pcm_to_wav`, `mix_audio`. `AudioError.message()` is the text of upstream's exception |
 | The audio before and during a stretch of speech | `pipecat.audio.SpeechSegmentBuffer` |
 | A wire format | Implement `pipecat.serializers.FrameSerializer`, with `serialize_all` and `deserialize_all` when one frame or message can become several. `Wire` is the message type everywhere; `pipecat.audio.WireAudio` converts the rates; events wait in a `take_events` of your own |
+| The path and query that a client asked for | `WebsocketTransport.request_target()`, `Visitor.target`, `Net.client_target`, or `FrameSerializer.connected`, which may answer with frames |
 | Serving a wire format | `pipecat.live.Session.open(runtime, serializer, params)` |
 | A transport | `pipecat.transports.WebsocketTransport` (server, accepted client, client, RTVI client) between two ends of a pipeline; implement `FrameWriter` for `InputTransport` and `OutputTransport` on another kind of connection |
 | Answering phone calls | `pipecat.live.Reception`, `pipecat.transports.plan_telephony`, then `pipecat.live.Runtime.adopt`; for many at once `pipecat.live.Switchboard` |
 | A server that runs a bot for each caller | `pipecat.runner`: implement `Bot`, call `run_bot`. `Session.open` and `Talk.run` do the transport, RTVI, recording and the transcript; `voice_aggregators` finds the user's turns. `pipecat init` (`pipecat.cli`) writes such a program |
 | An avatar | `pipecat.avatars`: `HeyGenVideo`, `TavusVideo` or `SimliVideo` in the pipeline, or `AvatarTransport` around it with a `HeyGenLink`, `TavusLink` or `LemonSliceLink`. Its media need an implementation of `MediaRoom` |
-| Rooms and tokens of Daily and LiveKit, calls over WhatsApp | `pipecat.avatars`: `DailyRest`, `DailySetup`, `livekit_token`, `configure_livekit`, `WhatsAppClient` |
+| Rooms and tokens of Daily and LiveKit, calls over WhatsApp | `pipecat.avatars`: `DailyRest`, `DailySetup`, `livekit_token`, `configure_livekit`, `LiveKitRest`, `WhatsAppClient` |
 | A complete bot to start from | `pipecat.bots`: phone, app, realtime and flow. Their `main`s are in `bots/`, a package of the same workspace: one that provides host services cannot be in a package that others fetch |
 | Files by URL, with checks of the host | `pipecat.extensions.FileResolver` |
-| Testing a bot with scenario files | `pipecat.evals`: `EvalScenarioFile.load`, `run_script`, `EvalJudge`, `EvalSuite`. Another way to play a conversation is an `EvalPlayer` in an `EvalCall` |
+| Testing a bot with scenario files | `pipecat.evals`: `EvalScenarioFile.load`, `run_script`, `EvalJudge`, `EvalSuite`. Another way to play a conversation is an `EvalPlayer` in an `EvalCall`. From a terminal, in text: `pipecat eval` (`pipecat.cli.eval.main`). A bot of `pipecat.runner` is ready for it; others serve `eval_transport` |
 
 ### Small things
 
@@ -137,11 +142,15 @@ a default: a literal works only inside its own namespace, so give yours one.
 | The sooner of two deadlines | `pipecat.earlier(a, b)` |
 | Python's truth value, type name, or `json.dumps` of a JSON value | `pipecat.context.python_truth`, `python_type`, `json_dumps` |
 | Building and reading JSON | `pipecat.context`: `object_value`, `list_value`, `str_value`, `with_field`, `str_field`, `field_is` |
+| One JSON object over another | `pipecat.context.merged(a, b)` |
+| Python's `f"{x:g}"` and `f"{x:.2f}"` | `pipecat.expressive.python_g`, `python_fixed` |
+| The assistant's last message cut to what was heard | `MessageTransform.KeepHeard { prefix, spoken }` in an `LLMMessagesTransformFrame` |
 | Secrets in text | `pipecat.security.redact_secrets`, `is_credential_name` |
 
 ## Checks
 
-`blood check`, `blood test` and `blood lint` from this directory. `tools/oracle/` holds scripts that run the same
+`blood check`, `blood test` and `blood lint` from this directory. After a module is ported, change its line in
+`tools/coverage_map.txt` and run `python3 tools/coverage.py <upstream>/src/pipecat`. `tools/oracle/` holds scripts that run the same
 inputs through upstream Python; their recorded outputs in `testdata/` are the expected values in tests.
 
 After changing `tools/gen_frames.py` or moving to another upstream, run these with a Python that has upstream installed:

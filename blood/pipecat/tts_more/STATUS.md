@@ -20,7 +20,7 @@ the top of each file lists them.
 | `PlivoTTSService`, `PlivoHttpTTSService` | `plivo_tts`, `plivo_http_tts` |
 | `BlandTTSService`, `BlandHttpTTSService` | `bland_tts`, `bland_http_tts` |
 | `ZoomAIHttpTTSService` | `zoom_ai_tts` |
-| `NvidiaSageMakerHTTPTTSService` | `nvidia_sagemaker_http_tts` |
+| `SpeechmaticsTTSService` | `speechmatics_tts` |
 | `PiperHttpTTSService` | `piper_tts` |
 | `XTTSService` | `xtts_tts` |
 | `GoogleHttpTTSService` | `google_http_tts` |
@@ -28,7 +28,6 @@ the top of each file lists them.
 
 Each provider's `X_language` maps a language to its code. `fish_adapter`, `minimax_adapter`, `camb_adapter`,
 `mistral_adapter` and `gemini_adapter` write expression tags. `plivo_pronunciation` is for `pipecat.tts.pronunciations`.
-`signed_post` signs a request to AWS (signature version 4).
 `pack` and `unpack` are MessagePack, for JSON values and what Fish sends.
 
 `plivo_tts` and `bland_tts` speak each piece of text as it comes, as upstream does. An application that gives its own
@@ -45,13 +44,12 @@ upstream's own tests check beyond that, and what the scripted transports cannot 
 | Part | Reason |
 | --- | --- |
 | `NvidiaTTSService` | It speaks gRPC (Riva) only. `IoCommand` has no HTTP/2 streams or trailers. |
-| `NvidiaSageMakerTTSService` | It needs the AWS bidirectional HTTP/2 stream. |
+| `NvidiaSageMakerTTSService`, `NvidiaSageMakerHTTPTTSService` | In `pipecat.aws`. |
 | `GoogleTTSService`, and `GeminiTTSService` without `use_genai` | Their streaming synthesis is gRPC only. Voice cloning and several speakers are only there. |
 | `GoogleSTTService` | Its streaming recognition is gRPC only. Gemini's speech-to-text is `pipecat.gemini_live`. |
 | `KokoroTTSService`, `PocketTTSService`, `PiperTTSService` | They run a model in the process, through libraries that have no equivalent here. |
-| AWS credentials from a profile, the environment or the instance | `nvidia_sagemaker_http_tts` takes a key. |
 | Google service account credentials | `google_http_tts` takes an access token, which the application renews, as `pipecat.google` does. |
-| Raising for a missing key or voice when a service is made (Bland, XTTS) | A constructor here cannot fail. The provider's refusal, or the first text, reports it. |
+| Raising for a missing key or voice when a service is made (Bland, Speechmatics, XTTS) | A constructor here cannot fail. The provider's refusal, or the first text, reports it. |
 | Event handlers, tracing, logging, with its warnings about settings, languages, models and plain HTTP | As in `pipecat.tts`. |
 | Deprecated API (`InputParams`, `params=`, constructor arguments that became settings) | Upstream is removing it. |
 
@@ -62,7 +60,6 @@ upstream's own tests check beyond that, and what the scripted transports cannot 
   response. Here the error is reported in the same words, and nothing is lost.
 - Errors of a refused request leave out what only the response's headers say: Camb's list them all, and Mistral's name a
   content type other than JSON.
-- A refusal from SageMaker is named by the response's body, or by its status. Upstream prefers the name in a header.
 - Groq's audio may be a WAV file of any PCM or float format. Upstream passes on samples that are not 16 bits as they are.
 - Bland's WebSocket closes right after `close` is sent. Upstream waits up to 5 seconds for `done`. A session that Bland
   does not accept in time is reported in words of the port's, where Python's timeout has none.
@@ -74,6 +71,6 @@ upstream's own tests check beyond that, and what the scripted transports cannot 
 - When Resemble AI refuses the key on an open connection, upstream opens a new one twice, and the first is left unused.
   The port opens one.
 - XTTS studio speakers that cannot be fetched or read are reported as an error. Upstream only logs it.
-- `nvidia_sagemaker_http_tts` without a key reports no usage for the text it could not ask for. Upstream does.
+- Speechmatics: half a sample at the end of an answer is dropped.
 - Redirects are not followed. The SDKs of Camb and Mistral do.
 - Gemini's requests go out with `alt=sse` and no SDK versions in their headers.

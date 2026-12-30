@@ -8,11 +8,11 @@ and `adapters/llm/services/{bedrock_adapter,aws_nova_sonic_adapter}.py`.
 ## Using it
 
 - `AwsCredentials` holds keys and region. `resolve_credentials` fills in what the environment variables give.
-- Services: `polly_tts`, `transcribe_stt`, `BedrockDialect` with `bedrock_settings` (for `pipecat.llm`'s service),
+- Services: `polly_tts`, `transcribe_stt`, `BedrockDialect.new` with `bedrock_settings` (for `pipecat.llm`'s service),
   `agent_core`, `NovaSonic.new`.
 - On a SageMaker endpoint: `deepgram_sagemaker_stt`, `deepgram_flux_sagemaker_stt`, `nvidia_sagemaker_stt`,
   `deepgram_sagemaker_tts`, `deepgram_flux_sagemaker_tts`, `nvidia_sagemaker_tts`, `nvidia_sagemaker_http_tts`.
-- Building blocks: `Signer` (Signature Version 4 in headers or in an address), `EventMessage`, `EventDecoder` and
+- Building blocks: `Signer` (Signature Version 4 in headers or in an address; `sign_s3` for S3's requests), `EventMessage`, `EventDecoder` and
   `EventSigner` (event streams), `DuplexStream` (a request and an answer that are both event streams, over HTTP/2).
   `SageMaker.new(service, options)` runs any service written for a WebSocket on an endpoint: the service connects to
   `sagemaker_url(path, query)`.
@@ -32,11 +32,6 @@ and 90 scripts of speech on SageMaker. All agreed but for what is listed below.
 
 - AWS's default credential chain beyond environment variables: profiles, SSO, container and instance roles. Without keys
   a service reports it and connects nowhere.
-- The correction of the conversation after an interruption of Flux speech: upstream pushes an `LLMMessagesTransformFrame`
-  that replaces the assistant's last message with what Flux says was heard. `pipecat.MessageTransform` is a closed set
-  without such a member. `PipelineFlushFrame`s are not held back for it either.
-- `format_deepgram_pronunciation` is ported here. Deepgram's own WebSocket and HTTP speech services, which have it
-  upstream, are not part of this area.
 - The connection events (`on_connected`, `on_disconnected`, `on_connection_error`) and tracing spans.
 - Checks of parameters on the client. AWS refuses a wrong request, in its own words.
 
@@ -53,8 +48,7 @@ Plain requests (Polly, Bedrock, AgentCore, SageMaker's HTTP speech):
 - Bedrock: the `type` member that a schema of Bedrock's does not know is taken out of content parts.
 - AgentCore: session ids are made from the clock and the frame ids unless `id_seed` is given. An answer that is no event
   stream is read whole.
-- SageMaker's HTTP speech passes on audio in whole samples. A text without letters or digits is dropped before a speech
-  context starts. Upstream starts one, and three without audio make a service unusable.
+- SageMaker's HTTP speech passes on audio in whole samples.
 
 Transcribe: the headers that every WebSocket handshake has anyway are not sent twice. A null language without
 identification options leaves out `language-code`.

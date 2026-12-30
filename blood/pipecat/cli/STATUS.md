@@ -10,8 +10,10 @@ export PIPECAT_BLOOD_URL=<git repository with this package in blood/>
 
 - `pipecat init` asks its questions in a terminal, or takes them as options or a JSON file. It writes `server/bot.blood`,
   `server/package.blood`, `.env.example`, a README and `AGENTS.md`. `--dry-run` and `--list-options` print JSON.
-- Other commands are programs: `pipecat foo` runs `pipecat-foo` from the `PATH`. So `eval`, `cloud` and `context-hub` work
-  where upstream's are installed.
+- Other commands are programs: `pipecat foo` runs `pipecat-foo` from the `PATH`. So `cloud` and `context-hub` work where
+  upstream's are installed.
+- `pipecat eval run SCENARIO.. --bot-url ws://..` and `pipecat eval suite MANIFEST` test bots with the scenarios of
+  `pipecat.evals` and `pipecat.simulations`. It is such a program: `blood build pipecat.cli.eval.main -o pipecat-eval`.
 - For other programs: `build_config` (the validator), `project_files`, `services`, `code_for`, `freshness_warning`.
 
 | File | What |
@@ -19,6 +21,7 @@ export PIPECAT_BLOOD_URL=<git repository with this package in blood/>
 | `services_generated` | Upstream's registry, written by `tools/oracle/cli.py` |
 | `code` | The expression that makes each service that exists in Blood |
 | `config`, `args`, `wizard` | Validator, command line, questions |
+| `eval`, `eval/main` | `pipecat eval`: `run_eval_cli`, and the program |
 | `project`, `init`, `main`, `hub` | Files, `pipecat init`, the program, the state of the Context Hub's index |
 
 ## Tests
@@ -27,6 +30,8 @@ export PIPECAT_BLOOD_URL=<git repository with this package in blood/>
   the validator, command lines, 40 runs of the wizard, the settings of 40 projects and 49 states of the index. The files
   called `-checks` are from `tools/oracle/cli_checks.py`: odd inputs, and random ones from a fixed seed. It was also run with
   40 times as many.
+- `eval_tests` replays what upstream's `pipecat eval run` printed (`testdata/evals/cli.json`, from
+  `tools/oracle/evals_cli.py`) against a scripted bot on a real socket, and runs a suite.
 - `project_tests` writes projects, and has `blood pkg lock` and `blood check` accept them. One has every service that `code`
   can make. It is slow and tagged so. No generated bot has talked to a provider.
 
@@ -36,7 +41,9 @@ export PIPECAT_BLOOD_URL=<git repository with this package in blood/>
 |---|---|
 | Services, transports and avatars outside the `blood` part of `--list-options` | They are not in this package. `init` refuses them by name, after upstream's checks |
 | Web clients, `Dockerfile`, `pcc-deploy.toml`, Krisp, observability | Upstream's are for Python bots or need parts that don't exist. The first and Krisp are refused, the others left out with a note |
-| `pipecat eval` and starter scenarios | A harness is a program of `pipecat.evals`, which chooses its services when it is compiled |
+| Starter scenarios of a project | Left out |
+| `pipecat eval judge`, `--audio`, `--record-dir`, the cache options and `--debug`; scenarios with audio | The program has no ears and no voice: those are chosen when a harness is compiled, with `pipecat.evals`. A conversation recorded elsewhere is judged with `pipecat.simulations.SimulationJudge` |
+| The table of `pipecat eval suite` that redraws itself, colours | A line is printed for each run as it ends |
 | Upstream's guide for coding agents | It is about Python. `AGENTS_GUIDE` is another text for Blood |
 | Menus moved through with arrow keys, colours | The questions take a number or a name on a line |
 

@@ -62,7 +62,7 @@ Recorded behaviour, in `testdata/live/`:
   upstream from the input transport, where nothing but the pipeline's edge is left.
 - An ended session waits for its clients, for connections already closing, and for processors that say they have
   work left (`draining`). It does not wait for connections a processor merely left open.
-- `NetConfig.ws_max_message` is 16 MiB for every connection; upstream sets it service by service.
+- `NetConfig.ws_max_message` is 16 MiB, for connections whose `WsConnect.max_message` does not say otherwise.
 - The HTTP client ignores bytes after a complete body and accepts a `Content-Length` given twice with one value,
   which aiohttp refuses; it wants CRLF line ends in a response head, which aiohttp does not.
 - A malformed chunk right behind a response head fails the request after `HttpHead`; aiohttp may fail before.

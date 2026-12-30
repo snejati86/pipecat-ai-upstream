@@ -11,6 +11,11 @@ cargo test
 
 See [GETTING_STARTED.md](GETTING_STARTED.md) for the full developer onboarding guide with progressive examples.
 
+## The port to Blood
+
+[`blood/`](blood/README.md) holds a separate port of Python Pipecat to the Blood language. It
+has its own toolchain and tests, and no Rust code depends on it.
+
 ## Python Pipecat interoperability
 
 The OpenAI-compatible Rust services group tool calls from each model response
