@@ -1,0 +1,501 @@
+/// Integration tests against `tools/oracle/live_peer.py` on 127.0.0.1. Set `PIPECAT_ORACLE_PYTHON`
+/// to a Python with `websockets` installed to talk to that library instead of the script's own.
+namespace pipecat.live
+
+pub const MS: u64 = 1_000_000
+
+/// A child process and what it printed first.
+pub struct Peer { child: std.sys.IoChild, ports: std.json.Value }
+
+priv fn python() -> str needs { std.sys.Env } { std.sys.Env.var("PIPECAT_ORACLE_PYTHON") ?? "python3" }
+
+priv fn spawn_peer(args: Vec<str>) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(python())
+    std.sys.arg(mut cmd, "tools/oracle/live_peer.py")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    std.sys.spawn_io(cmd, options)?
+}
+
+/// One line of the child's output.
+priv fn read_line(mut c: std.sys.IoChild) -> str {
+    let out = std.bytes.Bytes.new()
+    while !(out.to_str() ?? "").contains("\n") {
+        if (c.read_stdout_within(mut out, 20 * SECOND_NS) ?? 0) == 0 { break }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Peer.start() -> Peer needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let child = spawn_peer(["serve", "testdata/live/server.pem", "testdata/live/server.key"])?
+    let ports = std.json.decode<std.json.Value>(read_line(mut child)) ?? .Null
+    Peer { child: move child, ports: move ports }
+}
+
+pub fn Peer.port(p: Peer, name: str) -> u64 { if p.ports.get_view(name) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+pub fn Peer.stop(move p: Peer) needs { std.sys.Process } {
+    let Peer { child, .. } = move p
+    child.abort()
+}
+
+/// What has been heard about one operation.
+priv struct Heard {
+    /// Events in order: `head 200`, `done`, `open`, `text x`, `binary n`, `closed 1000 reason`, `failed why`.
+    log: Vec<str> = [],
+    headers: Vec<pipecat.Header> = [],
+    body: Vec<u8> = [],
+    chunks: u64 = 0,
+    over: bool = false,
+}
+
+priv fn Heard.note(mut h: Heard, event: pipecat.IoEvent) {
+    match event {
+        .HttpHead { status, headers, .. } => {
+            h.log.push("head $status")
+            h.headers = headers.clone()
+        },
+        .HttpChunk { data, .. } => {
+            h.chunks += 1
+            for b in data { h.body.push(b) }
+        },
+        .HttpDone { .. } => { h.log.push("done"); h.over = true },
+        .WsOpen { .. } => h.log.push("open"),
+        .WsText { text, .. } => h.log.push("text $text"),
+        .WsBinary { data, .. } => h.log.push("binary ${data.len()}"),
+        .WsClosed { code, reason, .. } => { h.log.push("closed $code $reason"); h.over = true },
+        .Failed { message, .. } => { h.log.push("failed $message"); h.over = true },
+    }
+}
+
+priv fn Heard.text(h: Heard) -> str { std.text.join(h.log, "; ") }
+
+/// A `Net` and what each operation number has heard, all for node 7.
+priv struct Bench { net: Net, dns: Resolver, heard: Vec<Heard>, served: Vec<ServerEvent> }
+
+priv fn Bench.new(config: NetConfig) -> Bench needs { std.sys.Poll } fails { NetError } {
+    Bench { net: Net.open(config)?, dns: Resolver.in_place(), heard: [Heard {} for _ in 0..32], served: [] }
+}
+
+priv fn Bench.close(move b: Bench) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Bench { net, dns, .. } = move b
+    net.close()
+    dns.release()
+}
+
+priv fn Bench.trust(mut b: Bench) needs { std.sys.Fs } {
+    let pem = std.sys.Fs.read("testdata/live/ca.pem") ?? []
+    b.net.set_roots(tls.TrustStore.from_pem(pem) ?? tls.TrustStore.new())
+}
+
+priv fn Bench.perform(mut b: Bench, move command: pipecat.IoCommand)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    b.net.perform(pipecat.IoRequest { node: 7, command: move command })
+}
+
+priv fn Bench.get(mut b: Bench, op: u64, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    b.perform(.Http { op, request: pipecat.HttpRequest { method: "GET", url: url.clone() } })
+}
+
+priv fn Bench.dial(mut b: Bench, op: u64, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    b.perform(.WsConnect { op, url: url.clone(), headers: [], protocol: .None })
+}
+
+/// Handle whatever happens for up to `ns`.
+priv fn Bench.turn(mut b: Bench, ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { NetError } {
+    exchange_lookups(b.dns, mut b.net)
+    b.net.wait(ns)?
+    while b.net.next_event() is .Some(e) {
+        match move e {
+            .Io { node, event } => {
+                assert node == 7
+                b.heard[op_of(event)].note(event)
+            },
+            .Server { event } => b.served.push(move event),
+        }
+    }
+}
+
+/// Turn until every one of `ops` is over.
+priv fn Bench.finish(mut b: Bench, ops: Vec<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { NetError } {
+    let give_up = std.sys.Clock.now() + 8 * SECOND_NS
+    while std.sys.Clock.now() < give_up {
+        let open = false
+        for op in ops { open = open || !b.heard[op].over }
+        if !open { return }
+        b.turn(SECOND_NS)?
+    }
+    let logs = ["${b.heard[op].text()}/${b.heard[op].body.len()}" for op in ops]
+    fail net_error("still waiting after: ${std.text.join(logs, " | ")}")
+}
+
+/// Turn until operation `op` has logged `count` events.
+priv fn Bench.hear(mut b: Bench, op: u64, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { NetError } {
+    let give_up = std.sys.Clock.now() + 8 * SECOND_NS
+    while b.heard[op].log.len() < count {
+        if b.heard[op].over || std.sys.Clock.now() > give_up { fail net_error("still waiting after: ${b.heard[op].text()}") }
+        b.turn(SECOND_NS)?
+    }
+}
+
+/// Keep turning for `ns`.
+priv fn Bench.idle(mut b: Bench, ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { NetError } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until { b.turn(until - std.num.min(until, std.sys.Clock.now()))? }
+}
+
+/// Let `ns` pass while every open `Bench` is left alone.
+priv fn look_away(ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { NetError } {
+    let other = Bench.new(NetConfig {})?
+    defer other.close()
+    other.idle(ns)?
+}
+
+test "every response means what aiohttp says it means" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let cases = std.json.decode<std.json.Value>(std.sys.Fs.read_text("testdata/live/http_client.json")?)?
+        assert cases.len() == 74
+        for k in 0..cases.len() {
+            let c = cases.at(k)?
+            let headers: Vec<pipecat.Header> = [pipecat.Header { name: h.at(0)?.as_str() ?? "", value: h.at(1)?.as_str() ?? "" } for h in items(c, "headers")]
+            let (method, path) = (text_field(c, "method"), text_field(c, "path"))
+            let b = Bench.new(NetConfig {})?
+            defer b.close()
+            let url = "http://127.0.0.1:${peer.port("http")}$path"
+            let body = std.bytes.of_str(text_field(c, "body"))
+            b.perform(.Http { op: 1, request: pipecat.HttpRequest { method: method.clone(), url, headers, body } })
+            b.finish([1])?
+            let h = std.mem.replace(mut b.heard[1], Heard {})
+            let status = c.get("status")?.as_u64() ?? 0
+            let failed = c.get("error")? is .Bool(true)
+            let ending = h.log[h.log.len() - 1].clone()
+            if path.starts_with("/raw/") {
+                // aiohttp also refuses a head for what follows it in the same packet; we have passed the head on by then.
+                let raw = std.enc.hex_decode_vec(path[5..])?
+                let shown = std.text.from_utf8_lossy(raw)
+                // The three known differences: we ignore what follows a complete body, accept a length given
+                // twice alike, and want carriage returns.
+                let excess = shown.ends_with("okay") && failed
+                let twice = shown.contains("Length: 2\r\nContent-Length: 2\r\n")
+                let bare = !shown.contains("\r") && raw.len() > 0
+                std.test.assert_eq("$shown fails", ending.starts_with("failed "), (failed && !excess && !twice) || bare)
+                if failed || bare { continue }
+            }
+            std.test.assert_eq("$method $path fails", ending.starts_with("failed "), failed)
+            std.test.assert_eq("$method $path ends", failed || ending == "done", true)
+            std.test.assert_eq("$method $path status", h.log[0] == "head $status", status != 0)
+            std.test.assert_eq("$method $path length", h.body.len(), c.get("length")?.as_u64() ?? 0)
+            // Recorded as latin-1: one character a byte.
+            let start = std.text.join([std.text.from_scalar(x.to_u32()) for x in h.body.view_of()[0..std.num.min(400, h.body.len())]], "")
+            std.test.assert_eq("$method $path body", start, text_field(c, "got"))
+        }
+    }
+}
+
+test "chunks arrive as they come, and connections run side by side" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let at = "http://127.0.0.1:${peer.port("http")}"
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        // A server that never answers and one that never finishes delay nobody.
+        b.get(1, "$at/silent")
+        b.get(2, "$at/endless")
+        for op in [3u64, 4, 5, 6] { b.get(op, "$at/stream") }
+        b.finish([3, 4, 5, 6])?
+        for op in [3u64, 4, 5, 6] {
+            std.test.assert_eq("text", b.heard[op].body.to_str()?, "one € two three")
+            assert b.heard[op].chunks >= 4
+            assert header_value(b.heard[op].headers, "x-kind") == .Some("stream")
+        }
+        assert b.heard[1].log.is_empty()
+        assert b.heard[2].log == ["head 200"] && b.heard[2].chunks > 1 && b.net.busy() == 2
+        // Cancelling mid-stream reaches the server and silences the operation.
+        b.perform(.Close { op: 2 })
+        let before = b.heard[2].chunks
+        b.get(7, "$at/aborted")
+        b.finish([7])?
+        assert b.heard[7].body.to_str()? == "1"
+        assert b.heard[2].chunks == before && b.heard[2].log == ["head 200"]
+        b.perform(.Close { op: 1 })
+        assert b.net.busy() == 0
+    }
+}
+
+test "idle connections are used again" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let at = "http://127.0.0.1:${peer.port("http")}"
+        let b = Bench.new(NetConfig { http_keepalive_ns: 200 * MS })?
+        defer b.close()
+        let answers: Vec<str> = []
+        for (op, path) in [(1u64, "/conn"), (2, "/stream"), (3, "/conn"), (4, "/conn-then-close"), (5, "/conn")] {
+            b.get(op, "$at$path")
+            b.finish([op])?
+            answers.push(b.heard[op].body.to_str()?)
+            // Time for the server's close to arrive.
+            b.idle(20 * MS)?
+        }
+        assert answers == ["1.1", "one € two three", "1.3", "1.4", "2.1"]
+        // Not after the keep-alive time.
+        b.idle(300 * MS)?
+        b.get(6, "$at/conn")
+        b.finish([6])?
+        assert b.heard[6].body.to_str()? == "3.1"
+        // A request swallowed on a reused connection is repeated on a new one, once.
+        b.get(7, "$at/no-answer")
+        b.finish([7])?
+        assert b.heard[7].text() == "failed server disconnected"
+        b.get(8, "$at/conn")
+        b.finish([8])?
+        assert b.heard[8].body.to_str()? == "5.1"
+    }
+}
+
+test "a connection that went stale while nobody looked is not used again" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let at = "http://127.0.0.1:${peer.port("http")}"
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        b.get(1, "$at/conn-then-close")
+        b.finish([1])?
+        // The server's close arrives while the caller is busy elsewhere. A POST may not be repeated.
+        look_away(300 * MS)?
+        b.perform(.Http { op: 2, request: pipecat.HttpRequest { url: "$at/count", body: b"four".to_vec() } })
+        b.finish([2])?
+        assert b.heard[2].text() == "head 200; done" && b.heard[2].body.to_str()? == "4"
+    }
+}
+
+test "an upload larger than the limit for lagging peers goes out" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let b = Bench.new(NetConfig { max_queued: 100_000 })?
+        defer b.close()
+        b.perform(.Http { op: 1, request: pipecat.HttpRequest { url: "http://127.0.0.1:${peer.port("http")}/count", body: Vec.filled(1_000_000, 65) } })
+        b.finish([1])?
+        assert b.heard[1].body.to_str()? == "1000000"
+    }
+}
+
+test "a client that has ended its side still gets its answers" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        let port = b.net.listen(std.sys.SocketAddr.localhost(0), [])?
+        let client = spawn_peer(["client", "$port", "half-close"])?
+        defer client.abort()
+        let give_up = std.sys.Clock.now() + 8 * SECOND_NS
+        while b.served.is_empty() && std.sys.Clock.now() < give_up { b.turn(SECOND_NS)? }
+        // So that its last bytes and its end are read together.
+        look_away(100 * MS)?
+        while b.served.len() < 3 && std.sys.Clock.now() < give_up { b.turn(SECOND_NS)? }
+        assert b.served.len() == 3 && b.served[1] is .Message { message: .Text("last"), .. } && b.served[2] is .Disconnected { code: 1006, .. }
+        // A pong, then a close frame with 1002 for the unmasked frame.
+        let said = read_line(mut client)
+        std.test.assert_eq("answers", said.trim().clone(), r#"{"seen": "8a0170", "closed": 1002}"#)
+    }
+}
+
+test "failures say what went wrong" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let b = Bench.new(NetConfig { http_idle_timeout_ns: 100 * MS, ws_open_timeout_ns: 100 * MS })?
+        defer b.close()
+        let refused = "127.0.0.1:${peer.port("refused")}"
+        let raw = "ws://127.0.0.1:${peer.port("raw")}"
+        b.get(1, "http://$refused/")
+        b.dial(2, "ws://$refused/")
+        b.get(3, "http://127.0.0.1:${peer.port("http")}/silent")
+        b.dial(4, "$raw/hang")
+        b.dial(5, "$raw/reject")
+        b.dial(6, "$raw/bad-accept")
+        b.get(7, "ftp://127.0.0.1/")
+        b.dial(8, "http://127.0.0.1/")
+        b.get(9, "http://no-such-host.invalid/")
+        let evil = pipecat.Header { name: "X-A", value: "1\r\nX-B: 2" }
+        b.perform(.Http { op: 10, request: pipecat.HttpRequest { method: "GET", url: "http://$refused/", headers: [evil] } })
+        b.finish([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?
+        assert b.heard[1].text().starts_with("failed could not connect to 127.0.0.1:")
+        assert b.heard[1].text().contains("refused")
+        assert b.heard[2].text().contains("refused")
+        assert b.heard[3].text() == "failed timed out waiting for 127.0.0.1"
+        assert b.heard[4].text() == "failed timed out while connecting to 127.0.0.1"
+        assert b.heard[5].text() == "failed server rejected WebSocket connection: HTTP 401"
+        assert b.heard[6].text().starts_with("failed WebSocket handshake failed")
+        assert b.heard[7].text().starts_with("failed invalid URL")
+        assert b.heard[8].text().starts_with("failed invalid WebSocket URL")
+        assert b.heard[9].text() == "failed could not resolve no-such-host.invalid"
+        assert b.heard[10].text() == "failed invalid value for header X-A"
+        assert b.net.busy() == 0
+    }
+}
+
+test "WebSocket conversations" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let ws = "ws://127.0.0.1:${peer.port("ws")}"
+        let raw = "ws://127.0.0.1:${peer.port("raw")}"
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        // Messages sent before the connection opens go out once it does, in order.
+        b.dial(1, "$ws/echo")
+        b.perform(.WsSendText { op: 1, text: "é1" })
+        b.perform(.WsSendBinary { op: 1, data: Vec.filled(70_000, 9) })
+        b.hear(1, 3)?
+        assert b.heard[1].text() == "open; text é1; binary 70000"
+        let headers: Vec<pipecat.Header> = [pipecat.Header { name: "Authorization", value: "Token k" }]
+        b.perform(.WsConnect { op: 2, url: "$ws/headers", headers, protocol: .Some("realtime") })
+        b.dial(3, "$ws/close/4001")
+        b.dial(4, "$raw/vanish")
+        b.dial(5, "$raw/broken")
+        b.dial(6, "$raw/split")
+        b.dial(7, "$ws/big")
+        b.finish([3, 4, 5])?
+        b.hear(2, 2)?
+        b.hear(6, 3)?
+        b.hear(7, 2)?
+        assert b.heard[2].text() == "open; text {\"auth\": \"Token k\", \"protocol\": \"realtime\"}"
+        assert b.heard[3].text() == "open; closed 4001 as asked"
+        assert b.heard[4].text() == "open; text going; closed 1006 "
+        assert b.heard[5].text().starts_with("open; closed 1006 protocol error")
+        assert b.heard[6].text() == "open; text hello; text hél"
+        assert b.heard[7].log[1].len() == 5 + 1_000_000
+        // Closing is silent, and completes the closing handshake.
+        for op in [1u64, 2, 6, 7] { b.perform(.Close { op }) }
+        b.perform(.WsSendText { op: 1, text: "too late" })
+        let until = std.sys.Clock.now() + 5 * SECOND_NS
+        while b.net.busy() > 0 && std.sys.Clock.now() < until { b.turn(100 * MS)? }
+        assert b.net.busy() == 0 && !b.heard[1].over
+    }
+}
+
+test "a peer that stops reading delays nobody, and is dropped at the limit" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let b = Bench.new(NetConfig { max_queued: 8_000_000 })?
+        defer b.close()
+        b.dial(1, "ws://127.0.0.1:${peer.port("raw")}/deaf")
+        b.dial(2, "ws://127.0.0.1:${peer.port("ws")}/echo")
+        b.hear(1, 1)?
+        b.hear(2, 1)?
+        let start = std.sys.Clock.now()
+        for _ in 0..4 { b.perform(.WsSendBinary { op: 1, data: Vec.filled(1_500_000, 1) }) }
+        b.perform(.WsSendText { op: 2, text: "quick" })
+        b.hear(2, 2)?
+        assert std.sys.Clock.now() - start < 2 * SECOND_NS
+        assert b.heard[2].text() == "open; text quick" && b.heard[1].text() == "open"
+        for _ in 0..12 { b.perform(.WsSendBinary { op: 1, data: Vec.filled(1_500_000, 1) }) }
+        b.finish([1])?
+        assert b.heard[1].text().contains("the peer is not reading")
+    }
+}
+
+test "large uploads go out whole" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        b.trust()
+        for (op, scheme) in [(1u64, "http"), (2, "https")] {
+            let url = "$scheme://127.0.0.1:${peer.port(scheme)}/count"
+            b.perform(.Http { op, request: pipecat.HttpRequest { url, body: Vec.filled(5_000_000, 65) } })
+        }
+        b.dial(3, "ws://127.0.0.1:${peer.port("ws")}/sum")
+        for _ in 0..20 { b.perform(.WsSendBinary { op: 3, data: Vec.filled(400_000, 2) }) }
+        b.perform(.WsSendText { op: 3, text: "end" })
+        b.finish([1, 2])?
+        b.hear(3, 2)?
+        assert b.heard[1].body.to_str()? == "5000000" && b.heard[2].body.to_str()? == "5000000"
+        assert b.heard[3].text() == "open; text 8000000"
+    }
+}
+
+test "keepalive pings keep a live connection and end a dead one" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let config = NetConfig { ws_ping_interval_ns: 20 * MS, ws_ping_timeout_ns: 200 * MS, ws_close_timeout_ns: 100 * MS }
+        let b = Bench.new(config)?
+        defer b.close()
+        b.dial(1, "ws://127.0.0.1:${peer.port("ws")}/echo")
+        b.dial(2, "ws://127.0.0.1:${peer.port("raw")}/deaf")
+        b.finish([2])?
+        b.idle(400 * MS)?
+        assert b.heard[2].text() == "open; closed 1006 keepalive ping timeout"
+        assert b.heard[1].text() == "open"
+        assert b.net.busy() == 1
+    }
+}
+
+/// Every name is this machine.
+priv layer AllLocal: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> { ["127.0.0.1"] }
+}
+
+test "TLS with a supplied certificate authority" {
+    provide { std.sys.Host, tls.Unaudited, http.HostLookup = AllLocal } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        b.trust()
+        let at = "https://localhost:${peer.port("https")}"
+        b.get(1, "$at/stream")
+        b.get(2, "$at/big")
+        b.get(3, "https://127.0.0.1:${peer.port("https")}/until-close")
+        b.get(4, "$at/cut")
+        b.dial(5, "wss://localhost:${peer.port("wss")}/echo")
+        b.perform(.WsSendText { op: 5, text: "secret" })
+        b.finish([1, 2, 3, 4])?
+        b.hear(5, 2)?
+        assert b.heard[1].body.to_str()? == "one € two three"
+        assert b.heard[2].body.len() == 3_000_000 && b.heard[2].text() == "head 200; done"
+        assert b.heard[3].body.to_str()? == "to the end"
+        assert b.heard[4].text() == "head 200; failed connection closed before the response was complete"
+        assert b.heard[5].text() == "open; text secret"
+        b.get(6, "$at/conn")
+        b.finish([6])?
+        assert b.heard[6].body.to_str()?.ends_with(".2") || b.heard[6].body.to_str()?.ends_with(".3")
+        // Nobody vouches for the server here.
+        let strict = Bench.new(NetConfig {})?
+        defer strict.close()
+        strict.net.set_roots(tls.TrustStore.new())
+        strict.get(1, "$at/echo")
+        strict.dial(2, "wss://localhost:${peer.port("wss")}/echo")
+        strict.finish([1, 2])?
+        assert strict.heard[1].text().starts_with("failed ") && strict.heard[2].text().starts_with("failed ")
+    }
+}
+
+test "a certificate for another name is refused" {
+    provide { std.sys.Host, tls.Unaudited, http.HostLookup = AllLocal } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let b = Bench.new(NetConfig {})?
+        defer b.close()
+        b.trust()
+        b.get(1, "https://api.example:${peer.port("https")}/echo")
+        b.finish([1])?
+        assert b.heard[1].text().starts_with("failed ")
+    }
+}

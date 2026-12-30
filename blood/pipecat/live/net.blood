@@ -1,0 +1,1075 @@
+/// Every connection of one runtime behind one readiness queue. `Net` performs `IoCommand`s and
+/// reports `IoEvent`s; only `Net.wait` ever sleeps, so a slow peer delays nobody else.
+namespace pipecat.live
+
+pub const SECOND_NS: u64 = 1_000_000_000
+
+/// Longest response head accepted.
+priv const MAX_HEAD: u64 = 65_536
+/// How long to wait for the peer to close its side after everything has been said.
+priv const LINGER_NS: u64 = 1_000_000_000
+/// The poller token of the wake-up channel. Connections count from 1.
+priv const WAKE_TOKEN: u64 = 0
+
+/// Limits and timeouts. The defaults are those of the libraries upstream uses, `aiohttp` and `websockets`.
+@derive(Copy) pub struct NetConfig {
+    /// DNS answer to finished TLS handshake.
+    pub http_connect_timeout_ns: u64 = 30_000_000_000,
+    /// Longest silence from an HTTP server while a response is due.
+    pub http_idle_timeout_ns: u64 = 300_000_000_000,
+    /// How long an unused HTTP connection is kept for the next request to the same origin.
+    pub http_keepalive_ns: u64 = 15_000_000_000,
+    /// A response that redirects for this many times in a row fails the request.
+    pub max_redirects: u64 = 10,
+    /// The whole WebSocket opening, from DNS to the `101` response.
+    pub ws_open_timeout_ns: u64 = 10_000_000_000,
+    pub ws_ping_interval_ns: u64 = 20_000_000_000,
+    pub ws_ping_timeout_ns: u64 = 20_000_000_000,
+    /// How long to wait for the peer's answer to our close frame.
+    pub ws_close_timeout_ns: u64 = 10_000_000_000,
+    /// Longest message accepted from a WebSocket server. `websockets` allows 1 MiB by default, but
+    /// upstream's services with long messages ask for this much or lift the limit.
+    pub ws_max_message: u64 = 16_777_216,
+    /// Longest message accepted from a WebSocket client.
+    pub peer_max_message: u64 = 1_048_576,
+    /// Most unsent bytes held for one peer. A connection that falls further behind is dropped.
+    pub max_queued: u64 = 67_108_864,
+}
+
+/// What happened on the listening side. `client` names the connection.
+pub enum ServerEvent {
+    Connected { client: u64 },
+    Message { client: u64, message: WsMessage },
+    Disconnected { client: u64, code: u64, reason: str },
+}
+
+pub enum NetEvent { Io { node: u64, event: pipecat.IoEvent }, Server { event: ServerEvent } }
+
+/// A host name whose addresses are wanted. Answer with `Net.resolved`.
+pub struct Lookup { pub token: u64, pub host: str }
+
+@derive(Copy, Eq) priv enum LinkKind { Http, Ws, Peer, Listener }
+
+@derive(Copy, Eq) priv enum LinkStage {
+    Resolving, Connecting, Handshaking, Live,
+    /// Only unsent bytes or a closing handshake remain; its owner hears nothing more.
+    Draining,
+    /// An idle HTTP connection.
+    Parked,
+}
+
+/// What to do with a link after it has made progress.
+@derive(Copy, Eq) priv enum Verdict { Keep, Remove, Park, Redial }
+
+@derive(Copy, Eq) priv enum Body { Empty, Chunked, Sized { left: u64 }, UntilClose }
+
+/// One HTTP request and how far its response has come.
+priv struct Exchange {
+    request: pipecat.HttpRequest = pipecat.HttpRequest {},
+    redirects: u64 = 0,
+    /// Already repeated on a new connection after the first went away without an answer.
+    retried: bool = false,
+    head_done: bool = false,
+    body: Body = .Empty,
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    keep: bool = false,
+}
+
+priv struct Link {
+    token: u64,
+    kind: LinkKind,
+    stage: LinkStage = .Resolving,
+    node: u64 = 0,
+    op: u64 = 0,
+    wire: Wire = Wire {},
+    url: http.Url = http.Url { scheme: .Http, host: "", port: 80, target: "/" },
+    addrs: Vec<std.sys.IpAddr> = [],
+    next_addr: u64 = 0,
+    last_error: str = "",
+    /// When the current stage has taken too long.
+    deadline: Option<u64> = .None,
+    /// When to give up on the address being tried.
+    attempt_by: Option<u64> = .None,
+    /// What the poller watches: bit 0 for reading, bit 1 for writing.
+    watched: u8 = 0,
+    exchange: Exchange = Exchange {},
+    ws: http.WsClient = http.WsClient.closed(),
+    /// Messages sent before the WebSocket opened.
+    backlog: Vec<WsMessage> = [],
+    peer: WsPeer = WsPeer {},
+    ping_at: Option<u64> = .None,
+    pong_by: Option<u64> = .None,
+}
+
+pub struct Net {
+    pub config: NetConfig,
+    priv poller: std.sys.Poller,
+    priv ready: Vec<std.sys.PollEvent>,
+    priv links: Vec<Link>,
+    priv next_token: u64,
+    priv events: std.VecDeque<NetEvent>,
+    priv lookups: Vec<Lookup>,
+    /// Loaded from the system on first use when not supplied.
+    priv roots: Option<std.sync.Shared<tls.TrustStore>>,
+    priv listen_origins: Vec<str>,
+}
+
+pub fn Net.open(config: NetConfig) -> Net needs { std.sys.Poll } fails { NetError } {
+    let poller = std.sys.Poll.open() catch { e => fail net_error("poller: ${io_message(e)}") }
+    Net {
+        config, poller: move poller, ready: [], links: Vec.new_linear<Link>(), next_token: 1,
+        events: std.VecDeque.new<NetEvent>(), lookups: [], roots: .None, listen_origins: [],
+    }
+}
+
+/// Trust these certificate authorities instead of the system's.
+pub fn Net.set_roots(mut n: Net, move roots: tls.TrustStore) {
+    let old = std.mem.replace(mut n.roots, .Some(std.sync.Shared.new(move roots)))
+    if move old is .Some(r) { std.sync.Shared.release(move r) }
+}
+
+/// Drop every connection at once.
+pub fn Net.close(move n: Net) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Net { poller, links, roots, .. } = move n
+    links.drain_with { move l => l.release() }
+    if move roots is .Some(r) { std.sync.Shared.release(move r) }
+    std.sys.Poll.close(mut poller) ?? {}
+}
+
+/// A handle other threads can use to end a `Net.wait` early.
+pub fn Net.waker(mut n: Net) -> std.sys.Waker fails { NetError } {
+    n.poller.waker(std.sys.Token { raw: WAKE_TOKEN }) catch { e => fail net_error("waker: ${io_message(e)}") }
+}
+
+pub fn Net.next_event(mut n: Net) -> Option<NetEvent> { n.events.pop_front() }
+
+pub fn Net.has_events(n: Net) -> bool { !n.events.is_empty() }
+
+pub fn Net.take_lookups(mut n: Net) -> Vec<Lookup> { std.mem.take(mut n.lookups) }
+
+/// Connections that still owe their peer or their owner something. Idle and listening sockets do not count.
+pub fn Net.busy(n: Net) -> u64 {
+    let count: u64 = 0
+    for l in n.links.view_linear() {
+        if l.stage != .Parked && l.kind != .Listener { count += 1 }
+    }
+    count
+}
+
+/// Connections that are saying goodbye, and clients that have not been told to. A processor's own
+/// connection counts only once it has been closed.
+pub fn Net.departing(n: Net) -> u64 {
+    let count: u64 = 0
+    for l in n.links.view_linear() {
+        if l.kind is .Peer || l.stage is .Draining { count += 1 }
+    }
+    count
+}
+
+priv fn Link.release(move l: Link) needs { std.sys.Net, tls.Tls } {
+    let Link { wire, .. } = move l
+    wire.close()
+}
+
+priv fn Net.add(mut n: Net, move l: Link) -> u64 {
+    l.token = n.next_token
+    n.next_token += 1
+    n.links.push_linear(move l)
+    n.links.len_linear() - 1
+}
+
+/// The open connection a processor calls `op`.
+priv fn Net.find(n: Net, node: u64, op: u64) -> Option<u64> {
+    for i in 0..n.links.len_linear() {
+        let l = n.links[i]
+        if l.node == node && l.op == op && (l.kind is .Http | .Ws) && !(l.stage is .Parked | .Draining) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Net.by_token(n: Net, token: u64) -> Option<u64> {
+    for i in 0..n.links.len_linear() {
+        if n.links[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Net.remove(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    n.unwatch(i)
+    let l = n.links.swap_remove(i) catch { std.NotFound {} => return }
+    l.release()
+}
+
+// ---- readiness ----
+
+priv fn Net.unwatch(mut n: Net, i: u64) needs { std.sys.Poll } {
+    if n.links[i].watched == 0 { return }
+    if n.links[i].wire.fd is .Some(fd) { std.sys.Poll.deregister_fd(mut n.poller, fd.borrow()) ?? {} }
+    n.links[i].watched = 0
+}
+
+/// Ask the poller for what link `i` waits on now.
+priv fn Net.watch(mut n: Net, i: u64) needs { std.sys.Poll } fails { NetError } {
+    let want: u8 = if n.links[i].stage is .Connecting { 2 } else if n.links[i].wire.wants_write() { 3 } else { 1 }
+    let have = n.links[i].watched
+    if want == have { return }
+    let read = std.sys.Interest.of(.Readable)
+    let interest = if want == 1 { read } else if want == 2 { std.sys.Interest.of(.Writable) } else { read.with(.Writable) }
+    let token = std.sys.Token { raw: n.links[i].token }
+    if n.links[i].wire.fd is .Some(fd) {
+        let done = if have == 0 {
+            try std.sys.Poll.register_fd(mut n.poller, fd.borrow(), token, interest)
+        } else {
+            try std.sys.Poll.modify_fd(mut n.poller, fd.borrow(), token, interest)
+        }
+        if done is .Err(e) { fail net_error("poller: ${io_message(e)}") }
+        n.links[i].watched = want
+    }
+}
+
+/// The earliest moment `Net.wait` has something to do by itself.
+pub fn Net.deadline(n: Net) -> Option<u64> {
+    let best = std.u64.MAX
+    for l in n.links.view_linear() {
+        for at in [l.deadline, l.attempt_by, l.ping_at, l.pong_by] {
+            if at is .Some(t) { best = std.num.min(best, t) }
+        }
+    }
+    if best == std.u64.MAX { .None } else { .Some(best) }
+}
+
+/// Sleep until a socket is ready, a timeout is due, the waker fires, or `max_ns` has passed, and
+/// handle what is ready. Returns at once while events are waiting.
+pub fn Net.wait(mut n: Net, max_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { NetError } {
+    let now = std.sys.Clock.now()
+    let timeout = max_ns
+    if n.deadline() is .Some(at) { timeout = std.num.min(timeout, if at > now { at - now } else { 0 }) }
+    if n.has_events() || !n.lookups.is_empty() { timeout = 0 }
+    n.ready.clear()
+    let polled = try std.sys.Poll.wait(mut n.poller, mut n.ready, .Some(timeout))
+    if polled is .Err(e) && !e.is_interrupted() { fail net_error("poller: ${io_message(e)}") }
+    for ev in move std.mem.take(mut n.ready) {
+        if n.by_token(ev.token.raw) is .Some(i) { n.drive(i) }
+    }
+    n.expire()
+}
+
+/// Let link `i` do what its socket is ready for.
+priv fn Net.drive(mut n: Net, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if n.links[i].kind is .Listener {
+        n.accept(i)
+        return
+    }
+    if n.links[i].stage is .Connecting {
+        n.finish_dial(i)
+        return
+    }
+    let read = try n.links[i].wire.fill()
+    if n.links[i].stage is .Parked {
+        // A server speaks up on an idle connection only to end it.
+        n.remove(i)
+        return
+    }
+    let step = try n.advance(i)
+    match step {
+        .Err(e) => n.lose(i, e.message),
+        .Ok(.Remove) => {
+            // The peer may have ended only its own side, and still be listening for our answer.
+            n.links[i].wire.flush() ?? {}
+            n.remove(i)
+        },
+        .Ok(.Redial) => n.start(i),
+        .Ok(.Park) => {
+            let now = std.sys.Clock.now()
+            n.links[i].stage = .Parked
+            n.links[i].node = 0
+            n.links[i].deadline = .Some(now + n.config.http_keepalive_ns)
+            n.settle(i)
+        },
+        .Ok(.Keep) => if read is .Err(e) {
+            if n.links[i].stage is .Live && n.links[i].kind is .Http && n.should_repeat(i) { n.start(i) } else { n.lose(i, e.message) }
+        } else {
+            n.settle(i)
+        },
+    }
+}
+
+/// Send what is queued and go back to waiting.
+priv fn Net.settle(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    // A request body was all in memory already, so holding it is no worse.
+    if n.links[i].kind != .Http && n.links[i].wire.queued() > n.config.max_queued {
+        n.lose(i, "the peer is not reading: ${n.links[i].wire.queued()} bytes unsent")
+        return
+    }
+    let sent = try n.links[i].wire.flush()
+    if sent is .Err(e) {
+        if !(n.links[i].kind is .Http && n.links[i].stage is .Live) {
+            n.lose(i, e.message)
+            return
+        }
+        // The server may have answered before it hung up. Reading tells, and ends the request if not.
+        n.links[i].wire.drop_output()
+    }
+    if n.links[i].stage is .Draining && !n.links[i].wire.wants_write() && !n.links[i].wire.ended && n.said_goodbye(i) {
+        if n.links[i].wire.eof || !n.links[i].wire.half_close() {
+            n.remove(i)
+            return
+        }
+        // Closing outright could reset the connection before the peer has read our last bytes.
+        n.links[i].deadline = .Some(std.sys.Clock.now() + LINGER_NS)
+    }
+    let watching = try n.watch(i)
+    if watching is .Err(e) { n.lose(i, e.message) }
+}
+
+/// Nothing more is expected from the peer of a draining link.
+priv fn Net.said_goodbye(n: Net, i: u64) -> bool {
+    match n.links[i].kind {
+        .Ws => n.links[i].ws.phase() is .Closed,
+        .Peer => n.links[i].peer.phase() is .Closed,
+        _ => true,
+    }
+}
+
+/// The connection failed: tell its owner, unless it already heard the end, and drop it.
+priv fn Net.lose(mut n: Net, i: u64, message: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if !(n.links[i].stage is .Draining | .Parked) { n.report_loss(i, message) }
+    n.remove(i)
+}
+
+priv fn Net.report_loss(mut n: Net, i: u64, message: str) {
+    let (node, op) = (n.links[i].node, n.links[i].op)
+    match n.links[i].kind {
+        .Http => n.emit(node, .Failed { op, message: message.clone() }),
+        .Ws => if n.links[i].stage is .Live {
+            n.emit(node, .WsClosed { op, code: 1006, reason: message.clone() })
+        } else {
+            n.emit(node, .Failed { op, message: message.clone() })
+        },
+        .Peer => if n.links[i].peer.phase() is .Open | .Closing {
+            let client = n.links[i].token
+            n.events.push_back(.Server(.Disconnected { client, code: 1006, reason: message.clone() }))
+        },
+        .Listener => {},
+    }
+}
+
+priv fn Net.emit(mut n: Net, node: u64, move event: pipecat.IoEvent) { n.events.push_back(.Io { node, event: move event }) }
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool { at is .Some(t) && t <= now }
+
+/// Act on every timeout that is due.
+priv fn Net.expire(mut n: Net)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let now = std.sys.Clock.now()
+    let i = n.links.len_linear()
+    // Backwards, because removing a link moves the last one into its place.
+    while i > 0 {
+        i -= 1
+        if is_due(n.links[i].deadline, now) {
+            let why = match n.links[i].stage {
+                .Resolving | .Connecting | .Handshaking => "timed out while connecting to ${n.links[i].url.host}",
+                _ => "timed out waiting for ${n.links[i].url.host}",
+            }
+            n.lose(i, why)
+        } else if is_due(n.links[i].attempt_by, now) {
+            n.links[i].last_error = "connection timed out"
+            n.dial(i)
+        } else if is_due(n.links[i].pong_by, now) {
+            n.links[i].pong_by = .None
+            n.hang_up(i, 1011, "keepalive ping timeout")
+        } else if is_due(n.links[i].ping_at, now) {
+            n.ping(i, now)
+        }
+    }
+}
+
+// ---- opening connections ----
+
+/// Perform one command from the pipeline. Its outcome arrives as events.
+pub fn Net.perform(mut n: Net, move job: pipecat.IoRequest)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let pipecat.IoRequest { node, command } = move job
+    match move command {
+        .Http { op, request } => {
+            let url = http.parse_url(request.url) catch { http.BadUrl { .. } => return n.emit(node, .Failed { op, message: "invalid URL: ${request.url}" }) }
+            if check_request(request) is .Some(why) { return n.emit(node, .Failed { op, message: why }) }
+            let i = n.add(Link { token: 0, kind: .Http, node, op, url: move url, exchange: Exchange { request: move request } })
+            n.start(i)
+        },
+        .WsConnect { op, url, headers, protocol } => {
+            let parsed = http.ws_parse_url(url) catch { e => return n.emit(node, .Failed { op, message: "invalid WebSocket URL: $url: $e" }) }
+            let extra = [(h.name.clone(), h.value.clone()) for h in headers]
+            let c = n.config
+            let limits = http.WsClientConfig { max_frame_bytes: c.ws_max_message, max_message_bytes: c.ws_max_message, max_header_bytes: MAX_HEAD }
+            let ws = try open_ws(parsed, extra, protocol, limits)
+            match move ws {
+                .Err(e) => n.emit(node, .Failed { op, message: e.message }),
+                .Ok(ws) => {
+                    let i = n.add(Link { token: 0, kind: .Ws, node, op, url: move parsed, ws: move ws })
+                    n.start(i)
+                },
+            }
+        },
+        .WsSendText { op, text } => n.ws_send(node, op, .Text(move text)),
+        .WsSendBinary { op, data } => n.ws_send(node, op, .Binary(move data)),
+        .Close { op } => {
+            n.forget(node, op)
+            let .Some(i) = n.find(node, op) else { return }
+            if n.links[i].kind is .Ws && n.links[i].stage is .Live && n.links[i].ws.phase() is .Open {
+                n.links[i].stage = .Draining
+                n.hang_up(i, 1000, "")
+            } else {
+                n.remove(i)
+            }
+        },
+    }
+}
+
+/// Drop events not yet handed out for a closed operation.
+priv fn Net.forget(mut n: Net, node: u64, op: u64) {
+    let kept = std.VecDeque.new<NetEvent>()
+    while n.events.pop_front() is .Some(e) {
+        let stale = match e {
+            .Io { node: to, event } => to == node && op_of(event) == op,
+            .Server { .. } => false,
+        }
+        if !stale { kept.push_back(move e) }
+    }
+    n.events = move kept
+}
+
+/// The operation an event is about.
+priv fn op_of(event: pipecat.IoEvent) -> u64 {
+    match event {
+        .HttpHead { op, .. } => op,
+        .HttpChunk { op, .. } => op,
+        .HttpDone { op } => op,
+        .WsOpen { op } => op,
+        .WsText { op, .. } => op,
+        .WsBinary { op, .. } => op,
+        .WsClosed { op, .. } => op,
+        .Failed { op, .. } => op,
+    }
+}
+
+/// Why `r` cannot be sent, if it cannot.
+priv fn check_request(r: pipecat.HttpRequest) -> Option<str> {
+    if (try http.validate_header_name(r.method)).is_err() { return .Some("invalid HTTP method: ${r.method}") }
+    for h in r.headers {
+        if (try http.validate_header_name(h.name)).is_err() { return .Some("invalid header name: ${h.name}") }
+        if (try http.validate_header_value(h.name, h.value)).is_err() { return .Some("invalid value for header ${h.name}") }
+    }
+    .None
+}
+
+priv fn open_ws(url: http.Url, extra: Vec<(str, str)>, protocol: Option<str>, limits: http.WsClientConfig) -> http.WsClient
+    needs { std.sys.Random } fails { NetError } {
+    let nonce: [u8; 16] = [0; 16]
+    let random = std.sys.Random.bytes(16) catch { e => fail net_error("random: $e") }
+    for i in 0..16 { nonce[i] = random[i] }
+    http.WsClient.connect(host_header(url), url.target, nonce, extra, protocol, limits) catch { e => fail net_error("WebSocket: $e") }
+}
+
+priv fn host_header(u: http.Url) -> str {
+    if u.port == http.default_port(u.scheme) { u.host.clone() } else { "${u.host}:${u.port}" }
+}
+
+priv fn new_mask() -> [u8; 4] needs { std.sys.Random } fails { NetError } {
+    let r = std.sys.Random.bytes(4) catch { e => fail net_error("random: $e") }
+    [r[0], r[1], r[2], r[3]]
+}
+
+/// Begin, or begin again, on a fresh or an idle connection.
+priv fn Net.start(mut n: Net, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    n.unwatch(i)
+    std.mem.replace(mut n.links[i].wire, Wire {}).close()
+    let now = std.sys.Clock.now()
+    let is_http = n.links[i].kind is .Http
+    n.links[i].deadline = .Some(now + if is_http { n.config.http_connect_timeout_ns } else { n.config.ws_open_timeout_ns })
+    n.links[i].stage = .Resolving
+    n.links[i].addrs.clear()
+    n.links[i].next_addr = 0
+    n.links[i].last_error = ""
+    let lookup = Lookup { token: n.links[i].token, host: n.links[i].url.host.clone() }
+    // This may drop dead idle links, and so move link `i`.
+    if is_http && !n.links[i].exchange.retried && n.adopt_idle(i) { return }
+    n.lookups.push(move lookup)
+}
+
+/// Whether to send request `i` again, now that its connection is gone. As aiohttp does, once, if no
+/// whole response head has come and repeating is harmless. Notes that it has been repeated.
+priv fn Net.should_repeat(mut n: Net, i: u64) -> bool {
+    if n.links[i].exchange.retried || n.links[i].exchange.head_done { return false }
+    n.links[i].exchange.retried = is_idempotent(n.links[i].exchange.request.method)
+    n.links[i].exchange.retried
+}
+
+/// Take over an idle connection to the same origin, if there is one the server has not ended.
+priv fn Net.adopt_idle(mut n: Net, i: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let origin = http.origin(n.links[i].url)
+    let token = n.links[i].token
+    while true {
+        let found: Option<u64> = .None
+        for j in 0..n.links.len_linear() {
+            if n.links[j].stage is .Parked && http.origin(n.links[j].url) == origin { found = .Some(j) }
+        }
+        let .Some(j) = found else { return false }
+        n.unwatch(j)
+        let wire = std.mem.replace(mut n.links[j].wire, Wire {})
+        n.remove(j)
+        // The end may have arrived since the poller last looked.
+        let news = try wire.fill()
+        let fresh = news is .Ok(_) && !wire.eof && wire.plain.is_empty()
+        let .Some(at) = n.by_token(token) else {
+            wire.close()
+            return false
+        }
+        if fresh {
+            std.mem.replace(mut n.links[at].wire, move wire).close()
+            n.connected(at)
+            return true
+        }
+        wire.close()
+    }
+    false
+}
+
+/// The answer to a `Lookup`: address literals, or why there are none.
+pub fn Net.resolved(mut n: Net, token: u64, answer: Result<Vec<str>, str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let .Some(i) = n.by_token(token) else { return }
+    if n.links[i].stage != .Resolving { return }
+    match answer {
+        .Err(why) => n.lose(i, why),
+        .Ok(texts) => {
+            for t in texts {
+                let ip = std.sys.IpAddr.parse(t) catch { std.Malformed { .. } => continue }
+                n.links[i].addrs.push(ip)
+            }
+            n.links[i].last_error = "no address found for ${n.links[i].url.host}"
+            n.dial(i)
+        },
+    }
+}
+
+/// Try the next address, giving each its share of the time left.
+priv fn Net.dial(mut n: Net, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    n.unwatch(i)
+    std.mem.replace(mut n.links[i].wire, Wire {}).close()
+    n.links[i].attempt_by = .None
+    while n.links[i].next_addr < n.links[i].addrs.len() {
+        let left = n.links[i].addrs.len() - n.links[i].next_addr
+        let addr = n.links[i].addrs[n.links[i].next_addr]
+        n.links[i].next_addr += 1
+        let begun = try std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(addr, n.links[i].url.port))
+        match move begun {
+            .Err(e) => { n.links[i].last_error = io_message(e) },
+            .Ok(.Connected { fd }) => {
+                std.mem.replace(mut n.links[i].wire, Wire { fd: .Some(move fd) }).close()
+                n.connected(i)
+                return
+            },
+            .Ok(.InProgress { fd }) => {
+                std.mem.replace(mut n.links[i].wire, Wire { fd: .Some(move fd) }).close()
+                n.links[i].stage = .Connecting
+                let now = std.sys.Clock.now()
+                if left > 1 && n.links[i].deadline is .Some(at) && at > now { n.links[i].attempt_by = .Some(now + (at - now) / left) }
+                let watching = try n.watch(i)
+                if watching is .Err(e) { n.lose(i, e.message) }
+                return
+            },
+        }
+    }
+    let why = "could not connect to ${n.links[i].url.host}:${n.links[i].url.port}: ${n.links[i].last_error}"
+    n.lose(i, why)
+}
+
+priv fn Net.finish_dial(mut n: Net, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let failed: Option<str> = .None
+    if n.links[i].wire.fd is .Some(fd) {
+        std.sys.Net.connect_finish(fd) catch { e => { failed = .Some(io_message(e)) } }
+    }
+    match failed {
+        .None => n.connected(i),
+        .Some(why) => {
+            n.links[i].last_error = why.clone()
+            n.dial(i)
+        },
+    }
+}
+
+/// The socket is up: open TLS if the URL asks for it, and send the request.
+priv fn Net.connected(mut n: Net, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    n.links[i].attempt_by = .None
+    n.links[i].stage = .Handshaking
+    let begun = try n.greet(i)
+    match begun {
+        .Err(e) => n.lose(i, e.message),
+        .Ok(_) => {
+            n.promote(i)
+            n.settle(i)
+        },
+    }
+}
+
+priv fn Net.greet(mut n: Net, i: u64) needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { NetError } {
+    if n.links[i].url.scheme is .Https && n.links[i].wire.tls.is_none() {
+        n.load_roots()?
+        let host = n.links[i].url.host.replace("[", "").replace("]", "")
+        if n.roots is .Some(r) { n.links[i].wire.start_tls(host, r)? }
+    }
+    if n.links[i].kind is .Http {
+        let head = request_head(n.links[i].exchange.request, n.links[i].url)
+        n.links[i].wire.put(head)?
+        n.links[i].wire.put(n.links[i].exchange.request.body)?
+    } else {
+        n.pump_ws(i)?
+    }
+}
+
+priv fn Net.load_roots(mut n: Net) needs { std.sys.TlsRoots } fails { NetError } {
+    if n.roots.is_some() { return }
+    let store = tls.TrustStore.system() catch { e => fail net_error("cannot load the system's certificate authorities: $e") }
+    n.set_roots(move store)
+}
+
+/// Leave the handshaking stage once TLS, if any, is up. A WebSocket stays there until it opens.
+priv fn Net.promote(mut n: Net, i: u64) needs { std.sys.Clock } {
+    if n.links[i].stage is .Handshaking && n.links[i].wire.ready && n.links[i].kind is .Http {
+        n.links[i].stage = .Live
+        n.links[i].deadline = .Some(std.sys.Clock.now() + n.config.http_idle_timeout_ns)
+    }
+}
+
+/// Feed received bytes to the protocol of link `i`.
+priv fn Net.advance(mut n: Net, i: u64) -> Verdict
+    needs { std.sys.Clock, std.sys.Random, tls.Tls } fails { NetError } {
+    match n.links[i].kind {
+        .Http => {
+            n.promote(i)
+            n.advance_http(i)?
+        },
+        .Ws => n.advance_ws(i)?,
+        .Peer => n.advance_peer(i)?,
+        .Listener => .Keep,
+    }
+}
+
+// ---- HTTP ----
+
+priv fn has_header(headers: Vec<pipecat.Header>, name: str) -> bool { header_value(headers, name).is_some() }
+
+/// The first header called `name`, ignoring case.
+pub fn header_value(headers: Vec<pipecat.Header>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+priv fn request_head(r: pipecat.HttpRequest, url: http.Url) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${r.method} ${url.target} HTTP/1.1\r\n")
+    if !has_header(r.headers, "Host") { out.push_str("Host: ${host_header(url)}\r\n") }
+    if !has_header(r.headers, "Accept") { out.push_str("Accept: */*\r\n") }
+    if !has_header(r.headers, "User-Agent") { out.push_str("User-Agent: pipecat-blood\r\n") }
+    for h in r.headers {
+        let framing = std.text.eq_ignore_ascii_case(h.name, "Content-Length") || std.text.eq_ignore_ascii_case(h.name, "Transfer-Encoding")
+        // The body is always sent whole, so its framing is ours to state.
+        if !framing { out.push_str("${h.name}: ${h.value}\r\n") }
+    }
+    let bodiless = r.method == "GET" || r.method == "HEAD" || r.method == "OPTIONS" || r.method == "TRACE"
+    if !r.body.is_empty() || !bodiless {
+        out.push_str("Content-Length: ${r.body.len()}\r\n")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+/// Split a block of `Name: value` lines.
+priv fn split_headers(block: str) -> Vec<pipecat.Header> {
+    let out: Vec<pipecat.Header> = []
+    for line in block.lines() {
+        let colon = line.find(":") catch { std.NotFound {} => continue }
+        out.push(pipecat.Header { name: line[0..colon].clone(), value: line[colon + 1..].trim().clone() })
+    }
+    out
+}
+
+priv fn Net.advance_http(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock } fails { NetError } {
+    if n.links[i].stage != .Live {
+        if n.links[i].wire.eof { fail net_error("connection closed during the TLS handshake") }
+        return .Keep
+    }
+    let (node, op) = (n.links[i].node, n.links[i].op)
+    if n.links[i].wire.plain.len() > 0 {
+        n.links[i].deadline = .Some(std.sys.Clock.now() + n.config.http_idle_timeout_ns)
+    }
+    while !n.links[i].exchange.head_done {
+        // Blank lines before a response are left over from the one before.
+        while n.links[i].wire.plain.view_of().starts_with(b"\r\n") { n.links[i].wire.plain.consume(2) }
+        let have = n.links[i].wire.plain.len()
+        let end = std.bytes.find(n.links[i].wire.plain, 0, have, b"\r\n\r\n")
+        if end == have {
+            if have > MAX_HEAD { fail net_error("response head too long") }
+            if !n.links[i].wire.eof { return .Keep }
+            if n.should_repeat(i) { return .Redial }
+            fail net_error("server disconnected")
+        }
+        tidy_head(mut n.links[i].wire.plain)
+        let head_only = n.links[i].exchange.request.method == "HEAD"
+        let head = http.parse_reply_head(n.links[i].wire.plain, head_only) catch { _ => fail net_error("malformed HTTP response") }
+        n.links[i].wire.plain.consume(head.body_start)
+        if head.status == 101 { fail net_error("unexpected HTTP 101 response") }
+        if head.status >= 200 {
+            if n.read_head(i, head)? { return .Redial }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let done = n.links[i].wire.eof
+    match n.links[i].exchange.body {
+        .Empty => { done = true },
+        .Chunked => {
+            let used = n.links[i].exchange.decoder.feed(n.links[i].wire.plain, mut out) catch { _ => fail net_error("malformed chunked body") }
+            n.links[i].wire.plain.consume(used)
+            done = n.links[i].exchange.decoder.is_done()
+        },
+        .Sized { left } => {
+            let take = std.num.min(left, n.links[i].wire.plain.len())
+            out.push_bytes(n.links[i].wire.plain.view_of()[0..take])
+            n.links[i].wire.plain.consume(take)
+            n.links[i].exchange.body = .Sized { left: left - take }
+            done = take == left
+        },
+        .UntilClose => {
+            out = std.mem.take(mut n.links[i].wire.plain)
+            if done && n.links[i].wire.truncated { done = false }
+        },
+    }
+    if out.len() > 0 { n.emit(node, .HttpChunk { op, data: out.into_vec() }) }
+    if !done {
+        if n.links[i].wire.eof { fail net_error("connection closed before the response was complete") }
+        return .Keep
+    }
+    n.emit(node, .HttpDone { op })
+    let keep = n.links[i].exchange.keep && !n.links[i].wire.eof && n.links[i].wire.plain.len() == 0 && n.links[i].wire.queued() == 0
+    if keep { .Park } else { .Remove }
+}
+
+/// `http.parse_reply_head` insists on the space after the status that some servers leave out along
+/// with the reason; aiohttp does not. Put it in.
+priv fn tidy_head(mut plain: std.bytes.Bytes) {
+    // `HTTP/1.1 200` is 12 bytes.
+    if plain.len() < 13 || plain.view_of()[12] != '\r' { return }
+    let whole = std.bytes.Bytes.with_capacity(plain.len() + 1)
+    whole.push_bytes(plain.view_of()[0..12])
+    whole.push_byte(' ')
+    whole.push_bytes(plain.view_of()[12..])
+    plain = move whole
+}
+
+priv fn is_idempotent(method: str) -> bool {
+    method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE" || method == "PUT" || method == "DELETE"
+}
+
+/// Take in a final response head. True when it redirects and the link now points at the new URL.
+priv fn Net.read_head(mut n: Net, i: u64, head: http.ReplyHead) -> bool fails { NetError } {
+    let headers = split_headers(head.headers)
+    if http.is_redirect(head.status) && header_value(headers, "Location") is .Some(to) {
+        if n.links[i].exchange.redirects + 1 >= n.config.max_redirects { fail net_error("too many redirects") }
+        let next = http.resolve_location(n.links[i].url, to) catch { _ => fail net_error("invalid redirect to $to") }
+        n.redirect(i, head.status, move next)
+        return true
+    }
+    let closing = header_value(headers, "Connection") is .Some(v) && lists_token(v, "close")
+    let asked = header_value(n.links[i].exchange.request.headers, "Connection") is .Some(v) && lists_token(v, "close")
+    n.links[i].exchange.head_done = true
+    n.links[i].exchange.keep = head.minor == 1 && !closing && !asked && !(head.framing is .UntilClose)
+    n.links[i].exchange.body = match head.framing {
+        .Empty => .Empty,
+        .Chunked => .Chunked,
+        .Sized { len } => .Sized { left: len },
+        .UntilClose => .UntilClose,
+    }
+    let (node, op) = (n.links[i].node, n.links[i].op)
+    n.emit(node, .HttpHead { op, status: head.status.to_u64(), headers: move headers })
+    false
+}
+
+priv fn Net.redirect(mut n: Net, i: u64, status: u16, move to: http.Url) {
+    let r = std.mem.replace(mut n.links[i].exchange.request, pipecat.HttpRequest {})
+    let to_get = status == 303 && r.method != "HEAD" || (status == 301 || status == 302) && r.method == "POST"
+    let same = http.same_origin(n.links[i].url, to)
+    let kept: Vec<pipecat.Header> = []
+    for h in r.headers {
+        let name = std.text.ascii_lower_str(h.name)
+        let secret = name == "authorization" || name == "cookie" || name == "proxy-authorization"
+        if name == "host" || secret && !same { continue }
+        kept.push(h.clone())
+    }
+    r.headers = move kept
+    if to_get {
+        r.method = "GET"
+        r.body = []
+    }
+    let (redirects, retried) = (n.links[i].exchange.redirects + 1, n.links[i].exchange.retried)
+    n.links[i].exchange = Exchange { request: move r, redirects, retried }
+    n.links[i].url = move to
+}
+
+// ---- WebSocket client ----
+
+priv fn Net.ws_send(mut n: Net, node: u64, op: u64, move message: WsMessage)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    // A connection that is gone has already said so.
+    let .Some(i) = n.find(node, op) else { return }
+    if n.links[i].kind != .Ws { return }
+    if n.links[i].stage != .Live {
+        n.links[i].backlog.push(move message)
+        return
+    }
+    let queued = try n.queue_ws(i, message)
+    if queued is .Err(e) { n.lose(i, e.message) } else { n.settle(i) }
+}
+
+priv fn Net.queue_ws(mut n: Net, i: u64, message: WsMessage) needs { std.sys.Random, tls.Tls } fails { NetError } {
+    let mask = new_mask()?
+    let sent = match message {
+        .Text(text) => try n.links[i].ws.send_text(text, mask),
+        .Binary(data) => try n.links[i].ws.send_binary(data, mask),
+    }
+    if sent is .Err(e) { fail net_error("WebSocket: $e") }
+    n.pump_ws(i)?
+}
+
+/// Move frames from the protocol to the wire, answering pings and close frames.
+priv fn Net.pump_ws(mut n: Net, i: u64) needs { std.sys.Random, tls.Tls } fails { NetError } {
+    while true {
+        if n.links[i].ws.has_tx() {
+            n.links[i].wire.put(n.links[i].ws.tx_view())?
+            n.links[i].ws.consume_tx(n.links[i].ws.tx_view().len())
+        }
+        if !n.links[i].ws.has_pending_reply() { return }
+        let mask = new_mask()?
+        let _ = n.links[i].ws.encode_next_reply(mask)
+    }
+}
+
+/// Send a close frame, and give the peer a while to answer it. Its owner hears of a failure once.
+priv fn Net.hang_up(mut n: Net, i: u64, code: u64, reason: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    if n.links[i].stage != .Draining { n.report_loss(i, reason) }
+    n.links[i].stage = .Draining
+    n.links[i].ping_at = .None
+    n.links[i].pong_by = .None
+    n.links[i].deadline = .Some(std.sys.Clock.now() + n.config.ws_close_timeout_ns)
+    if n.links[i].kind is .Peer {
+        n.links[i].peer.close(code, reason)
+        let tx = std.mem.take(mut n.links[i].peer.tx)
+        let queued = try n.links[i].wire.put(tx)
+        if queued is .Err(e) { n.lose(i, e.message) } else { n.settle(i) }
+        return
+    }
+    let mask = new_mask() catch { e => return n.lose(i, e.message) }
+    n.links[i].ws.close(.Status { code: code.to_u16(), reason: reason.clone() }, mask) catch { e => return n.lose(i, "$e") }
+    let queued = try n.pump_ws(i)
+    if queued is .Err(e) { n.lose(i, e.message) } else { n.settle(i) }
+}
+
+priv fn Net.ping(mut n: Net, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    n.links[i].ping_at = .None
+    n.links[i].pong_by = .Some(now + n.config.ws_ping_timeout_ns)
+    let sent = try n.queue_ping(i)
+    if sent is .Err(e) { n.lose(i, e.message) } else { n.settle(i) }
+}
+
+priv fn Net.queue_ping(mut n: Net, i: u64) needs { std.sys.Random, tls.Tls } fails { NetError } {
+    let payload = new_mask()?
+    if n.links[i].kind is .Peer {
+        n.links[i].peer.ping(payload)
+        let tx = std.mem.take(mut n.links[i].peer.tx)
+        n.links[i].wire.put(tx)?
+        return
+    }
+    let mask = new_mask()?
+    n.links[i].ws.send_ping(payload, mask) catch { e => fail net_error("WebSocket: $e") }
+    n.pump_ws(i)?
+}
+
+priv fn Net.advance_ws(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, std.sys.Random, tls.Tls } fails { NetError } {
+    let (node, op) = (n.links[i].node, n.links[i].op)
+    let events: Vec<http.WsEvent> = []
+    let broken: Option<http.WsError> = .None
+    let data = std.mem.take(mut n.links[i].wire.plain)
+    if data.len() > 0 && !(n.links[i].ws.phase() is .Closed) {
+        n.links[i].ws.receive(data, mut events) catch { e => { broken = .Some(e) } }
+    }
+    if n.links[i].wire.eof && broken.is_none() { n.links[i].ws.on_eof(mut events) }
+    for e in move events {
+        match move e {
+            .Opened { .. } => {
+                n.links[i].stage = .Live
+                n.links[i].deadline = .None
+                n.links[i].ping_at = .Some(std.sys.Clock.now() + n.config.ws_ping_interval_ns)
+                n.emit(node, .WsOpen { op })
+                for m in move std.mem.take(mut n.links[i].backlog) { n.queue_ws(i, m)? }
+            },
+            .Message(.Text(text)) => if n.links[i].stage is .Live { n.emit(node, .WsText { op, text: move text }) },
+            .Message(.Binary(data)) => if n.links[i].stage is .Live { n.emit(node, .WsBinary { op, data: move data }) },
+            .Pong(_) => if n.links[i].pong_by.is_some() {
+                n.links[i].pong_by = .None
+                n.links[i].ping_at = .Some(std.sys.Clock.now() + n.config.ws_ping_interval_ns)
+            },
+            .Ping(_) => {},
+            .Closed(how) => {
+                let (code, reason): (u64, str) = match how {
+                    .Clean(.Status { code, reason }) => (code.to_u64(), reason.clone()),
+                    .Clean(.NoStatus) => (1005, ""),
+                    .Abnormal => (1006, ""),
+                }
+                if n.links[i].stage is .Handshaking { fail net_error("connection closed during the WebSocket handshake") }
+                if n.links[i].stage is .Live { n.emit(node, .WsClosed { op, code, reason: move reason }) }
+                n.end_ws(i)
+            },
+        }
+    }
+    if broken is .Some(e) {
+        if n.links[i].stage is .Handshaking {
+            match e {
+                .BadUpgrade { status, .. } if status != 101 => fail net_error("server rejected WebSocket connection: HTTP $status"),
+                _ => fail net_error("WebSocket handshake failed: $e"),
+            }
+        }
+        if n.links[i].stage is .Live { n.emit(node, .WsClosed { op, code: 1006, reason: "protocol error: $e" }) }
+        n.end_ws(i)
+    }
+    n.pump_ws(i)?
+    if n.links[i].stage is .Draining && n.links[i].wire.eof { .Remove } else { .Keep }
+}
+
+/// The conversation is over; only queued bytes are left to send.
+priv fn Net.end_ws(mut n: Net, i: u64) needs { std.sys.Clock } {
+    n.links[i].stage = .Draining
+    n.links[i].ping_at = .None
+    n.links[i].pong_by = .None
+    n.links[i].deadline = .Some(std.sys.Clock.now() + n.config.ws_close_timeout_ns)
+}
+
+// ---- WebSocket server ----
+
+/// Accept WebSocket clients on `addr` and return the port in use. `origins` empty admits every origin.
+pub fn Net.listen(mut n: Net, addr: std.sys.SocketAddr, origins: Vec<str>) -> u16
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { NetError } {
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { e => fail net_error("cannot listen on ${addr.text()}: ${io_message(e)}") }
+    let port = std.sys.Net.local_port(fd) ?? addr.port()
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    let i = n.add(Link { token: 0, kind: .Listener, stage: .Live, wire: Wire { fd: .Some(move fd) } })
+    n.listen_origins = origins.clone()
+    let watching = try n.watch(i)
+    if set is .Err(e) {
+        n.remove(i)
+        fail net_error("cannot listen: ${io_message(e)}")
+    }
+    if watching is .Err(e) {
+        n.remove(i)
+        fail e
+    }
+    port
+}
+
+/// Stop accepting clients. Those connected stay.
+pub fn Net.stop_listening(mut n: Net) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let i = n.links.len_linear()
+    while i > 0 {
+        i -= 1
+        if n.links[i].kind is .Listener { n.remove(i) }
+    }
+}
+
+priv fn Net.accept(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    while true {
+        let next: Option<std.os.Fd> = .None
+        if n.links[i].wire.fd is .Some(fd) {
+            let got = try std.sys.Net.accept_nonblocking(fd)
+            match move got {
+                .Ok(c) => {
+                    let old = std.mem.replace(mut next, .Some(move c))
+                    if move old is .Some(o) { std.sys.Net.close_quiet(move o) }
+                },
+                .Err(_) => {},
+            }
+        }
+        let .Some(fd) = move next else { return }
+        let deadline = std.sys.Clock.now() + n.config.ws_open_timeout_ns
+        let peer = WsPeer.new(n.config.peer_max_message, n.listen_origins)
+        let at = n.add(Link {
+            token: 0, kind: .Peer, stage: .Handshaking, wire: Wire { fd: .Some(move fd) },
+            deadline: .Some(deadline), peer: move peer,
+        })
+        n.settle(at)
+    }
+}
+
+priv fn Net.advance_peer(mut n: Net, i: u64) -> Verdict needs { std.sys.Clock, tls.Tls } fails { NetError } {
+    let client = n.links[i].token
+    let events: Vec<PeerEvent> = []
+    let data = std.mem.take(mut n.links[i].wire.plain)
+    n.links[i].peer.receive(data, mut events)
+    if n.links[i].wire.eof { n.links[i].peer.on_eof(mut events) }
+    for e in move events {
+        match move e {
+            .Opened => {
+                n.links[i].stage = .Live
+                n.links[i].deadline = .None
+                n.links[i].ping_at = .Some(std.sys.Clock.now() + n.config.ws_ping_interval_ns)
+                n.events.push_back(.Server(.Connected { client }))
+            },
+            .Message { message } => if n.links[i].stage is .Live { n.events.push_back(.Server(.Message { client, message: move message })) },
+            .Pong => if n.links[i].pong_by.is_some() {
+                n.links[i].pong_by = .None
+                n.links[i].ping_at = .Some(std.sys.Clock.now() + n.config.ws_ping_interval_ns)
+            },
+            .Closed { code, reason } => {
+                if n.links[i].stage is .Live { n.events.push_back(.Server(.Disconnected { client, code, reason: move reason })) }
+                n.end_ws(i)
+            },
+        }
+    }
+    let tx = std.mem.take(mut n.links[i].peer.tx)
+    n.links[i].wire.put(tx)?
+    // A refused handshake ends without an event.
+    if n.links[i].stage is .Handshaking && n.links[i].peer.phase() is .Closed { n.end_ws(i) }
+    if n.links[i].wire.eof { .Remove } else { .Keep }
+}
+
+/// Queue a message for a client. False when it is not connected.
+pub fn Net.send_client(mut n: Net, client: u64, message: WsMessage) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let .Some(i) = n.by_token(client) else { return false }
+    if n.links[i].kind != .Peer || !n.links[i].peer.send(message) { return false }
+    let tx = std.mem.take(mut n.links[i].peer.tx)
+    let queued = try n.links[i].wire.put(tx)
+    if queued is .Err(e) {
+        n.lose(i, e.message)
+        return false
+    }
+    n.settle(i)
+    true
+}
+
+/// Close a client's connection. No `Disconnected` follows.
+pub fn Net.close_client(mut n: Net, client: u64, code: u64, reason: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let .Some(i) = n.by_token(client) else { return }
+    if n.links[i].kind != .Peer || n.links[i].stage is .Draining { return }
+    n.links[i].stage = .Draining
+    n.hang_up(i, code, reason)
+}

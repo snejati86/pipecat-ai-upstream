@@ -1,0 +1,333 @@
+namespace pipecat.live
+
+/// Audio as raw bytes, text as text, and markers for the rest, as in upstream's tests.
+priv struct RawCodec { rate: u64 = 0 }
+
+impl FrameCodec for RawCodec {
+    fn setup(mut c: RawCodec, start: pipecat.StartFrame) { c.rate = start.audio_out_sample_rate }
+    fn encode(mut c: RawCodec, frame: pipecat.Frame) -> Vec<WsMessage> {
+        match frame.kind {
+            .OutputAudioRaw(v) => [.Binary { data: v.audio.clone() }],
+            .Text(v) => if v.text == "both" { [.Text { text: "first" }, .Binary { data: b"second".to_vec() }] } else { [.Text { text: v.text.clone() }] },
+            .End(_) => [.Text { text: "END ${c.rate}" }],
+            .Cancel(_) => [.Text { text: "CANCEL" }],
+            .Interruption(_) => [.Text { text: "INTERRUPTED" }],
+            .BotStartedSpeaking(_) | .BotStoppedSpeaking(_) => [.Text { text: frame.kind.class_name() }],
+            _ => [],
+        }
+    }
+    fn decode(mut c: RawCodec, message: WsMessage) -> Vec<pipecat.Frame> {
+        match message {
+            .Text { text } => if text == "ready" { [] } else { [pipecat.Frame.new(.Text(pipecat.TextFrame { text: text.clone() }))] },
+            .Binary { data } => [pipecat.Frame.new(.InputAudioRaw(pipecat.InputAudioRawFrame { audio: data.clone(), sample_rate: 16_000, num_channels: 1 }))],
+        }
+    }
+}
+
+/// Counts what a transport announces.
+priv struct Witness { connected: u64 = 0, disconnected: u64 = 0, started: u64 = 0, stopped: u64 = 0, errors: u64 = 0 }
+
+impl pipecat.Processor for Witness {
+    fn name(p: Witness) -> str { "Witness" }
+    fn process(mut p: Witness, move frame: pipecat.Frame, dir: pipecat.Direction, mut ctx: pipecat.Ctx) {
+        match frame.kind {
+            .ClientConnected(_) => { p.connected += 1 },
+            .ClientDisconnected(_) => { p.disconnected += 1 },
+            .BotStartedSpeaking(_) => { p.started += 1 },
+            .BotStoppedSpeaking(_) => { p.stopped += 1 },
+            .Error(_) => { p.errors += 1 },
+            _ => {},
+        }
+        ctx.push(move frame, dir)
+    }
+    fn on_io(mut p: Witness, move event: pipecat.IoEvent, mut ctx: pipecat.Ctx) {}
+    fn on_timer(mut p: Witness, mut ctx: pipecat.Ctx) {}
+    fn deadline(p: Witness) -> Option<u64> { .None }
+}
+
+priv fn open_session(params: SessionParams, config: NetConfig) -> Session<pipecat.Node<Witness>, RawCodec>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { NetError } {
+    let rt = Runtime.new(pipecat.Pipeline.new(pipecat.Node.new(Witness {})), config)?
+    let s = Session.open(move rt, RawCodec {}, params)?
+    s.runtime.send(pipecat.Frame.new(.Start(pipecat.StartFrame { audio_out_sample_rate: 16_000 })), .Downstream)
+    s
+}
+
+priv fn Session.say(mut s: Session<pipecat.Node<Witness>, RawCodec>, move kind: pipecat.FrameKind)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    s.runtime.send(pipecat.Frame.new(move kind), .Downstream)
+}
+
+priv fn speech(bytes: u64) -> pipecat.FrameKind {
+    let audio: Vec<u8> = [(i % 4 + 1).to_u8() for i in 0..bytes]
+    .TTSAudioRaw(pipecat.TTSAudioRawFrame { audio, sample_rate: 16_000, num_channels: 1 })
+}
+
+/// Run until `event` happens.
+priv fn await_event(mut s: Session<pipecat.Node<Witness>, RawCodec>, dns: Resolver, event: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { NetError } {
+    let give_up = std.sys.Clock.now() + 10 * SECOND_NS
+    while std.sys.Clock.now() < give_up {
+        for e in s.turn(dns, SECOND_NS)? {
+            let name = match e {
+                .ClientConnected => "connected",
+                .ClientDisconnected => "disconnected",
+                .TimedOut => "timed out",
+                .Upstream { frame } => frame.kind.class_name(),
+                .Ended => "ended",
+            }
+            if name == event { return true }
+        }
+    }
+    false
+}
+
+/// Keep the session going for `ns`.
+priv fn keep_going(mut s: Session<pipecat.Node<Witness>, RawCodec>, dns: Resolver, ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { NetError } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until { let _ = s.turn(dns, until - std.num.min(until, std.sys.Clock.now()))? }
+}
+
+priv fn client_report(mut c: std.sys.IoChild) -> std.json.Value { std.json.decode<std.json.Value>(read_line(mut c)) ?? .Null }
+
+priv fn texts(v: std.json.Value) -> Vec<str> { [x.as_str() ?? "?" for x in items(v, "seen")] }
+
+test "a goodbye reaches the client before the server closes and stops listening" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let s = open_session(SessionParams { port: 0 }, NetConfig {})?
+        defer s.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let client = spawn_peer(["client", "${s.port()}", "listen"])?
+        defer client.abort()
+        assert await_event(mut s, dns, "connected")?
+        // 0.2 s of audio, and the end right behind it.
+        s.say(speech(6400))
+        s.say(.End(pipecat.EndFrame {}))
+        assert await_event(mut s, dns, "ended")?
+        let report = client_report(mut client)
+        let seen = texts(report)
+        assert report.get("closed")?.as_u64() == .Some(1001)
+        assert seen[0] == "BotStartedSpeakingFrame" && seen[seen.len() - 1] == "END 16000"
+        // Five chunks, then two seconds of silence.
+        assert seen.len() == 8
+        let sound = std.text.join([m.replace("hex:", "") for m in seen.view_of()[1..6]], "")
+        assert sound == std.enc.hex_str([(i % 4 + 1).to_u8() for i in 0..6400])
+        assert seen[6].len() == 4 + 2 * 64_000
+        let port = s.port()
+        let knock = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move knock {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            },
+            .Err(_) => {},
+        }
+        let witness = s.runtime.pipeline.stage.inner
+        assert witness.connected == 1 && witness.started == 1
+    }
+}
+
+test "messages go through the pipeline and back" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let s = open_session(SessionParams { port: 0 }, NetConfig {})?
+        defer s.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let client = spawn_peer(["client", "${s.port()}", "echo"])?
+        defer client.abort()
+        assert await_event(mut s, dns, "disconnected")?
+        assert client_report(mut client).encode() == r#"{"seen":["one","twö",70000],"closed":null}"#
+        let witness = s.runtime.pipeline.stage.inner
+        assert witness.connected == 1 && witness.disconnected == 1
+    }
+}
+
+test "one client at a time" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let s = open_session(SessionParams { port: 0 }, NetConfig {})?
+        defer s.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let client = spawn_peer(["client", "${s.port()}", "two"])?
+        defer client.abort()
+        assert await_event(mut s, dns, "connected")?
+        s.say(.Text(pipecat.TextFrame { text: "hello" }))
+        // The refused client is not reported.
+        assert await_event(mut s, dns, "disconnected")?
+        assert await_event(mut s, dns, "connected")?
+        assert await_event(mut s, dns, "disconnected")?
+        assert client_report(mut client).encode() == r#"{"first":["hello","still here"],"second":1013,"third":["next"]}"#
+        assert s.runtime.pipeline.stage.inner.connected == 2
+    }
+}
+
+test "an interruption cuts speech short" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let params = SessionParams { port: 0, playout: PlayoutParams { end_silence_secs: 0 } }
+        let s = open_session(params, NetConfig {})?
+        defer s.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let client = spawn_peer(["client", "${s.port()}", "listen"])?
+        defer client.abort()
+        assert await_event(mut s, dns, "connected")?
+        // Ten seconds of speech, interrupted after a fifth of one.
+        s.say(speech(320_000))
+        keep_going(mut s, dns, 200 * MS)?
+        s.say(.Interruption(pipecat.InterruptionFrame {}))
+        s.say(.Text(pipecat.TextFrame { text: "both" }))
+        s.say(.End(pipecat.EndFrame {}))
+        assert await_event(mut s, dns, "ended")?
+        let seen = texts(client_report(mut client))
+        let chunks = [m.len() for m in seen if m.starts_with("hex:")].len() - 1
+        // Two at once, then one every 40 ms.
+        assert chunks >= 3 && chunks <= 20
+        let rest: Vec<str> = [m.clone() for m in seen.view_of()[1 + chunks..]]
+        assert rest == ["BotStoppedSpeakingFrame", "INTERRUPTED", "first", "hex:${std.enc.hex_str(b"second")}", "END 16000"]
+        assert s.runtime.pipeline.stage.inner.stopped == 1
+    }
+}
+
+test "audio is sent at the speed it plays" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let params = SessionParams { port: 0, add_wav_header: true, playout: PlayoutParams { end_silence_secs: 0 } }
+        let s = open_session(params, NetConfig {})?
+        defer s.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let client = spawn_peer(["client", "${s.port()}", "times"])?
+        defer client.abort()
+        assert await_event(mut s, dns, "connected")?
+        // Plain audio, so that nothing else is sent.
+        s.say(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: Vec.filled(12_800, 1u8), sample_rate: 16_000, num_channels: 1 }))
+        s.say(.End(pipecat.EndFrame {}))
+        assert await_event(mut s, dns, "ended")?
+        let times = items(client_report(mut client), "times")
+        assert times.len() == 11
+        for i in 0..10 {
+            // Ten chunks of 40 ms, each a WAV file, the second along with the first.
+            assert number(times[i], 1) == 44 + 1280
+            let due = if i == 0 { 0 } else { (i - 1) * 40 }
+            assert number(times[i], 0) + 15 >= due
+        }
+        assert number(times[9], 0) < 320 + 400
+    }
+}
+
+test "session timeout, cancellation, origins and rates" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let s = open_session(SessionParams { port: 0, session_timeout_secs: .Some(1) }, NetConfig {})?
+        defer s.close()
+        let client = spawn_peer(["client", "${s.port()}", "listen"])?
+        defer client.abort()
+        assert await_event(mut s, dns, "connected")?
+        assert await_event(mut s, dns, "timed out")?
+        // Audio at another rate is refused, once.
+        for _ in 0..2 { s.say(.OutputAudioRaw(pipecat.OutputAudioRawFrame { audio: Vec.filled(960, 0u8), sample_rate: 24_000, num_channels: 1 })) }
+        assert await_event(mut s, dns, "ErrorFrame")?
+        s.say(speech(64_000))
+        s.say(.Cancel(pipecat.CancelFrame {}))
+        assert await_event(mut s, dns, "ended")?
+        assert s.runtime.pipeline.stage.inner.errors == 1
+        let report = client_report(mut client)
+        assert texts(report).contains("CANCEL") && report.get("closed")?.as_u64() == .Some(1001)
+        assert !texts(report).contains("END 16000")
+
+        let guarded = open_session(SessionParams { port: 0, allowed_origins: ["https://app.example"] }, NetConfig {})?
+        defer guarded.close()
+        let visitor = spawn_peer(["client", "${guarded.port()}", "origin"])?
+        defer visitor.abort()
+        assert await_event(mut guarded, dns, "disconnected")?
+        assert client_report(mut visitor).encode() == r#"{"refused":403,"allowed":null}"#
+        assert guarded.runtime.pipeline.stage.inner.connected == 1
+    }
+}
+
+/// Connect a client that says no more than its handshake, and never answers.
+priv fn mute_client(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let hello = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(hello)) catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    } }
+    fd
+}
+
+test "waiting for a mute client to say goodbye takes time, not work" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let s = open_session(SessionParams { port: 0 }, NetConfig { ws_close_timeout_ns: 300 * MS })?
+        defer s.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let fd = mute_client(s.port())?
+        defer std.sys.Net.close_quiet(move fd)
+        assert await_event(mut s, dns, "connected")?
+        // Speech is still queued when the session is cancelled.
+        s.say(speech(64_000))
+        s.say(.Cancel(pipecat.CancelFrame {}))
+        let turns: u64 = 0
+        let ended = false
+        while !ended && turns < 1000 {
+            turns += 1
+            for e in s.turn(dns, SECOND_NS)? { ended = ended || e is .Ended }
+        }
+        assert ended && turns < 20
+    }
+}
+
+test "a connection a processor forgot does not keep an ended session open" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let peer = Peer.start()?
+        defer peer.stop()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        let rt = Runtime.new(pipecat.Pipeline.new(pipecat.Node.new(Caller { label: "a" })), NetConfig {})?
+        let s = Session.open(move rt, RawCodec {}, SessionParams { port: 0 })?
+        defer s.close()
+        s.runtime.send(pipecat.Frame.new(.Start(pipecat.StartFrame {})), .Downstream)
+        s.runtime.send(pipecat.Frame.new(.Text(pipecat.TextFrame { text: "a dial ws://127.0.0.1:${peer.port("ws")}/echo" })), .Downstream)
+        let open = false
+        let give_up = std.sys.Clock.now() + 5 * SECOND_NS
+        while !open && std.sys.Clock.now() < give_up {
+            let _ = s.runtime.turn(dns, 100 * MS)?
+            for f in move s.runtime.pipeline.take_down() { open = open || f.text_of() is .Some(t) && t == "a: open" }
+        }
+        assert open
+        s.runtime.send(pipecat.Frame.new(.End(pipecat.EndFrame {})), .Downstream)
+        let ended = false
+        for _ in 0..10 {
+            for e in s.turn(dns, 100 * MS)? { ended = ended || e is .Ended }
+            if ended { break }
+        }
+        assert ended
+    }
+}
+
+test "the transport says when it is ready, and a timeout of zero is none" {
+    provide { std.sys.Host, tls.Unaudited, http.LiteralLookup } {
+        let s = open_session(SessionParams { port: 0, session_timeout_secs: .Some(0), audio_out_sample_rate: .Some(0) }, NetConfig {})?
+        defer s.close()
+        let dns = Resolver.in_place()
+        defer dns.release()
+        assert await_event(mut s, dns, "OutputTransportReadyFrame")?
+        let fd = mute_client(s.port())?
+        defer std.sys.Net.close_quiet(move fd)
+        let give_up = std.sys.Clock.now() + 5 * SECOND_NS
+        let connected = false
+        while !connected && std.sys.Clock.now() < give_up {
+            for e in s.turn(dns, 100 * MS)? {
+                connected = connected || e is .ClientConnected
+                assert !(e is .TimedOut)
+            }
+        }
+        assert connected
+        for _ in 0..3 {
+            for e in s.turn(dns, 10 * MS)? { assert !(e is .TimedOut) }
+        }
+    }
+}
