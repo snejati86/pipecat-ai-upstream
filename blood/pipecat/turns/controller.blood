@@ -1,0 +1,370 @@
+/// Runs the strategies and decides when user turns start and end.
+namespace pipecat.turns
+
+/// Whether the turn's inference was triggered for the stop decisions made so far.
+@derive(Copy, Eq) priv enum TurnInference {
+    None,
+    /// For a turn that hasn't ended.
+    Speculative,
+    Triggered,
+}
+
+@derive(Copy) priv struct StopDecision { index: u64, params: UserTurnStoppedParams }
+
+/// A question a stop strategy asked, under the id the host knows it by.
+@derive(Copy) priv struct OpenQuestion { op: u64, index: u64, local: u64 }
+
+/// Manages the user turn lifecycle. Ports `UserTurnController`.
+///
+/// Give it every frame with `process_frame`, and the time with `on_time` whenever `deadline` is due, again
+/// until it is not. Each call returns what the host has to do, in order.
+///
+/// In a `.First` list the first strategy to decide starts or ends the turn; in an `.All` list the last one
+/// does. The turn's inference runs once every stop strategy that listens to the user has decided, and those
+/// that wait for the inference then decide on it. Speech clears the stop decisions.
+pub struct UserTurnController<S, P> {
+    pub params: UserTurnStrategiesParams,
+    /// Seconds without user activity before an open turn is ended.
+    pub user_turn_stop_timeout: f64,
+    priv start: Vec<S>,
+    priv stop: Vec<P>,
+    priv sample_rate: u64,
+    /// When the stop timeout was last held off. `.None` while the controller isn't running.
+    priv active_at: Option<u64>,
+    priv speaking: bool,
+    priv turn: bool,
+    priv start_decisions: Vec<(u64, UserTurnStartedParams)>,
+    /// In the order first made.
+    priv stop_decisions: Vec<StopDecision>,
+    priv inference: TurnInference,
+    priv interrupts: bool,
+    priv last_op: u64,
+    priv open: Vec<OpenQuestion>,
+    priv actions: Vec<TurnAction>,
+}
+
+pub fn UserTurnController.new<S: StartStrategy, P: StopStrategy>(move start: Vec<S>, move stop: Vec<P>, params: UserTurnStrategiesParams, user_turn_stop_timeout: f64) -> UserTurnController<S, P> {
+    UserTurnController {
+        params, user_turn_stop_timeout, start: move start, stop: move stop, sample_rate: 0, active_at: .None,
+        speaking: false, turn: false, start_decisions: [], stop_decisions: [], inference: .None, interrupts: false,
+        last_op: 0, open: [], actions: [],
+    }
+}
+
+/// The session started. Call it before giving the controller the `StartFrame`.
+pub fn UserTurnController.start_session<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, sample_rate: u64, clock: Clock) -> Vec<TurnAction> {
+    c.sample_rate = sample_rate
+    if c.active_at.is_none() { c.active_at = .Some(clock.now_ns) }
+    c.setup_strategies()
+    std.mem.take(mut c.actions)
+}
+
+/// The session ended. No stop timeout fires after this.
+pub fn UserTurnController.stop_session<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>) { c.active_at = .None }
+
+/// Replace the strategies, keeping the turn as it is.
+pub fn UserTurnController.update_strategies<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, move start: Vec<S>, move stop: Vec<P>) -> Vec<TurnAction> {
+    for q in move std.mem.take(mut c.open) { c.actions.push(.CancelClassification(q.op)) }
+    c.start = move start
+    c.stop = move stop
+    c.start_decisions.clear()
+    c.stop_decisions.clear()
+    c.setup_strategies()
+    std.mem.take(mut c.actions)
+}
+
+priv fn UserTurnController.setup_strategies<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>) {
+    for i in 0..c.stop.len() { c.stop[i].setup(c.sample_rate) }
+    if c.stop.len() > 0 && c.stop.all({ s => s.waits_for_inference() }) {
+        c.actions.push(.Warning("UserTurnController: every user turn stop strategy waits for the turn's inference, so nothing runs it until the user turn stop timeout. Add a stop strategy that detects the user stopping, such as SpeechTimeoutUserTurnStopStrategy."))
+    }
+}
+
+/// Whether a host should keep a `ProposedUserStartedSpeakingFrame` instead of forwarding it, because it is
+/// decided here.
+pub fn UserTurnController.resolves_proposed_turn_start_frames<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>) -> bool {
+    c.start.any({ s => s.resolves_proposed_turn_start_frames() })
+}
+
+/// The same for a `ProposedUserStoppedSpeakingFrame`.
+pub fn UserTurnController.resolves_proposed_turn_stop_frames<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>) -> bool {
+    c.stop.any({ s => s.resolves_proposed_turn_stop_frames() })
+}
+
+/// Whether a user turn is open.
+pub fn UserTurnController.in_turn<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>) -> bool { c.turn }
+
+/// Look at a frame. The host forwards the frame itself.
+pub fn UserTurnController.process_frame<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, frame: pipecat.Frame, clock: Clock) -> Vec<TurnAction> {
+    c.feed(frame, clock)
+    std.mem.take(mut c.actions)
+}
+
+/// The answer to a `TurnAction.Classify`, or `.None` if the classifier failed.
+pub fn UserTurnController.on_classification<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, op: u64, choice: Option<str>, clock: Clock) -> Vec<TurnAction> {
+    if c.open.find_index({ q => q.op == op }) is .Some(at) {
+        let q = c.open[at]
+        c.open.retain({ o => o.op != q.op })
+        let reports: Vec<StopReport> = []
+        c.stop[q.index].on_classification(q.local, choice, clock, mut reports)
+        c.apply_stop(q.index, move reports, clock)
+    }
+    std.mem.take(mut c.actions)
+}
+
+/// When `on_time` is next wanted, in monotonic nanoseconds.
+pub fn UserTurnController.deadline<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>) -> Option<u64> {
+    let at = c.stop_timeout_at()
+    for s in c.start { at = earliest(at, s.deadline()) }
+    for s in c.stop { at = earliest(at, s.deadline()) }
+    at
+}
+
+priv fn UserTurnController.stop_timeout_at<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>) -> Option<u64> {
+    if !c.turn || c.speaking { return .None }
+    let .Some(from) = c.active_at else { return .None }
+    .Some(from + secs_to_ns(c.user_turn_stop_timeout))
+}
+
+/// Run the earliest due timer.
+pub fn UserTurnController.on_time<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, clock: Clock) -> Vec<TurnAction> {
+    let due = c.deadline()
+    if !is_due(due, clock) { return [] }
+    if c.start.find_index({ s => s.deadline() == due }) is .Some(i) {
+        let reports: Vec<StartReport> = []
+        c.start[i].on_timer(clock, mut reports)
+        c.apply_start(i, move reports, clock)
+    } else if c.stop.find_index({ s => s.deadline() == due }) is .Some(i) {
+        let reports: Vec<StopReport> = []
+        c.stop[i].on_timer(clock, mut reports)
+        c.apply_stop(i, move reports, clock)
+    } else {
+        c.hold_off(clock)
+        // A decision a stop strategy has scheduled ends the turn when it fires, so the timeout waits for it.
+        if !c.stop.any({ s => s.decision_scheduled() }) {
+            c.actions.push(.StopTimeout)
+            // The decisions made so far still count, so a confirmed speculation isn't answered a second time.
+            let params = c.stop_params()
+            c.end_turn(.None, params, clock)
+        }
+    }
+    std.mem.take(mut c.actions)
+}
+
+/// Restart the stop timeout.
+priv fn UserTurnController.hold_off<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, clock: Clock) {
+    if c.active_at.is_some() { c.active_at = .Some(clock.now_ns) }
+}
+
+priv fn UserTurnController.feed<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, frame: pipecat.Frame, clock: Clock) {
+    if is_speech_start(frame) {
+        c.on_speech(clock)
+    } else if frame.is_a(.UserStoppedSpeaking) || frame.is_a(.ProposedUserStoppedSpeaking) || frame.is_a(.VADUserStoppedSpeaking) {
+        c.speaking = false
+        c.hold_off(clock)
+        // Decisions made while the user was speaking end the turn once they stop.
+        if c.stop_decisions.len() > 0 && c.stop_decided() {
+            let last = c.stop_decisions[c.stop_decisions.len() - 1].index
+            let params = c.stop_params()
+            c.end_turn(.Some(last), params, clock)
+        }
+    } else if frame.is_a(.Transcription) || frame.is_a(.InterimTranscription) {
+        c.hold_off(clock)
+    }
+
+    for i in 0..c.start.len() {
+        let reports: Vec<StartReport> = []
+        let hide = c.start[i].process_frame(frame, clock, mut reports)
+        c.apply_start(i, move reports, clock)
+        if hide && c.params.start_mode == .First { break }
+    }
+    for i in 0..c.stop.len() {
+        let reports: Vec<StopReport> = []
+        c.stop[i].process_frame(frame, clock, mut reports)
+        c.apply_stop(i, move reports, clock)
+    }
+
+    // Handled once the stop strategies have seen it, so an inference started here is the one they wait for.
+    if frame.is_a(.UserTurnResponseCancel) { c.on_response_cancelled(clock) }
+}
+
+/// Speech clears the stop decisions, and resumes a turn whose user had stopped or whose inference started.
+priv fn UserTurnController.on_speech<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, clock: Clock) {
+    let triggered = c.inference != .None
+    let resumed = c.turn && (!c.speaking || triggered)
+    c.speaking = true
+    c.stop_decisions.clear()
+    c.inference = .None
+    if resumed {
+        c.actions.push(.TurnResumed(UserTurnResumedParams { enable_interruptions: c.interrupts, inference_triggered: triggered }))
+    }
+    c.hold_off(clock)
+}
+
+priv fn UserTurnController.apply_start<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, i: u64, move reports: Vec<StartReport>, clock: Clock) {
+    for r in move reports {
+        match move r {
+            .Started(params) => c.on_started(i, params, clock),
+            .ResetAggregation => c.actions.push(.ResetAggregation(c.start[i].name())),
+            .Push { kind, dir } => c.actions.push(.Push { kind: move kind, dir }),
+            .Broadcast(kind) => c.actions.push(.Broadcast(move kind)),
+            .WakePhraseDetected(phrase) => c.actions.push(.WakePhraseDetected(move phrase)),
+            .WakePhraseTimeout => c.actions.push(.WakePhraseTimeout),
+        }
+    }
+}
+
+priv fn UserTurnController.on_started<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, i: u64, params: UserTurnStartedParams, clock: Clock) {
+    if c.turn { return }
+    if c.params.start_mode == .First {
+        c.start_turn(i, params, clock)
+        return
+    }
+    c.start_decisions.retain({ d => d.0 != i })
+    c.start_decisions.push((i, params))
+    if c.start_decisions.len() == c.start.len() {
+        // One decision saying the turn shouldn't interrupt, or was announced elsewhere, applies to all of it.
+        c.start_turn(i, UserTurnStartedParams {
+            enable_interruptions: c.start_decisions.all({ d => d.1.enable_interruptions }),
+            enable_user_speaking_frames: c.start_decisions.all({ d => d.1.enable_user_speaking_frames }),
+        }, clock)
+    }
+}
+
+priv fn UserTurnController.start_turn<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, i: u64, params: UserTurnStartedParams, clock: Clock) {
+    c.turn = true
+    c.start_decisions.clear()
+    c.hold_off(clock)
+    c.interrupts = params.enable_interruptions
+    for j in 0..c.start.len() { c.start[j].turn_started(clock) }
+    for j in 0..c.stop.len() {
+        let reports: Vec<StopReport> = []
+        c.stop[j].turn_started(clock, mut reports)
+        c.apply_stop(j, move reports, clock)
+    }
+    c.actions.push(.TurnStarted { strategy: c.start[i].name(), params })
+}
+
+priv fn UserTurnController.apply_stop<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, i: u64, move reports: Vec<StopReport>, clock: Clock) {
+    for r in move reports {
+        match move r {
+            .Stopped(params) => c.on_stopped(i, params, clock),
+            .Speculate(speculation) => c.trigger_inference(i, .Some(move speculation), clock),
+            .CancelSpeculation => {
+                c.actions.push(.SpeculationCancelled)
+                // Every strategy learns that the speculation is gone, as when its service withdraws it.
+                c.feed(pipecat.Frame.new(.UserTurnResponseCancel(pipecat.UserTurnResponseCancelFrame {})), clock)
+            }
+            .Push { kind, dir } => c.actions.push(.Push { kind: move kind, dir }),
+            .Broadcast(kind) => c.actions.push(.Broadcast(move kind)),
+            .Classify(request) => {
+                c.last_op += 1
+                c.open.push(OpenQuestion { op: c.last_op, index: i, local: request.op })
+                c.actions.push(.Classify(ClassifyRequest { op: c.last_op, text: request.text.clone() }))
+            }
+            .CancelClassification(local) => {
+                if c.open.find_index({ q => q.index == i && q.local == local }) is .Some(at) {
+                    let op = c.open[at].op
+                    c.open.retain({ q => q.op != op })
+                    c.actions.push(.CancelClassification(op))
+                }
+            }
+            .Resume => {
+                let more: Vec<StopReport> = []
+                c.stop[i].resume(clock, mut more)
+                c.apply_stop(i, move more, clock)
+            }
+            .Warning(message) => c.actions.push(.Warning(move message)),
+        }
+    }
+}
+
+priv fn UserTurnController.trigger_inference<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, i: u64, move speculation: Option<UserTurnSpeculation>, clock: Clock) {
+    if !c.turn { return }
+    c.inference = if speculation.is_some() { .Speculative } else { .Triggered }
+    c.hold_off(clock)
+    c.actions.push(.InferenceTriggered { strategy: c.stop[i].name(), speculation: move speculation })
+}
+
+priv fn UserTurnController.on_stopped<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, i: u64, params: UserTurnStoppedParams, clock: Clock) {
+    if !c.turn { return }
+    // A strategy that decides again keeps its place.
+    if c.stop_decisions.find_index({ d => d.index == i }) is .Some(at) {
+        c.stop_decisions[at].params = params
+    } else {
+        c.stop_decisions.push(StopDecision { index: i, params })
+    }
+    if c.params.stop_mode == .First {
+        if !c.stop[i].waits_for_inference() && c.inference == .None { c.trigger_inference(i, .None, clock) }
+    } else {
+        // The speculation this decision confirms was withdrawn, so the committed turn gets its own inference.
+        if params.confirms_speculation && c.inference != .Speculative { c.on_response_cancelled(clock) }
+        // This comes before the turn end, so when the decision also ends the turn, the inference starts first.
+        if c.inference == .None && c.ready_for_inference() { c.trigger_inference(i, .None, clock) }
+    }
+    if c.stop_decided() {
+        let all = c.stop_params()
+        c.end_turn(.Some(i), all, clock)
+    }
+}
+
+/// Void the decisions made on a cancelled answer. The others still say that the user is done, so once they
+/// are all in, the turn's inference runs again.
+priv fn UserTurnController.on_response_cancelled<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, clock: Clock) {
+    c.inference = .None
+    let kept: Vec<StopDecision> = []
+    for d in c.stop_decisions {
+        if c.stop[d.index].waits_for_inference() { continue }
+        kept.push(StopDecision { index: d.index, params: UserTurnStoppedParams { confirms_speculation: false, ..d.params } })
+    }
+    c.stop_decisions = move kept
+    if c.stop_decisions.len() > 0 && c.ready_for_inference() { c.trigger_inference(c.stop_decisions[0].index, .None, clock) }
+}
+
+priv fn UserTurnController.has_decided<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>, i: u64) -> bool {
+    c.stop_decisions.any({ d => d.index == i })
+}
+
+priv fn UserTurnController.stop_decided<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>) -> bool {
+    if c.params.stop_mode == .All { return c.stop_decisions.len() == c.stop.len() }
+    // A `.First` list ends the turn on its first decision, or on that of a strategy waiting for the inference.
+    let waits = false
+    for i in 0..c.stop.len() {
+        if !c.stop[i].waits_for_inference() { continue }
+        if c.has_decided(i) { return true }
+        waits = true
+    }
+    !waits && c.stop_decisions.len() > 0
+}
+
+/// Whether only the strategies that wait for the inference are left to decide.
+priv fn UserTurnController.ready_for_inference<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>) -> bool {
+    for i in 0..c.stop.len() { if !c.stop[i].waits_for_inference() && !c.has_decided(i) { return false } }
+    true
+}
+
+/// One decision saying the turn end was announced elsewhere, or that it confirms a speculation, applies to
+/// the whole turn.
+priv fn UserTurnController.stop_params<S: StartStrategy, P: StopStrategy>(c: UserTurnController<S, P>) -> UserTurnStoppedParams {
+    UserTurnStoppedParams {
+        enable_user_speaking_frames: c.stop_decisions.all({ d => d.params.enable_user_speaking_frames }),
+        confirms_speculation: c.stop_decisions.any({ d => d.params.confirms_speculation }),
+    }
+}
+
+/// End the turn, unless the user is audibly speaking. The decisions then stay until they stop.
+priv fn UserTurnController.end_turn<S: StartStrategy, P: StopStrategy>(mut c: UserTurnController<S, P>, by: Option<u64>, params: UserTurnStoppedParams, clock: Clock) {
+    if !c.turn || c.speaking { return }
+    c.turn = false
+    c.stop_decisions.clear()
+    c.inference = .None
+    c.hold_off(clock)
+    for j in 0..c.start.len() { c.start[j].turn_stopped(clock) }
+    for j in 0..c.stop.len() {
+        let reports: Vec<StopReport> = []
+        c.stop[j].turn_stopped(clock, mut reports)
+        c.apply_stop(j, move reports, clock)
+    }
+    let strategy: Option<str> = if by is .Some(i) { .Some(c.stop[i].name()) } else { .None }
+    c.actions.push(.TurnStopped { strategy: move strategy, params })
+}
